@@ -39,6 +39,12 @@ jobs:
     - name: Check deterministic caption replay
       run: dotnet run --project tests/replay/ReplayCheck.csproj --configuration Release
 
+    - name: Check renderer measurement reporting
+      run: dotnet run --project tests/replay/ReplayCheck.csproj --configuration Release --no-build -- --performance-self-check
+
+    - name: Check frozen synthetic evaluation controls
+      run: python tests/replay/check-evaluation.py --self-check
+
     - name: Check color covers and caption styles
       run: dotnet run --project tests/color-style/ColorStyleCheck.csproj --configuration Release
 
