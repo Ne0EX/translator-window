@@ -132,6 +132,8 @@ def report_failures(scene, report):
             fail("manifest", scene["id"], f"{key} differs")
     if report["captureBounds"][2:] != [scene["width"], scene["height"]]:
         fail("manifest", scene["id"], "capture size differs")
+    fixed_control = (report["mode"] == "fixed-text"
+                     and scene.get("annotationOrigin", "").startswith("authored-synthetic-source;"))
     declared = {p["id"]: p for p in report["intendedPassages"]}
     regions = report["regions"] or []
     items = report.get("captions", [])
@@ -155,7 +157,7 @@ def report_failures(scene, report):
         if region["recognizedText"] != passage["sourceText"]:
             fail("recognition", pid, "recognized characters differ from annotated source")
         expected = passage.get("expectedTranslation")
-        if report["mode"] == "fixed-text" and expected is not None and region["translation"] != expected:
+        if fixed_control and expected is not None and region["translation"] != expected:
             fail("translation", pid, "translation differs from frozen synthetic meaning control")
         captions = [i for i in items if i["kind"] == "caption" and i["regionId"] == region["id"]]
         if len(captions) != 1:
@@ -174,7 +176,7 @@ def report_failures(scene, report):
             if container["regionId"] == region["id"] and container.get("requireCaptionInside"):
                 if caption["fallbackReason"] is not None or not contains(container["bounds"], box):
                     fail("placement", pid, "required local caption escaped its text container")
-    for passage in scene.get("canonicalPassages", []):
+    for passage in scene.get("canonicalPassages", []) if fixed_control else []:
         ordered = [i for rid in passage["regionIds"] for i in items
                    if i["kind"] == "caption" and i["regionId"] == rid]
         if (len(ordered) != len(passage["regionIds"])
@@ -239,6 +241,15 @@ def self_check(manifest, root):
     scaled_scene.update(dpi=144, zoom=1.25)
     scaled_report.update(dpi=144, zoom=1.25)
     assert not report_failures(scaled_scene, scaled_report), "Replay bounds already use physical capture-relative pixels"
+    paraphrase = deepcopy(report)
+    paraphrase["regions"][0]["translation"] = "ทาโร่ได้ช่วยฮานาโกะ"
+    paraphrase["captions"][0]["text"] = "ทาโร่ได้ช่วยฮานาโกะ"
+    paraphrase["mode"] = "complete-processing"
+    assert not report_failures(scene, paraphrase), "Processing paraphrases require meaning review, not frozen Thai equality"
+    private_scene = deepcopy(scene)
+    private_scene["annotationOrigin"] = "independently-reviewed-source"
+    paraphrase["mode"] = "fixed-text"
+    assert not report_failures(private_scene, paraphrase), "Private fixed-text results are not authored synthetic meaning controls"
     checks = [
         ("recognition", lambda r: r["regions"][0].update(recognizedText="大郎は花子を助けた。")),
         ("translation", lambda r: (r["regions"][0].update(translation="ฮานาโกะช่วยทาโร่"),

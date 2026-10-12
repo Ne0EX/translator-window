@@ -44,3 +44,7 @@ baseline, chapter acceptance or live flicker fix.
 The same self-check verifies CRLF/formatting portability, rejects changed manifest
 values under the old lock, and requires measurement artifact identities even if
 the declared pending list is cleared. git diff --check also passed.
+
+Merger review additionally checks that alternate complete-processing Thai and private
+fixed-text Thai are exempt from authored synthetic translation/canonical controls.
+Their captions must still preserve the actual returned translation exactly.
