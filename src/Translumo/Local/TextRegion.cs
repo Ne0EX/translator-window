@@ -8,7 +8,44 @@ using System.Security.Cryptography;
 
 namespace Translumo.Local;
 
-public sealed record TextRegion(string Text, Rectangle Bounds);
+public sealed record TextRegion(string Text, Rectangle Bounds,
+    string? PassageId = null, int PassageOrder = 0, int PassageCount = 1)
+{
+    internal static void ValidatePassages(IReadOnlyList<TextRegion> regions)
+    {
+        foreach (var region in regions)
+            if (region.PassageCount is < 1 or > 16 || region.PassageOrder < 0
+                || region.PassageOrder >= region.PassageCount
+                || region.PassageId is null && (region.PassageOrder != 0 || region.PassageCount != 1)
+                || region.PassageId is not null && (string.IsNullOrWhiteSpace(region.PassageId) || region.PassageId.Length > 128))
+                throw new InvalidOperationException("Invalid passage membership.");
+        foreach (var group in regions.Where(region => region.PassageId is not null).GroupBy(region => region.PassageId))
+            if (group.Select(region => region.PassageCount).Distinct().Count() != 1
+                || group.Select(region => region.PassageOrder).Distinct().Count() != group.Count())
+                throw new InvalidOperationException("Inconsistent passage membership.");
+    }
+
+    public static string[] Contexts(IReadOnlyList<TextRegion> regions)
+    {
+        ValidatePassages(regions);
+        var contexts = new string[regions.Count];
+        Array.Fill(contexts, string.Empty);
+        foreach (var group in regions.Select((region, index) => (Region: region, Index: index))
+                     .Where(item => item.Region.PassageId is not null)
+                     .GroupBy(item => item.Region.PassageId, StringComparer.Ordinal))
+        {
+            var blocks = group.OrderBy(item => item.Region.PassageOrder).ToArray();
+            if (blocks.Length < 2 || blocks.Any(item => item.Region.PassageCount != blocks.Length
+                    || string.IsNullOrWhiteSpace(item.Region.Text))
+                || !blocks.Select(item => item.Region.PassageOrder).SequenceEqual(Enumerable.Range(0, blocks.Length)))
+                continue;
+            string passage = string.Join("\n", blocks.Select(item => $"[{item.Region.PassageOrder + 1}] {item.Region.Text}"));
+            foreach (var item in blocks)
+                contexts[item.Index] = $"Current block: {item.Region.PassageOrder + 1}\n{passage}";
+        }
+        return contexts;
+    }
+}
 
 internal sealed record OcrRegionProof(Rectangle CropBounds, byte[] Hash);
 

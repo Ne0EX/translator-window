@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -63,6 +63,38 @@ public sealed class LiveTranslationSession
         int processedVersion = -1;
         Task<TranslatedFrame?>? pending = null;
         CancellationTokenSource? pendingCancellation = null;
+        // DEBUG-flicker-1012: temporary, opt-in transition trace; no text/images or per-frame writes.
+        int traceEvents = 0;
+        string? tracePath = _diagnosticsDirectory is null ? null : Path.Combine(_diagnosticsDirectory,
+            $"flicker-trace-{DateTime.UtcNow:yyyyMMdd-HHmmssfff}.jsonl");
+        bool? traceFrameChanged = null, traceTextChanged = null, traceBoundsChanged = null, traceScanDue = null;
+        void TraceFlicker(string reason)
+        {
+            if (tracePath is null || traceEvents >= 512) return;
+            try
+            {
+                if (!File.Exists(Path.Combine(_diagnosticsDirectory!, "trace-request"))) return;
+                var current = stableTranslation ?? recognizedFrame;
+                File.AppendAllText(tracePath, JsonSerializer.Serialize(new {
+                    tag = "DEBUG-flicker-1012", utc = DateTime.UtcNow, tickMs = Environment.TickCount64,
+                    sequence = ++traceEvents, reason, version = _version, processedVersion,
+                    navigationGeneration = _navigation?.Generation ?? 0,
+                    navigationActive = _navigation?.IsActive ?? false, navigationEpisodeActive,
+                    captionsSuppressedForMotion, quietCapturedFrames,
+                    quietAgeMs = changedAt == 0 ? (long?)null : Environment.TickCount64 - changedAt,
+                    frameChanged = traceFrameChanged, textChanged = traceTextChanged,
+                    boundsChanged = traceBoundsChanged, scanDue = traceScanDue,
+                    regionCount = current?.Regions.Count ?? 0,
+                    translatedCount = current?.Translations.Count(value => !string.IsNullOrWhiteSpace(value)) ?? 0,
+                    hasMotionTranslation = motionTranslation is not null,
+                    pending = pending is not null, pendingCompleted = pending?.IsCompleted,
+                    overlayVisible = _overlay.IsVisible, visualCount = ((Canvas)_overlay.Content).Children.Count,
+                    canceled = token.IsCancellationRequested
+                }) + Environment.NewLine);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException
+                or System.Security.SecurityException) { /* Optional tracing must not interrupt translation. */ }
+        }
         void NavigationStarted()
         {
             if (navigationEpisodeActive) return;
@@ -73,10 +105,12 @@ public sealed class LiveTranslationSession
             if (stableTranslation?.Frame is not null) motionTranslation ??= stableTranslation;
             captionsSuppressedForMotion = true;
             _overlay.Suspend();
+            TraceFlicker("suspend-navigation");
         }
         if (_navigation is not null) _navigation.Navigation += NavigationStarted;
         try
         {
+            TraceFlicker("session-start");
             layoutWarmup = target.Split('-', 2)[0] == "th"
                 ? _overlay.PrepareThaiLayoutAsync() : Task.CompletedTask;
             while (!token.IsCancellationRequested)
@@ -88,6 +122,7 @@ public sealed class LiveTranslationSession
                     await Task.Delay(Math.Max(1, Math.Min(100, activeNavigation.RemainingQuietMilliseconds)), token);
                     continue;
                 }
+                if (navigationEpisodeActive) TraceFlicker("navigation-input-quiet");
                 navigationEpisodeActive = false;
                 var bounds = getBounds();
                 if (bounds is null || bounds.Value.Width < 4 || bounds.Value.Height < 4)
@@ -109,6 +144,7 @@ public sealed class LiveTranslationSession
                         captionsSuppressedForMotion = false;
                         quietCapturedFrames = 0;
                         _overlay.Clear();
+                        TraceFlicker("clear-target-unavailable");
                     }
                     _status("Waiting for the selected window to be visible\u2026");
                     if (pending is { IsCompleted: true })
@@ -144,6 +180,10 @@ public sealed class LiveTranslationSession
                             ? stableRegions.Length == 0 || !RegionsMatch(bitmap, stableRegions)
                             : recognizedFrame is not null ? !RegionsMatch(bitmap, recognizedFrame.RegionFingerprints)
                             : pending is null || lastScanHash is not null && !hash.AsSpan().SequenceEqual(lastScanHash));
+                        traceFrameChanged = frameChanged;
+                        traceTextChanged = textChanged;
+                        traceBoundsChanged = boundsChanged;
+                        traceScanDue = null;
                         bool preAlignmentMotion = previousHash is null || boundsChanged || textChanged;
                         if (preAlignmentMotion)
                         {
@@ -159,6 +199,7 @@ public sealed class LiveTranslationSession
                                 motionTranslation = stableTranslation?.Frame is not null ? stableTranslation : null;
                                 captionsSuppressedForMotion = true;
                                 _overlay.Suspend();
+                                TraceFlicker("suspend-pixel-text-change");
                                 _status("Scrolling detected; captions will return when the page stops.");
                             }
                             int expectedVersion = _version;
@@ -192,6 +233,7 @@ public sealed class LiveTranslationSession
                         bool scanDue = pending is null && stableRegions is not null && lastScanHash is not null
                             && !hash.AsSpan().SequenceEqual(lastScanHash) && now - lastScanStarted >= 1000
                             && motionQuiet && (lastScanFrame is null || MeaningfullyDifferent(lastScanFrame, bitmap));
+                        traceScanDue = scanDue;
                         if (captionsSuppressedForMotion && motionQuiet && !textChanged)
                         {
                             var held = heldForMotion;
@@ -225,6 +267,7 @@ public sealed class LiveTranslationSession
                                     captionsSuppressedForMotion = false;
                                     _version++;
                                     _overlay.Clear();
+                                    TraceFlicker("clear-restore-proof-rejected");
                                     held = null;
                                     heldMatchesCurrent = false;
                                 }
@@ -240,6 +283,7 @@ public sealed class LiveTranslationSession
                                         allowMissingTranslations: stableTranslation is null, captionStyle: captionProfile,
                                         cancellationToken: token);
                                     _overlay.ConfirmRender();
+                                    TraceFlicker("render-restored");
                                     TryWriteLiveEvidence(held, _version, "restored", token);
                                     int translated = held.Translations.Count(value => !string.IsNullOrWhiteSpace(value));
                                     _status($"Captions restored after scrolling · {translated} translated blocks.");
@@ -247,6 +291,7 @@ public sealed class LiveTranslationSession
                                 catch (SubtitleLayoutException)
                                 {
                                     _overlay.Clear();
+                                    TraceFlicker("clear-restore-layout-failed");
                                     _status("There is not enough space for readable subtitles. Watching for changes.");
                                 }
                             }
@@ -258,6 +303,7 @@ public sealed class LiveTranslationSession
                             if (scanDue)
                             {
                                 lastScanStarted = now;
+                                TraceFlicker("rescan-background-change");
                                 _status("Checking for new or moved text\u2026");
                             }
                             if (boundsChanged)
@@ -272,6 +318,7 @@ public sealed class LiveTranslationSession
                                 captionsSuppressedForMotion = false;
                                 quietCapturedFrames = 0;
                                 _overlay.Clear();
+                                TraceFlicker("clear-bounds-changed");
                             }
                             else if (textChanged && (stableRegions is not null || recognizedFrame is not null))
                             {
@@ -282,11 +329,13 @@ public sealed class LiveTranslationSession
                                 {
                                     captionsSuppressedForMotion = false;
                                     _overlay.Clear();
+                                    TraceFlicker("clear-source-changed");
                                 }
                                 else
                                 {
                                     captionsSuppressedForMotion = true;
                                     _overlay.Suspend();
+                                    TraceFlicker("suspend-retained-motion-frame");
                                 }
                             }
                         }
@@ -342,6 +391,7 @@ public sealed class LiveTranslationSession
                                     recognizedFrame = null;
                                     lastScanHash = result.FrameHash;
                                     lastScanStarted = result.ScanStarted;
+                                    TraceFlicker("result-held-during-motion");
                                 }
                                 else try
                                 {
@@ -359,22 +409,31 @@ public sealed class LiveTranslationSession
                                     recognizedFrame = null;
                                     lastScanHash = result.FrameHash;
                                     lastScanStarted = result.ScanStarted;
+                                    TraceFlicker(captionsUnchanged ? "accepted-without-render" : "render-complete");
                                     var unreadable = result.UnreadableCount > 0 ? $" \u00b7 {result.UnreadableCount} unreadable blocks; try zooming in" : "";
                                     string processing = progressiveManga
                                         ? $"processing {result.OcrMs + result.TranslationMs:N0} ms"
                                         : $"OCR {result.OcrMs:N0} ms · translation {result.TranslationMs:N0} ms";
                                     var headingStatus = captionProfile.Role == CaptionRole.Auto ? $", {_overlay.StyledHeadingCount} styled headings" : "";
-                                    _status($"{result.Regions.Count - result.UnreadableCount} translated blocks{headingStatus} · local model · capture {result.CaptureMs:N0} ms · {processing} · layout {layoutTimer.ElapsedMilliseconds:N0} ms{unreadable}");
+                                    int unresolved = _overlay.Outcomes.Count(outcome => outcome.Placement == "unresolved");
+                                    int incomplete = _overlay.Outcomes.Count(outcome => outcome.Cover is "unresolved" or "incomplete-footprint");
+                                    string layoutStatus = unresolved > 0 || incomplete > 0
+                                        ? $" · {unresolved} unplaced, {incomplete} incomplete source covers" : "";
+                                    int pendingCaptions = _overlay.Outcomes.Count(outcome => outcome.Placement == "pending");
+                                    if (pendingCaptions > 0) layoutStatus += $" · {pendingCaptions} pending captions";
+                                    _status($"{result.Regions.Count - result.UnreadableCount} translated blocks{headingStatus} · local model · capture {result.CaptureMs:N0} ms · {processing} · layout {layoutTimer.ElapsedMilliseconds:N0} ms{unreadable}{layoutStatus}");
                                 }
                                 catch (SubtitleLayoutException error) when (error.BackgroundRejected
                                     && style == SubtitleStyle.Overwrite && hideOriginals)
                                 {
                                     _overlay.Clear();
+                                    TraceFlicker("clear-final-background-rejected");
                                     _status(error.Message + " Waiting for a readable frame.");
                                 }
                                 catch (SubtitleLayoutException error)
                                 {
                                     _overlay.Clear();
+                                    TraceFlicker("clear-final-layout-failed");
                                     _status(error.Message + " Watching for changes.");
                                 }
                             }
@@ -386,6 +445,7 @@ public sealed class LiveTranslationSession
                                 _overlay.Clear();
                                 if (!captionsSuppressedForMotion) motionTranslation = null;
                                 recognizedFrame = null;
+                                TraceFlicker("clear-result-pixels-mismatch");
                             }
                         }
                         // Background-only animation keeps the current captions; scan changed pages once the worker is free.
@@ -398,13 +458,14 @@ public sealed class LiveTranslationSession
                             lastScanHash = hash;
                             lastScanFrame?.Dispose();
                             lastScanFrame = (Bitmap)bitmap.Clone();
+                            TraceFlicker("inference-start");
                             pending = TranslateFrameAsync((Bitmap)bitmap.Clone(), bounds.Value, _version,
                                 source, target, style, padding, pendingCancellation.Token, hideOriginals,
                                 stableTranslation, progressiveManga || stableTranslation is null,
                                 capture.ElapsedMs, hash, lastScanStarted, frame => recognizedFrame = frame,
                                 frame => recognizedFrame is { } current && current.Version == _version
                                     && ReferenceEquals(current.Frame, frame) && !captionsSuppressedForMotion,
-                                warmup, captionProfile);
+                                warmup, captionProfile, TraceFlicker);
                         }
                         if (frameChanged)
                         {
@@ -430,6 +491,7 @@ public sealed class LiveTranslationSession
             lastScanFrame?.Dispose();
             _version++;
             _overlay.Clear();
+            TraceFlicker("clear-session-ended");
             pendingCancellation?.Cancel();
             try
             {
@@ -501,6 +563,7 @@ public sealed class LiveTranslationSession
             using var sourceFile = File.OpenRead(prefix + ".source.png");
             var assembly = typeof(LiveTranslationSession).Assembly;
             var borders = canvas.Children.OfType<Border>().ToArray();
+            var contexts = TextRegion.Contexts(accepted.Regions);
             var report = new {
                 schemaVersion = 1, id, capturedUtc = DateTime.UtcNow, phase, acceptedGeneration = generation,
                 sourceGeneration = accepted.Version,
@@ -516,7 +579,13 @@ public sealed class LiveTranslationSession
                 canvasClip = canvas.Clip?.GetFlattenedPathGeometry().ToString(System.Globalization.CultureInfo.InvariantCulture),
                 regions = accepted.Regions.Select((region, index) => new {
                     id = index.ToString(), bounds = new[] { region.Bounds.X, region.Bounds.Y, region.Bounds.Width, region.Bounds.Height },
-                    recognizedText = region.Text, translation = accepted.Translations[index]
+                    recognizedText = region.Text, translation = accepted.Translations[index],
+                    passageId = region.PassageId, passageOrder = region.PassageOrder, passageCount = region.PassageCount,
+                    coverOutcome = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].Cover : "unreviewed",
+                    placementOutcome = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].Placement : "unreviewed",
+                    passageContext = contexts[index], semanticAccuracy = "unreviewed",
+                    groupingOutcome = region.PassageId is null ? "independent"
+                        : contexts[index].Length == 0 ? "incomplete-passage" : "ordered-passage"
                 }).ToArray(),
                 captions = borders.Select(border => {
                     var text = border.Child as TextBlock;
@@ -645,7 +714,7 @@ public sealed class LiveTranslationSession
         bool hideOriginals, TranslatedFrame? reusableTranslation, bool renderProvisionalMasks,
         long captureMs, byte[] frameHash, long scanStarted,
         Action<TranslatedFrame> recognized, Func<BitmapSource?, bool> provisionalCurrent, Task translatorReady,
-        CaptionStyleProfile captionProfile)
+        CaptionStyleProfile captionProfile, Action<string> traceFlicker)
     {
         using (bitmap)
         {
@@ -677,11 +746,16 @@ public sealed class LiveTranslationSession
                     _overlay.Render(bounds, currentRegions, currentTranslations, style, padding, frame,
                         source.Split('-', 2)[0] == "ja" && target == "th", allowMissingTranslations: true,
                         captionStyle: captionProfile, cancellationToken: token);
+                    _overlay.ConfirmRender();
+                    traceFlicker("render-progressive");
                 }
                 catch (SubtitleLayoutException)
                 {
                     if (version == _version && !token.IsCancellationRequested && provisionalCurrent(frame))
+                    {
                         _overlay.RestorePrevious();
+                        traceFlicker("rollback-progressive-layout-failed");
+                    }
                 }
                 lastProvisionalRender = Stopwatch.GetTimestamp();
                 lastRenderedCount = ready;
@@ -690,8 +764,10 @@ public sealed class LiveTranslationSession
             async Task TranslateAvailableAsync(IReadOnlyList<TextRegion> currentRegions,
                 string[] currentTranslations, bool finalPass)
             {
+                var contexts = TextRegion.Contexts(currentRegions);
                 var pending = currentRegions.Select((region, index) => (Region: region, Index: index))
                     .Where(item => !string.IsNullOrWhiteSpace(item.Region.Text)
+                        && (finalPass || item.Region.PassageCount == 1 || contexts[item.Index].Length > 0)
                         && string.IsNullOrWhiteSpace(currentTranslations[item.Index])).ToArray();
                 int offset = 0;
                 while (offset < pending.Length)
@@ -717,7 +793,7 @@ public sealed class LiveTranslationSession
                                 _status($"Translated {completed} of {currentRegions.Count} text blocks on this computer…");
                                 RenderProgress(currentRegions, currentTranslations, false);
                             });
-                        }, token);
+                        }, token, batch.Select(item => contexts[item.Index]).ToArray());
                     if (version != _version || token.IsCancellationRequested) return;
                     await _overlay.Dispatcher.InvokeAsync(() =>
                     {
@@ -792,7 +868,10 @@ public sealed class LiveTranslationSession
             {
                 if (hideOriginals)
                 {
-                    await _overlay.Dispatcher.InvokeAsync(_overlay.Clear);
+                    await _overlay.Dispatcher.InvokeAsync(() => {
+                        _overlay.Clear();
+                        traceFlicker("clear-ocr-no-readable-text");
+                    });
                     _status(regions.Count == 0
                         ? "No text detected on the changed view; watching for text."
                         : "Detected text could not be read on the changed view; try zooming in.");
@@ -812,6 +891,7 @@ public sealed class LiveTranslationSession
                     {
                         _overlay.Render(bounds, regions, regions.Select(_ => "\u2026").ToArray(),
                             style, padding, frame, captionStyle: captionProfile, cancellationToken: token);
+                        traceFlicker("render-provisional");
                     }
                     catch (SubtitleLayoutException) { /* Continue translating; the final caption may fit differently. */ }
                 });
@@ -833,13 +913,15 @@ public sealed class LiveTranslationSession
             var translations = progressiveTranslations ?? new string[regions.Count];
             if (progressiveManga && reusableTranslation is not null)
             {
+                var oldContexts = TextRegion.Contexts(reusableTranslation.Regions);
+                var currentContexts = TextRegion.Contexts(regions);
                 var known = reusableTranslation.Regions.Select((region, index) =>
-                        (Text: region.Text, Translation: reusableTranslation.Translations[index]))
+                        (Text: region.Text, Context: oldContexts[index], Translation: reusableTranslation.Translations[index]))
                     .Where(item => !string.IsNullOrWhiteSpace(item.Text) && !string.IsNullOrWhiteSpace(item.Translation))
-                    .GroupBy(item => item.Text, StringComparer.Ordinal)
-                    .ToDictionary(group => group.Key, group => group.First().Translation, StringComparer.Ordinal);
+                    .GroupBy(item => (item.Text, item.Context))
+                    .ToDictionary(group => group.Key, group => group.First().Translation);
                 for (int i = 0; i < regions.Count; i++)
-                    if (known.TryGetValue(regions[i].Text, out var translation)) translations[i] = translation;
+                    if (known.TryGetValue((regions[i].Text, currentContexts[i]), out var translation)) translations[i] = translation;
                 bool hasPendingRegions = regions.Select((region, index) => (Region: region, Index: index))
                     .Where(item => !string.IsNullOrWhiteSpace(item.Region.Text)
                         && string.IsNullOrWhiteSpace(translations[item.Index])).Any();
@@ -855,6 +937,8 @@ public sealed class LiveTranslationSession
                             _overlay.Render(bounds, regions, translations, style, padding, frame,
                                 source.Split('-', 2)[0] == "ja" && target == "th", allowMissingTranslations: true,
                                 captionStyle: captionProfile, cancellationToken: token);
+                            _overlay.ConfirmRender();
+                            traceFlicker("render-reused-progressive");
                         });
                     }
                     catch (SubtitleLayoutException)
@@ -862,7 +946,10 @@ public sealed class LiveTranslationSession
                         await _overlay.Dispatcher.InvokeAsync(() =>
                         {
                             if (version == _version && !token.IsCancellationRequested && provisionalCurrent(frame))
+                            {
                                 _overlay.RestorePrevious();
+                                traceFlicker("rollback-reused-layout-failed");
+                            }
                         });
                     }
                     lastProvisionalRender = Stopwatch.GetTimestamp();
@@ -881,11 +968,13 @@ public sealed class LiveTranslationSession
             }
             else
             {
+                var contexts = TextRegion.Contexts(regions);
                 foreach (var batch in pendingRegions.Chunk(64))
                 {
                     if (version != _version || token.IsCancellationRequested) return null;
                     var batchTranslations = await _translator.TranslateAsync(
-                        batch.Select(item => item.Region.Text).ToArray(), source, target, token);
+                        batch.Select(item => item.Region.Text).ToArray(), source, target, token,
+                        batch.Select(item => contexts[item.Index]).ToArray());
                     if (version != _version || token.IsCancellationRequested) return null;
                     for (int index = 0; index < batchTranslations.Length; index++)
                         translations[batch[index].Index] = batchTranslations[index];

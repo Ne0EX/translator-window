@@ -23,18 +23,48 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
-        CheckPlainCover();
-        CheckGradientCover();
-        CheckStripedArtworkFallback();
-        CheckInteriorArtworkFallback();
-        CheckCompactArtworkFallback();
-        CheckThinConnectorFallback();
-        CheckArtworkFallback();
-        CheckBoundedCover();
-        CheckCancellation();
-        CheckCaptionStyles();
-        Console.WriteLine("PASS: qualified source covers and accessible caption styles.");
-        if (args.Length == 2 && args[0] == "--src01") CheckSrc01(args[1]);
+        try
+        {
+            CheckPlainCover();
+            CheckWhitePaperShading();
+            CheckBodyLetteringScale();
+            CheckGradientCover();
+            CheckOutlinedDarkCover();
+            CheckStripedArtworkFallback();
+            CheckInteriorArtworkFallback();
+            CheckCompactArtworkFallback();
+            CheckThinConnectorFallback();
+            CheckArtworkFallback();
+            CheckBoundedCover();
+            CheckCancellation();
+            CheckCaptionStyles();
+            Console.WriteLine("PASS: qualified source covers and accessible caption styles.");
+            if (args.Length == 2 && args[0] == "--src01") CheckSrc01(args[1]);
+        }
+        catch (Exception error)
+        {
+            Console.Error.WriteLine(error);
+            Environment.ExitCode = 1;
+        }
+    }
+
+    private static void CheckBodyLetteringScale()
+    {
+        foreach (int zoom in new[] { 1, 2 })
+        {
+            int width = 240 * zoom, height = 200 * zoom;
+            var pixels = Enumerable.Repeat((byte)255, width * height * 4).ToArray();
+            for (int glyph = 0; glyph < 4; glyph++)
+            for (int y = 50 * zoom; y < 74 * zoom; y++)
+            for (int x = (40 + glyph * 30) * zoom; x < (58 + glyph * 30) * zoom; x++)
+            {
+                int pixel = (y * width + x) * 4;
+                pixels[pixel] = pixels[pixel + 1] = pixels[pixel + 2] = 0;
+            }
+            Require(SourceCover.EstimateLetterHeight(pixels, width, height,
+                new Rectangle(30 * zoom, 30 * zoom, 150 * zoom, 140 * zoom), CancellationToken.None) == 24 * zoom,
+                "Body lettering scale must follow source zoom in pixels before conversion to display DIP.");
+        }
     }
 
     private static void CheckPlainCover()
@@ -45,6 +75,17 @@ internal static class Program
 
         var plan = SourceCover.TryCreate(source, Width, Height, Stride, TextRegion, Permitted);
         Require(plan is { Classification: SourceCoverClass.Plain }, "A plain color balloon must qualify.");
+        Require(plan!.ContainsFootprint(plan, _ => { }, CancellationToken.None),
+            "An intact cover must contain its identified lettering footprint.");
+        var lobe = new Rectangle(plan.FootprintBounds.Left, plan.FootprintBounds.Top,
+            Math.Max(1, plan.FootprintBounds.Width / 2), plan.FootprintBounds.Height);
+        var restricted = plan.Within(lobe, _ => { }, CancellationToken.None);
+        Require(restricted is not null && lobe.Contains(restricted.FootprintBounds)
+            && !restricted.ContainsFootprint(plan, _ => { }, CancellationToken.None),
+            "A lobe restriction must bound both the patch and its cover proof.");
+        var clipped = plan.Excluding(new[] { (TextRegion, (SourceCoverPlan?)null) }, _ => { }, CancellationToken.None);
+        Require(clipped is null || !clipped.ContainsFootprint(plan, _ => { }, CancellationToken.None),
+            "Clipping identified lettering must report an incomplete cover independently of caption fit.");
         Require(Permitted.Contains(plan!.FootprintBounds) && TextRegion.Contains(plan.FootprintBounds),
             "The automatic footprint must stay inside the permitted lettering area.");
         byte[] result = plan!.Apply(source, Width, Height, Stride);
@@ -57,6 +98,44 @@ internal static class Program
             && patch.Where((_, index) => index % 4 == 3).Any(alpha => alpha == 0)
             && patch.Where((_, index) => index % 4 == 3).Any(alpha => alpha == 255),
             "The live overlay patch must paint only the inferred lettering footprint.");
+    }
+
+    private static void CheckWhitePaperShading()
+    {
+        byte[] source = Frame((x, y) => {
+            double radius = Math.Pow((x-40d)/35, 2) + Math.Pow((y-24d)/21, 2);
+            if (radius >= .85) return radius <= 1 ? DrawingColor.Black : DrawingColor.Gray;
+            double shade = Math.Exp(-((x-61)*(x-61)+(y-22)*(y-22))/128d);
+            return DrawingColor.FromArgb(255, 255-(int)(40*shade), 255-(int)(24*shade), 255);
+        });
+        DrawLettering(source, DrawingColor.Black);
+        var search = new Rectangle(0, 0, Width, Height);
+        var plan = SourceCover.TryCreateBubble(source, Width, Height, TextRegion, search, null,
+            new[] { TextRegion }, _ => true, CancellationToken.None);
+        Require(plan is not null && plan.ContainsLettering(source, Width, TextRegion, _ => { }, CancellationToken.None),
+            "Smooth light shading inside a closed white bubble must conceal all lettering without a flank footprint.");
+        byte[] covered = plan!.Apply(source, Width, Height, Stride);
+        for (int y = 0; y < Height; y++)
+        for (int x = 0; x < Width; x++)
+        {
+            int offset = (y*Width+x)*4;
+            if (TextRegion.Contains(x, y) && source[offset] == 0 && source[offset+1] == 0 && source[offset+2] == 0)
+                Require(covered[offset] == 255 && covered[offset+1] == 255 && covered[offset+2] == 255,
+                    "Every independently drawn source stroke must be replaced by white paper.");
+            if (Math.Pow((x-40d)/35, 2) + Math.Pow((y-24d)/21, 2) >= .85)
+                Require(source.AsSpan(offset, 4).SequenceEqual(covered.AsSpan(offset, 4)),
+                    "The cover must preserve pixels outside its accepted contour.");
+        }
+        byte[] artwork = Frame((x, y) => Math.Pow((x-40d)/35, 2) + Math.Pow((y-24d)/21, 2) < .85
+            ? DrawingColor.White : DrawingColor.Black);
+        DrawLettering(artwork, DrawingColor.Black);
+        for (int y = 30; y < 35; y++) for (int x = 58; x < 63; x++)
+            Set(artwork, x, y, DrawingColor.FromArgb(255, 220, 225, 255));
+        var footprint = SourceCover.TryCreate(artwork, Width, Height, Stride, TextRegion, Permitted);
+        var guarded = SourceCover.TryCreateBubble(artwork, Width, Height, TextRegion, search, footprint,
+            new[] { TextRegion }, _ => true, CancellationToken.None);
+        Require(guarded is null || !guarded.Covers(60, 32),
+            "Admitting smooth paper shading must not erase a pale colored artwork component.");
     }
 
     private static void CheckGradientCover()
@@ -154,6 +233,47 @@ internal static class Program
         Require(observed, "Source cover patch creation must observe cancellation.");
     }
 
+    private static void CheckOutlinedDarkCover()
+    {
+        const int width = 220, height = 280;
+        var source = new byte[width * height * 4];
+        var text = new Rectangle(40, 30, 130, 220);
+        var area = Rectangle.Inflate(text, 5, 5);
+        for (int y = 0; y < height; y++)
+            for (int x = 0; x < width; x++) Paint(x, y, (byte)(20 + y / 8));
+        for (int y = 45; y < 225; y += 30)
+            for (int x = 52; x < 145; x += 25)
+                for (int dy = -3; dy < 21; dy++)
+                    for (int dx = -3; dx < 13; dx++)
+                        Paint(x + dx, y + dy, (byte)(dx >= 0 && dx < 10 && dy >= 0 && dy < 18
+                            && (dx < 3 || dy < 3 || dy >= 15) ? 255 : 0));
+        // A neighboring white shoulder and its black border continue beyond the source region.
+        for (int y = 200; y < height; y++)
+            for (int x = 167 - (y - 200) / 4; x < width; x++) Paint(x, y, (byte)(x < 170 - (y - 200) / 4 ? 0 : 255));
+        var plan = SourceCover.TryCreate(source, width, height, width * 4, text, area);
+        Require(plan is not null, "Outlined lettering over a qualified dark gradient must have a local cover.");
+        var result = plan!.Apply(source, width, height, width * 4);
+        for (int y = 0; y < height; y++)
+            for (int x = 0; x < width; x++)
+            {
+                int at = (y * width + x) * 4;
+                if (!area.Contains(x, y) || y >= 200 && x >= 167 - (y - 200) / 4)
+                    Require(result.AsSpan(at, 4).SequenceEqual(source.AsSpan(at, 4)), "The shoulder and exterior must stay exact.");
+                if (x >= 49 && x < 140 && y >= 42 && y < 198)
+                    Require(Math.Abs(result[at] - (20 + y / 8)) <= 2, "The white lettering and black stroke must both disappear.");
+            }
+        // A dark artwork stroke outside the lettering defeats background qualification.
+        for (int y = 80; y < 180; y++) Paint(173, y, 0);
+        Require(SourceCover.TryCreate(source, width, height, width * 4, text, area) is null,
+            "Unexplained artwork must retain the conservative fallback.");
+
+        void Paint(int x, int y, byte value)
+        {
+            int at = (y * width + x) * 4;
+            source[at] = source[at + 1] = source[at + 2] = value; source[at + 3] = 255;
+        }
+    }
+
     private static void CheckCaptionStyles()
     {
         var dialogue = CaptionStyles.Resolve(new CaptionStyleOptions(), new[] { "Leelawadee UI", "Segoe UI" });
@@ -177,6 +297,14 @@ internal static class Program
         Require(CaptionStyles.ForRegion(dialogue,
                 new TextRegion("explicit override", new Rectangle(10, 10, 360, 48))).Role == CaptionRole.Dialogue,
             "An explicit caption role must override automatic source cues.");
+        var darkNarration = CaptionStyles.ForRegion(automatic,
+            new TextRegion("narration", new Rectangle(10, 10, 120, 220)), narration: true);
+        Require(darkNarration.Role == CaptionRole.Narration && darkNarration.Weight == FontWeights.SemiBold
+            && darkNarration.Foreground == Colors.Black && darkNarration.Effect == CaptionEffect.Outline,
+            "Qualified gradient narration must retain an outlined, stronger body style in Auto.");
+        Require(CaptionStyles.ForRegion(dialogue,
+            new TextRegion("explicit", new Rectangle(10, 10, 120, 220)), narration: true) == dialogue,
+            "Automatic narration cues must preserve an explicit caption preset.");
 
         var custom = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Dialogue, "Missing Thai Font",
             CaptionWeight.Bold, "#FF0066CC", CaptionEffect.Shadow), new[] { "Leelawadee UI" });

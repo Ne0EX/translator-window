@@ -5,6 +5,46 @@ This check replays redistribution-safe synthetic captured views through the real
 translations, renders every case twice, and compares geometry, line breaks,
 font sizes, colors, and output pixels.
 
+Auto passage checks preserve ordered child metadata, require one caption per
+lobe at a common body size, compare shuffled result order and progressive
+completion, and retain the original lettering when a whole passage cannot fit.
+A separate independent passage must remain readable in that failure case.
+An absent declared sibling also keeps the source visible in final/progressive
+renders. The same renderer must recover the complete group when that sibling
+arrives, with the established complete-group pixels.
+Reports include cover and placement outcomes separately from unreviewed semantic
+accuracy. Complete-processing requests use the same ordered passage contexts as
+the live session; fixed translations isolate placement from model behavior.
+
+Source-scale checks compare large lettering with identical short ordinary text
+and an ordinary connected passage. Qualified large lettering retains its measured
+scale; short text alone does not become larger. Reliable small glyph measurements
+contribute to the body median before the 12-DIP reading minimum is applied.
+Border/artwork pixels and explicit weight/color choices remain checked.
+Top-cropped controls retain large-letter sizing on white and RGB254 paper, keep
+the narrow 253/tinted cutoff, and require local footprint covers with preserved
+border, paper and exterior pixels.
+For a fixed set of fully recognized source groups, later translations must not
+resize or move an existing Auto caption. The pending-to-complete check uses the
+same renderer and compares final pixels with a fresh complete layout. Run this
+small source-scale group without the large-view variants using
+`--source-scale-only`; the default command still runs the full suite.
+
+Index publication checks compare the last all-ready progressive update with final
+publication on the same renderer. Identical inputs must retain caption geometry,
+font, text and pixels, and match a fresh final render. A truly pending entry keeps
+its entire source rectangle unchanged and defers the index panel. Run this small
+case with `--index-publication-only`; it also runs in the default suite.
+
+Auto offset-bubble checks also exercise passage-wide contour searches for small
+unqualified children, common sizing, progressive completion and result order.
+An independently drawn lower ellipse checks the caption's visible ink center;
+the connected contour's wider bounds must not pull its text toward the other lobe.
+Independent ink probes must be white before captions are drawn. A qualified
+white contour may validate disconnected glyph cores when detection corners cross
+its exterior; `qualified-lettering-covered` does not replace independent probes
+or establish complete source detection.
+
 ```powershell
 .\.tools\dotnet\dotnet.exe run --project tests\replay\ReplayCheck.csproj
 ```
@@ -18,6 +58,13 @@ fill inside an enclosed bubble (including pale lettering outside its detection),
 unchanged bubble outlines and exterior pixels, preservation of a second passage
 awaiting translation, light captions on dark fills, and dominant source-ink color
 when the Auto preset is selected. These checks use the public renderer only.
+The source-ink case pairs black interiors with white outlines, the opposite
+polarity, and uncertain mixed ink on identical gray paper. Auto preserves
+positively measured black ink with its outline and retains contrast fallback when
+evidence is absent or the explicit style has no effect. The check also requires
+visible dark interiors and light outlines for the default style, plain white ink
+without an effect for the no-effect style, independent gray cover probes,
+unchanged panel/artwork pixels and explicit Bold/Coral styles.
 A 4K view with six closed bubbles requires complete source covers and local
 captions of at least 28 DIP in either result order. Its exterior and outlines
 allow at most one RGB level of compositing roundoff; alpha and the white
@@ -46,6 +93,9 @@ A gray cap above the detected text must become coherent white paper before
 captions are drawn. Its public regression preserves every outline and antialias
 pixel, a separate gray artwork pocket, and a neighboring passage awaiting
 translation, while retaining complete local text at 28 DIP or larger.
+The short-utterance case includes larger pale neutral texture dots inside its
+closed white bubble. They must not force a margin caption, while separate
+darker halftone artwork cases continue to preserve their dots.
 A pale narration-box case requires each rendered line to share the box center,
 retain the complete text at 43 DIP or larger, and preserve every outline and
 exterior pixel. Joined bubbles retain their contour-fitting checks.
@@ -484,6 +534,22 @@ enlargement falls short. The existing open-bottom panel case guards against
 covering the adjacent panel while recovering a larger bubble.
 Four independent round halftone dots outside the lettering must also remain
 unchanged; closure alone does not qualify a panel's artwork as bubble paper.
+
+Connected-block checks include a qualified small child whose first contour search
+cannot enclose the passage. It must retry the shared search and conceal both ink
+probes while retaining local captions. Unequal detection padding must also keep
+covers inside the original annotated lobes, in either response order. A clear
+waist in the accepted cover tightens the midpoint division, retaining a two-pixel
+fringe; ambiguous contours keep the conservative midpoint. These checks do not
+establish translation accuracy.
+
+Connected-block checks include a qualified small child whose first contour search
+cannot enclose the passage. It must retry the shared search and conceal both ink
+probes while retaining local captions. Unequal detection padding must also keep
+covers inside the original annotated lobes, in either response order. A clear
+waist in the accepted cover tightens the midpoint division, retaining a two-pixel
+fringe; ambiguous contours keep the conservative midpoint. These checks do not
+establish translation accuracy.
 
 The exact private regression is under
 `.cache/live-qa/shaded-left-shift-audit/`. Run `run.py --dll <ReplayCheck.dll>

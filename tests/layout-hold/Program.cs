@@ -442,68 +442,91 @@ internal static class Program
             rejectedCandidateOverlay.Close();
         }
 
-        var progressiveOverlay = new SubtitleOverlay();
-        using var progressiveCancellation = new CancellationTokenSource();
-        var progressiveTranslator = new LocalTranslator();
-        var progressiveStatuses = new List<string>();
-        LocalTranslator.WarmupGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        LocalTranslator.ProgressiveGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        LocalTranslator.FirstProgressDelivered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        LocalTranslator.RequestBatches.Clear();
-        bool progressiveStatusOffDispatcher = false;
-        ScreenCapture.Marker = 7;
-        var progressiveRun = new LiveTranslationSession(progressiveTranslator, progressiveOverlay, status =>
+        foreach (bool rejectIntermediate in new[] { false, true })
         {
-            progressiveStatuses.Add(status);
-            progressiveStatusOffDispatcher |= !progressiveOverlay.Dispatcher.CheckAccess();
-        })
-            .RunAsync(() => bounds, "ja", "th", SubtitleStyle.Overwrite, 6,
-                progressiveCancellation.Token, hideOriginals: true);
-        try
-        {
-            await Until(() => progressiveStatuses.Any(status => status.StartsWith("Translating 5 text blocks", StringComparison.Ordinal)),
-                progressiveRun);
-            Require(progressiveTranslator.Parallelism == 1 && LocalTranslator.RequestBatches.Count == 0,
-                "Translation must wait for warmup capability before choosing its first batch size.");
-            LocalTranslator.WarmupGate.SetResult();
-            await Until(() => LocalTranslator.FirstProgressDelivered.Task.IsCompleted, progressiveRun);
-            await progressiveOverlay.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
-            var partial = ((Canvas)progressiveOverlay.Content).Children;
-            var firstProgressiveCaption = partial.OfType<Border>().Single(border => border.Child is TextBlock);
-            double firstProgressiveLeft = Canvas.GetLeft(firstProgressiveCaption);
-            double firstProgressiveTop = Canvas.GetTop(firstProgressiveCaption);
-            double firstProgressiveFont = ((TextBlock)firstProgressiveCaption.Child).FontSize;
-            Require(partial.OfType<System.Windows.Controls.Image>().Count() == 0
-                && partial.OfType<Border>().Count(border => border.Child is null) == 1
-                && partial.OfType<Border>().Count(border => border.Child is TextBlock) == 1
-                && progressiveTranslator.Parallelism == 4
-                && LocalTranslator.RequestBatches.FirstOrDefault()?.SequenceEqual(
-                    new[] { "7-0", "7-1", "7-2", "7-3" }) == true
-                && !progressiveStatusOffDispatcher,
-                "Warmup capability must select a four-region first batch before its first caption appears.");
-            LocalTranslator.ProgressiveGate.SetResult();
-            await Until(() => ((Canvas)progressiveOverlay.Content).Children.OfType<Border>()
-                .Count(border => border.Child is TextBlock) == 5, progressiveRun);
-            var completedFirstCaption = ((Canvas)progressiveOverlay.Content).Children.OfType<Border>()
-                .Single(border => border.Tag is 0 && border.Child is TextBlock);
-            Require(ReferenceEquals(firstProgressiveCaption, completedFirstCaption)
-                && Canvas.GetLeft(completedFirstCaption) == firstProgressiveLeft
-                && Canvas.GetTop(completedFirstCaption) == firstProgressiveTop
-                && ((TextBlock)completedFirstCaption.Child).FontSize == firstProgressiveFont,
-                "Later progressive results must not reflow or replace an earlier matching caption.");
-            Console.WriteLine("PASS: the first manga caption appears over the live page before the next region finishes.");
-        }
-        finally
-        {
-            LocalTranslator.WarmupGate?.TrySetResult();
-            LocalTranslator.ProgressiveGate.TrySetResult();
-            progressiveCancellation.Cancel();
-            try { await progressiveRun; } catch (OperationCanceledException) { } catch (InvalidOperationException) { }
-            progressiveOverlay.Close();
-            LocalTranslator.WarmupGate = null;
-            LocalTranslator.ProgressiveGate = null;
-            LocalTranslator.FirstProgressDelivered = null;
+            var progressiveOverlay = new SubtitleOverlay();
+            using var progressiveCancellation = new CancellationTokenSource();
+            var progressiveTranslator = new LocalTranslator();
+            var progressiveStatuses = new List<string>();
+            LocalTranslator.WarmupGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            LocalTranslator.ProgressiveGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            LocalTranslator.FirstProgressDelivered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            LocalTranslator.FailedProgressDelivered = rejectIntermediate
+                ? new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) : null;
+            LocalTranslator.ResumeAfterFailedProgress = rejectIntermediate
+                ? new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) : null;
             LocalTranslator.RequestBatches.Clear();
+            bool progressiveStatusOffDispatcher = false;
+            ScreenCapture.Marker = 7;
+            var progressiveRun = new LiveTranslationSession(progressiveTranslator, progressiveOverlay, status =>
+            {
+                progressiveStatuses.Add(status);
+                progressiveStatusOffDispatcher |= !progressiveOverlay.Dispatcher.CheckAccess();
+            })
+                .RunAsync(() => bounds, "ja", "th", SubtitleStyle.Overwrite, 6,
+                    progressiveCancellation.Token, hideOriginals: true);
+            try
+            {
+                await Until(() => progressiveStatuses.Any(status => status.StartsWith("Translating 5 text blocks", StringComparison.Ordinal)),
+                    progressiveRun);
+                Require(progressiveTranslator.Parallelism == 1 && LocalTranslator.RequestBatches.Count == 0,
+                    "Translation must wait for warmup capability before choosing its first batch size.");
+                LocalTranslator.WarmupGate.SetResult();
+                await Until(() => LocalTranslator.FirstProgressDelivered.Task.IsCompleted, progressiveRun);
+                await progressiveOverlay.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+                var partial = ((Canvas)progressiveOverlay.Content).Children;
+                var firstProgressiveCaption = partial.OfType<Border>().Single(border => border.Child is TextBlock);
+                double firstProgressiveLeft = Canvas.GetLeft(firstProgressiveCaption);
+                double firstProgressiveTop = Canvas.GetTop(firstProgressiveCaption);
+                double firstProgressiveFont = ((TextBlock)firstProgressiveCaption.Child).FontSize;
+                Require(partial.OfType<System.Windows.Controls.Image>().Count() == 0
+                    && partial.OfType<Border>().Count(border => border.Child is null) == 1
+                    && partial.OfType<Border>().Count(border => border.Child is TextBlock) == 1
+                    && progressiveTranslator.Parallelism == 4
+                    && LocalTranslator.RequestBatches.FirstOrDefault()?.SequenceEqual(
+                        new[] { "7-0", "7-1", "7-2", "7-3" }) == true
+                    && !progressiveStatusOffDispatcher,
+                    "Warmup capability must select a four-region first batch before its first caption appears.");
+                LocalTranslator.ProgressiveGate.SetResult();
+                if (rejectIntermediate)
+                {
+                    await Until(() => LocalTranslator.FailedProgressDelivered!.Task.IsCompleted, progressiveRun);
+                    Require(progressiveOverlay.IsVisible
+                        && ((Canvas)progressiveOverlay.Content).Children.OfType<Border>()
+                            .SingleOrDefault(border => border.Child is TextBlock) == firstProgressiveCaption
+                        && Canvas.GetLeft(firstProgressiveCaption) == firstProgressiveLeft
+                        && Canvas.GetTop(firstProgressiveCaption) == firstProgressiveTop,
+                        "A rejected later progressive render must retain the last accepted visible caption, not restore the initial empty layer.");
+                    LocalTranslator.ResumeAfterFailedProgress!.SetResult();
+                }
+                await Until(() => ((Canvas)progressiveOverlay.Content).Children.OfType<Border>()
+                    .Count(border => border.Child is TextBlock) == 5, progressiveRun);
+                var completedFirstCaption = ((Canvas)progressiveOverlay.Content).Children.OfType<Border>()
+                    .Single(border => border.Tag is 0 && border.Child is TextBlock);
+                Require((rejectIntermediate || ReferenceEquals(firstProgressiveCaption, completedFirstCaption))
+                    && Canvas.GetLeft(completedFirstCaption) == firstProgressiveLeft
+                    && Canvas.GetTop(completedFirstCaption) == firstProgressiveTop
+                    && ((TextBlock)completedFirstCaption.Child).FontSize == firstProgressiveFont,
+                    "Later progressive results must not reflow or replace an earlier matching caption.");
+                Console.WriteLine(rejectIntermediate
+                    ? "PASS: an accepted progressive caption survives a later rejected render and keeps its geometry through recovery."
+                    : "PASS: the first manga caption appears over the live page before the next region finishes.");
+            }
+            finally
+            {
+                LocalTranslator.WarmupGate?.TrySetResult();
+                LocalTranslator.ProgressiveGate.TrySetResult();
+                LocalTranslator.ResumeAfterFailedProgress?.TrySetResult();
+                progressiveCancellation.Cancel();
+                try { await progressiveRun; } catch (OperationCanceledException) { } catch (InvalidOperationException) { }
+                progressiveOverlay.Close();
+                LocalTranslator.WarmupGate = null;
+                LocalTranslator.ProgressiveGate = null;
+                LocalTranslator.FirstProgressDelivered = null;
+                LocalTranslator.FailedProgressDelivered = null;
+                LocalTranslator.ResumeAfterFailedProgress = null;
+                LocalTranslator.RequestBatches.Clear();
+            }
         }
 
         var navigationOverlay = new SubtitleOverlay();
@@ -978,6 +1001,8 @@ namespace Translumo.Local
         public static TaskCompletionSource? WarmupGate;
         public static TaskCompletionSource? ProgressiveGate;
         public static TaskCompletionSource? FirstProgressDelivered;
+        public static TaskCompletionSource? FailedProgressDelivered;
+        public static TaskCompletionSource? ResumeAfterFailedProgress;
         public static TaskCompletionSource? RescanGate;
         public static TaskCompletionSource? RescanStarted;
         public static TaskCompletionSource? RescanProgressDelivered;
@@ -986,7 +1011,8 @@ namespace Translumo.Local
         public static List<string[]> RequestBatches { get; } = new();
         private int _parallelism = 1;
         internal int Parallelism => _parallelism;
-        public async Task<string[]> TranslateAsync(string[] texts, string source, string target, CancellationToken token)
+        public async Task<string[]> TranslateAsync(string[] texts, string source, string target, CancellationToken token,
+            IReadOnlyList<string>? contexts = null)
         {
             if (texts.Length == 0)
             {
@@ -1011,7 +1037,7 @@ namespace Translumo.Local
                 }).ToArray();
         }
         internal async Task<string[]> TranslateProgressiveAsync(IReadOnlyList<string> texts, string source, string target,
-            Func<int, string, Task> progress, CancellationToken token)
+            Func<int, string, Task> progress, CancellationToken token, IReadOnlyList<string>? contexts = null)
         {
             Requests.AddRange(texts);
             RequestBatches.Add(texts.ToArray());
@@ -1030,6 +1056,13 @@ namespace Translumo.Local
             }
             for (int index = 0; index < translations.Length; index++)
             {
+                if (index == 1 && texts[0] == "7-0" && ResumeAfterFailedProgress is { } retryGate)
+                {
+                    await Task.Delay(120, token); // Pass the session's 100 ms progressive-render throttle.
+                    await Task.Run(() => progress(index, new string('W', 5000)));
+                    FailedProgressDelivered?.TrySetResult();
+                    await retryGate.Task.WaitAsync(token);
+                }
                 await Task.Run(() => progress(index, translations[index]));
                 if (texts[index] == "8-C")
                 {

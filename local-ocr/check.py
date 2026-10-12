@@ -170,7 +170,310 @@ def check_chart_split():
     assert [item["x"] for item in output[:3]] == sorted(item["x"] for item in output[:3])
     assert np.array_equal(image, before), "Chart refinement modified source pixels"
     assert worker.split_chart_regions(image, [dialogue]) == [dialogue]
-    print("PASS: a shared ruled connector splits three vertical labels without changing pixels or ordinary text.")
+    # A nearby stem in the gap must not attach to both adjacent text columns.
+    stem, bar = [(1516, 786, 2, 18, 31)], [(1306, 785, 509, 6, 3052)]
+    assert worker._chart_connector_bars((1463, 803, 41, 82, 368), stem, bar, 1) == []
+    assert worker._chart_connector_bars((1505, 803, 38, 82, 425), stem, bar, 1) == []
+    assert worker._chart_connector_bars((1505, 803, 38, 82, 425), stem, [(1306, 785, 509, 2, 1018)], 1) == [0]
+    print("PASS: thin chart connectors split labels; gap stems and thick panel borders cannot attach narration columns.")
+
+
+def check_joined_crops():
+    import numpy as np
+    import worker
+
+    # A joined passage's 29-row separator is narrower than width/4.
+    image = np.zeros((363, 139, 3), np.uint8)
+    region = dict(x=8, y=8, width=123, height=347)
+    image[240:269, 8:131] = 255
+    before = image.copy()
+    parts = worker.recognition_crops(image, region)
+    assert len(parts) == 2 and sum(p.shape[0] for p in parts) == 363
+    assert np.array_equal(np.concatenate(parts), before)
+    # Ordinary inter-character spacing and interior ink are not separators.
+    image[240:269, 8:131] = 0
+    image[240:251, 8:131] = 255
+    assert len(worker.recognition_crops(image, region)) == 1
+    image[240:269, 8:131] = 255
+    image[240:269, 65:69] = 0
+    assert len(worker.recognition_crops(image, region)) == 1
+    print("PASS: a narrow clear joined-passage gap splits without altering pixels or splitting ordinary spacing/interior ink.")
+
+
+def check_visual_blocks():
+    from types import SimpleNamespace
+    import cv2
+    import numpy as np
+    import worker
+
+    for count in (2, 3):
+        image = np.full((750, 500, 3), 100, np.uint8)
+        for index in range(count):
+            center = (220, 140 + index * 190)
+            cv2.ellipse(image, center, (65, 100), 0, 0, 360, (0, 0, 0), -1)
+            cv2.ellipse(image, center, (62, 97), 0, 0, 360, (255, 255, 255), -1)
+            for top in range(95 + index * 190, 170 + index * 190, 25):
+                image[top:top+13, 205:216] = 0
+                image[top:top+13, 225:236] = 0
+        disconnected = image.copy()
+        for index in range(count-1):
+            image[230+index*190:240+index*190, 206:234] = 255
+        region = dict(x=195, y=90, width=50, height=(count-1)*190+90)
+        original = image.copy()
+        blocks = worker.visual_regions(image, [region])
+        assert len(blocks) == count and np.array_equal(image, original), blocks
+        assert len({block['passageId'] for block in blocks}) == 1
+        assert [block['passageOrder'] for block in blocks] == list(range(count))
+        assert all(block['passageCount'] == count for block in blocks)
+        assert all(a['y']+a['height'] < b['y'] for a, b in zip(blocks, blocks[1:]))
+        for index, block in enumerate(blocks):
+            assert block['x'] <= 205 and block['x']+block['width'] >= 236
+            assert block['y'] <= 95+index*190 and block['y']+block['height'] >= 158+index*190
+        assert worker.visual_regions(disconnected, [region]) == [region]
+        folded = dict(region, foldColumn=True)
+        assert worker.visual_regions(image, [folded]) == [folded]
+        # A narration box can have the same recognition gaps without a lobe neck.
+        box = np.full_like(image, 100)
+        box[40:region['y']+region['height']+50, 155:286] = 0
+        box[43:region['y']+region['height']+47, 158:283] = 255
+        for block in blocks:
+            top, stop = block['y'], block['y']+block['height']
+            box[top:stop, 195:245] = original[top:stop, 195:245]
+        assert worker.visual_regions(box, [region]) == [region]
+        horizontal = cv2.rotate(original, cv2.ROTATE_90_CLOCKWISE)
+        horizontal_region = dict(x=original.shape[0]-region['y']-region['height'], y=region['x'],
+                                 width=region['height'], height=region['width'])
+        horizontal_blocks = worker.visual_regions(horizontal, [horizontal_region])
+        assert len(horizontal_blocks) == count, horizontal_blocks
+        assert [block['passageOrder'] for block in horizontal_blocks] == list(range(count))
+        assert all(a['x'] > b['x'] for a, b in zip(horizontal_blocks, horizontal_blocks[1:]))
+        assert sum(block['width'] for block in horizontal_blocks) < horizontal_region['width']
+        events = []
+        detector = SimpleNamespace(detect=lambda _: [region.copy()])
+        recognizer = SimpleNamespace(recognize=lambda crops: [f'clause-{index}' for index in range(len(crops))])
+        final = worker.process_image(original, 'ja', None, detector, lambda: recognizer, True, events.append)
+        assert len(final['regions']) == count, final
+        for detected, recognized in zip(events[0]['detected'], final['regions']):
+            assert worker.passage_metadata(detected) == worker.passage_metadata(recognized)
+            assert all(detected[key] == recognized[key] for key in ('x', 'y', 'width', 'height'))
+        warmed = worker.process_image(original, 'ja', final['regions'], detector, lambda: recognizer)
+        assert warmed['reused'] == count and warmed['regions'] == final['regions'], warmed
+        json.dumps(blocks)  # Coordinates and metadata must be ordinary JSON scalars.
+    diagonal = np.full((420, 500, 3), 100, np.uint8)
+    silhouette = np.zeros(diagonal.shape[:2], np.uint8)
+    cv2.ellipse(silhouette, (290, 120), (50, 75), 0, 0, 360, 255, -1)
+    cv2.ellipse(silhouette, (200, 235), (100, 100), 0, 0, 360, 255, -1)
+    diagonal[silhouette != 0] = 0
+    diagonal[cv2.erode(silhouette, np.ones((5, 5), np.uint8)) != 0] = 255
+    for left, top in [(285, 85), (305, 85), (150, 205), (180, 205), (210, 205)]:
+        diagonal[top:top+45, left:left+9] = 0
+    region = dict(x=145, y=80, width=180, height=190)
+    original = diagonal.copy()
+    blocks = worker.visual_regions(diagonal, [region])
+    assert len(blocks) == 2 and np.array_equal(diagonal, original), blocks
+    assert blocks[0]['x'] > blocks[1]['x'] and blocks[0]['y'] < blocks[1]['y']
+    assert [block['passageOrder'] for block in blocks] == [0, 1]
+    assert all(block['passageCount'] == 2 for block in blocks)
+    for left, top in [(285, 85), (305, 85), (150, 205), (180, 205), (210, 205)]:
+        assert sum(b['x'] <= left and b['x']+b['width'] >= left+9
+                   and b['y'] <= top and b['y']+b['height'] >= top+45 for b in blocks) == 1
+    enlarged = np.full((3000, 3000, 3), 100, np.uint8)
+    enlarged[600:1860, 600:2100] = cv2.resize(original, (1500, 1260), interpolation=cv2.INTER_NEAREST)
+    scaled = dict(x=1035, y=840, width=540, height=570)
+    enlarged_blocks = worker.visual_regions(enlarged, [scaled])
+    assert len(enlarged_blocks) == 2, 'Oversized padding must shrink without discarding a bounded joined contour.'
+    assert [b['passageOrder'] for b in enlarged_blocks] == [0, 1]
+    assert all(b['passageCount'] == 2 for b in enlarged_blocks)
+    for left, top in [(285, 85), (305, 85), (150, 205), (180, 205), (210, 205)]:
+        assert sum(b['x'] <= 600+left*3 and b['x']+b['width'] >= 600+(left+9)*3
+                   and b['y'] <= 600+top*3 and b['y']+b['height'] >= 600+(top+45)*3
+                   for b in enlarged_blocks) == 1
+    assert np.array_equal(enlarged[600:1860, 600:2100], cv2.resize(original, (1500, 1260), interpolation=cv2.INTER_NEAREST))
+    for left, top in [(285, 85), (305, 85), (150, 205), (180, 205), (210, 205)]:
+        assert sum(b['x'] <= 600+left*3 and b['x']+b['width'] >= 600+(left+9)*3
+                   and b['y'] <= 600+top*3 and b['y']+b['height'] >= 600+(top+45)*3
+                   for b in enlarged_blocks) == 1
+    assert np.array_equal(enlarged[600:1860, 600:2100], cv2.resize(original, (1500, 1260), interpolation=cv2.INTER_NEAREST))
+    bridged = original.copy()
+    cv2.line(bridged, (250, 185), (285, 150), (0, 0, 0), 3)
+    assert worker.visual_regions(bridged, [region]) == [region], 'Never cut lettering across a neck.'
+    narration = np.full_like(original, 100)
+    narration[40:335, 100:345] = 0
+    narration[43:332, 103:342] = 255
+    narration[80:270, 145:325] = original[80:270, 145:325]
+    # Copy only the lettering into a convex narration box, not the former bubble borders.
+    narration[80:270, 145:325][silhouette[80:270, 145:325] == 0] = 255
+    assert worker.visual_regions(narration, [region]) == [region]
+    tailed = silhouette.copy()
+    cv2.fillPoly(tailed, [np.array([(135, 170), (65, 150), (120, 200)], np.int32)], 255)
+    tailed_image = np.full_like(original, 100)
+    tailed_image[tailed != 0] = 0
+    tailed_image[cv2.erode(tailed, np.ones((5, 5), np.uint8)) != 0] = 255
+    for left, top in [(285, 85), (305, 85), (150, 205), (180, 205), (210, 205)]:
+        tailed_image[top:top+45, left:left+9] = 0
+    for stretch in (1, 2):
+        image = cv2.resize(tailed_image, (500, 420*stretch), interpolation=cv2.INTER_NEAREST)
+        saved = image.copy()
+        bounds = dict(region, y=80*stretch, height=190*stretch)
+        children = worker.visual_regions(image, [bounds])
+        assert len(children) == 2, 'A speech tail or tall offset must not hide an unambiguous lobe neck.'
+        assert [(b['x'], b['y'], b['width'], b['height']) for b in children] == [
+            (285, 85*stretch, 29, 45*stretch), (150, 205*stretch, 69, 45*stretch)]
+        assert np.array_equal(image, saved)
+        cv2.line(image, (250, 185*stretch), (285, 150*stretch), (0, 0, 0), 3)
+        assert worker.visual_regions(image, [bounds]) == [bounds], 'A tail must not supply a false neck through lettering.'
+    single = np.zeros_like(silhouette)
+    cv2.ellipse(single, (220, 185), (130, 160), 0, 0, 360, 255, -1)
+    cv2.fillPoly(single, [np.array([(115, 170), (65, 150), (105, 210)], np.int32)], 255)
+    image = np.full_like(original, 100)
+    image[single != 0] = 0
+    image[cv2.erode(single, np.ones((5, 5), np.uint8)) != 0] = 255
+    for left, top in [(285, 85), (305, 85), (150, 205), (180, 205), (210, 205)]:
+        image[top:top+45, left:left+9] = 0
+    assert worker.visual_regions(image, [region]) == [region], 'A tail alone is not a lobe neck.'
+    from unittest.mock import patch
+    with patch.object(worker.cv2, 'convexityDefects', side_effect=cv2.error('non-monotonic hull')):
+        assert worker.visual_regions(original, [region]) == [region], 'Invalid contours must preserve the unsplit source region.'
+    assert np.array_equal(diagonal, original)
+    print('PASS: vertical, right-to-left and offset two/three-lobe chains keep ordered visual blocks; independent bubbles, narration and folded crops stay distinct.')
+
+
+def check_paragraph_refinement():
+    import types
+    import numpy as np
+    import worker
+
+    image = np.full((400, 1000, 3), 255, np.uint8)
+    regions = [dict(x=100, y=100, width=80, height=100, vertical=True),
+               dict(x=196, y=100, width=44, height=55, vertical=True),
+               dict(x=300, y=280, width=30, height=80, vertical=True)]
+    detector = worker.Detector.__new__(worker.Detector)
+    detector.input_name = 'image'
+    # The existing focused view starts eight pixels before the first column.
+    scale = 1024/400
+    proposal = [(100-92+140/2)*scale, 150*scale, 140*scale, 100*scale, .3, 1]
+    detector.session = types.SimpleNamespace(run=lambda *_: [np.array([[proposal]], np.float32)])
+    before = image.copy()
+    refined = detector.refine_regions(image, regions)
+    assert len(refined) == 2 and refined[-1] == dict(x=100, y=100, width=140, height=100, vertical=False), refined
+    assert np.array_equal(image, before) and len(regions) == 3
+    # A divider separates white bubble interiors; a dark background is unsupported.
+    image[100:200, 188:192] = 0
+    assert detector.refine_regions(image, regions) == regions
+    image[:] = 128
+    assert detector.refine_regions(image, regions) == regions
+    print('PASS: supported adjacent paper columns merge without changing source pixels; separated bubbles and dark art stay distinct.')
+
+
+def check_narrow_container():
+    import cv2
+    import numpy as np
+    import worker
+
+    image = np.full((700, 250, 3), 255, np.uint8)
+    cv2.rectangle(image, (50, 30), (92, 650), (160, 160, 160), 1)
+    for y in range(42, 635, 17):
+        image[y:y+10, 62:73] = (y//17, y//17, y//17)
+        image[y:y+4, 79:82] = (40, 40, 40)
+    before = image.copy()
+    regions = worker.narrow_container_regions(image, [])
+    assert len(regions) == 1, regions
+    region = regions[0]
+    assert region['foldColumn'] and region['height'] > region['width'] * 12
+    assert worker.narrow_container_regions(image, [region]) == []
+    folded, = worker.recognition_crops(image, region)
+    x, y, width, height = (region[k] for k in ('x', 'y', 'width', 'height'))
+    crop = image[y:y+height, x:x+width]
+    assert folded.shape[0] < height / 2 and folded.shape[1] > width * 2
+    assert np.count_nonzero(folded < 220) == np.count_nonzero(crop < 220)
+    count = (folded.shape[1]-16) // (width+8)
+    columns = [folded[:, 8+i*(width+8):8+i*(width+8)+width] for i in range(count-1, -1, -1)]
+    actual_rows = np.concatenate([column[np.any(column < 220, axis=(1, 2))] for column in columns])
+    assert np.array_equal(actual_rows, crop[np.any(crop < 220, axis=(1, 2))]), 'Column reading order changed'
+    assert np.array_equal(image, before)
+    image[29:32, 65:77] = 255
+    assert worker.narrow_container_regions(image, []) == [], 'Open border accepted'
+    image[:] = 255
+    cv2.rectangle(image, (50, 30), (92, 650), (160, 160, 160), 1)
+    assert worker.narrow_container_regions(image, []) == [], 'Empty frame accepted'
+    print('PASS: closed narrow text columns recover once and fold without losing ink; open and empty frames stay excluded.')
+
+
+def check_angled_crop():
+    import types
+    from unittest.mock import patch
+    import cv2
+    import numpy as np
+    import worker
+
+    quad = worker.vertical_quad([[40, 280], [70, 30], [90, 32], [60, 282]])
+    assert quad.tolist() == [[70, 30], [90, 32], [60, 282], [40, 280]]
+    image = np.full((320, 150, 3), 128, np.uint8)
+    segmentation = np.zeros(image.shape[:2], np.float32)
+    for y in range(60, 250, 20):
+        x = round(80 - .12 * (y - 30))
+        image[y:y+8, x-5:x+5] = 255
+        segmentation[y:y+8, x-5:x+5] = 1
+    # A thin end stroke can be absent from the trained segmentation.
+    image[43:45, 72:89] = 255
+    before = image.copy()
+    region = worker.angled_region(image, segmentation, quad)
+    assert region is not None and region['y'] <= 43
+    crop = worker.recognition_crops(image, region)[0]
+    assert crop.shape[:2] == tuple(reversed(region['recognitionSize']))
+    assert (cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) >= 230).any()
+    assert set(np.unique(crop)) == {0, 255}, 'Qualified bright lettering must have a clean recognition background.'
+    assert np.array_equal(image, before)
+    assert worker.angled_region(image, segmentation, worker.vertical_quad(
+        [[70, 30], [90, 30], [90, 280], [70, 280]])) is None
+    # A one-column gap separates supported passages; sparse strokes stay excluded.
+    columns = np.full((160, 100, 3), 128, np.uint8)
+    support = np.zeros(columns.shape[:2], np.float32)
+    for left in (10, 23, 50):
+        for y in range(30, 130, 10):
+            depth = 4 if left < 50 else 1
+            columns[y:y+depth, left:left+12] = 255
+            support[y:y+depth, left:left+12] = .95
+    quads = worker.angled_columns(columns, support, [[0, 0, 100, 160]], 0)
+    assert len(quads) == 2 and quads[0][:, 0].max() < quads[1][:, 0].max()
+    columns[:] = 128
+    support[:] = 0
+    for left, end in ((10, 140), (30, 80)):
+        for y in range(20, end, 10):
+            columns[y:y+2, left:left+12] = 255
+            support[y:y+2, left:left+12] = .95
+    quads = worker.angled_columns(columns, support, [[0, 0, 100, 160]], 0)
+    assert len(quads) == 1 and quads[0][:, 0].max() < 30, 'Lower-density recovery requires a long column.'
+    detector = worker.Detector.__new__(worker.Detector)
+    detector.input_name = 'image'
+    detector.session = types.SimpleNamespace(run=lambda *args: [np.array(
+        [[[240, 512, 100, 400, .9, 1]]], np.float32)])
+    with patch.object(detector, 'refine_regions', side_effect=RuntimeError('simulated recovery failure')):
+        assert len(detector.detect(image)) == 1
+    with patch.object(detector, 'refine_regions', side_effect=lambda _image, regions: regions + [dict(x=0, y=0, width=1, height=1)]), \
+            patch.object(worker, 'outlined_regions', side_effect=RuntimeError('simulated outline failure')):
+        assert len(detector.detect(image)) == 2
+    print('PASS: tilted vertical corners, unsupported end stroke and source pixels survive rectification; upright lines remain unchanged.')
+
+
+def check_outlined_heading():
+    import cv2
+    import numpy as np
+    import worker
+
+    image = np.full((260, 360, 3), 255, np.uint8)
+    for x, y in ((50, 160), (130, 140), (210, 120)):
+        cv2.rectangle(image, (x, y), (x+60, y+40), (0, 0, 0), 3)
+    before = image.copy()
+    regions = worker.outlined_regions(image, [])
+    assert len(regions) == 1 and not regions[0]['vertical']
+    region = regions[0]
+    crop = worker.recognition_crops(image, region)[0]
+    assert crop.shape[:2] == tuple(reversed(region['recognitionSize']))
+    assert np.array_equal(image, before) and not worker.outlined_regions(image, regions)
+    image[110:175, 205:280] = 255
+    assert not worker.outlined_regions(image, []), 'Two isolated outline shapes are insufficient.'
+    print('PASS: repeated slanted outline interiors rectify once without changing the source; isolated pairs stay excluded.')
 
 
 def check_block_graph(source, image_path):
@@ -220,6 +523,12 @@ def main():
         check_mapping_validation()
         check_progress_protocol()
         check_chart_split()
+        check_joined_crops()
+        check_visual_blocks()
+        check_paragraph_refinement()
+        check_narrow_container()
+        check_angled_crop()
+        check_outlined_heading()
         return
     if not args.model or not args.image:
         parser.error("--model and --image are required unless --device-self-check is used")

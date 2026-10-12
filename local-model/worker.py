@@ -15,6 +15,7 @@ os.environ['TRANSFORMERS_OFFLINE'] = '1'
 os.environ['HF_HUB_DISABLE_TELEMETRY'] = '1'
 
 LANGUAGES = {'ja': 'Japanese', 'ko': 'Korean', 'en': 'English', 'th': 'Thai'}
+THAI_MANGA_GRAMMAR = r'root ::= [^\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]+'
 
 
 class Translator:
@@ -95,11 +96,16 @@ class Translator:
         if engine is not None:
             engine.close()
 
-    def complete(self, prompt, max_tokens=512):
+    def complete(self, prompt, max_tokens=512, grammar=None):
+        options = {}
+        if grammar:
+            from llama_cpp import LlamaGrammar
+            options['grammar'] = LlamaGrammar.from_string(grammar, verbose=False)
         try:
             return self.engine.create_chat_completion(
                 messages=[{'role': 'user', 'content': prompt}], temperature=0, top_p=0.6,
                 top_k=20, repeat_penalty=1.05, max_tokens=max_tokens,
+                **options,
             )
         except (RuntimeError, ValueError, OSError):
             if self.device != 'auto' or not self.using_cuda:
@@ -108,14 +114,17 @@ class Translator:
             self.engine.close()
             self.device, self.engine, self.using_cuda = 'cpu', None, False
             self.load()
-            return self.complete(prompt, max_tokens)
+            return self.complete(prompt, max_tokens, grammar)
 
     @staticmethod
-    def _prompt(source, target, comic, text):
+    def _prompt(source, target, comic, text, context=''):
         kind = 'manga text' if comic else 'text'
+        shared = (f'The following source passage is context only. Preserve its subjects and relationships. '
+                  f'Translate only the current block below; do not repeat neighboring blocks.\n{context}\n'
+                  if context else '')
         return (f'Translate the following {LANGUAGES[source]} {kind} into natural {LANGUAGES[target]}. '
                 f'Preserve meaning, tone, names and numbers. Transliterate {LANGUAGES[source]} proper names '
-                f'into {LANGUAGES[target]}. Only output the translation:\n{text}')
+                f'into {LANGUAGES[target]}. {shared}Only output the current block translation:\n{text}')
 
     def _tokens(self, text):
         if self.using_native:
@@ -151,26 +160,34 @@ class Translator:
             not isinstance(text, str) or len(text) > 4000 for text in texts
         ):
             raise ValueError('texts must contain at most 64 strings, each at most 4000 characters.')
+        contexts = request.get('contexts')
+        if contexts is None:
+            contexts = [''] * len(texts)
+        if (not isinstance(contexts, list) or len(contexts) != len(texts)
+                or any(not isinstance(context, str) or len(context) > 16000 for context in contexts)):
+            raise ValueError('contexts must contain one bounded string per text.')
         if not isinstance(source, str) or not isinstance(target, str):
             raise ValueError('source and target must be language codes.')
         comic = source.lower().endswith(('-comic', '-vert'))
         source, target = source.split('-', 1)[0].lower(), target.split('-', 1)[0].lower()
         if source not in LANGUAGES or target not in LANGUAGES:
             raise ValueError('Supported language codes: ja, ko, en, th.')
+        # The overlay removes Japanese lettering; constrain generation before it can lose words.
+        grammar = THAI_MANGA_GRAMMAR if comic and source == 'ja' and target == 'th' else None
         self.load()
 
-        keys = [(source, target, comic, text) for text in texts]
+        keys = [(source, target, comic, context, text) for text, context in zip(texts, contexts)]
         missing = list(dict.fromkeys(
-            text for key, text in zip(keys, texts) if text.strip() and source != target and key not in self.cache))
+            key for key, text in zip(keys, texts) if text.strip() and source != target and key not in self.cache))
         def prepare_jobs():
             prepared = []
-            for text in missing:
+            for key in missing:
+                context, text = key[-2:]
                 input_tokens = len(self._tokens(text))
-                if input_tokens > 512:
-                    raise ValueError('A text region exceeds 512 model tokens; select a smaller text region.')
+                if len(self._tokens(text + '\n' + context)) > 512:
+                    raise ValueError('A text region and its passage context exceed 512 model tokens.')
                 max_tokens = min(512, max(128, input_tokens * 3 + 32))
-                prepared.append(((source, target, comic, text),
-                                 self._prompt(source, target, comic, text), max_tokens))
+                prepared.append((key, self._prompt(source, target, comic, text, context), max_tokens))
             return prepared
 
         try:
@@ -203,7 +220,7 @@ class Translator:
         completed = set()
         if self.using_native and jobs:
             try:
-                for key, translated in self.engine.complete_many(jobs):
+                for key, translated in self.engine.complete_many(jobs, grammar=grammar):
                     self.cache[key] = translated
                     completed.add(key)
                     publish_key(key, translated)
@@ -217,7 +234,7 @@ class Translator:
         for key, prompt, max_tokens in jobs:
             if key in completed:
                 continue
-            response = self.complete(prompt, max_tokens)
+            response = self.complete(prompt, max_tokens, grammar)
             translated = self._legacy_result(response)
             self.cache[key] = translated
             publish_key(key, translated)

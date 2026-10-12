@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Text.Json;
@@ -32,20 +33,24 @@ public sealed class LocalTranslator : IDisposable
 
     internal int Parallelism => Volatile.Read(ref _parallelism);
 
-    public Task<string[]> TranslateAsync(IReadOnlyList<string> texts, string source, string target, CancellationToken token)
-        => TranslateAsync(texts, source, target, null, token);
+    public Task<string[]> TranslateAsync(IReadOnlyList<string> texts, string source, string target, CancellationToken token,
+        IReadOnlyList<string>? contexts = null)
+        => TranslateAsync(texts, source, target, null, token, contexts);
 
     internal Task<string[]> TranslateProgressiveAsync(IReadOnlyList<string> texts, string source, string target,
-        Func<int, string, Task> progress, CancellationToken token)
+        Func<int, string, Task> progress, CancellationToken token, IReadOnlyList<string>? contexts = null)
     {
         ArgumentNullException.ThrowIfNull(progress);
-        return TranslateAsync(texts, source, target, progress, token);
+        return TranslateAsync(texts, source, target, progress, token, contexts);
     }
 
     private async Task<string[]> TranslateAsync(IReadOnlyList<string> texts, string source, string target,
-        Func<int, string, Task>? progress, CancellationToken token)
+        Func<int, string, Task>? progress, CancellationToken token, IReadOnlyList<string>? contexts)
     {
         ArgumentNullException.ThrowIfNull(texts);
+        if (contexts is not null && (contexts.Count != texts.Count
+            || contexts.Any(context => context is null || context.Length > 16000)))
+            throw new ArgumentException("Each translation needs one bounded passage context.", nameof(contexts));
         ArgumentException.ThrowIfNullOrWhiteSpace(source);
         ArgumentException.ThrowIfNullOrWhiteSpace(target);
         await _gate.WaitAsync(token).ConfigureAwait(false);
@@ -63,8 +68,8 @@ public sealed class LocalTranslator : IDisposable
             token.ThrowIfCancellationRequested();
             Process process = StartWorker();
             string request = progress is null
-                ? JsonSerializer.Serialize(new { texts, source, target })
-                : JsonSerializer.Serialize(new { texts, source, target, progress = true });
+                ? JsonSerializer.Serialize(new { texts, source, target, contexts })
+                : JsonSerializer.Serialize(new { texts, source, target, contexts, progress = true });
             await process.StandardInput.WriteLineAsync(request).ConfigureAwait(false);
             await process.StandardInput.FlushAsync().ConfigureAwait(false);
             var responseTask = ReadResponseAsync(process, texts.Count, progress, token);

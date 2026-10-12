@@ -8,6 +8,111 @@ namespace Translumo.Local;
 
 internal static class SubtitleLayout
 {
+    internal static double BodySize(IEnumerable<double> letterHeights)
+    {
+        var heights = letterHeights.Where(height => double.IsFinite(height) && height > 0).Order().ToArray();
+        return heights.Length == 0 ? 24 : Math.Clamp(Math.Round(heights[heights.Length / 2]), 12, 48);
+    }
+
+    internal static T[]? PlanGroup<T>(IReadOnlyList<int> blocks, double baseline,
+        Func<int, double, T?> fit, CancellationToken cancellationToken = default) where T : class
+    {
+        if (!double.IsFinite(baseline) || baseline < 12 || blocks.Count == 0)
+            throw new ArgumentOutOfRangeException(nameof(baseline));
+        for (double size = baseline; size >= Math.Max(12, Math.Ceiling(baseline * .8)); size--)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var plan = new T[blocks.Count];
+            for (int block = 0; block < blocks.Count; block++)
+            {
+                var caption = fit(blocks[block], size);
+                if (caption is null) break;
+                plan[block] = caption;
+            }
+            if (plan.All(caption => caption is not null)) return plan;
+        }
+        return null;
+    }
+
+    internal static Rectangle ContainerArea(Rectangle source, Rectangle container, IReadOnlyList<Rectangle> sources)
+    {
+        int left = container.Left, top = container.Top, right = container.Right, bottom = container.Bottom;
+        foreach (var other in sources)
+        {
+            if (other == source || other.Width <= 0 || other.Height <= 0 || !container.IntersectsWith(other)) continue;
+            if (other.Left < source.Right && other.Right > source.Left)
+            {
+                if (other.Bottom <= source.Top) top = Math.Max(top, other.Bottom + (source.Top - other.Bottom + 1) / 2);
+                else if (other.Top >= source.Bottom) bottom = Math.Min(bottom, source.Bottom + (other.Top - source.Bottom) / 2);
+            }
+            if (other.Top < source.Bottom && other.Bottom > source.Top)
+            {
+                if (other.Right <= source.Left) left = Math.Max(left, other.Right + (source.Left - other.Right + 1) / 2);
+                else if (other.Left >= source.Right) right = Math.Min(right, source.Right + (other.Left - source.Right) / 2);
+            }
+            if ((other.Right <= source.Left || other.Left >= source.Right)
+                && (other.Bottom <= source.Top || other.Top >= source.Bottom))
+            {
+                double dx = Math.Abs(source.Left + source.Width / 2d - other.Left - other.Width / 2d);
+                double dy = Math.Abs(source.Top + source.Height / 2d - other.Top - other.Height / 2d);
+                if (dy * container.Width >= dx * container.Height)
+                {
+                    if (other.Bottom <= source.Top) top = Math.Max(top, other.Bottom + (source.Top - other.Bottom + 1) / 2);
+                    else bottom = Math.Min(bottom, source.Bottom + (other.Top - source.Bottom) / 2);
+                }
+                else if (other.Right <= source.Left) left = Math.Max(left, other.Right + (source.Left - other.Right + 1) / 2);
+                else right = Math.Min(right, source.Right + (other.Left - source.Right) / 2);
+            }
+        }
+        return Rectangle.FromLTRB(left, top, right, bottom);
+    }
+
+    internal static Rectangle ContainerArea(Rectangle source, SourceCoverPlan contour, IReadOnlyList<Rectangle> sources,
+        Action<int> sampleRow, CancellationToken token)
+    {
+        var bounds = contour.FootprintBounds;
+        var area = ContainerArea(source, bounds, sources);
+        foreach (var other in sources)
+        {
+            if (other == source || !bounds.IntersectsWith(other)) continue;
+            bool separateY = other.Bottom <= source.Top || other.Top >= source.Bottom;
+            bool separateX = other.Right <= source.Left || other.Left >= source.Right;
+            double dx = Math.Abs(source.Left + source.Width / 2d - other.Left - other.Width / 2d);
+            double dy = Math.Abs(source.Top + source.Height / 2d - other.Top - other.Height / 2d);
+            bool vertical = separateY && (!separateX || dy * bounds.Width >= dx * bounds.Height);
+            if (!vertical && !separateX) continue;
+            int start = vertical ? Math.Min(source.Bottom, other.Bottom) : Math.Min(source.Right, other.Right);
+            int end = vertical ? Math.Max(source.Top, other.Top) : Math.Max(source.Left, other.Left);
+            if (end - start < 6) continue;
+            int minimum = int.MaxValue, firstMinimum = start, lastMinimum = start, first = 0, last = 0;
+            for (int line = start; line < end; line++)
+            {
+                token.ThrowIfCancellationRequested();
+                sampleRow(vertical ? bounds.Width : bounds.Height);
+                int width = 0;
+                for (int pixel = vertical ? bounds.Left : bounds.Top; pixel < (vertical ? bounds.Right : bounds.Bottom); pixel++)
+                    if (contour.Covers(vertical ? pixel : line, vertical ? line : pixel)) width++;
+                if (line == start) first = width;
+                last = width;
+                if (width < minimum) { minimum = width; firstMinimum = line; }
+                if (width == minimum) lastMinimum = line;
+            }
+            int cut = firstMinimum + (lastMinimum - firstMinimum) / 2;
+            // ponytail: a clear waist on both flanks, only between detected blocks; ambiguous contours keep the midpoint.
+            if (minimum <= 0 || minimum >= .85 * Math.Min(first, last) || cut - start < 2 || end - cut < 2) continue;
+            // Retain the two-pixel contour fringe; tightening must never give a block more of its neighbor's area.
+            if (vertical)
+                area = source.Bottom <= other.Top
+                    ? Rectangle.FromLTRB(area.Left, area.Top, area.Right, Math.Min(area.Bottom, cut - 2))
+                    : Rectangle.FromLTRB(area.Left, Math.Max(area.Top, cut + 2), area.Right, area.Bottom);
+            else
+                area = source.Right <= other.Left
+                    ? Rectangle.FromLTRB(area.Left, area.Top, Math.Min(area.Right, cut - 2), area.Bottom)
+                    : Rectangle.FromLTRB(Math.Max(area.Left, cut + 2), area.Top, area.Right, area.Bottom);
+        }
+        return area;
+    }
+
     internal static Rectangle? FindPlainMargin(Rectangle capture, IReadOnlyList<Rectangle> masks, byte[] pixels,
         CancellationToken cancellationToken = default, Func<Rectangle, bool>? accepts = null)
     {
@@ -112,6 +217,43 @@ internal static class SubtitleLayout
 
     internal static void SelfCheck()
     {
+        var groupFit = PlanGroup(new[] { 0, 1 }, 30,
+            (int index, double size) => index == 1 && size > 27 ? null : size.ToString());
+        Require(groupFit is not null && groupFit.All(value => value == "27"),
+            "A long clause must reduce its whole passage, not leave the short clause oversized.");
+        Require(PlanGroup(new[] { 0, 1 }, 30,
+            (int index, double size) => size < 24 ? "too small" : null) is null,
+            "A passage that needs excessive shrinking must report no readable local plan.");
+        Require(BodySize(Array.Empty<double>()) == 24 && BodySize(new[] { 24d, 30d, 35d }) == 30,
+            "The body baseline must use reliable source lettering or the fixed fallback.");
+        var blocks = new[] {
+            new TextRegion("first", new Rectangle(0, 0, 20, 20), "chain", 0, 2),
+            new TextRegion("second", new Rectangle(0, 50, 20, 20), "chain", 1, 2)
+        };
+        var contexts = TextRegion.Contexts(blocks);
+        Require(contexts[0].Contains("[2] second") && contexts[1].StartsWith("Current block: 2")
+            && TextRegion.Contexts(blocks.Reverse().ToArray())[1] == contexts[0]
+            && TextRegion.Contexts(new[] { blocks[0] })[0] == string.Empty,
+            "Passage context must preserve ordered blocks and reject an incomplete group.");
+        try
+        {
+            TextRegion.Contexts(new[] { blocks[0], blocks[1] with { PassageOrder = 0 } });
+            throw new Exception("Duplicate passage positions were accepted.");
+        }
+        catch (InvalidOperationException) { }
+        var chain = new Rectangle(0, 0, 300, 300);
+        var firstLobe = new Rectangle(30, 30, 80, 80);
+        var secondLobe = new Rectangle(30, 180, 80, 80);
+        var lobes = new[] { firstLobe, secondLobe };
+        var firstArea = ContainerArea(firstLobe, chain, lobes);
+        var secondArea = ContainerArea(secondLobe, chain, lobes);
+        Require(firstArea.Bottom == 145 && secondArea.Top == 145
+            && firstArea.Contains(firstLobe) && secondArea.Contains(secondLobe),
+            "Connected clauses must share the empty neck equally without entering the other lobe.");
+        var rightLobe = new Rectangle(180, 30, 80, 80);
+        Require(ContainerArea(firstLobe, chain, new[] { rightLobe, firstLobe }).Right == 145
+            && ContainerArea(rightLobe, chain, new[] { firstLobe, rightLobe }).Left == 145,
+            "Horizontal bubble chains must divide empty space independently of result order.");
         var monitor = new Rectangle(-1920, -200, 1920, 1080);
         var source = new Rectangle(-1500, 100, 120, 80);
         var beside = Place(source, new Size(180, 80), monitor, Array.Empty<Rectangle>(), true, 6);

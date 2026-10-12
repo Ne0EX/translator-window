@@ -36,6 +36,8 @@ def resolve_detector_model(model):
 
 class Detector:
     def __init__(self, model):
+        self.full_model_path = str(model)
+        self.line_session = None
         model = resolve_detector_model(model)
         options = ort.SessionOptions()
         options.intra_op_num_threads = 4
@@ -105,7 +107,357 @@ class Detector:
                         top, bottom = max(0, top - pad // 10), min(height, bottom + pad // 10)
                 regions.append({"x": left, "y": top, "width": right - left, "height": bottom - top,
                                 "vertical": bool(box_height > box_width * 0.8)})
-        return regions
+        try:
+            recovered = self.refine_regions(image, regions)
+        except Exception as error:
+            print(f"Text refinement unavailable; keeping block detections: {error}", file=sys.stderr, flush=True)
+            recovered = regions
+        try:
+            recovered += outlined_regions(image, recovered)
+        except Exception as error:
+            print(f"Outline recovery unavailable; keeping detected text: {error}", file=sys.stderr, flush=True)
+        try:
+            return recovered + narrow_container_regions(image, recovered)
+        except Exception as error:
+            print(f"Narrow container recovery unavailable; keeping detected text: {error}", file=sys.stderr, flush=True)
+            return recovered
+
+    def refine_regions(self, image, regions, focused=False):
+        # Narrow the existing text span rather than lowering the block cutoff
+        # for a desktop whose wide margins shrink manga lettering.
+        height, width = image.shape[:2]
+        body = [r for r in regions if r["y"] >= height / 10]
+        # Keep unrelated desktop lettering from widening the manga's inference span.
+        groups = []
+        for region in sorted(body, key=lambda r: r['x']):
+            if not groups or region['x'] > max(r['x'] + r['width'] for r in groups[-1]) + height * .2:
+                groups.append([])
+            groups[-1].append(region)
+        body = max(groups, key=len, default=[])
+        if len(body) < 3:
+            return regions
+        left = max(0, min(r["x"] for r in body) - 8)
+        right = min(width, max(r["x"] + r["width"] for r in body) + 8)
+        if right - left >= width * .8:
+            return regions
+        view = image[:, left:right]
+        scale = 1024 / max(view.shape[:2])
+        sw, sh = max(1, round(view.shape[1] * scale)), max(1, round(height * scale))
+        canvas = np.zeros((1024, 1024, 3), np.uint8)
+        canvas[:sh, :sw] = cv2.cvtColor(cv2.resize(view, (sw, sh)), cv2.COLOR_BGR2RGB)
+        tensor = np.ascontiguousarray(canvas.transpose(2, 0, 1)[None], dtype=np.float32) / 255
+        raw = self.session.run(["blk"], {self.input_name: tensor})[0][0]
+        scores = raw[:, 4] * raw[:, 5:].max(axis=1)
+        if not focused:
+            # A weak paragraph proposal needs confident columns on the same paper.
+            regions = list(regions)
+            proposals = select_text_boxes(raw)
+            weak = raw[(scores > .15) & (scores <= .4), :4].copy()
+            weak[:, :2] -= weak[:, 2:] / 2
+            proposals.extend(weak)
+            for x, y, w, h in proposals:
+                x, y, w, h = x * view.shape[1] / sw + left, y * height / sh, w * view.shape[1] / sw, h * height / sh
+                hits = [r for r in regions if r.get('vertical')
+                        and .15*w*h <= r['width']*r['height'] <= .65*w*h
+                        and overlap((x, y, w, h), (r['x'], r['y'], r['width'], r['height']))
+                        >= .8 * r['width'] * r['height']]
+                if len(hits) < 2:
+                    continue
+                if any(max(a['x']-b['x']-b['width'], b['x']-a['x']-a['width'], 0) >= .5*min(a['width'], b['width'])
+                       or max(a['y']-b['y']-b['height'], b['y']-a['y']-a['height'], 0) >= .5*min(a['height'], b['height'])
+                       for i, a in enumerate(hits) for b in hits[i+1:]):
+                    continue
+                x0, y0 = min(r['x'] for r in hits), min(r['y'] for r in hits)
+                x1, y1 = max(r['x']+r['width'] for r in hits), max(r['y']+r['height'] for r in hits)
+                # ponytail: neutral paper only; textured or dark paragraph grouping needs line support.
+                crop = image[y0:y1, x0:x1]
+                if not crop.size or np.median(crop.min(axis=2)) < 232:
+                    continue
+                _, paper = cv2.connectedComponents(np.uint8(crop.min(axis=2) >= 232))
+                backgrounds = []
+                for r in hits:
+                    labels = paper[r['y']-y0:r['y']-y0+r['height'], r['x']-x0:r['x']-x0+r['width']]
+                    counts = np.bincount(labels.ravel()); counts[0] = 0
+                    label = int(counts.argmax())
+                    backgrounds.append(label if counts[label] >= labels.size*.5 else 0)
+                if not backgrounds[0] or len(set(backgrounds)) != 1:
+                    continue
+                regions = [r for r in regions if r not in hits] + [dict(
+                    x=x0, y=y0, width=x1-x0, height=y1-y0, vertical=bool(h > w*.8))]
+        boxes = raw[scores > .2, :4].copy()
+        boxes[:, :2] -= boxes[:, 2:] / 2
+        boxes[:, [0, 2]] *= view.shape[1] / sw
+        boxes[:, [1, 3]] *= height / sh
+        boxes[:, 0] += left
+        candidates = []
+        for x, y, w, h in boxes:
+            if min(w, h) < 24 or h < w * .8:
+                continue
+            box = (x, y, w, h)
+            if any(overlap(box, (r["x"], r["y"], r["width"], r["height"]))
+                    > .8 * w * h for r in regions):
+                continue
+            x0, y0 = max(0, int(x)), max(0, int(y))
+            x1, y1 = min(width, int(x + w)), min(height, int(y + h))
+            if x1 <= x0 or y1 <= y0:
+                continue
+            gray = cv2.cvtColor(image[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+            if 80 <= np.median(gray) < 220 and .05 <= (gray >= 230).mean() < .45:
+                candidates.append(box)
+        if not candidates:
+            return regions
+        top, bottom = 0, height
+        if focused:
+            pad = max(max(w, h) for _, _, w, h in candidates) / 2
+            top = max(0, int(min(y for _, y, _, _ in candidates) - pad))
+            bottom = min(height, int(max(y + h for _, y, _, h in candidates) + pad))
+            view = image[top:bottom, left:right]
+            scale = 1024 / max(view.shape[:2])
+            sw, sh = max(1, round(view.shape[1] * scale)), max(1, round(view.shape[0] * scale))
+            canvas.fill(0)
+            canvas[:sh, :sw] = cv2.cvtColor(cv2.resize(view, (sw, sh)), cv2.COLOR_BGR2RGB)
+            tensor = np.ascontiguousarray(canvas.transpose(2, 0, 1)[None], dtype=np.float32) / 255
+        if self.line_session is None:
+            # ponytail: one local CPU fallback for missed white angled narration;
+            # a pruned line-head graph can reduce its cost if this becomes frequent.
+            self.line_session = ort.InferenceSession(self.full_model_path, self.options,
+                                                    providers=["CPUExecutionProvider"])
+        seg, det = self.line_session.run(["seg", "det"],
+                                        {self.line_session.get_inputs()[0].name: tensor})
+        probability = det[0, 0]
+        contours, _ = cv2.findContours(np.uint8(probability > .3), cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+        segmentation = np.zeros((height, width), np.float32)
+        segmentation[top:bottom, left:right] = cv2.resize(seg[0, 0, :sh, :sw], (right - left, bottom - top))
+        quads, angles = [], []
+        for contour in contours[:1000]:
+            rect = cv2.minAreaRect(contour)
+            rw, rh = rect[1]
+            if min(rw, rh) < 2:
+                continue
+            x, y, w, h = cv2.boundingRect(contour)
+            mask = np.zeros((h, w), np.uint8)
+            cv2.fillPoly(mask, [contour - [x, y]], 1)
+            score = cv2.mean(probability[y:y+h, x:x+w], mask)[0]
+            if score <= .6:
+                continue
+            q = vertical_quad(cv2.boxPoints(rect))
+            line_width, line_height = np.linalg.norm(q[1] - q[0]), np.linalg.norm(q[3] - q[0])
+            if line_height > line_width * 3 and q[3, 1] > q[0, 1]:
+                slope = float((q[3, 0] - q[0, 0]) / (q[3, 1] - q[0, 1]))
+                if .04 < abs(slope) < .3:
+                    angles.append(slope * (right - left) / sw * sh / (bottom - top))
+            if score <= .8:
+                continue
+            distance = rw * rh * 1.5 / (2 * (rw + rh))
+            quad = np.round(vertical_quad(cv2.boxPoints(
+                (rect[0], (rw + 2 * distance, rh + 2 * distance), rect[2]))))
+            quad[:, 0] = np.clip(quad[:, 0] * (right - left) / sw + left, 0, width)
+            quad[:, 1] = np.clip(quad[:, 1] * (bottom - top) / sh + top, 0, height)
+            bounds = (*quad.min(axis=0), *np.ptp(quad, axis=0))
+            if not any(overlap(bounds, box) > .5 * bounds[2] * bounds[3] for box in candidates):
+                continue
+            quads.append(quad)
+        if focused and angles:
+            quads.extend(angled_columns(image, segmentation, candidates, float(np.median(angles))))
+        recovered = []
+        for quad in quads:
+            region = angled_region(image, segmentation, quad)
+            if region is None:
+                continue
+            polygon = np.array(region["sourceQuad"], np.float32)
+            for other in regions + recovered:
+                x, y, w, h = (other[k] for k in ("x", "y", "width", "height"))
+                other_polygon = np.array(other.get("sourceQuad", [[x, y], [x+w, y],
+                                                                  [x+w, y+h], [x, y+h]]), np.float32)
+                shared, _ = cv2.intersectConvexConvex(polygon, other_polygon)
+                if shared > .2 * min(cv2.contourArea(polygon), cv2.contourArea(other_polygon)):
+                    break
+            else:
+                recovered.append(region)
+        if not recovered and not focused:
+            return self.refine_regions(image, regions, focused=True)
+        return regions + recovered
+
+
+def narrow_container_regions(image, regions):
+    # ponytail: closed, upright skinny white boxes; unframed columns need trained line grouping.
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    contours, _ = cv2.findContours(np.uint8(gray < 200), cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    recovered = []
+    for contour in sorted(contours, key=cv2.contourArea, reverse=True):
+        x, y, w, h = cv2.boundingRect(contour)
+        if (w < 16 or h < 300 or h < w * 12 or cv2.contourArea(contour) < w * h * .94
+                or x == 0 or y == 0 or x+w >= image.shape[1] or y+h >= image.shape[0]):
+            continue
+        pad = 3
+        box = (x+pad, y+pad, w-2*pad, h-2*pad)
+        if any(overlap(box, [r[k] for k in ('x', 'y', 'width', 'height')])
+               > .5 * box[2] * box[3] for r in regions + recovered):
+            continue
+        inner = gray[y+pad:y+h-pad, x+pad:x+w-pad]
+        ink = np.uint8(inner < 200)
+        if ((inner >= 220).mean() < .7 or ink.mean() < .03
+                or ink[0].any() or ink[-1].any() or ink[:, 0].any() or ink[:, -1].any()):
+            continue
+        _, _, stats, _ = cv2.connectedComponentsWithStats(ink)
+        if sum(area >= 4 and ch <= w*3 for _, _, _, ch, area in stats[1:]) < 12:
+            continue
+        recovered.append(dict(zip(('x', 'y', 'width', 'height'), box), vertical=True, foldColumn=True))
+    return recovered
+
+
+def outlined_regions(image, regions):
+    # ponytail: repeated, similarly sized slanted outline interiors; curved or mixed-size headings need trained segmentation.
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    contours, hierarchy = cv2.findContours(np.uint8(gray < 100), cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    if hierarchy is None:
+        return []
+    letters = []
+    for index, contour in enumerate(contours):
+        if hierarchy[0, index, 3] < 0:
+            continue
+        rect = cv2.minAreaRect(contour)
+        small, large = sorted(rect[1])
+        if small >= 16 and large <= small * 1.8 and cv2.contourArea(contour) >= small * large * .6:
+            letters.append((rect[0], small, large, contour))
+    letters.sort(key=lambda item: item[0][0])
+    recovered, used = [], set()
+    for index, _ in enumerate(letters):
+        if index in used:
+            continue
+        group, current, slope = [index], index, None
+        while True:
+            options = []
+            previous = letters[current]
+            for candidate, letter in enumerate(letters):
+                if candidate in used or candidate in group:
+                    continue
+                dx, dy = np.subtract(letter[0], previous[0])
+                angle = dy / dx if dx > 0 else 0
+                if (not .55 * previous[2] < dx < 1.5 * previous[2]
+                        or not .06 < abs(angle) < .4 or not .8 < previous[1] / letter[1] < 1.25
+                        or slope is not None and abs(angle - slope) > .12):
+                    continue
+                options.append((dx, candidate, angle))
+            if not options:
+                break
+            _, current, angle = min(options)
+            group.append(current)
+            slope = angle if slope is None else (slope + angle) / 2
+        if len(group) < 3:
+            continue
+        rect = cv2.minAreaRect(np.concatenate([letters[index][3] for index in group]))
+        corners = sorted(cv2.boxPoints(rect), key=lambda point: point[0])
+        left, right = sorted(corners[:2], key=lambda point: point[1]), sorted(corners[2:], key=lambda point: point[1])
+        quad = np.array([left[0], right[0], right[1], left[1]], np.float32)
+        width, height = np.linalg.norm(quad[1] - quad[0]), np.linalg.norm(quad[3] - quad[0])
+        if width < height * 3:
+            continue
+        low = np.maximum(0, np.floor(quad.min(axis=0))).astype(int)
+        high = np.minimum([image.shape[1], image.shape[0]], np.ceil(quad.max(axis=0))).astype(int)
+        bounds = (*low, *(high - low))
+        if any(overlap(bounds, [region[key] for key in ("x", "y", "width", "height")])
+               > .2 * min(bounds[2] * bounds[3], region["width"] * region["height"])
+               for region in regions + recovered):
+            continue
+        used.update(group)
+        target = np.array([[8, 8], [width+8, 8], [width+8, height+8], [8, height+8]], np.float32)
+        recovered.append(dict(x=int(low[0]), y=int(low[1]), width=int(high[0]-low[0]), height=int(high[1]-low[1]),
+                              vertical=False, sourceQuad=quad.tolist(), recognitionSize=[round(width)+16, round(height)+16],
+                              recognitionPerspective=cv2.getPerspectiveTransform(quad, target).tolist()))
+    return recovered
+
+
+def angled_columns(image, segmentation, candidates, slope):
+    # ponytail: dense bright columns only; occluded and faint lettering needs stronger segmentation.
+    x, y, width, height = max(candidates, key=lambda box: box[2] * box[3])
+    pad = 32
+    transform = np.array([[1, -slope, -x + slope * y + pad], [0, 1, -y + pad]], np.float32)
+    size = (int(width) + 2 * pad, int(height) + 2 * pad)
+    gray = cv2.cvtColor(cv2.warpAffine(image, transform, size), cv2.COLOR_BGR2GRAY)
+    probability = cv2.warpAffine(segmentation, transform, size)
+    ink = (gray >= 230) & (probability > .5)
+    columns = np.flatnonzero(ink.sum(axis=0) >= 3)
+    if not len(columns):
+        return []
+    cuts = np.r_[0, np.flatnonzero(np.diff(columns) > 1) + 1, len(columns)]
+    inverse = cv2.invertAffineTransform(transform)
+    quads = []
+    for start, stop in zip(cuts, cuts[1:]):
+        left, right = int(columns[start]), int(columns[stop - 1]) + 1
+        rows, _ = np.nonzero(ink[:, left:right])
+        top, bottom = int(rows.min()), int(rows.max()) + 1
+        mask = ink[top:bottom, left:right]
+        if (right - left < 10 or bottom - top < (right - left) * 3
+                or mask.mean() < .20 or mask.mean() < .24 and bottom - top < (right - left) * 8
+                or probability[top:bottom, left:right][mask].mean() < .8):
+            continue
+        quad = np.array([[[left-4, top], [right+4, top],
+                          [right+4, bottom], [left-4, bottom]]], np.float32)
+        quads.append(cv2.transform(quad, inverse)[0])
+    return quads
+
+
+def vertical_quad(points):
+    # Top/bottom pairs remain separate when a long tilted column crosses itself in X.
+    points = sorted(points, key=lambda p: float(p[1]))
+    top, bottom = sorted(points[:2], key=lambda p: float(p[0])), sorted(points[2:], key=lambda p: float(p[0]))
+    return np.array([top[0], top[1], bottom[1], bottom[0]], np.float32)
+
+
+def angled_region(image, segmentation, quad):
+    """Rectify a trained slanted line, retaining nearby unsupported end strokes."""
+    width = np.linalg.norm(quad[1] - quad[0])
+    height = np.linalg.norm(quad[3] - quad[0])
+    if height < width * 3 or quad[3, 1] <= quad[0, 1]:
+        return None
+    slope = float((quad[3, 0] - quad[0, 0]) / (quad[3, 1] - quad[0, 1]))
+    if not .04 < abs(slope) < .3:
+        return None
+    x, y = quad[0]
+    transform = np.array([[1, -slope, -x + slope * y + 8], [0, 1, -y + width]], np.float32)
+    size = (int(round(width)) + 16, int(round(height + 2 * width)))
+    source = cv2.warpAffine(image, transform, size)
+    gray = cv2.cvtColor(source, cv2.COLOR_BGR2GRAY)
+    if not 80 <= np.median(gray) < 220:
+        return None
+    white = gray >= 230
+    supported = white & (cv2.warpAffine(segmentation, transform, size) > .5)
+    supported[:, :8] = False
+    supported[:, -8:] = False
+    ys, _ = np.nonzero(supported)
+    if not len(ys):
+        return None
+    top, bottom = int(ys.min()), int(ys.max()) + 1
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(np.uint8(white))
+    for side in ("above", "below"):
+        options = []
+        for label, (cx, cy, cw, ch, pixels) in enumerate(stats[1:], 1):
+            if pixels < 3 or cx < 8 or cx + cw > size[0] - 8 or ch > width:
+                continue
+            if supported[labels == label].any():
+                continue
+            gap = int(top - cy - ch if side == "above" else cy - bottom)
+            if 0 <= gap <= width:
+                options.append((gap, int(cy), int(cy + ch)))
+        if options:
+            _, first, last = min(options)
+            if side == "above": top = min(top, first)
+            else: bottom = max(bottom, last)
+    start, stop = max(0, top - 8), min(size[1], bottom + 8)
+    context = gray[start:min(stop, start + 8)]
+    rule = np.flatnonzero(context.max(axis=1) < 100)
+    if len(rule) >= 2:
+        start += int(rule[np.argmin(context[rule].mean(axis=1))]) + 1
+    transform[1, 2] -= start
+    size = (size[0], stop - start)
+    inverse = cv2.invertAffineTransform(transform)
+    corners = cv2.transform(np.array([[[8, 0], [size[0]-8, 0],
+                                      [size[0]-8, size[1]], [8, size[1]]]], np.float32), inverse)[0]
+    low = np.maximum(0, np.floor(corners.min(axis=0))).astype(int)
+    high = np.minimum([image.shape[1], image.shape[0]], np.ceil(corners.max(axis=0))).astype(int)
+    return dict(x=int(low[0]), y=int(low[1]), width=int(high[0]-low[0]), height=int(high[1]-low[1]),
+                vertical=True, sourceQuad=corners.tolist(), recognitionAffine=transform.tolist(), recognitionSize=list(size))
 
 
 def is_display_band(crop):
@@ -143,7 +495,7 @@ def select_text_boxes(predictions):
     candidates, confidence = predictions[confidence > 0.3], confidence[confidence > 0.3]
     boxes = candidates[:, :4].copy()
     boxes[:, :2] -= boxes[:, 2:] / 2
-    selected = np.asarray(cv2.dnn.NMSBoxes(boxes.tolist(), confidence.tolist(), 0.3, 0.35)).flatten()
+    selected = np.asarray(cv2.dnn.NMSBoxes(boxes.tolist(), confidence.tolist(), 0.3, 0.35)).flatten().tolist()
     recovered, unions = set(), set()
     for parent in selected:
         if confidence[parent] <= 0.4:
@@ -163,6 +515,29 @@ def select_text_boxes(predictions):
                         and a[2] * a[3] + b[2] * b[3] >= 0.35 * parent_area):
                     unions.add(parent)
                     recovered.update((first, second))
+    # NMS can suppress a trained paragraph in favor of its higher-scoring columns.
+    for parent in np.argsort(confidence)[::-1]:
+        if parent in selected or confidence[parent] <= .4:
+            continue
+        area = boxes[parent, 2] * boxes[parent, 3]
+        children = [i for i in selected if i not in unions and confidence[i] > .4
+                    and .15 * area <= boxes[i, 2] * boxes[i, 3] <= .65 * area
+                    and overlap(boxes[parent], boxes[i]) >= .8 * boxes[i, 2] * boxes[i, 3]]
+        if len(children) < 2:
+            continue
+        adjacent = True
+        for offset, first in enumerate(children):
+            for second in children[offset+1:]:
+                a, b = boxes[first], boxes[second]
+                gap_x = max(a[0]-b[0]-b[2], b[0]-a[0]-a[2], 0)
+                gap_y = max(a[1]-b[1]-b[3], b[1]-a[1]-a[3], 0)
+                adjacent &= gap_x < .5 * min(a[2], b[2]) and gap_y < .5 * min(a[3], b[3])
+        if adjacent:
+            left, top = np.min(boxes[[parent, *children], :2], axis=0)
+            right, bottom = np.max(boxes[[parent, *children], :2] + boxes[[parent, *children], 2:], axis=0)
+            boxes[parent] = [left, top, right-left, bottom-top]
+            unions.update(children)
+            selected.append(int(parent))
     accepted = []
     for index in selected:
         if index in unions or (confidence[index] <= 0.4 and index not in recovered):
@@ -219,12 +594,13 @@ def _chart_connector_bars(box, verticals, horizontals, scale):
     output = []
     for vx, vy, vwidth, vheight, _ in verticals:
         bottom = vy + vheight
+        # A stem between columns must not attach to both through the proximity tolerance.
         if (vheight < max(10, round(14 * scale)) or vheight > max(150, round(300 * scale))
-                or vheight < 2 * vwidth or vx + vwidth < x - near or vx > x + width + near
+                or vheight < 2 * vwidth or not x <= vx + vwidth / 2 <= x + width
                 or not y - max(8, round(16 * scale)) <= bottom <= y + max(2, round(4 * scale))):
             continue
         for index, (hx, hy, hwidth, hheight, _) in enumerate(horizontals):
-            if (hwidth >= max(30, round(40 * scale)) and hwidth >= 5 * hheight
+            if (hwidth >= max(30, round(40 * scale)) and vheight >= 4 * hheight and hwidth >= 5 * hheight
                     and hx - near <= vx + vwidth / 2 <= hx + hwidth + near
                     and hy + hheight <= y - max(2, round(4 * scale))
                     and abs(hy + hheight / 2 - vy) <= near):
@@ -448,6 +824,7 @@ def reconcile_known_regions(regions, known, width, height):
             raise ValueError("Known OCR region is outside the image.")
         if not isinstance(text, str) or not text.strip() or len(text) > 4096:
             raise ValueError("Known OCR region text must be a nonempty string of at most 4096 characters.")
+        passage_metadata(item)
         core = (x, y, box_width, box_height)
         guard = (max(0, x - 8), max(0, y - 8),
                  min(width, x + box_width + 8) - max(0, x - 8),
@@ -478,13 +855,23 @@ def reconcile_known_regions(regions, known, width, height):
     for index, region in enumerate(regions):
         if index in claimed:
             item = claimed[index]
-            output.append({"x": item["x"], "y": item["y"], "width": item["width"],
+            output.append({**region, "x": item["x"], "y": item["y"], "width": item["width"],
                            "height": item["height"], "text": item["text"]})
         else:
             output.append(region)
     output.extend({"x": item["x"], "y": item["y"], "width": item["width"],
-                   "height": item["height"], "text": item["text"]} for item in missed)
+                   "height": item["height"], "text": item["text"], **passage_metadata(item)} for item in missed)
     return output, len(claimed) + len(missed)
+
+
+def passage_metadata(item):
+    passage = item.get('passageId')
+    order, count = item.get('passageOrder', 0), item.get('passageCount', 1)
+    if (type(order) is not int or type(count) is not int or not 1 <= count <= 16
+            or not 0 <= order < count or (passage is None and (order != 0 or count != 1))
+            or (passage is not None and (not isinstance(passage, str) or not passage or len(passage) > 128))):
+        raise ValueError('Invalid passage membership.')
+    return {} if passage is None else dict(passageId=passage, passageOrder=order, passageCount=count)
 
 
 def request_progress(request):
@@ -494,10 +881,32 @@ def request_progress(request):
     return progress
 
 
-def recognition_crops(image, region):
+def recognition_parts(image, region, all_separators=False):
+    if "recognitionPerspective" in region:
+        return [(cv2.warpPerspective(image, np.array(region["recognitionPerspective"], np.float32),
+                                    tuple(region["recognitionSize"]), borderValue=(255, 255, 255)), None)]
+    if "recognitionAffine" in region:
+        crop = cv2.warpAffine(image, np.array(region["recognitionAffine"], np.float32),
+                             tuple(region["recognitionSize"]))
+        # Recovery qualifies bright lettering; remove its textured background for recognition.
+        ink = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) >= 230
+        return [(cv2.cvtColor(np.where(ink, 0, 255).astype(np.uint8), cv2.COLOR_GRAY2BGR), None)]
     x, y, width, height = (region[key] for key in ("x", "y", "width", "height"))
+    if region.get('foldColumn'):
+        crop = image[y:y+height, x:x+width]
+        clear = np.flatnonzero(np.all(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) >= 200, axis=1))
+        count = min(12, int(np.ceil(np.sqrt(height / width))))
+        if len(clear) and count > 1:
+            cuts = [0] + [int(clear[np.argmin(abs(clear - i*height/count))]) for i in range(1, count)] + [height]
+            if all(0 < b-a <= height/2 for a, b in zip(cuts, cuts[1:])):
+                columns = [crop[a:b] for a, b in zip(cuts, cuts[1:])]
+                folded = np.full((max(map(len, columns))+16, (width+8)*count+16, 3), 255, np.uint8)
+                for i, column in enumerate(columns):
+                    left = 8+(count-i-1)*(width+8)
+                    folded[8:8+len(column), left:left+width] = column
+                return [(folded, None)]
     cuts = [0, height]
-    if height >= width * 2 and width >= 12:
+    if height >= width * (1.5 if all_separators else 2) and width >= 12:
         gray = cv2.cvtColor(image[y:y + height, x:x + width], cv2.COLOR_BGR2GRAY)
         clear = np.all(gray >= 220, axis=1)
         starts = np.flatnonzero(clear & ~np.r_[False, clear[:-1]])
@@ -524,26 +933,181 @@ def recognition_crops(image, region):
                 if all((sx == 0 or sx + sw == width) and sw <= edge_width
                        for sx, _, sw, _, _ in stats[1:]):
                     gaps.append((stop - start, start, stop))
+        if not gaps:
+            # Keep established neck cuts; a narrower completely clear gap is a fallback.
+            gaps = [(stop - start, start, stop) for start, stop in spans
+                    if stop - start >= max(12, width / 5)
+                    and start >= width / 2 and height - stop >= width / 2]
         if gaps:
-            # ponytail: one wide white separator handles joined vertical passages;
-            # a short border-only neck may interrupt it. Interior ink and more
-            # lobes still need stronger text segmentation.
-            _, start, stop = max(gaps)
-            cut = (start + stop) // 2
-            if not clear[cut]:
-                rows = np.flatnonzero(clear[start:stop]) + start
-                cut = int(rows[np.argmin(np.abs(rows - cut))])
-            cuts.insert(1, cut)
-    return [image[max(0, y + start - (8 if start == 0 else 0)):
+            for _, start, stop in (sorted(gaps, key=lambda gap: gap[1]) if all_separators else [max(gaps)]):
+                cut = int((start + stop) // 2)
+                if not clear[cut]:
+                    rows = np.flatnonzero(clear[start:stop]) + start
+                    cut = int(rows[np.argmin(np.abs(rows - cut))])
+                if cut-cuts[-2] >= width/2 and height-cut >= width/2:
+                    cuts.insert(-1, cut)
+    return [(image[max(0, y + start - (8 if start == 0 else 0)):
                   min(image.shape[0], y + stop + (8 if stop == height else 0)),
-                  max(0, x - 8):min(image.shape[1], x + width + 8)]
+                  max(0, x - 8):min(image.shape[1], x + width + 8)],
+             (x, y + start, width, stop - start))
             for start, stop in zip(cuts, cuts[1:])]
+
+
+def recognition_crops(image, region):
+    return [crop for crop, _ in recognition_parts(image, region)]
+
+
+def visual_regions(image, regions):
+    """Keep recognition cuts as visual blocks only inside an observed joined contour."""
+    result = []
+    for region in regions:
+        x, y, width, height = (region[key] for key in ('x', 'y', 'width', 'height'))
+        pad = max(32, min(width, height)*2)
+        # Keep the detector bounds intact; excessive context must not disable a valid contour at larger zoom.
+        while True:
+            x0, y0 = max(0, x-pad), max(0, y-pad)
+            x1, y1 = min(image.shape[1], x+width+pad), min(image.shape[0], y+height+pad)
+            if (x1-x0)*(y1-y0) <= 2_000_000 or pad == 32:
+                break
+            pad = max(32, pad//2)
+        if width >= height*1.5 and not any(key in region for key in
+                ('foldColumn', 'recognitionPerspective', 'recognitionAffine')):
+            # Reuse the same contour test for horizontal chains; rotate only a bounded geometry crop.
+            if (x1-x0)*(y1-y0) <= 2_000_000:
+                rotated = cv2.rotate(image[y0:y1, x0:x1], cv2.ROTATE_90_CLOCKWISE)
+                children = visual_regions(rotated, [dict(x=y1-y-height, y=x-x0, width=height, height=width)])
+                if len(children) > 1:
+                    for order, child in enumerate(reversed(children)):
+                        result.append(dict(x=x0+child['y'], y=y1-child['x']-child['width'],
+                                           width=child['height'], height=child['width'], vertical=True,
+                                           passageId=f'joined:{x}:{y}', passageOrder=order, passageCount=len(children)))
+                    continue
+        parts = recognition_parts(image, region, all_separators=True)
+        boxes = [bounds for _, bounds in parts]
+        diagonal = len(boxes) < 2
+        if any(box is None for box in boxes) or region.get('foldColumn'):
+            result.append(region)
+            continue
+        # ponytail: bounded, neutral-paper contours; dark and open chains remain unsplit.
+        if (x1-x0)*(y1-y0) > 2_000_000:
+            result.append(region)
+            continue
+        paper = np.uint8(image[y0:y1, x0:x1].min(axis=2) >= 232)
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(paper)
+        selected = []
+        for bx, by, bw, bh in boxes:
+            counts = np.bincount(labels[by-y0:by-y0+bh, bx-x0:bx-x0+bw].ravel(), minlength=len(stats))
+            counts[0] = 0
+            selected.append(int(counts.argmax()) if counts.max() > bw*bh*.5 else 0)
+        label = selected[0]
+        if not label or len(set(selected)) != 1:
+            result.append(region)
+            continue
+        sx, sy, sw, sh, _ = stats[label]
+        if sx == 0 or sy == 0 or sx+sw == x1-x0 or sy+sh == y1-y0:
+            result.append(region)
+            continue
+        silhouette = np.uint8(labels == label)
+        contours, _ = cv2.findContours(silhouette, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(silhouette, contours, -1, 1, cv2.FILLED)
+        if diagonal:
+            # Find a unique lettering partition; ordinary speech tails add concavities too.
+            contour = max(contours, key=cv2.contourArea)
+            hull = cv2.convexHull(contour, returnPoints=False)
+            try:
+                defects = cv2.convexityDefects(contour, hull) if len(hull) >= 3 else None
+            except cv2.error:
+                # Self-touching paper contours can have non-monotonic hull indices.
+                result.append(region)
+                continue
+            corners = [] if defects is None else [contour[far, 0] for _, _, far, depth in defects[:, 0]
+                                                  if depth/256 >= min(sw, sh)*.08]
+            # ponytail: at most 16 concavities; use a contour graph if complex outlines need splitting.
+            if not 2 <= len(corners) <= 16:
+                result.append(region)
+                continue
+            ink = ((image[y:y+height, x:x+width].min(axis=2) < 220)
+                   & (silhouette[y-y0:y-y0+height, x-x0:x-x0+width] != 0))
+            yy, xx = np.indices(ink.shape)
+            candidates = []
+            shortest_neck = shortest_clear = float("inf")
+            for index, a in enumerate(corners):
+                for b in corners[index+1:]:
+                    dx, dy = b-a
+                    length = float(np.hypot(dx, dy))
+                    if not min(sw, sh)*.15 <= length <= max(sw, sh)*.7:
+                        continue
+                    distance = ((xx+x-x0-a[0])*dy - (yy+y-y0-a[1])*dx)/length
+                    sides = (ink & (distance > 0), ink & (distance < 0))
+                    if any(np.count_nonzero(side) < 16 for side in sides):
+                        continue
+                    shortest_neck = min(shortest_neck, length)
+                    if np.any(ink & (abs(distance) <= max(2, length*.04))):
+                        continue
+                    lettering = []
+                    for side in sides:
+                        tx, ty, tw, th = cv2.boundingRect(np.uint8(side))
+                        lettering.append((x+tx, y+ty, tw, th))
+                    lettering.sort(key=lambda box: -box[0])
+                    if (len(lettering) == 2 and lettering[0][1] < lettering[1][1]
+                            and lettering[1][0]+lettering[1][2] <= lettering[0][0]):
+                        shortest_clear = min(shortest_clear, length)
+                        if lettering not in candidates:
+                            candidates.append(lettering)
+            # A wider tail cut cannot bypass lettering across the actual narrower neck.
+            if len(candidates) != 1 or shortest_clear != shortest_neck:
+                result.append(region)
+                continue
+            lettering = candidates[0]
+            for order, box in enumerate(lettering):
+                result.append(dict(zip(('x', 'y', 'width', 'height'), map(int, box)), vertical=True,
+                                   passageId=f'joined:{x}:{y}', passageOrder=order, passageCount=2))
+            continue
+        widths = silhouette.sum(axis=1)
+        cuts = set()
+        for box in boxes[:-1]:
+            center = box[1]+box[3]-y0
+            lo, hi = max(y-y0+width//2, center-width), min(y+height-y0-width//2, center+width+1)
+            band = widths[lo:hi]
+            if not len(band) or band.min() <= 0 or band.min() >= .85*band.max():
+                continue
+            rows = np.flatnonzero(band == band.min())+lo
+            cut = int(np.median(rows))+y0
+            # A lobe neck may have border ink at its sides, never lettering across its center.
+            if np.any(image[cut, x+width//4:x+3*width//4].min(axis=1) < 220):
+                continue
+            cuts.add(cut)
+        necks = []
+        for cut in sorted(cuts):
+            if necks and cut-necks[-1] < max(12, width/4):
+                necks[-1] = (necks[-1]+cut)//2
+            else:
+                necks.append(cut)
+        edges = [y, *necks, y+height]
+        boxes = [(x, start, width, stop-start) for start, stop in zip(edges, edges[1:])]
+        lettering = []
+        for bx, by, bw, bh in boxes:
+            ink = ((image[by:by+bh, bx:bx+bw].min(axis=2) < 220)
+                   & (silhouette[by-y0:by-y0+bh, bx-x0:bx-x0+bw] != 0))
+            if np.count_nonzero(ink) < 16:
+                break
+            tx, ty, tw, th = cv2.boundingRect(np.uint8(ink))
+            lettering.append((bx+tx, by+ty, tw, th))
+        if len(boxes) < 2 or len(boxes) > 16 or len(lettering) != len(boxes):
+            result.append(region)
+            continue
+        passage = f'joined:{x}:{y}'
+        for order, box in enumerate(lettering):
+            result.append(dict(zip(('x', 'y', 'width', 'height'), map(int, box)), vertical=True,
+                               passageId=passage, passageOrder=order, passageCount=len(boxes)))
+    return result
 
 
 def process_image(image, language, known, detector, get_recognizer, progress=False, emit=None):
     regions = detector.detect(image)
     if language == "ja":
         regions = split_chart_regions(image, regions)
+        regions = visual_regions(image, regions)
     height, width = image.shape[:2]
     regions, reused = reconcile_known_regions(regions, known, width, height)
     if progress:

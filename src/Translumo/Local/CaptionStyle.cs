@@ -39,7 +39,7 @@ public static class CaptionStyles
             CaptionRole.Auto => new CaptionStyleProfile(options.Role, "Leelawadee UI", FontWeights.Normal,
                 Colors.Black, CaptionEffect.Outline, Colors.White),
             CaptionRole.Narration => new CaptionStyleProfile(options.Role, "Leelawadee UI", FontWeights.SemiBold,
-                Color.FromRgb(30, 30, 30), CaptionEffect.Outline, Colors.White),
+                Colors.Black, CaptionEffect.Outline, Colors.White),
             CaptionRole.Emphasis => new CaptionStyleProfile(options.Role, "Leelawadee UI", FontWeights.Bold,
                 Colors.White, CaptionEffect.Shadow, Colors.Black),
             _ => new CaptionStyleProfile(CaptionRole.Dialogue, "Leelawadee UI", FontWeights.Normal,
@@ -71,7 +71,7 @@ public static class CaptionStyles
     public static CaptionStyleProfile ResolveInstalled(CaptionStyleOptions options)
         => Resolve(options, Fonts.SystemFontFamilies.Select(font => font.Source));
 
-    public static CaptionStyleProfile ForRegion(CaptionStyleProfile selected, TextRegion region)
+    public static CaptionStyleProfile ForRegion(CaptionStyleProfile selected, TextRegion region, bool narration = false)
     {
         ArgumentNullException.ThrowIfNull(selected);
         ArgumentNullException.ThrowIfNull(region);
@@ -79,7 +79,7 @@ public static class CaptionStyles
 
         var bounds = region.Bounds;
         var role = bounds.Width >= 240 && bounds.Width >= bounds.Height * 5
-            ? CaptionRole.Emphasis : CaptionRole.Dialogue;
+            ? CaptionRole.Emphasis : narration ? CaptionRole.Narration : CaptionRole.Dialogue;
         var preset = Resolve(new CaptionStyleOptions(role, selected.Typeface), new[] { selected.Typeface });
         bool customWeight = selected.Weight != FontWeights.Normal;
         bool customForeground = selected.Foreground != Colors.Black;

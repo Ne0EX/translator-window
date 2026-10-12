@@ -138,12 +138,13 @@ class NativeServer:
             raise NativeServerError('Native translation server returned invalid tokens.')
         return tokens
 
-    def _complete(self, key, prompt, max_tokens):
+    def _complete(self, key, prompt, max_tokens, grammar=None):
         response = self._request('/v1/chat/completions', {
             'messages': [{'role': 'user', 'content': prompt}],
             'temperature': 0, 'top_p': 0.6, 'top_k': 20,
             'repeat_penalty': 1.05, 'max_tokens': max_tokens,
             'cache_prompt': False, 'stream': False,
+            'grammar': grammar or '',
         })
         try:
             choice = response['choices'][0]
@@ -156,9 +157,9 @@ class NativeServer:
             raise ValueError('The local model returned an empty translation.')
         return key, translated
 
-    def complete_many(self, jobs):
+    def complete_many(self, jobs, grammar=None):
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=self.parallelism)
-        futures = [executor.submit(self._complete, *job) for job in jobs]
+        futures = [executor.submit(self._complete, *job, grammar=grammar) for job in jobs]
         failed = False
         try:
             for future in concurrent.futures.as_completed(futures):

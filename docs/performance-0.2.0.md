@@ -2067,3 +2067,1019 @@ is in `.cache/live-qa/c7-recognition-stability/`; crop-isolation and timing evid
 is in `.cache/live-qa/native-c7-recognition-audit/`; the rejected broad trial and
 final corpus input comparison are in `.cache/replay/neutral-paper-canonical-corpus/`.
 Missed passages and complete native chapter acceptance remain open.
+
+### Complete joined survey passage — 2026-09-30
+
+The df53 native audit found a joined bubble whose lower sentence was covered
+but absent from recognized text. In sources `20260928-103827002-d0499197` and
+`20260928-103906583-18d85db3`, the clear separator is 29/30 pixels high, just
+below the existing width/4 requirement for 123/121-pixel detections. After the
+existing clear-gap and border-neck searches fail, accept a completely clear
+gap at max(12, width/5), retaining the existing distance-from-end guards.
+Established cuts take precedence; no detector or model changes are added.
+
+Actual paired OCR changes the incomplete upper sentence into the complete
+`ちょっとした調査だからただの雑談だから` in both sources. Full detection,
+recognition, translation and rendering replays pass their exact source assertions
+and preserve complete local captions at 24 DIP. All 448 regions in the earlier
+46-view crop comparison retain identical inputs. Two additional crops in the
+later native audit change but preserve their actual recognition outputs.
+The new synthetic crop self-check and all 14 renderer cases pass; Release publish
+succeeds. This comparison does not establish general OCR accuracy or latency.
+
+Native export `20260930-092920582-676493fb` confirms the complete intended source,
+complete returned Thai and local 24-DIP caption at 144 DPI. It retains the df53
+assembly/module ID because this fix changes the root Python worker. The full
+export checker fails on region 9, an unrelated captured desktop notification
+whose mixed-language translation is filtered; the target check passes separately.
+Private before/after OCR, manifests and complete-processing evidence stay under
+`.cache/live-qa/joined-omission/`. Translation wording, missed angled narration,
+secondary text, typography limitations and whole-chapter acceptance remain open.
+
+### Angled narration recognition and capture margins — 2026-09-30
+
+The next diagnostic establishes exact recognition of the previously missing
+`一体どう答えればいいんだ?`, without inserting a character from the expected
+transcript. Existing automatically generated view-15 columns still omit the
+initial `一` under both luminance polarities. Removing only five top context
+rows around the separate panel rule recovers the exact sentence; removing side
+context alone does not. The original glyph remains in every compared input.
+This isolates recognition sensitivity to panel-rule context, rather than a
+missing character in the source crop.
+
+The actual df53 native source `20260928-104450268-e3f5d911` exposes a separate
+detection-scale problem. Its full-view block proposals for the target peak at
+0.0508, and a full-head pass still lacks its complete column. Horizontally crop
+to the existing accepted blocks' span, retaining the full image height and
+original source pixels: the block score rises to 0.5970 and the existing line
+head supplies an independent target polygon at 0.8063. Rectification from that
+polygon, with a nearby compact unsupported bright component retained above the
+trained glyphs, reads the full target exactly. Both original and panel-rule
+clipped context variants pass; neighboring partial columns remain erroneous.
+
+A separate fast-block trigger audit covers 46 saved inputs. An unmatched weak
+proposal above 0.2 plus gray-paper/bright-ink checks triggers in only views 10
+and 15, but misses the native target. That gate is therefore unsuitable for
+shipping native recovery. The text-span full-head diagnostic costs about 2.2 s
+and recognition about 0.4 s in single samples; these are not benchmarks or
+accepted interaction costs. No production recovery, source-cover, caption-fit,
+translation-quality or whole-view coverage claim follows from this diagnostic.
+
+Source/model hashes, exact geometry, unchanged-pixel crops, raw model results
+and a runnable evidence assertion remain private under
+`.cache/replay/angled-recovery/` and
+`.cache/replay/senmanga-acceptance/15-line-head-diagnostic/automatic-columns/`.
+The next implementation needs a reliable bounded trigger and full rendering
+verification for recovered passages, while preserving existing ordinary regions.
+
+### Angled recovery prototype withheld — 2026-09-30
+
+A bounded text-span retry recovers the native question exactly. Ordering
+vertical polygon corners by their top and bottom pairs fixes the rejected
+tilted column; left/right ordering swapped its long and short edges. Existing
+native region geometry stays unchanged. Complete processing produces the exact
+source and Thai translation, but selects an 18-DIP readable-margin caption.
+
+The prototype also adds an incomplete neighboring column and still misses
+the question in saved view 15. These failures prevent shipping the retry.
+The live worker retains only the verified joined-passage fix. Private
+`prototype-worker.py`, runnable `check-runtime.py`, and
+`processing/angled-native-complete.json` preserve the experiment under
+`.cache/replay/angled-recovery/`. The targeted local-caption check fails;
+complete-processing success alone does not establish acceptable placement or
+complete coverage. Worker self-checks and all 14 renderer cases pass after
+restoring the stable worker. Whole-chapter native acceptance remains open.
+
+### Conservative angled recovery — 2026-09-30
+
+The worker now retains the text-span retry with a stricter trained line score
+above 0.8. In the saved native capture it adds only the exact question, excluding
+the weaker neighboring fragment. All 45 earlier saved captured views preserve
+their complete original region lists and add no regions. This includes the
+original view-15 miss, which remains unresolved. Detection averaged 0.446 s
+over the 46-input audit; this single CPU sample is not an interaction benchmark.
+
+The complete processing replay recognizes the full question, translates it to
+Thai, and reaches ten captions. Its textured source still requires a readable
+margin; local fitting and complete narration coverage remain open. Lazy loading
+keeps the full model's line heads out of ordinary inference, and recovery failure
+retains the original block detections. A runnable worker self-check covers tilted
+corner ordering, retention of an unsupported thin end stroke, unchanged source
+pixels, upright rejection, and recovery failure. All 14 renderer cases pass.
+Private evidence is `conservative-audit.json`, `conservative-native.json`, and
+`conservative-processing/` under `.cache/replay/angled-recovery/`. Native app
+verification and whole-chapter acceptance are still required.
+
+The live export `20260930-101820260-a68d1a4a` contradicts general recovery:
+the same complete question is still missed at a different vertical scroll
+position. Grouping nearby text excludes the captured desktop notification from
+the retry span, but does not recover its trained line in that input. The final
+46-input audit still preserves all original regions and adds only the earlier
+native question. The live export is failure evidence, not a coverage pass.
+The controls' blank Computer Use image is caused by their intentional capture
+exclusion; accessibility confirms the app is active and supports session stop.
+
+### Scroll-position narration segmentation — 2026-09-30
+
+On the failing live source, a focused-height line-head pass still merges the
+question with its neighbor and loses the earlier native recovery. That change
+was reverted byte-for-byte. However, its segmentation mask admits a different
+recovery: derive the shear from trained narrow line polygons, intersect bright
+source lettering with segmentation above 0.5, and split the horizontal projection
+only at completely empty columns. Allowing eight-pixel gaps to bridge merges
+adjacent passages; zero-column separation isolates the question and recognizes
+`一体どう答えればいいんだ?` exactly from the actual failing source.
+
+The automatically derived slope is -0.12249. The question's supported bright
+mask occupies 0.261 of its column and averages 0.880 segmentation probability.
+Nearby columns remain misrecognized, including a leading character of the next
+passage; segmentation confidence alone cannot qualify them. The full-height
+mask is a negative control: its derived slope -0.09381 does not isolate the
+question. This is source-recognition evidence only. Runtime triggering, reliable
+qualification of every recovered column, duplicate protection, local caption
+placement and native acceptance remain unfinished. Private `focus-worker.py`,
+`focus-lines.py`, `focus-columns.py`, `focused-heads.npz` and
+`focused-columns.json` under `.cache/replay/angled-recovery/` reproduce the
+positive check; `fullheight-heads.npz` and `fullheight-lines.json` preserve the
+negative control. The production worker is unchanged by this experiment.
+### Focused-column runtime recovery - 2026-09-30
+
+The worker now retries the line heads around weak candidate heights only when
+full-height recovery finds nothing. Dense bright columns supported by the
+trained segmentation are separated at empty columns, rectified using trained
+line angles, and checked against existing polygons before recognition. Sparse
+and occluded columns are excluded; their recognition remains unresolved.
+
+Runtime recognition adds exactly the complete question at both native scroll
+positions (`20260928-104450268-e3f5d911` and
+`20260930-101820260-a68d1a4a`). All 45 saved chapter views preserve their original
+regions and add no new regions. The worker self-check covers separation across
+a single empty column and exclusion of sparse strokes; all 14 renderer replays
+pass. Private evidence is `columns-runtime.json` and `conservative-audit.json`
+under `.cache/replay/angled-recovery/`.
+
+Native export `20260930-104133318-29cda158`, phase complete, confirms the exact
+recognized question and a nonempty Thai translation in region 9. Its 18-DIP
+caption still uses readable-margin fallback. The controls obscure part of that
+margin in this export, and neighboring narration is still missing. This proves
+native recovery and translation, not local fitting or whole-chapter acceptance.
+After minimizing the controls, complete native export
+`20260930-104244956-9aaaa7f9` shows the full Thai question in the margin with its
+association badge on the source. Neighboring untranslated narration remains
+visible. Local placement and full narration coverage still fail acceptance.
+### Adjacent long-column recognition - 2026-09-30
+
+Contrast normalization of qualified bright angled lettering corrects the
+adjacent column's leading character to ordinary Japanese text ("futsuu").
+The runtime recognizes the visible prefix through its final character, while
+the continuation in the next column remains unresolved. Recovery admits
+supported density above 0.20 for long columns (at least eight times their
+width); shorter columns retain the 0.24 floor. Lowering the floor globally
+also admits misrecognized short fragments in the smaller saved feedback view,
+so that variant was rejected. Source pixels remain unchanged.
+
+The question remains exact in both native captures. All 45 saved views retain
+original detections and add none; the new runnable self-check distinguishes
+long and short lower-density columns and checks the normalized crop. Private
+`contrast-runtime.json`, `column-span.py`, and `columns-runtime.json` under
+`.cache/replay/angled-recovery/` retain the experiments and final runtime evidence.
+
+Removing the caption aspect-ratio limit leaves native layout unchanged and was
+reverted. Expanding the focused inference height or using its entire horizontal
+span produces partial extra fragments and does not recover the smaller view's
+question; neither variant was retained. Textured narration still falls back to
+the margin, and native whole-chapter coverage remains incomplete.
+Fresh native export `20260930-105743316-dfe4cdf8` confirms the new adjacent
+prefix and its Thai caption, but exposes a missing opening stroke in the question.
+A crop-boundary comparison rejected an unsupported component whose exclusive
+right edge exactly equals the central line boundary. Using strict comparisons
+for out-of-bounds components restores the full question on that fresh source
+with and without contrast normalization. The self-check's unsupported stroke
+now reaches this boundary. Private `end-stroke.py` and `contrast-levels.json`
+reproduce the failure and corrected recognition; the failed native export is
+retained as failure evidence.
+Corrected complete native export `20260930-110346497-4cd3e020` uses exactly the
+same source-image hash as the failed export. It retains the full question and
+the new adjacent prefix, with Thai captions for both. The live-evidence checker
+passes with the full question explicitly required. Captions remain in the
+margin and missing narration remains visible; this is not a chapter coverage
+pass. The runnable boundary regression demonstration fails against the old
+comparison and passes against the corrected one. The final 45-view detection
+audit again adds no regions and preserves original geometry.
+### Outlined heading coverage and native bubble reading - 2026-09-30
+
+Native exports `20260930-111118201-1369274b` and
+`20260930-111414941-b1092c27` extend the reading audit past feedback. Enclosed
+bubbles stay local at 17-42 DIP; three independently read full source passages
+in the latter export pass the live-evidence checker. These views still contain
+untranslated lettering and margin captions. Removing the aspect-ratio limit
+changes neither layout and was reverted.
+
+The outlined praise heading is absent from both block and full line heads,
+even in a focused crop; Windows OCR also misses it. A tight, straightened crop
+recognizes it exactly. The worker now finds similarly sized outline interiors
+in a slanted row, excludes overlaps with detected text, and rectifies the row
+for recognition. Its runnable self-check covers three-shape qualification,
+two-shape rejection, duplicate suppression and unchanged source pixels.
+
+The runtime reads the same complete heading exactly in saved view 17 and two
+native sources. The 45-view audit preserves all original regions and adds only
+that heading in view 17. The earlier native source now adds the heading and the
+question, so the old audit's one-extra-region assertion is obsolete; the extra
+heading has been independently verified, not discarded to satisfy that count.
+Complete processing of the new native source reaches ten captions and marks
+the required heading caption-complete. Local heading placement remains open.
+Private `heading-audit.json`, `runtime-headings.json` and `heading-processing/`
+under `.cache/replay/angled-recovery/` retain the evidence.
+Fresh native export `20260930-113617309-b508a0b7` confirms the complete heading
+and its Thai caption after restarting the translation session with this worker.
+The live-evidence checker passes with the independently read heading explicitly
+required. The rendered caption is a margin caption at 18 DIP; the two large
+enclosed bubbles remain local at 29-30 DIP. Whole-chapter coverage and local
+heading placement still fail acceptance.
+
+### Native textured-bubble regression - 2026-09-30
+
+Native export `20260930-114752074-e1d20ca2` advances the reading audit into the
+flashback. The independently read apology is recognized exactly and reaches a
+complete Thai caption, but that caption is an 18 DIP margin caption despite a
+roomy enclosed bubble. Required-passage evidence passes; local-placement
+acceptance fails. The source has a 36 by 110 pixel text region inside a
+186 by 249 pixel closed interior.
+
+The private runnable `probe-cover.py` and generated `cover-probe/` under
+`.cache/replay/angled-recovery/` isolate the cause using those actual pixels:
+side-strip reconstruction fails its sampling-error check, while bubble flood
+qualification finds 37,112 interior pixels and 3,803 non-fill pixels. Area and
+ink-density limits pass. The fourth compact island outside the detected text
+triggers the texture/artwork rejection. This is a container qualification
+failure before font fitting. A higher font ceiling does not change the native
+grade-scene layout and was reverted; applying it without qualified covers
+also exhausts the placement budget. The existing view 32 protected-border
+failure reproduces with both font variants, so it is not a new regression.
+No font or source-cover thresholds were changed on this evidence alone.
+
+The rejected native compact islands contain only pale neutral pixels (roughly
+215-230), unlike the preserved 195-205 halftone artwork controls. Closed white
+bubble qualification now excludes neutral pixels at 210 or brighter from the
+non-text component mask while retaining the original ink-density calculation.
+Open areas, tinted containers and darker artwork retain their existing checks.
+The public short-utterance regression now has six-pixel pale round dots: it
+fails the full-bubble source-cover assertion with the old implementation and
+passes with the change. All 14 renderer cases, including their darker halftone,
+pending-passage, boundary and exterior artwork assertions, pass.
+
+Fixed-text replay of the exact failed native source places the complete Thai
+apology locally at 40 DIP. After publishing and restarting the native app,
+export `20260930-120058470-3f257f83` confirms the same local 40 DIP caption on
+the live chapter after a small scroll. Required-passage evidence passes, and
+the actual rendered image shows the complete caption within the bubble.
+The preceding export `20260930-115942620-b7e2fb96` was captured while the
+maximized app's control exclusion hid the layer and fails the empty-layer check;
+it is retained as failed evidence, not counted as a native pass. Narration
+margin captions remain in the corrected view; whole-chapter acceptance is open.
+
+Continued native reading with the same published assembly verifies six fully
+visible apology passages in `20260930-120400576-816454f8`. The private runnable
+`check-native-apologies.py` requires their independently read source strings,
+complete captions, local placement and fonts of at least 24 DIP; it passes with
+28, 29, 24, 28, 29 and 26 DIP respectively. This checks recognition and placement,
+not semantic correctness: the male-friend reference is mistranslated, and the
+following forgiveness scene translates the name Fudo as an adjective.
+
+Overlapping scrolls distinguish viewport clipping from persistent placement
+failures. Export `20260930-120937801-cfba22b4` passes four required passages,
+including the fully visible large response bubble at 43 DIP. Export
+`20260930-121500714-6d7a9948` puts the partly clipped connected question in the
+margin; `20260930-121551158-3f704901` shows it complete and local at 29 DIP.
+The latter passes both independently read portrait-scene passages, and its
+actual rendered image confirms the full question fits within the connected
+bubble. The narrow classroom bubble still uses a margin caption; earlier
+frame-edge captures also recognize incomplete fragments as new passages.
+These remain open alongside the detection and translation errors. Notification
+text outside the manga is excluded from this reading audit. No whole-chapter
+acceptance or semantic pass is claimed.
+
+An exact-source diagnostic of the narrow classroom bubble in
+`20260930-121551158-3f704901` qualifies its lettering footprint at
+`[1404,121,67,141]`, but the bubble flood escapes the contour and rejects it
+after its bounded retries. The source visibly has a gap at the bottom of the
+outline. The private runnable `probe-cover-narrow.py`, followed by the generated
+console probe, asserts that the lettering footprint exists and the enclosing
+paper is rejected; it passes with the same search clipping as the app. This is
+an open-container limit rather than the pale-island rejection fixed above.
+Relaxing the texture threshold would not repair it. A readable local layout
+here needs an independently qualified open-container interior; retaining the
+margin is safer than covering connected exterior paper with the current flood.
+
+Native chapter reading continues in `20260930-133129926-aab97960`: five complete
+exchange bubbles and the following narration are all detected and presented
+locally. The six independently read source strings pass the private runnable
+`check-native-exchange.py`. Their fonts are 31, 26, 16, 38, 27 and 21 DIP. The
+16 DIP bubble is not accepted as reading quality: its correctly recognized
+short Japanese adjective phrase receives an incorrect, longer Thai translation.
+Two isolated local-model trials (a concise-dialogue instruction and a minimal
+translation prompt, three passages each) reproduce that same semantic error.
+Their outputs are retained privately; neither prompt is installed in production.
+
+The next native view, `20260930-133621781-3fbaab25`, detects both plain narration
+and outlined lettering, including the threat on the dark panel. Five narration
+passages still use 18 DIP margin captions, so this view contradicts whole-chapter
+local-placement acceptance. It also reads the small exclamation punctuation as
+two question marks instead of question/exclamation. This evidence makes the
+outlined narration's local cover and layout the next placement target; detected
+text and a complete margin caption alone do not satisfy the requested experience.
+
+Exact-source cover diagnostics of that dark-panel narration reject the footprint
+at the background-linearity check: its left-side samples vary smoothly from 21
+to 62, while the right-side samples end on the character's white shoulder.
+The detected rectangle therefore mixes lettering and artwork; expanding a solid
+cover or relaxing both sample checks would paint that artwork. The private
+`layout-probe` console uses the current renderer's ICU words and wrapping with
+actual Leelawadee UI measurements at the native 144 DPI mapping. Its maximum
+complete rectangular fits for the five margin passages are 23, 16, 16, 21 and
+15 DIP. This is an optimistic geometry bound, not a cover or native placement
+pass. In particular, the 23 DIP dark-panel passage merits a qualified lettering
+mask, whereas the three 15-16 DIP results support retaining readable margins
+unless more local space can be qualified.
+
+The native reading audit has now reached the final story panel, before the
+separate color promotion. Export `20260930-134403640-b2bd4e0e` presents both
+remaining exclamation bubbles locally at 21 and 24 DIP. The ending exports
+`20260930-134526944-3be1cead` and `20260930-134724475-ade55de5` show the complete
+connected thought bubble locally at 27 and 23 DIP respectively. Its recognition
+changes from a missing voiced mark to the correct word, but its Thai translation
+still makes Ren the actor instead of the recipient of the girl's appeal.
+The four independently read final narration/title passages pass the private
+`check-native-ending.py`, with local fonts 18, 22, 30 and 25 DIP. The actual
+rendered still confirms complete local captions in their containers. The slim
+editorial column beside the final panel has no complete caption, and the
+frame-edge fragments and earlier semantic/coverage failures remain unresolved.
+Reaching the ending is reading coverage evidence, not whole-chapter acceptance.
+
+The dark-panel cover experiment was removed after actual-source replay. A mask
+expanded three and then five pixels from isolated white glyphs still left source
+outlines and produced visible background patches; the Thai caption stayed in the
+margin at 18 DIP. One smooth flank does not establish the background across the
+lettering, so this experiment does not justify relaxing the cover qualification.
+The retained renderer passes all 14 public captured-view replays, and the local
+OCR device, mapping, progress, crop and outline self-checks pass.
+
+The private `probe-ending-detector.py` runs the current local detector on the
+native ending source, both as the full desktop and cropped to the manga span.
+Neither run detects the complete slim editorial column. Even isolating that
+column produces unrelated fragments, rather than its source passage. The wider
+content crop additionally detects part of the separate promotion below the
+story; it does not repair this miss. A horizontal crop alone is therefore not a
+coverage fix for the editorial column. Whole-chapter acceptance remains open.
+
+The ending editorial column is now recovered by its closed, upright narrow
+container. The detector retains the general confidence cutoff, requires white
+paper and multiple ink components, and excludes open/empty frames and existing
+regions. Its recognition crop folds shorter columns in Japanese reading order,
+without changing source pixels or region geometry. The public device self-check
+verifies recovery, duplicate suppression, preserved ink and reading order, plus
+open/empty rejection. It failed before implementation and passes with the fix.
+A crop-edge guard exposed clipped furigana with width-relative padding; a fixed
+three-pixel border exclusion preserves the side lettering in both captured sizes.
+
+The final native export `20260930-152029330-b25983e7` recognizes both complete
+editorial clauses and the quoted Like request. Its visible caption is an 18 DIP
+margin caption; the 56 physical-pixel column cannot support readable Thai locally.
+The actual rendered export was inspected with the control window minimized and
+the canvas clip restored to the complete desktop. This repairs the detection
+miss, but the translation leaves the quoted Japanese UI label untranslated and
+the renderer filters it out. The existing live-evidence verifier correctly fails
+region 6 caption completeness. The source's small period after the dash is also
+still missed. The remaining translation, narration and earlier coverage failures
+keep whole-chapter acceptance open.
+
+The dark narration was re-measured against its exact native source rectangle.
+Its right sampling band crosses the white shoulder for the final 38 of 224 rows,
+so a small fringe-outlier exception is not justified. Both flanks nevertheless
+agree within 20 RGB levels for 183 rows. A private linear-background fit to those
+paired rows has a maximum residual of 8.49 levels. A private reconstruction over
+the eight-pixel padded region protects bright components connected to the crop
+edge, including a four-pixel fringe around the shoulder. It removes the source
+lettering and black stroke while preserving all 1,088 protected pixels exactly;
+the actual crop was inspected. This differs from the rejected isolated-glyph
+dilation, which left outlines and patch shapes behind. It is only a diagnostic
+prototype: generic artwork rejection, renderer integration, readable local
+placement and native verification remain unproven, and production source-cover
+guards have not changed. The runnable private probe and images are retained in
+`.cache/replay/angled-recovery/probe-dark-flanks.py`.
+
+The dark outlined-narration cover is now integrated in the shared source-cover
+qualification path. Paired flanks must agree across at least 80% of the text
+height; a fitted neutral dark background, isolated bright components and a
+background residual check qualify the padded area. Edge-connected bright artwork
+retains a four-pixel fringe. The residual check rejects unexplained dark strokes
+but allows modest pale background variation; a higher bright-core cutoff missed
+small antialiased side lettering in the actual source.
+
+The public color/style regression failed before implementation and now passes.
+It clears white glyphs and black outlines on a gradient, preserves a neighboring
+shoulder's white fill, black border and every exterior pixel, and rejects an
+unexplained dark artwork stroke. The private actual-source probe qualifies a
+205-by-250-pixel cover, clears 4,525 bright lettering pixels and verifies exact
+exterior/sample-shoulder preservation. All 14 renderer replays pass repeatedly
+with their previous output hashes. Native deployment, screen QA, local font size
+and full-chapter acceptance remain unverified. Work pauses before screen QA at
+the user's explicit request; the running app was not modified in this step.
+
+Japanese manga to Thai now constrains generation in both the native server and
+Python fallback to exclude Japanese lettering before caching or progress output.
+The public `local-model/check.py` check verifies both paths, cache reuse and the
+normal-text scope; all existing protocol checks pass. Native export
+`20260930-154524012-f2868ef2` recognizes the complete editorial column and translates
+the Like label as Thai `ชอบ♥`. Its full-desktop rendered export visibly retains
+that label in the 18 DIP margin caption, and the live-evidence verifier passes
+with no caption completeness failures. Five other ending passages use local
+captions at 23–34 DIP. This closes the dropped-label failure, not semantic
+acceptance: the thought bubble still assigns the baking action to Ren, other
+pronouns and meanings remain wrong, and a non-story taskbar OCR false positive
+is still displayed. Whole-chapter acceptance remains open.
+
+Screen QA resumed on 2026-10-01 with the user's authorization. Whole-screen
+capture was rejected by automatic approval review because unrelated applications
+were visible; the app instead captured only the chapter's Comet window. The
+first native export exposed a missed integration requirement: the app supplies
+five physical pixels of cover padding, while outlined-dark qualification required
+six. Sampling now uses the available padding, with a two-pixel minimum. The
+current source has 222 agreeing flank rows out of 282 (78.7%); qualification now
+requires 75%, still checks every left-flank residual and rejects unexplained dark
+strokes. A ten-pixel lettering fringe clears the larger source outline, and a
+six-pixel protected artwork fringe retains the neighboring hand's black boundary.
+The synthetic regression uses the native five-pixel padding and a shoulder
+occupying nearly a quarter of the source height. It passes, as do all 14 renderer
+replays with their earlier output hashes. The actual-source probe also passes.
+
+Native export `20260930-202741606-dcb1d997` runs module
+`25af8c05-7d9d-4fe7-a781-1dc7d3607cff`, has a complete canvas clip, and was visually
+inspected. The outlined threat narration now uses a complete local white caption
+at 23 DIP, replacing its previous 18 DIP margin caption. Its source cover is
+234 by 292 physical pixels, clears the Japanese lettering and retains the hand.
+The live-evidence check passes with that exact recognized passage required.
+This is a narrow placement success. Neighboring narration is still split and
+misrecognized (`変えてなんて` and `いこんな変えて`), the partially visible editorial
+column is incomplete, and an ending thought is still translated as Ren's action.
+Whole-chapter coverage and semantic acceptance remain open.
+
+### Preserve narration beside a panel border — 2026-10-01
+
+The user's later print-edition references and the resulting placement and
+grouping targets are recorded in [Manga typesetting reference](manga-typesetting-reference.md).
+Flicker improvement is deferred by the user.
+
+Native QA found a chart-refinement false positive in the final reaction panel.
+The detector already returned the whole left narration clause, but one thin
+speed line near the panel border was accepted as the connector for two adjacent
+columns. Refinement then replaced the passage with two incomplete labels.
+The shared connector check now requires the stem's center to lie within its
+label's horizontal span. The existing proximity tolerance still applies to
+joining the stem to a chart bar.
+
+The runnable chart self-check covers the previously ambiguous stem. The private
+27-view chart audit passes at 0.75×, 1× and 1.25× frame sizes and at the two
+fixed-viewport zooms: only the two family-chart views change, retaining their
+nine and ten labels. No extra model inference or paragraph-merging rule was
+added.
+
+Actual native export `20260930-204631088-219e7dae` recognizes both clauses exactly:
+`軽率な一言で` and `幼馴染をこんなに変えてしまうなんて`. Both have complete
+18-DIP margin captions over the panel's speed-line artwork. The exact-passage
+evidence check also passes for the dark threat caption, displayed locally at
+24 DIP in this export. The accepted composite was inspected. This establishes
+source coverage for those three passages, not their translation accuracy or
+full chapter acceptance. Separate clauses still lose shared sentence context;
+the neighboring eye-caption translation and partially visible ending text also
+remain incorrect. The private diagnostic is
+`.cache/replay/angled-recovery/probe-native-narration.py`.
+
+### Apply the print-edition references — 2026-10-01
+
+Connected clauses now divide their shared container at the midpoint of the empty
+gap, independently of result order. Existing contour fitting still protects the
+neck and outline. Auto applies the existing semi-bold narration style to qualified
+gradient covers; its default black ink retains the renderer's contrasting white
+foreground on dark fills. The first saved-capture replay exposed poor contrast
+from the previous near-black narration default; that regression was corrected.
+
+Detection reuses the existing focused inference pass to recover trained paragraph
+unions suppressed by stronger individual columns. Weak proposals additionally
+require adjacent vertical detections, matching dominant connected light paper,
+and tight containment. Separate bubble interiors and dark artwork remain excluded.
+Chart stems must be at least four times their bar's thickness, preventing short
+speed lines under a thick panel border from splitting the recovered narration.
+
+The public OCR checks, eight-transcript four-offset scroll check, caption-style
+check, geometry self-check, and 14 repeated renderer fixtures pass. The private
+27-view chart audit retains nine and ten labels across its frame sizes and zooms.
+Complete processing of the saved native source recognizes
+`軽率な一言で幼馴染をこんなに変えてしまうなんて` exactly as one passage and renders all
+nine returned translations. The inspected dark threat caption is local, white,
+semi-bold and 23 DIP. The narration uses a complete 18-DIP margin caption over
+the speed-line artwork; the stricter local-passage checker still rejects it.
+The translation incorrectly renders childhood friend as childhood lover, and
+the neighboring eye-caption and clipped ending retain semantic/coverage errors.
+These results do not establish full reading acceptance.
+
+Saved-capture evidence is under `.cache/replay/reference-typesetting/contrast-fixed/`.
+The current build is published to `artifacts/app/`, used by `Start Translator.cmd`.
+Live screen QA was authorized, but could not run: Computer Use reported an absent
+native pipe twice; reinitialization failed with `orchestrator_helper_launch_failed`
+because `codex-windows-sandbox-setup.exe` was not found. Native app input stopped
+after recovery failed. Flicker work remains deferred by the user.
+
+### Computer Use retry and live reference QA — 2026-10-01
+
+The later retry recovered native Computer Use. The current `artifacts/app/`
+build was launched and tested with Japanese-to-Thai manga recognition, Auto
+captions, overwrite, five-pixel padding, and capture limited to the chapter's
+Comet window. Module `3b2c5d75-beb0-42d0-a8a8-888664bed357` identifies this build.
+The app's accepted WPF exports were inspected because its capture-excluded
+caption layer does not appear in Computer Use screenshots. These establish
+accepted stills and caption associations, not compositor timing or flicker.
+
+| Live export in `.cache/live-qa/` | Result |
+| --- | --- |
+| `20261001-122730793-903bb363` | Exact dark threat and complete narration recognition pass the live-evidence checker. The local threat uses white semi-bold lettering at 23 DIP and retains the neighboring hand. The full narration has an 18-DIP margin caption; childhood friend is still mistranslated as childhood lover. |
+| `20261001-122833418-be76748b` | The joined ending thought is recognized with its substantive words intact and has a 27-DIP local caption. Visual QA fails: Japanese lettering remains visible beneath the Thai text, and the translation changes the meaning. The complete editorial column remains readable in the margin. |
+| `20261001-122935425-4dc8b4e4` | Colored headings retain yellow lettering, a pink outline and semi-bold emphasis at 50–53 DIP. The two right-hand bubble clauses are recognized as one combined passage and displayed as a tall 37-DIP caption; separate-lobe acceptance fails. The left emphatic passage is only 19 DIP and leaves source-lettering remnants. |
+
+The integrity/completeness checker passes all three exports. Requiring the two
+right-hand clauses as separate exact regions fails; requiring their exact
+combined text passes. Neither result establishes translation accuracy or correct
+lobe placement. A further scroll exposing the full lower heading produced the
+native status “There is not enough space for readable subtitles”; no accepted
+export was produced for that view. Screen QA therefore remains unsuccessful for
+connected-lobe placement, source-cover completeness and semantic accuracy.
+Flicker remains deferred. Whole-chapter reading acceptance remains open.
+
+## Auto layout implementation before screen QA — 2026-10-02
+
+The approved [redesign](auto-layout-redesign.md) now preserves ordered visual
+blocks through progressive OCR, translation, cache/reuse and evidence exports.
+Confirmed neutral-paper chains split at observed necks; source bounds follow
+lettering within each lobe. Auto fits a passage at one body size, wraps first,
+limits shrinking to 20%, and keeps original lettering visible while the passage
+is pending or cannot be placed. Each source cover is restricted to its block's
+permitted area. Cover-footprint and caption-placement outcomes are separate;
+semantic accuracy remains unreviewed.
+
+OCR, model-protocol, body-scale, Thai wrapping, cover, scroll-proof and renderer
+checks pass. The 14-view fixed replay remains stable, including shuffled and
+progressive connected-block completion and an unresolved passage beside a
+readable independent caption. Actual processing of the saved ad source recognizes
+both right-hand clauses exactly and returns separate translations with shared
+context. Both captions stay local at 24 DIP; the upper clause retains sixth sense.
+The final fixed replay also bounds each cover to its lobe. Its geometry annotations
+derive from the saved contour analysis and are not independent visual QA.
+
+Build: `artifacts/auto-layout-app/Translumo.exe`. Live screen QA is paused at the
+user's requested boundary; no new live-screen pass is claimed. The current
+launcher still points to the older `artifacts/app` build. Flicker, remaining model
+meaning errors, ambiguous passage membership and whole-chapter acceptance remain
+open. No new dependency or model download was added.
+
+## Offset passage checks, 2026-10-02
+
+Neutral-paper offset thoughts now produce two ordered visual blocks when two
+clear contour concavities separate their lettering. Convex narration and lettering
+crossing the proposed neck remain whole. Closed white covers can validate dark
+glyph cores when exterior detection corners defeat flank sampling. Unqualified
+children can use the passage bounds for their contour search; qualified children
+retain their original footprint search. Diagonally separated blocks divide the
+available area, with inward rounding at half-pixel boundaries.
+
+The real ending source recognizes `今日はレンに` and the complete quoted lower
+clause separately. Fixed replay passes three independently marked ink probes.
+Actual model output still repeats lower-block meaning in the upper block, with
+both captions in margins. The blue-shaded source still fails its cover probes.
+The native six-case meaning baseline and three prompt controls remain failing;
+no translation prompt was promoted.
+
+The final 14-view replay, OCR structure/protocol checks, eight exact Blackjack
+transcripts at four scroll offsets, model protocol, source-cover/style, Thai
+layout and scroll alignment checks pass. The saved ad retains seven captions
+with its prior lobe annotations; the ending replay retains ten captions. The
+replay checker now captures outcomes alongside the completed canvas before
+testing a later pending state, so its reported stage matches its pixels.
+
+The self-contained QA build was republished to `artifacts/auto-layout-app`.
+Its `Translumo.dll` SHA256 is
+`4dc1e392a1aafea9bead7ff91f5657b5b209b4c92d51104a36ba2767e2c9152e`.
+The ordinary launcher and running app still use the older build. Live screen QA
+remains paused and flicker deferred. No title has passed the ten-manga reading
+gate, and these offline checks establish no new live-reading or speed claim.
+
+### Bounded contour context, 2026-10-02
+
+The shaded ending detection's context crop exceeded the two-million-pixel guard,
+so its contour test was skipped. Padding now shrinks without changing the source
+bounds or raising that limit. An enlarged synthetic chain fails before the fix
+and passes afterward, retaining every stroke once and all source pixels. The
+actual unchanged shaded view now recognizes two ordered blocks. Its quote forms,
+translation scope and full source-cover probes still fail; reaching seven
+captions is not a reading-quality pass. A qualified-sibling cover trial also
+failed and was not promoted.
+
+OCR structure/protocol checks and all eight exact page-12 transcripts at scroll
+offsets 0, 60, 100 and 120 pass after this worker change. No C# code changed in
+this checkpoint. The QA executable uses the repository's Python worker; that
+worker's SHA256 is
+`2bb5656242f87346fe12afd395ec2f143f22bd7a1829c09fb908f972a3cda8de`.
+Explicit delimiters, paired JSON responses and an English intermediate path
+failed the semantic trials and were rejected. Native screen QA remains paused;
+flicker remains deferred and all ten reading sessions remain incomplete.
+
+### Shaded covers and contour ownership, 2026-10-03
+
+Closed white contours now recover smooth light shading without a qualified flank
+footprint. Abrupt color edges preserve pale colored artwork; the existing flood,
+extent, component and ink-density limits remain. Qualified small children retry
+the confirmed passage after local contour search fails. That retry exposed a
+three-pixel lobe escape in the unchanged ad: detection-box midpoints differ from
+the physical waist. Clear waists now tighten the cover division and retain a
+two-pixel fringe. Ambiguous contours keep the existing midpoint.
+
+The public shading/artwork check and unequal-padding renderer regression both
+fail before their respective fixes and pass after them. All 14 fixed replay
+views pass when run alone, including the qualified-offset retry and shuffled
+passage controls. The ad retains seven captions and both connected clauses
+locally at 29 DIP; its upper cover ends at 1634 within the original 1635 boundary.
+Both original ending fixtures pass unchanged ink probes. The fresh shaded
+complete-processing report recognizes seven regions; replaying its actual
+translations passes all four original cover probes and repeats exactly. Both
+thought captions are local, but Ren becomes a companion rather than the recipient
+and "today" leaks into the lower clause. This is still a semantic failure.
+
+Source-cover/style and Thai layout checks pass. A full replay overlapping the
+model run failed to allocate a 4K WPF render target; after that run exited, the
+same full replay passed alone. This retains the allocation failure as a workload
+limit, not a measured production memory or speed improvement. Private evidence
+is in `.cache/reading-10/neck-*`, `asymmetric-red/`, `asymmetric-green/`,
+`resumed-ad-red/` and `local-only-*`.
+
+The self-contained QA build was republished to `artifacts/auto-layout-app`.
+Its `Translumo.dll` SHA256 is
+`0d6af2f70a3d8695a885e89b560eba81d911b3c2dfe377972b8dc75016fd4b1f`.
+The repository OCR worker remains
+`2bb5656242f87346fe12afd395ec2f143f22bd7a1829c09fb908f972a3cda8de`;
+the translation worker is
+`5aadc0f48718c6e3a628399a25728373c802f1e4d2e59b1ed50cc10c7e4d68f8`.
+No prompt replacement was promoted. The ordinary launcher remains on the older
+build. Live screen QA is paused at the user's requested boundary, flicker remains
+deferred, and none of the ten complete reading sessions has passed acceptance.
+
+### Incomplete connected passages and resumed QA, 2026-10-08
+
+A new renderer regression reproduces a partial Auto overwrite when only one of
+two declared visual blocks is present, even though that visible block has a
+translation. The shared renderer now checks passage cardinality and readiness
+before painting. Incomplete passages retain their source, do not influence body
+sizing or reserve caption space, and cannot enter the specialized index path.
+Independent passages remain readable. Session status includes pending captions.
+
+The regression fails before the guard and passes afterward in final and
+progressive renders, with both original ink probes unchanged. The same renderer
+also receives a missing sibling before its complete group arrives; its final
+pixels match fresh all-ready placement. All 14 saved views repeat exactly.
+The session/navigation suite and translation protocol checks pass. The navigation
+test translator was updated to accept the existing context-aware signatures;
+before that change the suite could not compile. Reviewable renderer evidence is
+in `.cache/reading-10/incomplete-chain-green-final/`.
+
+Fresh Q8 inference reproduces the ending's neighboring-clause leakage and changed
+recipient. Indexed, isolated, official-background and plain-background prompts,
+whole-passage translation, delimiters in three instruction languages and bounded
+HTML outputs do not pass the meaning requirement. One HTML trial preserves block
+scope but still renders Ren as a companion; a complete-sentence trial makes Ren
+the actor. No prompt or generation format was promoted. Diagnostic outputs are
+in `context-format-trial.json` and `joint-delimiter-trial.json` under
+`.cache/reading-10/`; these trials do not establish chapter semantic accuracy.
+
+The self-contained Release QA build was republished to `artifacts/auto-layout-app`.
+Its `Translumo.dll` SHA256 is
+`07261d8ff9a4c144d71067c6d2c2b2d9cdaf081ac011e0cdbe4503a503a908ea`.
+The OCR and translation workers retain their October 3 hashes. The ordinary
+launcher still selects `artifacts/app`. Existing NU1900 advisory-feed and WPF
+manifest warnings remain; the build succeeds.
+
+The user resumed live screen QA and included flicker fixes on October 8. Native
+Computer Use could not initialize: `trusted Node process exited unexpectedly;
+kernel reset, rerun your request` occurs twice during package initialization and
+again for a plain output call after an explicit reset. This is a runtime failure,
+not an ongoing user pause. No app input or fresh live-reading/flicker pass is
+claimed. Meaning, detection/style coverage and all ten reading sessions remain
+open.
+
+### Tailed chains, lobe centering and overlay visibility, 2026-10-08
+
+The unchanged `07-offset-joined` capture reproduced a missed two-lobe chain.
+The old diagonal branch excluded its tall geometry and required exactly two
+contour concavities; its ordinary speech tail supplied a third. The bounded
+replacement accepts one distinct lettering partition only at the shortest
+populated, ink-clear neck. An obstructed neck cannot be bypassed through a wider
+tail cut. Invalid OpenCV convexity analysis retains the original region instead
+of aborting a view. Synthetic tall/tail, single-lobe, neck-lettering and exception
+controls pass after a reproduced failure.
+
+Real detection/recognition on the unchanged capture returns exactly `そうそう`
+and `明日朝礼前校舎裏ね`, at `[797,419,15,81]` and `[694,540,93,80]`, with shared
+passage membership and orders 0/1. The source pixels remain unchanged. This run
+took 5.28 seconds and does not establish whole-view recognition or translation
+accuracy. A geometry-only audit of 43 views and 390 original regions retains 386
+outputs, splits three connected regions, and preserves one previously crashing
+region. One-pass corpus timing changed from 0.477 to 1.193 seconds; this is a
+diagnostic sample, not a repeated performance benchmark. Evidence is under
+`.cache/reading-10/ocr-next/`.
+
+The fixed-text replay exposed a separate centering defect: the overall connected
+contour bounds biased the lower lobe's caption right. Using the midpoint of the
+existing feasible center interval fixes it without changing masks, safe-fit
+constraints or size search. The independently drawn public ellipse regression
+fails at an ink center of 293 versus its axis of 285, then passes at 284. On the
+real capture, the lower center moves from 745.5 to 731.5 pixels; both captions
+stay local at 13 DIP. The reference Thai is manually supplied, not model output.
+Evidence: `centering-red/`, `centering-green/` and `offset-speech-centered/` under
+`.cache/reading-10/`.
+
+The overlay previously called `Show` before committing its current visual tree,
+allowing retained captions to become visible during resume or failed layout.
+It now shows only after a successful render with children. Hidden-window display
+transforms initialize both layout and the controls cutout before publication.
+A real-window regression verifies initial/resumed visibility, failure recovery,
+empty renders, capture exclusion and native flags. The full native visual suite
+passes. Four obsolete assertions were reconciled with documented existing
+behavior after reproducing them on the pre-fix renderer: dark-fill contrast,
+pixel-identical frame reuse, opaque margin cards and live source artwork. The
+dense margin minimum was strengthened from 12 to 16 DIP. This is a reproduced
+visibility-order fix, not measured reader compositor flicker.
+
+The final full 14-view replay repeats exactly, including pending/complete Auto
+groups; replay diagnostics now obtain transforms from the hidden HWND. The final
+session/navigation suite and OCR self-checks pass. Sixty controlled translation
+decoding outputs still fail protected meanings; production translation is
+unchanged. Exact rejected results and a bounded alternative-model trial plan are
+recorded in `local-model/QUALITY.md` and private `translation-next/` evidence.
+
+The self-contained Release QA build is updated at `artifacts/auto-layout-app`.
+`Translumo.dll` SHA256:
+`5d41a9f059e2426f5936756662a87ecd5e9386ab38088a1a5d740f16fd204e1c`.
+OCR worker SHA256:
+`3cea0dbdbadb3f125dd494df37f81f7a2d9ecfc8ad6f47b5c6c31ccf7c0a42ad`.
+Translation worker SHA256 remains
+`5aadc0f48718c6e3a628399a25728373c802f1e4d2e59b1ed50cc10c7e4d68f8`.
+Publishing succeeds with the existing NU1900 advisory-feed warning. The ordinary
+launcher still uses `artifacts/app`; no app/model/test processes remain running.
+
+Live automation remains unavailable after both supported runtime resets. The
+Windows sandbox log identifies error 32 while refreshing access to the locked
+`node_repl.exe`, before any task code runs. No sandbox settings, ACLs or unrelated
+processes were changed. [OpenAI's recovery guidance](https://learn.chatgpt.com/docs/windows/windows-sandbox#troubleshooting-and-faq)
+calls for restarting Codex when sandboxing stops working. Live reader flicker,
+translation fidelity, remaining detection/style coverage and all ten complete
+readings remain unaccepted.
+
+### Source-scale calibration, 2026-10-08
+
+Saved capture 04 exposed a large reaction being reduced to the ordinary dialogue
+median despite an existing reliable 33-pixel glyph estimate. Auto now keeps those
+qualified white-paper estimates per block. With at least three samples, a block
+at least 1.5 times the view median can retain its measured scale; every member of
+an enlarged passage must qualify. Ordinary dialogue excludes those large samples
+from its baseline. Reliable measurements below the reading floor participate in
+the median before the resulting size is clamped to 12 DIP.
+
+The public drawn-bubble regression fails at 20/20/20 DIP before the change and
+passes at 40/20/20 afterward, including identical short text in an ordinary
+passage, explicit style overrides and unchanged border/exterior pixels. The
+actual capture 04 fixed-text replay changes the reaction from 13 to 22 DIP and
+ordinary dialogue from 13 to 12 DIP on the 144-DPI display. All 11 saved captions
+remain present. Capture 39 remains pixel-identical; source height does not prove
+the intended weight of its outlined threat or short reaction. These tests retain
+saved recognition and translations, including their known coverage/meaning
+limits. They are layout evidence, not whole-view acceptance.
+
+Source-cover/style checks and the final full 14-view replay pass. Evidence is in
+`.cache/reading-10/style-audit/` and `source-scale-full-replay/`. The self-contained
+Release QA build was republished to `artifacts/auto-layout-app`; its DLL SHA256 is
+`779718b9ad3d9db08a67fd01fee1b3af15f8e4afd5cbce04c02a01a47d08fc0d`.
+Publishing succeeds with the existing NU1900 advisory-feed warning. The ordinary
+launcher still uses the older `artifacts/app` build.
+
+Native automation still fails before task code runs with the same locked-runtime
+sandbox setup error. Current available resources are approximately 1 GiB host RAM
+and 2 GiB VRAM, so no replacement-model trial or OCR/model co-residency claim is
+made. Open contours, remaining style treatment, translation fidelity and live
+reader flicker remain outside this source-scale verification; none of the ten
+complete reading sessions has passed.
+
+The open greeting chain in saved capture 11 remains unsplit at both saved and
+native scales. A private proposal found its clear neck and isolated upper lobe,
+but the same rule joined an independent margin passage to an open balloon. A
+nearby-contour hull guard rejected that first negative, then falsely accepted
+unrelated panel/artwork protrusions in nine of twelve variations. Shared paper
+and a hull around lettering do not prove a second text container. The proposal
+was rejected without changing production or public tests, despite changing only
+the intended region in the 43-view/390-region saved audit. Reproducers and source
+images remain under `.cache/reading-10/remaining-audit/`. No fresh recognition or
+rendering acceptance is claimed for that chain.
+
+### Progressive sizing and accepted-caption recovery, 2026-10-08
+
+After the goal was resumed, native automation still failed before task code ran.
+A supported reset followed by a plain output call terminated the kernel with
+the same Windows sandbox setup error; the log still reports error 32 on the
+locked `node_repl.exe`. Available host RAM initially measured about 340 MiB and
+free VRAM about 2.1 GiB. No model trial or live reading was started.
+
+A focused 900-by-600 renderer regression reproduced a source-size baseline
+depending on translation arrival: an already-visible Auto caption changed from
+28 to 20 DIP. Qualification now uses all fully present, recognized source groups
+before translation readiness, including pre-clipping source plans on cached and
+mutable-frame paths. Missing/unreadable siblings remain excluded. Pending
+headings retain full-rectangle protection, and pending covers cannot be painted
+or borrowed. The same-renderer regression now retains 20 DIP, geometry and text;
+completion matches a fresh render exactly. Existing source-scale, explicit-style
+and independent border/artwork checks pass. New OCR geometry may still change
+source evidence; this check isolates translation arrival.
+
+The session's two progressive manga publication paths also omitted confirmation
+after a successful render. A later layout rejection could restore the initial
+empty layer and remove accepted captions. Both successful paths now confirm
+their render. The session regression first reproduces that disappearance, then
+passes while preserving the caption through rejection and subsequent recovery.
+The original no-failure caption-object reuse scenario remains separately checked;
+failure recovery may rebuild cached visuals while preserving visible geometry.
+
+The final full session/navigation suite and all 14 replay views pass. Real
+captures 04 and 39 retain their previous rendered images exactly (raw render
+hash prefixes `56A8660028C6` and `17707AFF9AE7`). Evidence is in
+`.cache/reading-10/progressive-stability/` and the focused `source-arrival-red/`
+and `source-arrival-green/` directories. Qualification is front-loaded: the
+focused first partial render analyzes three source covers instead of one, with
+existing caches reusing that work later. Timing under normal reader load remains
+unmeasured. Review also identified possible borrowing from a ready but incomplete
+unpainted cover; that older path remains unchanged pending a concrete regression.
+
+The self-contained QA build was republished successfully. Its DLL SHA256 is
+`b0dcb50a3064543a7ecdc1d1580f39b03707c6d3787f62b4d8133997ed430608`.
+The OCR and translation worker hashes remain unchanged from the previous
+checkpoint. The ordinary launcher still selects `artifacts/app`. The existing
+NU1900 advisory-feed and WPF manifest warnings remain; no test/model/app process
+is left running. Live compositor flicker, translation fidelity, remaining
+container/style work and all ten complete reading sessions remain unaccepted.
+
+A bounded follow-up did not reproduce unsafe borrowing from an incomplete cover.
+The candidate is limited to Auto's group fitter: ordinary fallback paints the
+covers it borrows, while blockers exclude neighboring source rectangles. The
+historical borrowing capture, four detection-envelope controls and a pale-ink
+variation yielded complete or rejected donor covers. A drawn two-tone source
+did produce an incomplete, unpainted donor, but the recipient's own cover already
+painted every tested fringe pixel. A ridge control instead produced a painted
+legacy cover. Neither establishes an incorrect caption or justifies a production
+change. Auto cache dependencies would need review if genuine donor-only fringe
+use is found; no normal session readiness reversal was identified in this audit.
+Private evidence is under `.cache/reading-10/incomplete-borrowing/` and
+`incomplete-neighbor-reachability.md`. The QA build and production tests remain
+unchanged by this follow-up; the concern remains unconfirmed, not proven safe.
+
+### TranslateGemma fidelity comparison, 2026-10-08
+
+The resumed native automation check still fails before task code with the
+locked-runtime sandbox error. Improved memory headroom did allow a separate
+translation-only trial of the pinned TranslateGemma 4B Q4_K_M candidate. No
+application or production worker change was made.
+
+The verified model ran on the existing b11146 runtime with 35/35 model layers
+offloaded, direct reads, one 2,048-token slot, F16 KV and greedy generation.
+The original model template was rendered directly because the native chat
+adapter drops its nested language fields. Exact source, template, token
+round-trip, model identity and termination checks passed. The first load stopped
+before inference on a public/runtime template hash difference; it was confirmed
+to be only one trailing newline, with identical rendered prompts.
+
+All 16 direct Japanese-to-Thai requests and 32 stages of one English-bridge
+comparison completed normally. Both routes fail material meaning checks. Direct
+translation changes Ren's role and loses sixth sense; the bridge reverses a
+passive confession, changes part-time work into volunteering and reverses the
+hospitalized brother. Production remains Hy-MT2 Q8. See `local-model/QUALITY.md`
+and the private `translation-next/translategemma-trial-verified/` and
+`translategemma-pivot/` evidence for the reviewed outputs.
+
+Logged GPU model/KV/compute buffers total 2,558.14 MiB; logged host model/output/
+compute buffers total 526.96 MiB. These exclude other runtime allocations.
+A point sample during the bridge observed approximately 960 MiB process working
+set and 756 MiB available physical RAM; it is not a peak-memory measurement.
+Translation-only timings do not establish matched performance or OCR
+co-residency. Both trial processes exited. The QA build remains unchanged, and
+no title, live flicker behavior or complete reading session is newly accepted.
+
+### Index publication and qualified ink preservation, 2026-10-08
+
+A fresh native automation attempt still fails before task code; the current
+sandbox log records Windows error 32 on the locked `node_repl.exe`. Offline
+renderer work reproduced two additional defects without starting OCR or a model.
+
+An eligible index with all twelve translations ready used ordinary placement
+during its last progressive update, then switched to specialized index placement
+for identical final inputs. Every caption changed from 12 to 18 DIP; 4,864 pixels
+changed. Index eligibility now depends on actual readiness, without the extra
+final-call flag. The same-renderer progressive/final outputs match the fresh
+final render exactly. A genuinely pending entry still defers the index panel
+and preserves every source pixel; its previous output is unchanged. This does
+not remove the earlier transition when the last missing translation first
+becomes available. Red/green evidence is in
+`.cache/reading-10/index-publication/`.
+
+Auto also accepted positively measured black ink and then replaced it with
+white through the generic contrast fallback. With an outline or shadow enabled,
+measured black ink now retains its contrasting light treatment. Unknown ink or
+an explicit no-effect setting retains the previous light-text fallback on dark
+paper. Paired black/white/uncertain controls check actual text colors, black
+interiors and light outline pixels, ordinary weight, independent source-ink and
+halo removal, exact border/artwork preservation and explicit Bold/Coral styles.
+The no-effect control also checks the actual text effect is null. This is not a
+new source-weight, narration or outline classifier. Evidence is under
+`.cache/reading-10/ink-preservation/`.
+
+The final full 14-view replay passes, including both new regressions. The full
+session/navigation suite passes. Real captures 04 and 39 remain pixel-identical
+to their previously accepted fixed-text renders (`56A8660028C6` and
+`17707AFF9AE7`); the thin threat treatment in 39 remains unresolved. Restoring
+the older gradient-to-narration weight rule was rejected because background
+variation does not establish source role or weight.
+
+A separate ordered-boundary experiment for open greeting 11 was also rejected.
+It separates the original margin controls, but a bounded white page supplies
+continuous flanks around unrelated margin text and falsely proves membership.
+The new counterexample and assertion are in
+`.cache/reading-10/boundary-continuity/REJECTED.md`. No open-chain fallback was
+promoted, and both source scales remain unresolved.
+
+The self-contained Release QA build was republished to `artifacts/auto-layout-app`.
+Its DLL SHA256 is
+`069fd279fc0eb7478dd2865eecca6840d3ffc1fab1c2df16be486f6971c0cf6d`.
+OCR and translation worker hashes are unchanged. The normal launcher still
+selects `artifacts/app`. The existing NU1900 feed and WPF manifest warnings
+remain; diagnostic processes exited. Live compositor flicker, translation
+fidelity, remaining container/style coverage and all ten reading sessions remain
+unaccepted.
+
+### Source polarity correction and native QA blocker, 2026-10-08
+
+Nearest-neighbor inspection of original capture 39 corrects an earlier private
+audit's interpretation: the threat's glyph centers are white with dark outlines.
+The saved white caption does not demonstrate a source-ink polarity error; its
+source-weight treatment remains unresolved. The other two outlined passages
+have dark centers and light outlines, but their covers are unresolved and their
+captions use margins. They do not exercise the qualified local-ink path. Original
+pixel evidence is retained in
+`.cache/reading-10/ink-preservation/polarity-audit/`; the private checkpoint was
+corrected. No renderer change follows from the mistaken polarity diagnosis.
+
+A separate synthetic sampler audit rejects lowering the contrast threshold from
+64 to 32 or 16: both recover black H interiors on gray-32 paper, but classify
+white letters' dark counters or thick halos as black ink. The existing gray-100
+O control already exposes the dominant-color method's limit. These pixel-only
+controls do not establish source-cover qualification or a capture-39 failure.
+Their source-mask assertions pass; evidence is in
+`.cache/reading-10/ink-preservation/dark-paper-audit/`. No threshold was changed.
+
+Native runtime initialization still fails after the supported reset. The latest
+sandbox log records Windows error 32 while opening the locked `node_repl.exe`
+for runtime access validation, before task code executes. A Codex restart is
+pending. The QA DLL remains `069fd279fc0eb7478dd2865eecca6840d3ffc1fab1c2df16be486f6971c0cf6d`;
+the existing passing replay/session results remain the latest verification.
+There is no new live reading or compositor-flicker evidence.
+
+### Resumed live QA and cropped source sizing, 2026-10-12
+
+Native Comet automation is working again. The Japanese-to-Thai Auto overwrite
+session traversed the chapter through its closing scene, including short scroll
+reversals and a 100%-90%-100% zoom round trip. Of 28 requested exports, 27 pass
+artifact integrity checks; the first has an empty layer while maximized controls
+exclude the capture area. Neither that setup artifact nor an export request that
+captured the preceding view establishes a rendering defect. Translation meaning,
+connected-passage placement and missed sound effects still prevent acceptance.
+
+The same intact reaction lettering shrank from 42 to 19 DIP when its balloon
+reached the top edge. Its conservative lettering cover sampled 31 pixels at
+RGB 254 among white pixels, failing an exact-white sizing gate. That gate now
+tolerates one RGB level without changing the source cover. The focused regression
+fails with the old condition and passes with the fix, including darker/tinted
+controls and unchanged exterior pixels. Identical-input old/new replays preserve
+all cover geometry and placement outcomes: the clipped reaction returns to
+42 DIP, while its other captions remain unchanged. The preceding view's body
+median rises from 20 to 21 DIP and two captions rewrap. Both reactions remain
+42 DIP; matching visible source and caption ink height remains separate work.
+
+The full 14-case renderer replay and session/navigation suite pass. The isolated
+QA build includes temporary, opt-in transition tracing for the reader's newly
+reported flicker; it is not a flicker fix or a timing benchmark. Its DLL SHA256 is
+`995F06AE69557EBCD5055E4C70CBE38883CE67A2E8295A44D4E64A30F5CA2E89`.
+The normal launcher is unchanged. Evidence and test logs are under
+`.cache/reading-10/live-20261012/`; live transition traces are under
+`.cache/live-qa/`. No chapter or ten-session reading gate has passed.

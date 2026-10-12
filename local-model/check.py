@@ -162,7 +162,7 @@ def check_translator_protocol():
         def tokenize(self, text):
             return [1, 2]
 
-        def complete_many(self, jobs):
+        def complete_many(self, jobs, grammar=None):
             self.calls.append(list(jobs))
             jobs = list(jobs)
             for key, _, _ in reversed(jobs):
@@ -190,8 +190,24 @@ def check_translator_protocol():
     assert events == [(0, 'translated-one'), (1, 'translated-one')], events
     assert len(native.calls) == 1, 'Cache hits must not run native inference.'
 
+    contextual = {'texts': ['one', 'one'], 'contexts': ['[1] one\n[2] friend', '[1] one\n[2] lover'],
+                  'source': 'ja-comic', 'target': 'th'}
+    assert len(probe.translate(contextual)) == 2
+    assert len(native.calls[-1]) == 2, 'Different passage meanings must not share a cache entry.'
+    prompts = [prompt for _, prompt, _ in native.calls[-1]]
+    assert 'friend' in prompts[0] and 'lover' in prompts[1]
+    calls = len(native.calls)
+    probe.translate(contextual)
+    assert len(native.calls) == calls
+    for invalid in ([], ['context'], [None, 'context'], 'context'):
+        try:
+            probe.translate({**contextual, 'contexts': invalid})
+            raise AssertionError('Invalid passage context was accepted')
+        except ValueError:
+            pass
+
     class FailingNative(FakeNative):
-        def complete_many(self, jobs):
+        def complete_many(self, jobs, grammar=None):
             jobs = list(jobs)
             yield jobs[0][0], 'native-first'
             self.close()
@@ -245,7 +261,7 @@ def check_translator_protocol():
         assert failed.closed and probe.native_failed
 
     class TruncatedNative(FakeNative):
-        def complete_many(self, jobs):
+        def complete_many(self, jobs, grammar=None):
             self.close()
             raise NativeServerError('Translation reached its output limit')
             yield
@@ -309,6 +325,7 @@ def main():
     parser.add_argument('--model', type=Path)
     args = parser.parse_args()
     sys.stdout.reconfigure(encoding='utf-8')
+    check_manga_output_language()
     with tempfile.TemporaryDirectory() as empty:
         replies = run(empty, [
             'invalid json',
@@ -470,6 +487,38 @@ def main():
             token_server.close()
         print('PASS: native raw Unicode token counts match the Python contract at source9 and '
               'the 512/513 input boundary.')
+
+
+def check_manga_output_language():
+    class Native:
+        def tokenize(self, text): return [1, 2]
+        def complete_many(self, jobs, grammar=None):
+            for key, _, _ in jobs:
+                yield key, 'กด “ชอบ♥”' if grammar else 'กด “いいね♥”'
+
+    probe = Translator('unused', 'auto')
+    probe.engine, probe.using_native = Native(), True
+    request = {'texts': ['「いいね♥」'], 'source': 'ja-comic', 'target': 'th'}
+    assert probe.translate(request) == ['กด “ชอบ♥”']
+    assert probe.translate(request) == ['กด “ชอบ♥”'], 'Cached result lost the translated label'
+    probe.cache.clear()
+    assert probe.translate({**request, 'source': 'ja'}) == ['กด “いいね♥”']
+    captured = []
+    class Grammar:
+        @staticmethod
+        def from_string(value, verbose=False):
+            captured.append(value)
+            return 'compiled-grammar'
+    class Legacy(Engine):
+        def create_chat_completion(self, **kwargs):
+            assert kwargs['grammar'] == 'compiled-grammar'
+            return super().create_chat_completion(**kwargs)
+    probe.engine, probe.using_native = Legacy(), False
+    probe.cache.clear()
+    with mock.patch.dict(sys.modules, {'llama_cpp': types.SimpleNamespace(LlamaGrammar=Grammar)}):
+        probe.translate(request)
+    assert len(captured) == 1 and '\\u3040-\\u30ff' in captured[0]
+    print('PASS: Japanese manga to Thai constrains both native and legacy generation before caching; normal text stays unchanged.')
 
 
 if __name__ == '__main__':

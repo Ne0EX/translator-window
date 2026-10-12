@@ -65,6 +65,12 @@ _Avoid_: Recognition when only text locations are known
 such as a speech passage or chart label; its recognized text may still be unavailable.
 _Avoid_: Sentence, bounding box when referring to both the area and its text
 
+**Passage**: A continuous source thought whose ordered text regions share
+translation context; its visual placement can span connected bubble lobes.
+
+**Visual block**: A text region with its own caption placement within a passage.
+Recognition-only crop splits do not create additional visual blocks.
+
 **Text recognition**: Reading the characters within a text region.
 _Avoid_: Translation
 

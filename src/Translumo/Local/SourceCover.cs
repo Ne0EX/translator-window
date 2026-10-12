@@ -30,8 +30,83 @@ public sealed class SourceCoverPlan
     public Rectangle FootprintBounds { get; }
     public int CoveredPixelCount { get; }
 
+    internal bool IsPlainWhite(CancellationToken token)
+    {
+        if (Classification != SourceCoverClass.Plain) return false;
+        // Sizing calibration tolerates one level of white-paper sampling noise; cover pixels remain unchanged.
+        for (int i = 0; i < mask.Length; i++)
+        {
+            if ((i & 4095) == 0) token.ThrowIfCancellationRequested();
+            if (mask[i] && (reconstruction[i * 4] < 254 || reconstruction[i * 4 + 1] < 254
+                || reconstruction[i * 4 + 2] < 254)) return false;
+        }
+        return true;
+    }
+
     internal bool Covers(int x, int y) => PermittedArea.Contains(x, y)
         && mask[(y - PermittedArea.Top) * PermittedArea.Width + x - PermittedArea.Left];
+
+    internal bool ContainsFootprint(SourceCoverPlan footprint, Action<int> sampleRow, CancellationToken token)
+    {
+        for (int y = footprint.FootprintBounds.Top; y < footprint.FootprintBounds.Bottom; y++)
+        {
+            token.ThrowIfCancellationRequested();
+            sampleRow(footprint.FootprintBounds.Width);
+            for (int x = footprint.FootprintBounds.Left; x < footprint.FootprintBounds.Right; x++)
+                if (footprint.Covers(x, y) && !Covers(x, y)) return false;
+        }
+        return true;
+    }
+
+    internal bool ContainsLettering(byte[] pixels, int width, Rectangle text, Action<int> sampleRow,
+        CancellationToken token)
+    {
+        if (Classification != SourceCoverClass.Plain || reconstruction[0] < 232
+            || reconstruction[1] < 232 || reconstruction[2] < 232) return false;
+        var area = Rectangle.Intersect(Rectangle.Inflate(text, 2, 2), PermittedArea);
+        if (!SourceCover.IsWithinBudget(area)) return false;
+        int length = checked(area.Width * area.Height), lettering = 0;
+        var seen = new bool[length];
+        var queue = new int[length];
+        // ponytail: dark disconnected glyph cores on white paper; border-connected or colored strokes need an independent footprint.
+        for (int seed = 0; seed < length; seed++)
+        {
+            if (seed % area.Width == 0) { token.ThrowIfCancellationRequested(); sampleRow(area.Width); }
+            if (seen[seed] || !Ink(seed)) continue;
+            int head = 0, tail = 0;
+            bool edge = false, covered = true;
+            Add(seed);
+            while (head < tail)
+            {
+                if ((head & 255) == 0) token.ThrowIfCancellationRequested();
+                int index = queue[head++], x = index % area.Width, y = index / area.Width;
+                edge |= x == 0 || y == 0 || x + 1 == area.Width || y + 1 == area.Height;
+                covered &= Covers(x + area.Left, y + area.Top);
+                for (int dy = -1; dy <= 1; dy++)
+                for (int dx = -1; dx <= 1; dx++)
+                    if (x + dx >= 0 && x + dx < area.Width && y + dy >= 0 && y + dy < area.Height)
+                        Add(index + dy * area.Width + dx);
+            }
+            // An outline crossing the detected rectangle belongs to the container, not the lettering.
+            if (edge || tail < 4) continue;
+            if (!covered) return false;
+            lettering += tail;
+
+            void Add(int index)
+            {
+                if (seen[index]) return;
+                seen[index] = true;
+                if (Ink(index)) queue[tail++] = index;
+            }
+        }
+        return lettering >= 8;
+
+        bool Ink(int index)
+        {
+            int offset = ((area.Top + index / area.Width) * width + area.Left + index % area.Width) * 4;
+            return Math.Max(pixels[offset], Math.Max(pixels[offset + 1], pixels[offset + 2])) < 192;
+        }
+    }
 
     internal SourceCoverPlan IncludeFootprint(SourceCoverPlan footprint, Rectangle source,
         Action<int> sampleRow, CancellationToken cancellationToken)
@@ -135,6 +210,28 @@ public sealed class SourceCoverPlan
             FootprintBounds, clipped, reconstruction, covered);
     }
 
+    internal SourceCoverPlan? Within(Rectangle area, Action<int> sampleRow, CancellationToken token)
+    {
+        var bounds = Rectangle.Intersect(FootprintBounds, area);
+        if (bounds == FootprintBounds) return this;
+        if (bounds.Width <= 0 || bounds.Height <= 0) return null;
+        var clipped = (bool[])mask.Clone();
+        int covered = 0;
+        for (int y = FootprintBounds.Top; y < FootprintBounds.Bottom; y++)
+        {
+            token.ThrowIfCancellationRequested();
+            sampleRow(FootprintBounds.Width);
+            for (int x = FootprintBounds.Left; x < FootprintBounds.Right; x++)
+            {
+                int offset = (y - PermittedArea.Top) * PermittedArea.Width + x - PermittedArea.Left;
+                if (!bounds.Contains(x, y)) clipped[offset] = false;
+                if (clipped[offset]) covered++;
+            }
+        }
+        return covered == 0 ? null : new SourceCoverPlan(Classification, image, PermittedArea,
+            bounds, clipped, reconstruction, covered);
+    }
+
     public byte[] CreatePatch(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -179,6 +276,55 @@ public static class SourceCover
     internal static bool IsWithinBudget(Rectangle area)
         => area.Width > 0 && area.Height > 0
             && (long)area.Width * area.Height <= MaxPermittedPixels;
+
+    internal static double? EstimateLetterHeight(byte[] pixels, int width, int height, Rectangle text,
+        CancellationToken token)
+    {
+        if (!IsWithinBudget(text) || !new Rectangle(0, 0, width, height).Contains(text)) return null;
+        int length = checked(text.Width * text.Height);
+        var visited = new bool[length];
+        var queue = new int[length];
+        var heights = new List<int>();
+        int head = 0, tail = 0;
+        for (int seed = 0; seed < length; seed++)
+        {
+            if (seed % text.Width == 0) token.ThrowIfCancellationRequested();
+            if (visited[seed] || !Ink(seed)) continue;
+            head = tail = 0;
+            int left = text.Width, right = 0, top = text.Height, bottom = 0;
+            Visit(seed);
+            while (head < tail)
+            {
+                if ((head & 1023) == 0) token.ThrowIfCancellationRequested();
+                int index = queue[head++], x = index % text.Width, y = index / text.Width;
+                left = Math.Min(left, x); right = Math.Max(right, x);
+                top = Math.Min(top, y); bottom = Math.Max(bottom, y);
+                if (x > 0) Visit(index - 1);
+                if (x + 1 < text.Width) Visit(index + 1);
+                if (y > 0) Visit(index - text.Width);
+                if (y + 1 < text.Height) Visit(index + text.Width);
+            }
+            int extent = bottom - top + 1;
+            // ponytail: connected body strokes estimate glyph scale; disconnected scripts may use the fallback.
+            if (tail >= 8 && extent >= 6 && extent < text.Height * .7
+                && right-left+1 < text.Width * .7 && extent < (right-left+1)*4)
+                heights.Add(extent);
+        }
+        heights.Sort();
+        return heights.Count < 3 ? null : heights[heights.Count * 4 / 5];
+
+        bool Ink(int index)
+        {
+            int offset = ((text.Top + index / text.Width) * width + text.Left + index % text.Width) * 4;
+            return Math.Min(pixels[offset], Math.Min(pixels[offset + 1], pixels[offset + 2])) < 200;
+        }
+        void Visit(int index)
+        {
+            if (visited[index]) return;
+            visited[index] = true;
+            if (Ink(index)) queue[tail++] = index;
+        }
+    }
 
     internal static SourceCoverPlan? TryCreateBubble(byte[] pixels, int width, int height,
         Rectangle text, Rectangle search, SourceCoverPlan? footprint, IReadOnlyList<Rectangle> letteringAreas,
@@ -339,7 +485,7 @@ public static class SourceCover
             || !whitePaper && (long)bounds.Width * bounds.Height > maximumArea) return null;
 
         // Flood the complement from outside: disconnected holes are lettering, the connected outline is preserved.
-        if (whitePaper && footprint?.Classification == SourceCoverClass.Plain) RecoverPaper();
+        if (whitePaper) RecoverPaper();
         bounds = Rectangle.FromLTRB(minX, minY, maxX + 1, maxY + 1);
         var exterior = new bool[count];
         head = tail = 0;
@@ -364,6 +510,11 @@ public static class SourceCover
                 && (Math.Abs(pixels[offset] - fill.B) > 16 || Math.Abs(pixels[offset + 1] - fill.G) > 16
                     || Math.Abs(pixels[offset + 2] - fill.R) > 16);
             if (holes[index]) ink++;
+            // ponytail: pale neutral islands inside a closed white contour are paper; textured artwork needs segmentation.
+            int darkest = Math.Min(pixels[offset], Math.Min(pixels[offset + 1], pixels[offset + 2]));
+            if (whitePaper && darkest >= 210
+                && Math.Max(pixels[offset], Math.Max(pixels[offset + 1], pixels[offset + 2])) - darkest <= 8)
+                holes[index] = false;
             inside[index] = !exterior[index];
             if (inside[index]) covered++;
         }
@@ -410,7 +561,7 @@ public static class SourceCover
 
         void RecoverPaper()
         {
-            // ponytail: recover light neutral shading only; stronger textures need explicit container segmentation.
+            // ponytail: recover smooth light shading inside closed white contours; stronger textures need container segmentation.
             // Stay inside the reserved search. The final covered-pixel, density and
             // artwork checks below still validate the complete cover.
             var states = new byte[count];
@@ -467,14 +618,13 @@ public static class SourceCover
                     }
                     int offset = py * stride + px * 4;
                     bool boundary = Math.Max(pixels[offset], Math.Max(pixels[offset + 1], pixels[offset + 2])) < 128
-                        || Ridge(px, py, 3, 0) || Ridge(px, py, 0, 3);
+                        || Ridge(px, py, 3, 0) || Ridge(px, py, 0, 3) || ColorEdge(px, py);
                     if (local >= 0) ridges[local] = boundary ? (sbyte)1 : (sbyte)-1;
                     if (boundary) return Cache(1);
                 }
                 int sample = y * stride + x * 4;
                 int low = Math.Min(pixels[sample], Math.Min(pixels[sample + 1], pixels[sample + 2]));
-                int high = Math.Max(pixels[sample], Math.Max(pixels[sample + 1], pixels[sample + 2]));
-                return Cache(low >= 192 && high - low <= 16 ? (byte)2 : (byte)3);
+                return Cache(low >= 192 ? (byte)2 : (byte)3);
 
                 byte Cache(byte kind)
                 {
@@ -482,6 +632,24 @@ public static class SourceCover
                     return kind;
                 }
             }
+        }
+
+        bool ColorEdge(int x, int y)
+        {
+            int offset = (y * width + x) * 4;
+            var color = new Pixel(pixels[offset], pixels[offset + 1], pixels[offset + 2]);
+            if (Math.Max(color.B, Math.Max(color.G, color.R)) - Math.Min(color.B, Math.Min(color.G, color.R)) <= 8)
+                return false;
+            ReadOnlySpan<(int X, int Y)> directions = stackalloc (int, int)[] { (-1, 0), (1, 0), (0, -1), (0, 1) };
+            foreach (var (dx, dy) in directions)
+            {
+                int px = x + dx, py = y + dy;
+                if (px < 0 || py < 0 || px >= width || py >= height) continue;
+                int neighbor = (py * width + px) * 4;
+                if (Math.Max(Math.Abs(color.B - pixels[neighbor]), Math.Max(Math.Abs(color.G - pixels[neighbor + 1]),
+                    Math.Abs(color.R - pixels[neighbor + 2]))) > 12) return true;
+            }
+            return false;
         }
 
         // Keep faint darker outlines closed while allowing brighter highlights inside a pale bubble.
@@ -574,6 +742,127 @@ public static class SourceCover
 
     public static SourceCoverPlan? TryCreate(byte[] sourceBgra32, int width, int height, int stride,
         Rectangle textRegion, Rectangle permittedArea, CancellationToken cancellationToken = default)
+        => TryCreateSampled(sourceBgra32, width, height, stride, textRegion, permittedArea, cancellationToken)
+            ?? TryCreateOutlinedDark(sourceBgra32, width, height, stride, textRegion, permittedArea, cancellationToken);
+
+    private static SourceCoverPlan? TryCreateOutlinedDark(byte[] pixels, int width, int height, int stride,
+        Rectangle text, Rectangle area, CancellationToken token)
+    {
+        // ponytail: neutral dark linear backgrounds and isolated bright glyphs only; richer textures retain the margin.
+        if (text.Width < 30 || text.Height < 40 || !new Rectangle(0, 0, width, height).Contains(area)
+            || !area.Contains(text) || (long)area.Width * area.Height > 250_000
+            || text.Left - area.Left < 2 || area.Right - text.Right < 2) return null;
+        int sampleWidth = Math.Min(6, Math.Min(text.Left - area.Left, area.Right - text.Right));
+        var left = new double[text.Height];
+        var right = new double[text.Height];
+        double n = 0, sy = 0, syy = 0, sv = 0, syv = 0;
+        for (int row = 0; row < text.Height; row++)
+        {
+            token.ThrowIfCancellationRequested();
+            left[row] = Sample(text.Left - sampleWidth, text.Top + row);
+            right[row] = Sample(text.Right, text.Top + row);
+            if (left[row] > 96 || Math.Abs(left[row] - right[row]) >= 20) continue;
+            double value = (left[row] + right[row]) / 2;
+            n++; sy += row; syy += row * row; sv += value; syv += row * value;
+        }
+        if (n < text.Height * .75) return null;
+        double slope = (n * syv - sy * sv) / (n * syy - sy * sy);
+        double intercept = (sv - slope * sy) / n;
+        for (int row = 0; row < text.Height; row++)
+        {
+            double expected = intercept + slope * row;
+            if (expected < 0 || expected > 96 || Math.Abs(left[row] - expected) > 20
+                || Math.Abs(left[row] - right[row]) < 20 && Math.Abs(right[row] - expected) > 20) return null;
+        }
+        int length = checked(area.Width * area.Height);
+        var bright = new bool[length];
+        var seen = new bool[length];
+        var protectedArt = new bool[length];
+        var lettering = new bool[length];
+        var queue = new int[length];
+        for (int y = 0; y < area.Height; y++)
+            for (int x = 0; x < area.Width; x++)
+            {
+                int at = (y + area.Top) * stride + (x + area.Left) * 4;
+                bright[y * area.Width + x] = Math.Min(pixels[at], Math.Min(pixels[at + 1], pixels[at + 2])) > 160;
+            }
+        int glyphs = 0, ink = 0;
+        for (int start = 0; start < length; start++)
+        {
+            token.ThrowIfCancellationRequested();
+            if (!bright[start] || seen[start]) continue;
+            int head = 0, tail = 1, minX = area.Width, maxX = 0, minY = area.Height, maxY = 0;
+            bool edge = false;
+            queue[0] = start; seen[start] = true;
+            while (head < tail)
+            {
+                int index = queue[head++], x = index % area.Width, y = index / area.Width;
+                if ((head & 1023) == 0) token.ThrowIfCancellationRequested();
+                minX = Math.Min(minX, x); maxX = Math.Max(maxX, x);
+                minY = Math.Min(minY, y); maxY = Math.Max(maxY, y);
+                edge |= x == 0 || y == 0 || x == area.Width - 1 || y == area.Height - 1;
+                for (int dy = -1; dy <= 1; dy++)
+                    for (int dx = -1; dx <= 1; dx++)
+                    {
+                        int nx = x + dx, ny = y + dy;
+                        if (nx < 0 || ny < 0 || nx >= area.Width || ny >= area.Height) continue;
+                        int next = ny * area.Width + nx;
+                        if (!bright[next] || seen[next]) continue;
+                        seen[next] = true; queue[tail++] = next;
+                    }
+            }
+            if (!edge && tail >= 2)
+            {
+                if (maxX - minX > text.Width * .75 || maxY - minY > text.Height * .4) return null;
+                glyphs++; ink += tail;
+            }
+            for (int i = 0; i < tail; i++) Expand(edge ? protectedArt : lettering, queue[i], edge ? 6 : 10);
+        }
+        if (glyphs < 6 || ink < text.Width * text.Height * .025 || ink > text.Width * text.Height * .4) return null;
+        var mask = new bool[length];
+        var rebuilt = new byte[length * 4];
+        int covered = 0;
+        for (int y = 0; y < area.Height; y++)
+        {
+            token.ThrowIfCancellationRequested();
+            double expected = intercept + slope * (y + area.Top - text.Top);
+            if (expected < 0 || expected > 96) return null;
+            for (int x = 0; x < area.Width; x++)
+            {
+                int index = y * area.Width + x, at = (y + area.Top) * stride + (x + area.Left) * 4;
+                if (protectedArt[index]) continue;
+                // Allow pale background variation; unexplained dark strokes still reject the cover.
+                if (!lettering[index] && (Math.Min(pixels[at], Math.Min(pixels[at + 1], pixels[at + 2])) < expected - 20
+                    || Math.Max(pixels[at], Math.Max(pixels[at + 1], pixels[at + 2])) > expected + 40)) return null;
+                mask[index] = true; covered++;
+                rebuilt[index * 4] = rebuilt[index * 4 + 1] = rebuilt[index * 4 + 2] = (byte)Math.Round(expected);
+                rebuilt[index * 4 + 3] = 255;
+            }
+        }
+        return new SourceCoverPlan(SourceCoverClass.Gradient, new Rectangle(0, 0, width, height),
+            area, area, mask, rebuilt, covered);
+
+        double Sample(int x, int y)
+        {
+            Span<byte> values = stackalloc byte[sampleWidth];
+            for (int i = 0; i < sampleWidth; i++)
+            {
+                int at = y * stride + (x + i) * 4;
+                values[i] = (byte)((pixels[at] + pixels[at + 1] + pixels[at + 2]) / 3);
+            }
+            values.Sort(); return (values[(sampleWidth - 1) / 2] + values[sampleWidth / 2]) / 2.0;
+        }
+        void Expand(bool[] target, int index, int radius)
+        {
+            int x = index % area.Width, y = index / area.Width;
+            for (int ny = Math.Max(0, y - radius); ny <= Math.Min(area.Height - 1, y + radius); ny++)
+                for (int nx = Math.Max(0, x - radius); nx <= Math.Min(area.Width - 1, x + radius); nx++)
+                    target[ny * area.Width + nx] = true;
+        }
+    }
+
+    private static SourceCoverPlan? TryCreateSampled(byte[] sourceBgra32, int width, int height, int stride,
+        Rectangle textRegion, Rectangle permittedArea, CancellationToken cancellationToken)
     {
         Validate(sourceBgra32, width, height, stride);
         cancellationToken.ThrowIfCancellationRequested();

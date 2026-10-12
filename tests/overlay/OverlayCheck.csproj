@@ -13,5 +13,6 @@
     <Compile Include="../../src/Translumo/Local/CaptionStyle.cs" />
     <Compile Include="../../src/Translumo/Local/SourceCover.cs" />
     <Compile Include="../../src/Translumo/Local/TextRegion.cs" />
+    <Compile Include="../../src/Translumo/Local/DisplayLettering.cs" />
   </ItemGroup>
 </Project>

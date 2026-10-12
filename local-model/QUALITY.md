@@ -32,6 +32,129 @@ Model sources: [Hy-MT2 official card](https://huggingface.co/tencent/Hy-MT2-1.8B
 Detailed local outputs remain in `artifacts/manga-test/*quality-probe.json` and
 `*probe.json`. The rejected large trial weights are not part of the application.
 
+## Manga subject and name prompt trial, 2026-09-30
+
+The ending thought bubble is recognized with Ren marked as the recipient, but
+the current translation makes Ren the actor. Local Q8 trials compared the current
+prompt, generic particle/omitted-subject hints, and the official default,
+personalization and background formats from the
+[Hy-MT2 model card](https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF).
+No replacement passed the small semantic comparison. A personalization prompt
+fixed the thought's speaker, but still translated male friend as boyfriend and
+Fudo as an adjective. Other prompts retained the speaker error or translated
+the instructions themselves. A Japanese instruction also produced Vietnamese
+despite requesting Thai; excluding Japanese lettering does not enforce Thai.
+These prompt changes were rejected; the production prompt remains unchanged.
+
+The second background-format run competed with the live app for memory and
+timed out; its incomplete results are not quality evidence. Both diagnostic
+processes terminated and their servers closed. The completed first trial is
+retained privately in `.cache/replay/angled-recovery/subject-prompt.json`.
+These results establish that generic prompt wording is insufficient; they do
+not establish whole-chapter translation accuracy.
+
+The 2026-10-02 native six-case baseline still omits Ren as a recipient and turns
+childhood friend and male friend into romantic partners. Its normalized passive
+confession and explicit active control preserve confession direction; the
+work/hospital control retains only the meanings its coarse gate checks.
+Changing manga/text wording improves one relationship but retains other errors.
+Equivalent Thai instructions fix male friend and retain Ren, but damage the
+passive and childhood-friend meanings. Explicit Japanese source rewrites improve
+roles while adding an unsupported speaker gender; source rewriting is not a
+production remedy. No replacement passed or was promoted.
+
+Actual ordered context for the newly recognized offset thought exposes another
+failure: the upper block's translation repeats meaning from the lower block.
+Correct grouping therefore does not establish block-level translation fidelity.
+Private inputs and outputs remain in `.cache/reading-10/semantic-baseline.json`,
+`prompt-trial.json`, and `ending-processing/ending-offset-processing.json`.
+
+Further ordered-passage trials rejected explicit delimiters, a two-string JSON
+response and a Japanese-to-English-to-Thai path. Delimiters translated the
+instructions. JSON responses added a block marker, repeated clauses, or consumed
+384 output tokens without completing; raw output includes repeated whitespace
+and, in another case, markup inside an unclosed string. An English intermediate
+still omitted Ren, translated male friend as boyfriend, reversed a passive
+confession, and repeated neighboring meanings. No candidate was promoted.
+The ad's substring scope gate cannot establish the relationship between its
+listed resources and sixth sense; manual meaning review remains required.
+Private evidence: `.cache/reading-10/passage-baseline.json`,
+`joint-raw-probe.json`, and `meaning-pivot.json`.
+
+On 2026-10-08 fresh inference reproduces the same upper-block clause leakage.
+An isolated fragment removes leakage but changes the recipient meaning. Official
+and plain background formats translate background content. Translating the whole
+unchanged ending makes Ren the actor and drops sixth sense from the ad. Delimiter
+instructions in English, Thai and Japanese, including a bounded two-block grammar,
+produce wrong scope, missing meaning, extra instructions, wrong-language text or
+an output-limit failure. A bounded HTML trial retains block scope but still
+changes Ren into a companion. These were rejected without changing production.
+Completed outputs remain in `.cache/reading-10/context-format-trial.json` and
+`joint-delimiter-trial.json`. Structural output validity is still insufficient
+for translation acceptance.
+
+## Q8 decoding comparison, 2026-10-08
+
+Sixty serial requests compared ten unchanged inputs: the six semantic controls
+and four connected-passage blocks. Production prompts, model and token budgets
+were held fixed. Removing the Japanese-exclusion grammar changed none of the ten
+outputs. Removing the repetition penalty stopped one duplicated clause but kept
+the recipient/companion error and lost hospital-duty meaning.
+
+The official sampling settings (temperature 0.7, top-p 0.6, top-k 20, repetition
+penalty 1.05) were tested with seeds 11, 23 and 37. Individual facts improved
+inconsistently; every seed still translated male friend as boyfriend. No setting
+passed all six controls or the ending passage. All responses completed normally;
+none was promoted. Raw results and manual review remain in
+`.cache/reading-10/translation-next/decoding_trial.json` and `decoding-review.md`.
+The next useful model comparison must establish whole-passage meaning on unchanged
+sources and held-out controls before adding block-alignment machinery.
+
+The next bounded candidate is [TranslateGemma 4B](https://huggingface.co/google/translategemma-4b-it)
+with its prescribed translation template. Japanese and Thai support does not
+establish Japanese-to-Thai manga accuracy. A pinned community Q4_K_M conversion
+is 2.319 GiB, but the current approximately 1 GiB available host RAM and 3.1 GiB
+free VRAM did not establish OCR/model co-residency at proposal time. No download
+or model change was made then. Exact artifact metadata, runtime checks, primary
+sources and frozen role/negation/relationship holdouts are saved in
+`.cache/reading-10/translation-next/candidate-review.md` and
+`candidate-holdouts.json`. Establish whole-passage meaning first, then block
+scope, protected dense-page meanings, co-residency and matched warm latency.
+
+## TranslateGemma Q4 fidelity trial, 2026-10-08
+
+Improved memory headroom allowed a translation-only test of the pinned 4B
+Q4_K_M candidate. Its 2,489,909,760-byte GGUF passed the recorded SHA256 check.
+The installed b11146 chat adapter does not preserve the template's nested
+language fields, so the private trial rendered the original model template and
+sent its verified token sequence to the authenticated local completion endpoint.
+The public template differs from the runtime template by one final newline;
+separate hashes and identical rendered prompts were checked. All 35 model
+layers were offloaded to CUDA, with direct reads, one 2,048-token slot, greedy
+generation and no grammar. OCR remained stopped.
+
+Six original semantic controls, two whole connected passages and eight frozen
+holdouts produced 16 normal completions. Ordinary friendship, several role
+contrasts and negations improved, but the direct Japanese-to-Thai route still
+made Ren the actor instead of the recipient, invented a wish to tell Ren in the
+connected ending, omitted sixth sense from the ad and lost the part-time detail
+of hospital duty. These are meaning failures despite valid output structure.
+
+One further Japanese-to-English-to-Thai pass used only each model-generated
+English result as the second input. All 32 stages completed normally. It fixed
+some direct-route errors but reversed the bare passive confession in English,
+changed part-time work into volunteering, and reversed the hospitalized brother
+in Thai. A childhood-friend output also contained an untranslated Cyrillic word.
+Neither tested route is accepted; production remains Hy-MT2 Q8.
+
+The book-return holdout has a plausible Japanese attachment ambiguity and is
+not counted as an unequivocal recipient failure. No source or expected fact was
+rewritten to rescue the trial. Raw prompts, tokens, stage outputs, logs and
+independent meaning reviews are in
+`.cache/reading-10/translation-next/translategemma-trial-verified/` and
+`translategemma-pivot/`. This comparison establishes no block-alignment,
+OCR co-residency, matched latency or live-reading acceptance.
+
 ## Q4 speed trial, 2026-09-25
 
 The official Hy-MT2 1.8B Q4_K_M candidate used the same pinned revision, prompts,
@@ -118,3 +241,18 @@ pressure, so this is a verified GPU-memory saving rather than proof of smooth
 animation. Full evidence remains in
 `.cache/verification/native-q8-kv/results-f16-q8kv.json` and
 `.cache/verification/real-model-motion/kv-motion-summary.json`.
+
+## Ordered passage context, 2026-10-02
+
+Auto now supplies only the related visual blocks in a confirmed passage, in
+reading order, with the current block identified. Each response still contains
+one block's translation. Ordered context is part of both worker cache and live
+reuse keys. Independent and incomplete groups receive no invented neighboring
+context; oversized context fails explicitly instead of being truncated.
+
+In the saved ad capture, both Japanese clauses are recognized separately and
+exactly. The upper translation retains sixth sense and the lower translation
+returns only the determination to use everything. This limited comparison does
+not establish semantic accuracy elsewhere: passive confession wording, names,
+relationships and the ending thought still need independent review. The broad
+page-context prompt trials above remain rejected.

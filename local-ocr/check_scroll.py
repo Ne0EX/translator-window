@@ -36,6 +36,13 @@ def check_selection():
     columns = [(100, 100, 160, 280, 0.91), (100, 100, 72, 280, 0.7),
                (180, 100, 72, 280, 0.6)]
     assert len(select_text_boxes(predictions(columns))) == 1
+    paragraph = [(100, 100, 300, 200, .56), (100, 100, 185, 198, .76),
+                 (315, 100, 103, 108, .74)]
+    kept = select_text_boxes(predictions(paragraph))
+    assert len(kept) == 1 and kept[0][0] == 100 and kept[0][2] == 318, kept
+    separated = [(100, 100, 300, 200, .56), (100, 100, 170, 198, .76),
+                 (340, 100, 60, 198, .74)]
+    assert len(select_text_boxes(predictions(separated))) == 2
     assert select_text_boxes(predictions([weak_noise])) == []
     assert select_text_boxes(np.empty((0, 7), dtype=np.float32)) == []
 

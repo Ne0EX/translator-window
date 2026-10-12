@@ -39,6 +39,8 @@ internal static class Program
                 $"{segmenter.Requested}->{segmenter.Value.ResolvedLanguage}=[{string.Join(" | ", segmenter.Value.GetTokens("มหาวิทยาลัยแพทย์ของอาวเวอร์ซู").Select(token =>
                     $"{token.SourceTextSegment.StartPosition}:{token.SourceTextSegment.Length}:{token.Text}"))}]")));
         const string caption = "ดังนั้นซาตโต";
+        Require(SubtitleOverlay.ThaiWords("เตรียมตัวดังนั้นเตรียมใจ").Any(word => word.Contains("ดังนั้น")),
+            "Contextual ICU segmentation must keep the conjunction ดังนั้น on one line.");
         var words = SubtitleOverlay.ThaiWords(caption);
         Require(string.Concat(words) == caption, "Thai segmentation must preserve the original characters.");
         Require(SubtitleOverlay.WrapWords(text, words, 70), "A short Thai caption must fit on two lines.");
@@ -137,10 +139,73 @@ internal static class Program
         Console.WriteLine("Thai word boundaries, balanced lines, preserved text and no-clipping checks passed.");
     }
 
+    private static void CheckVisibilityCommit()
+    {
+        var controls = new Window { Opacity = 0, ShowActivated = false, ShowInTaskbar = false };
+        controls.Show();
+        nint controlsHandle = new WindowInteropHelper(controls).Handle;
+        SetWindowPos(controlsHandle, nint.Zero, 100, 80, 40, 30, 0x0010);
+        var overlay = new SubtitleOverlay { Opacity = 0, ControlsHandle = controlsHandle };
+        var capture = new Drawing.Rectangle(80, 60, 600, 300);
+        var regions = new[] { new TextRegion("source", new Drawing.Rectangle(120, 100, 160, 60)) };
+        string expectedCaption = "First caption";
+        bool prematureShow = false;
+        int shows = 0;
+        overlay.IsVisibleChanged += (_, _) =>
+        {
+            if (!overlay.IsVisible) return;
+            shows++;
+            var canvas = (Canvas)overlay.Content;
+            var desktop = Forms.SystemInformation.VirtualScreen;
+            var scale = HwndSource.FromHwnd(new WindowInteropHelper(overlay).Handle)!.CompositionTarget!.TransformFromDevice;
+            prematureShow |= canvas.Clip is null
+                || canvas.Clip.FillContains(new Point((110 - desktop.X) * scale.M11, (90 - desktop.Y) * scale.M22));
+            prematureShow |= !((Canvas)overlay.Content).Children.OfType<Border>()
+                .Any(border => border.Child is TextBlock text && text.Text == expectedCaption);
+        };
+        try
+        {
+            overlay.Render(capture, regions, new[] { expectedCaption }, SubtitleStyle.Overwrite);
+            overlay.ConfirmRender();
+            nint handle = new WindowInteropHelper(overlay).Handle;
+            Require(GetWindowDisplayAffinity(handle, out uint affinity) && affinity == 0x11
+                && (GetWindowLong(handle, -20) & 0x080000A0) == 0x080000A0,
+                "Delayed publication must retain capture exclusion, click-through, and no-activation flags.");
+            overlay.Suspend();
+            expectedCaption = "Updated caption";
+            overlay.Render(capture, regions, new[] { expectedCaption }, SubtitleStyle.Overwrite);
+            overlay.ConfirmRender();
+            Require(shows == 2 && !prematureShow && overlay.IsVisible,
+                "Initial and resumed overlays need committed captions and the controls cutout before becoming visible.");
+            var committed = ((Canvas)overlay.Content).Children.Cast<UIElement>().ToArray();
+            overlay.Suspend();
+            bool rejected = false;
+            try
+            {
+                overlay.Render(new Drawing.Rectangle(0, 0, 5000, 1000),
+                    new[] { new TextRegion("source", new Drawing.Rectangle(0, 0, 5000, 1000)) },
+                    new[] { "Cannot fit" }, SubtitleStyle.Overwrite);
+            }
+            catch (SubtitleLayoutException) { rejected = true; }
+            Require(rejected && !overlay.IsVisible && shows == 2
+                && committed.SequenceEqual(((Canvas)overlay.Content).Children.Cast<UIElement>()),
+                "A rejected render must retain suspended visuals without showing them.");
+            overlay.Render(capture, regions, new[] { expectedCaption }, SubtitleStyle.Overwrite);
+            Require(overlay.IsVisible && shows == 3 && !prematureShow,
+                "A valid render must resume after a rejected hidden render.");
+            overlay.Render(capture, regions, new[] { "" }, SubtitleStyle.Overwrite, allowMissingTranslations: true);
+            Require(!overlay.IsVisible && ((Canvas)overlay.Content).Children.Count == 0,
+                "A render with no ready captions must keep the empty overlay hidden.");
+            Console.WriteLine("PASS: initial/resumed overlays publish committed captions; rejected and empty renders stay hidden.");
+        }
+        finally { overlay.Close(); controls.Close(); }
+    }
+
     [STAThread]
     private static void Main(string[] args)
     {
         SetProcessDpiAwarenessContext(new nint(-4));
+        CheckVisibilityCommit();
         CheckLargeMaskGradient();
         CheckThaiWrapping();
         SubtitleLayout.SelfCheck();
@@ -266,9 +331,9 @@ internal static class Program
             Pump(app);
             using (var held = VisibleScreenshot(overlay, capture))
             {
-                Require(held.GetPixel(10, 10).ToArgb() == baseline.GetPixel(10, 10).ToArgb(),
-                    "Holding must preserve artwork while underlying content changes.");
-                Require(CountGreen(held) == 0, "Held pages must retain source-text masks.");
+                Require(held.GetPixel(10, 10).ToArgb() == Drawing.Color.LightPink.ToArgb(),
+                    "The caption layer must leave changed source artwork live instead of freezing the captured page.");
+                Require(CountGreen(held) == 0, "The visible caption layer must not expose original lettering.");
             }
             page.Topmost = false;
             var controls = new Window { WindowStyle = WindowStyle.None, ResizeMode = ResizeMode.NoResize,
@@ -288,15 +353,15 @@ internal static class Program
                 using (var moved = VisibleScreenshot(overlay, capture))
                 {
                     Require(moved.GetPixel(170, 50).ToArgb() == Drawing.Color.LimeGreen.ToArgb(), "Control cutout must follow movement.");
-                    Require(moved.GetPixel(40, 40).ToArgb() == baseline.GetPixel(40, 40).ToArgb(), "Old control location must be covered again.");
+                    Require(moved.GetPixel(40, 40).ToArgb() == Drawing.Color.LightPink.ToArgb(), "Old control location must show the live source again.");
                 }
                 controls.WindowState = WindowState.Minimized;
                 overlay.RefreshControlExclusion(); Pump(app);
                 using (var minimized = VisibleScreenshot(overlay, capture))
-                    Require(minimized.GetPixel(170, 50).ToArgb() == baseline.GetPixel(170, 50).ToArgb(), "Minimized controls must leave no hole.");
+                    Require(minimized.GetPixel(170, 50).ToArgb() == Drawing.Color.LightPink.ToArgb(), "Minimized controls must leave the live source visible.");
             }
             finally { controls.Close(); }
-            Console.WriteLine("Preparing, held artwork, hidden originals, and moving/minimized control cutouts passed.");
+            Console.WriteLine("Live source artwork, hidden originals, and moving/minimized control cutouts passed.");
         }
         finally { overlay.Close(); page.Close(); app.Shutdown(); }
     }
@@ -334,9 +399,9 @@ internal static class Program
                 "Overwrite must render a caption over a colored manga page.");
             var captionBorder = children.Single(b => b.Child is TextBlock);
             var caption = (TextBlock)captionBorder.Child;
-            Require(caption.Foreground is SolidColorBrush { Color: var color } && color == Colors.Black
-                && caption.Effect is DropShadowEffect { ShadowDepth: 0 },
-                "The default dialogue style must remain readable with its white outline.");
+            Require(caption.Foreground is SolidColorBrush { Color: var color } && color == Colors.White
+                && caption.Effect is DropShadowEffect { ShadowDepth: 0, Color: var outline } && outline == Colors.Black,
+                "Default dialogue must use white ink with a dark outline on a dark qualified fill.");
             Require(ReferenceEquals(captionBorder.Background, Brushes.Transparent),
                 "A qualified color caption must not repaint the full rectangular source mask.");
             var cover = children.Single(b => b.Child is null && b.Tag is int);
@@ -357,6 +422,15 @@ internal static class Program
                 && caption.Effect is DropShadowEffect { ShadowDepth: 1 },
                 "The live renderer must apply the emphasis preset and invalidate its caption cache.");
 
+            var custom = emphasis with { Foreground = Colors.Coral, Effect = CaptionEffect.None };
+            overlay.Render(new Drawing.Rectangle(0, 0, width, height),
+                new[] { new TextRegion("source", new Drawing.Rectangle(280, 90, 40, 120)) },
+                new[] { "Custom caption" }, SubtitleStyle.Overwrite, 6, frame, captionStyle: custom);
+            caption = (TextBlock)((Canvas)overlay.Content).Children.OfType<Border>()
+                .Single(border => border.Child is TextBlock).Child;
+            Require(caption.Foreground is SolidColorBrush { Color: var customColor } && customColor == Colors.Coral
+                && caption.FontWeight == FontWeights.Bold && caption.Effect is null,
+                "Dark-fill contrast must retain explicit nonblack color, weight, and effect choices.");
             using var cancelled = new System.Threading.CancellationTokenSource();
             cancelled.Cancel();
             bool cancellationObserved = false;
@@ -768,10 +842,15 @@ internal static class Program
             var otherFrame = (BitmapSource)frame.Clone();
             otherFrame.Freeze();
             overlay.Render(capture, regions, translations, SubtitleStyle.Overwrite, 6, otherFrame, japaneseToThai: true);
-            var otherFrameMargins = (Drawing.Rectangle[]?)marginsField.GetValue(overlay);
-            Require(frameBaseline is not null && otherFrameMargins is not null
-                && !ReferenceEquals(frameBaseline, otherFrameMargins),
-                "A changed frozen frame must invalidate the plain-margin scan.");
+            Require(frameBaseline is not null && ReferenceEquals(frameBaseline, marginsField.GetValue(overlay)),
+                "A separately captured but pixel-identical frozen frame must reuse the plain-margin scan.");
+            var changedFrame = (WriteableBitmap)frame.Clone();
+            changedFrame.WritePixels(new Int32Rect(0, 0, 1, 1), new byte[] { 113, 113, 113, 255 }, 4, 0);
+            changedFrame.Freeze();
+            overlay.Render(capture, regions, translations, SubtitleStyle.Overwrite, 6, changedFrame, japaneseToThai: true);
+            var changedFrameMargins = (Drawing.Rectangle[]?)marginsField.GetValue(overlay);
+            Require(changedFrameMargins is not null && !ReferenceEquals(frameBaseline, changedFrameMargins),
+                "A pixel-changed frozen frame must invalidate the plain-margin scan.");
 
             overlay.Render(capture, regions, translations, SubtitleStyle.Overwrite, 6, frame, japaneseToThai: true);
             var mutableFrame = (BitmapSource)frame.Clone();
@@ -811,9 +890,11 @@ internal static class Program
             if (marginXs.Length == 2)
                 Require(localMarginXs[0] >= 720 && localMarginXs[1] < 280,
                     "Reading order must continue from the right margin into the left margin.");
-            Require(captions.All(border => ((TextBlock)border.Child).FontSize >= 12)
-                && overflowCaptions[0].Background is SolidColorBrush marginColor && marginColor.Color.R == 112,
-                "Every realistic Thai block must fit at 12 DIP or larger on the sampled gray margins.");
+            Require(captions.All(border => ((TextBlock)border.Child).FontSize >= 16)
+                && overflowCaptions.All(border => border.Background is SolidColorBrush { Color: var fill }
+                    && fill == Colors.White && ((TextBlock)border.Child).Foreground is SolidColorBrush { Color: var ink }
+                    && ink == Colors.Black),
+                "This dense fixture must retain 16-DIP captions and opaque black-on-white margin cards.");
             Require(captions.Select(border => (TextBlock)border.Child).All(text => text.Text.All(character =>
                 character is not (>= '\u3040' and <= '\u30ff') and not (>= '\u3400' and <= '\u9fff'))),
                 "Mixed model output must not expose Japanese in the fallback margin.");

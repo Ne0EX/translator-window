@@ -182,7 +182,7 @@ public sealed class SpatialOcr : IDisposable
                     var recognizedText = recognized.GetString();
                     if (string.IsNullOrWhiteSpace(recognizedText))
                         throw new InvalidOperationException("Local manga recognizer returned empty text.");
-                    result.Add(new TextRegion(recognizedText, detected));
+                    result.Add(ParseProgressRegion(item, bitmap.Size, false));
                     continue;
                 }
                 var cropBounds = Rectangle.Intersect(imageBounds, Rectangle.Inflate(detected, 8, 8));
@@ -194,8 +194,9 @@ public sealed class SpatialOcr : IDisposable
                 var text = string.Join(Joiner(language), words.Select(word => word.Text));
                 // Preserve detected blocks even when OCR cannot read them, so overwrite
                 // can keep their source covered instead of exposing an untranslated gap.
-                result.Add(new TextRegion(text, detected));
+                result.Add(ParseProgressRegion(item, bitmap.Size, false) with { Text = text });
             }
+            TextRegion.ValidatePassages(result);
             if (!verticalJapanese && language == "ja" && ShouldTryVerticalComicColumns(result, bitmap.Size)
                 && OcrEngine.IsLanguageSupported(new Language("ja")))
             {
@@ -252,7 +253,8 @@ public sealed class SpatialOcr : IDisposable
                 ArrayPool<byte>.Shared.Return(pixels);
             }
             var known = knownRegions.Select(region => new { x = region.Bounds.X, y = region.Bounds.Y,
-                width = region.Bounds.Width, height = region.Bounds.Height, text = region.Text }).ToArray();
+                width = region.Bounds.Width, height = region.Bounds.Height, text = region.Text,
+                passageId = region.PassageId, passageOrder = region.PassageOrder, passageCount = region.PassageCount }).ToArray();
             var mapping = new { name, width = bitmap.Width, height = bitmap.Height, stride, length,
                 pixelFormat = "bgra32" };
             string payload = progressive
@@ -325,6 +327,7 @@ public sealed class SpatialOcr : IDisposable
                         || header.GetArrayLength() > 4096)
                         throw new InvalidOperationException("Local manga detector returned invalid detection progress.");
                     detected = header.EnumerateArray().Select(item => ParseProgressRegion(item, image, true)).ToArray();
+                    TextRegion.ValidatePassages(detected);
                     recognized = detected.Select(region => !string.IsNullOrWhiteSpace(region.Text)).ToArray();
                     initialReused = recognized.Count(value => value);
                     suppressProgress = suppressGiantProgress && ShouldTryVerticalComicColumns(detected, image);
@@ -382,7 +385,20 @@ public sealed class SpatialOcr : IDisposable
         }
         else if (requireVertical && string.IsNullOrWhiteSpace(text))
             throw new InvalidOperationException("Local manga detector omitted vertical progress metadata.");
-        return new TextRegion(text, bounds);
+        string? passage = null;
+        int order = 0, count = 1;
+        if (item.TryGetProperty("passageId", out var passageValue))
+        {
+            if (passageValue.ValueKind != JsonValueKind.String
+                || string.IsNullOrWhiteSpace(passageValue.GetString()) || passageValue.GetString()!.Length > 128)
+                throw new InvalidOperationException("Local manga detector returned invalid passage identity.");
+            passage = passageValue.GetString();
+        }
+        if (item.TryGetProperty("passageOrder", out var orderValue) && !orderValue.TryGetInt32(out order)
+            || item.TryGetProperty("passageCount", out var countValue) && !countValue.TryGetInt32(out count)
+            || count is < 1 or > 16 || order < 0 || order >= count || passage is null && (order != 0 || count != 1))
+            throw new InvalidOperationException("Local manga detector returned invalid passage membership.");
+        return new TextRegion(text, bounds, passage, order, count);
     }
 
     private static async Task<Exception?> InvokeComicProgressAsync(Func<IReadOnlyList<TextRegion>, Task> progress,
@@ -404,7 +420,9 @@ public sealed class SpatialOcr : IDisposable
         {
             var final = ParseProgressRegion(item, image, false);
             bool finalRecognized = !string.IsNullOrWhiteSpace(final.Text);
-            if (final.Bounds != detected[index].Bounds || recognized[index] != finalRecognized
+            if (final.Bounds != detected[index].Bounds || final.PassageId != detected[index].PassageId
+                || final.PassageOrder != detected[index].PassageOrder || final.PassageCount != detected[index].PassageCount
+                || recognized[index] != finalRecognized
                 || recognized[index] && final.Text != detected[index].Text)
                 throw new InvalidOperationException("Local manga detector final response did not match recognition progress.");
             index++;
@@ -612,6 +630,20 @@ public sealed class SpatialOcr : IDisposable
     public static void SelfCheck()
     {
         OcrGeometry.SelfCheck();
+        const string passageJson = "[{\"x\":1,\"y\":1,\"width\":10,\"height\":10,\"text\":\"first\",\"passageId\":\"chain\",\"passageOrder\":0,\"passageCount\":2},{\"x\":1,\"y\":21,\"width\":10,\"height\":10,\"text\":\"second\",\"passageId\":\"chain\",\"passageOrder\":1,\"passageCount\":2}]";
+        using (var passage = JsonDocument.Parse(passageJson))
+        {
+            var parts = passage.RootElement.EnumerateArray().Select(item => ParseProgressRegion(item, new Size(50, 50), false)).ToArray();
+            TextRegion.ValidatePassages(parts);
+            ValidateFinalProgress(passage.RootElement, parts, new[] { true, true }, new Size(50, 50));
+            try
+            {
+                ValidateFinalProgress(passage.RootElement, new[] { parts[0] with { PassageOrder = 1 }, parts[1] },
+                    new[] { true, true }, new Size(50, 50));
+                throw new Exception("Changed final passage membership was accepted.");
+            }
+            catch (InvalidOperationException) { }
+        }
         var indexColumns = Enumerable.Range(0, 13)
             .Select(i => new TextRegion("目次", new Rectangle(100 + i * 50, 100, 48, 300)))
             .Concat(Enumerable.Range(0, 13).Select(i => new TextRegion("ふりがな", new Rectangle(110 + i * 50, 100, 12, 180))))
