@@ -629,3 +629,63 @@ text. Target-only deliberately removes that metadata, so the artwork guard now
 rejects its unqualified lower glyphs; this retained diagnostic failure is not
 counted as a passing reading case. Separate pink-lettering and protected-halftone
 fixtures retain the initial RED evidence unchanged.
+
+## Frozen reading evaluation inventory (T01)
+
+The versioned public fixtures/evaluation-v1.json manifest freezes fourteen
+synthetic scenes and twenty-five source passages independently of worker output.
+Fixture-authored source/Thai controls are not an independently reviewed corpus.
+Private images, transcripts, reviews and results belong under ignored local paths.
+This package changes no production behavior.
+
+Run small checks without rendering or loading models:
+
+    .venv/Scripts/python.exe -X utf8 tests/replay/check-evaluation.py --self-check
+    .venv/Scripts/python.exe -X utf8 tests/replay/check-evaluation.py --qualify
+
+The first validates frozen input hashes, source annotation coverage and five
+negative controls: missing annotation, corrupted recognized name, reversed roles,
+dropped visual-block span and protected-artwork intrusion. A 144-DPI/1.25-zoom
+control uses physical capture-relative pixels as emitted by SceneItem.From;
+do not scale reported rectangles again. The second command currently **must fail**:
+executable identity, reviewed corpus, unseen split and live measurements are incomplete.
+
+Check an existing replay diagnostic against an explicit frozen scene:
+
+    .venv/Scripts/python.exe -X utf8 tests/replay/check-evaluation.py --scene contained-dialogue --report .cache/replay/contained-dialogue.json
+
+The manifest is the source-coverage denominator, including the unresolved
+stylized heading. Successful body captions cannot erase that miss. Report source
+annotations, when present, must agree with frozen source. Recognition, fixed-text
+control translation, lossless display and placement have separate failures.
+Exact Thai equality applies to fixed-result controls only; processing paraphrases
+need independent meaning review and are not judged wrong by string inequality.
+Optional canonicalPassages records contain id, ordered regionIds and canonicalThai;
+captions must concatenate to that canonical result exactly. Geometry checks retain
+the public renderer's complete text, 12-DIP floor, container, collision and artwork
+boundaries. They do not inspect pixels, style or compositor visibility; retain the
+existing renderer checks and direct observations for those gates.
+
+Manifest locks and inputs with hashMode: canonical-json use SHA256 of UTF-8
+json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).
+This ignores formatting/checkout line endings while freezing JSON values. Other
+inputs and evidence use exact file-byte SHA256. Preserve every version and its
+adjacent .sha256 lock; create a new version for deliberate corpus changes. Never
+update a frozen lock to conceal changed scenes or tuning exposure.
+
+A private manifest may add hashed local-private inputs and processing fixtures.
+Each scene's fixturePath references an existing replay suite or processing input;
+its source annotations, containers and protected artwork stay local. Review
+records use id, explicit ambiguity, and independentReviewEvidence with a local
+path, byte sha256, truthful reviewer provenance, and source/meaning/visual flags.
+Untouched holdouts also need partition: unseen, frozenBeforeTuning: true and empty
+tuningExposure. Unknown or already-tested exposure does not qualify. Agent review
+must remain identified as agent review; flags cannot establish absent human review.
+
+--qualify checks required baseline fields, at least 100 unique review records,
+at least 30 untouched reviewed holdouts, and hashed qualificationEvidence artifacts
+named latency, resources, liveObservation and budgets. Artifact identity and declared
+review metadata cannot establish measurement adequacy or review authenticity. Read
+the contents against T01's sampling, stage costs, cold/warm distinctions, peaks,
+headroom, limits and budgets before promotion. Clearing pendingEvidence alone cannot
+satisfy required artifact identity.

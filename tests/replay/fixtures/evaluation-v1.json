@@ -1,0 +1,980 @@
+{
+  "schemaVersion": 1,
+  "evaluationId": "reading-evaluation-v1",
+  "checkpoint": "2e1f7b4bd261c2ae9ac109fcdeabc3362a33aff9",
+  "scope": "Frozen synthetic replay regression inventory; executable baseline and independently reviewed private corpus are pending.",
+  "baseline": {
+    "binarySha256": null,
+    "assemblyVersion": null,
+    "moduleVersionId": null,
+    "modelSha256": null,
+    "promptSha256": null,
+    "runtime": null,
+    "settingsSha256": null,
+    "font": null,
+    "captureSize": null,
+    "dpi": null,
+    "zoom": null
+  },
+  "inputs": [
+    {
+      "path": "tests/replay/fixtures/cases.json",
+      "sha256": "715f89f126e5bab858669095be0aeec86acd71f165652a922f601eee6e53a24f",
+      "privacy": "public-synthetic",
+      "hashMode": "canonical-json"
+    }
+  ],
+  "scenes": [
+    {
+      "id": "short-text-in-small-bubble",
+      "fixturePath": "tests/replay/fixtures/cases.json",
+      "width": 600,
+      "height": 420,
+      "dpi": 96,
+      "zoom": 1,
+      "sourceLanguage": "ja",
+      "targetLanguage": "th",
+      "annotationOrigin": "authored-synthetic-source; not OCR output or independent human review",
+      "passages": [
+        {
+          "id": "short",
+          "regionId": "short",
+          "sourceText": "ほら",
+          "expectedTranslation": "ดูสิ",
+          "bounds": [
+            292,
+            194,
+            12,
+            22
+          ]
+        }
+      ],
+      "textContainers": [
+        {
+          "regionId": "short",
+          "bounds": [
+            260,
+            160,
+            75,
+            95
+          ],
+          "requireCaptionInside": true
+        }
+      ],
+      "protectedArtwork": [
+        {
+          "id": "face",
+          "bounds": [
+            350,
+            160,
+            80,
+            95
+          ]
+        }
+      ]
+    },
+    {
+      "id": "navigation-gutters",
+      "fixturePath": "tests/replay/fixtures/cases.json",
+      "width": 1000,
+      "height": 701,
+      "dpi": 96,
+      "zoom": 1,
+      "sourceLanguage": "ja",
+      "targetLanguage": "th",
+      "annotationOrigin": "authored-synthetic-source; not OCR output or independent human review",
+      "passages": [
+        {
+          "id": "a",
+          "regionId": "a",
+          "sourceText": "台詞",
+          "expectedTranslation": "ข้อความภาษาไทยที่ต้องอ่านได้ครบทุกคำ โดยไม่ทับภาพหรือปุ่มเปลี่ยนหน้า",
+          "bounds": [
+            440,
+            150,
+            30,
+            40
+          ]
+        },
+        {
+          "id": "b",
+          "regionId": "b",
+          "sourceText": "台詞",
+          "expectedTranslation": "ข้อความอีกส่วนหนึ่งที่ต้องอ่านได้อย่างชัดเจน",
+          "bounds": [
+            530,
+            330,
+            30,
+            40
+          ]
+        }
+      ],
+      "textContainers": [],
+      "protectedArtwork": [
+        {
+          "id": "left-arrow",
+          "bounds": [
+            24,
+            330,
+            44,
+            44
+          ]
+        },
+        {
+          "id": "right-arrow",
+          "bounds": [
+            932,
+            330,
+            44,
+            44
+          ]
+        }
+      ]
+    },
+    {
+      "id": "display-heading-treatment",
+      "fixturePath": "tests/replay/fixtures/cases.json",
+      "width": 1000,
+      "height": 600,
+      "dpi": 96,
+      "zoom": 1,
+      "sourceLanguage": "ja",
+      "targetLanguage": "th",
+      "annotationOrigin": "authored-synthetic-source; not OCR output or independent human review",
+      "passages": [
+        {
+          "id": "headline",
+          "regionId": "headline",
+          "sourceText": "恋の物語",
+          "expectedTranslation": "เรื่องราวของความรัก",
+          "bounds": [
+            220,
+            200,
+            560,
+            90
+          ]
+        },
+        {
+          "id": "neighbor",
+          "regionId": "neighbor",
+          "sourceText": "見出し",
+          "expectedTranslation": "หัวข้อ",
+          "bounds": [
+            225,
+            181,
+            30,
+            15
+          ]
+        }
+      ],
+      "textContainers": [],
+      "protectedArtwork": [
+        {
+          "id": "nearby-art",
+          "bounds": [
+            225,
+            310,
+            550,
+            80
+          ]
+        }
+      ]
+    },
+    {
+      "id": "contained-dialogue",
+      "fixturePath": "tests/replay/fixtures/cases.json",
+      "width": 600,
+      "height": 420,
+      "dpi": 96,
+      "zoom": 1,
+      "sourceLanguage": "ja",
+      "targetLanguage": "th",
+      "annotationOrigin": "authored-synthetic-source; not OCR output or independent human review",
+      "passages": [
+        {
+          "id": "dialogue",
+          "regionId": "dialogue",
+          "sourceText": "ここにいます。",
+          "expectedTranslation": "ฉันอยู่ที่นี่",
+          "bounds": [
+            260,
+            155,
+            72,
+            92
+          ]
+        }
+      ],
+      "textContainers": [
+        {
+          "regionId": "dialogue",
+          "bounds": [
+            220,
+            105,
+            155,
+            195
+          ],
+          "requireCaptionInside": true
+        }
+      ],
+      "protectedArtwork": [
+        {
+          "id": "face",
+          "bounds": [
+            45,
+            70,
+            105,
+            135
+          ]
+        },
+        {
+          "id": "panel-edge",
+          "bounds": [
+            465,
+            40,
+            10,
+            330
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dense-readable-margin",
+      "fixturePath": "tests/replay/fixtures/cases.json",
+      "width": 800,
+      "height": 701,
+      "dpi": 96,
+      "zoom": 1,
+      "sourceLanguage": "ja",
+      "targetLanguage": "th",
+      "annotationOrigin": "authored-synthetic-source; not OCR output or independent human review",
+      "passages": [
+        {
+          "id": "dense-a",
+          "regionId": "dense-a",
+          "sourceText": "長い台詞その一",
+          "expectedTranslation": "ข้อความภาษาไทยที่ยาวและต้องรักษาทุกคำเอาไว้โดยไม่ตัดทอนเนื้อหา",
+          "bounds": [
+            330,
+            90,
+            52,
+            34
+          ]
+        },
+        {
+          "id": "dense-b",
+          "regionId": "dense-b",
+          "sourceText": "長い台詞その二",
+          "expectedTranslation": "คำแปลอีกส่วนหนึ่งที่ต้องอ่านได้ครบและไม่ชนกับคำบรรยายข้างเคียง",
+          "bounds": [
+            430,
+            255,
+            48,
+            32
+          ]
+        },
+        {
+          "id": "dense-c",
+          "regionId": "dense-c",
+          "sourceText": "長い台詞その三",
+          "expectedTranslation": "เนื้อหาส่วนสุดท้ายต้องคงชื่อ ตัวเลข และเครื่องหมายวรรคตอน ๒๕ ไว้ครบ",
+          "bounds": [
+            305,
+            440,
+            50,
+            32
+          ]
+        }
+      ],
+      "textContainers": [
+        {
+          "regionId": "dense-a",
+          "bounds": [
+            300,
+            65,
+            115,
+            100
+          ]
+        },
+        {
+          "regionId": "dense-b",
+          "bounds": [
+            405,
+            225,
+            105,
+            105
+          ]
+        },
+        {
+          "regionId": "dense-c",
+          "bounds": [
+            280,
+            410,
+            110,
+            100
+          ]
+        }
+      ],
+      "protectedArtwork": [
+        {
+          "id": "center-art",
+          "bounds": [
+            185,
+            515,
+            430,
+            130
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dense-margin-window-border",
+      "fixturePath": "tests/replay/fixtures/cases.json",
+      "width": 800,
+      "height": 701,
+      "dpi": 96,
+      "zoom": 1,
+      "sourceLanguage": "ja",
+      "targetLanguage": "th",
+      "annotationOrigin": "authored-synthetic-source; not OCR output or independent human review",
+      "passages": [
+        {
+          "id": "dense-a",
+          "regionId": "dense-a",
+          "sourceText": "長い台詞その一",
+          "expectedTranslation": "ข้อความภาษาไทยที่ยาวและต้องรักษาทุกคำเอาไว้โดยไม่ตัดทอนเนื้อหา",
+          "bounds": [
+            330,
+            90,
+            52,
+            34
+          ]
+        },
+        {
+          "id": "dense-b",
+          "regionId": "dense-b",
+          "sourceText": "長い台詞その二",
+          "expectedTranslation": "คำแปลอีกส่วนหนึ่งที่ต้องอ่านได้ครบและไม่ชนกับคำบรรยายข้างเคียง",
+          "bounds": [
+            430,
+            255,
+            48,
+            32
+          ]
+        },
+        {
+          "id": "dense-c",
+          "regionId": "dense-c",
+          "sourceText": "長い台詞その三",
+          "expectedTranslation": "เนื้อหาส่วนสุดท้ายต้องคงชื่อ ตัวเลข และเครื่องหมายวรรคตอน ๒๕ ไว้ครบ",
+          "bounds": [
+            305,
+            440,
+            50,
+            32
+          ]
+        }
+      ],
+      "textContainers": [
+        {
+          "regionId": "dense-a",
+          "bounds": [
+            300,
+            65,
+            115,
+            100
+          ]
+        },
+        {
+          "regionId": "dense-b",
+          "bounds": [
+            405,
+            225,
+            105,
+            105
+          ]
+        },
+        {
+          "regionId": "dense-c",
+          "bounds": [
+            280,
+            410,
+            110,
+            100
+          ]
+        }
+      ],
+      "protectedArtwork": [
+        {
+          "id": "center-art",
+          "bounds": [
+            185,
+            515,
+            430,
+            130
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dense-margin-narrower-safe-space",
+      "fixturePath": "tests/replay/fixtures/cases.json",
+      "width": 800,
+      "height": 701,
+      "dpi": 96,
+      "zoom": 1,
+      "sourceLanguage": "ja",
+      "targetLanguage": "th",
+      "annotationOrigin": "authored-synthetic-source; not OCR output or independent human review",
+      "passages": [
+        {
+          "id": "dense-a",
+          "regionId": "dense-a",
+          "sourceText": "長い台詞その一",
+          "expectedTranslation": "ข้อความภาษาไทยที่ยาวและต้องรักษาทุกคำเอาไว้โดยไม่ตัดทอนเนื้อหา",
+          "bounds": [
+            330,
+            90,
+            52,
+            34
+          ]
+        },
+        {
+          "id": "dense-b",
+          "regionId": "dense-b",
+          "sourceText": "長い台詞その二",
+          "expectedTranslation": "คำแปลอีกส่วนหนึ่งที่ต้องอ่านได้ครบและไม่ชนกับคำบรรยายข้างเคียง",
+          "bounds": [
+            430,
+            255,
+            48,
+            32
+          ]
+        },
+        {
+          "id": "dense-c",
+          "regionId": "dense-c",
+          "sourceText": "長い台詞その三",
+          "expectedTranslation": "เนื้อหาส่วนสุดท้ายต้องคงชื่อ ตัวเลข และเครื่องหมายวรรคตอน ๒๕ ไว้ครบ",
+          "bounds": [
+            305,
+            440,
+            50,
+            32
+          ]
+        }
+      ],
+      "textContainers": [
+        {
+          "regionId": "dense-a",
+          "bounds": [
+            300,
+            65,
+            115,
+            100
+          ]
+        },
+        {
+          "regionId": "dense-b",
+          "bounds": [
+            405,
+            225,
+            105,
+            105
+          ]
+        },
+        {
+          "regionId": "dense-c",
+          "bounds": [
+            280,
+            410,
+            110,
+            100
+          ]
+        }
+      ],
+      "protectedArtwork": [
+        {
+          "id": "left-thin-rule",
+          "bounds": [
+            151,
+            0,
+            1,
+            701
+          ]
+        },
+        {
+          "id": "right-thin-rule",
+          "bounds": [
+            649,
+            0,
+            1,
+            701
+          ]
+        },
+        {
+          "id": "center-art",
+          "bounds": [
+            185,
+            515,
+            430,
+            130
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dense-margin-partial-row",
+      "fixturePath": "tests/replay/fixtures/cases.json",
+      "width": 800,
+      "height": 701,
+      "dpi": 96,
+      "zoom": 1,
+      "sourceLanguage": "ja",
+      "targetLanguage": "th",
+      "annotationOrigin": "authored-synthetic-source; not OCR output or independent human review",
+      "passages": [
+        {
+          "id": "dense-a",
+          "regionId": "dense-a",
+          "sourceText": "長い台詞その一",
+          "expectedTranslation": "ข้อความภาษาไทยที่ยาวและต้องรักษาทุกคำเอาไว้โดยไม่ตัดทอนเนื้อหา",
+          "bounds": [
+            330,
+            90,
+            52,
+            34
+          ]
+        },
+        {
+          "id": "dense-b",
+          "regionId": "dense-b",
+          "sourceText": "長い台詞その二",
+          "expectedTranslation": "คำแปลอีกส่วนหนึ่งที่ต้องอ่านได้ครบและไม่ชนกับคำบรรยายข้างเคียง",
+          "bounds": [
+            430,
+            255,
+            48,
+            32
+          ]
+        },
+        {
+          "id": "dense-c",
+          "regionId": "dense-c",
+          "sourceText": "長い台詞その三",
+          "expectedTranslation": "เนื้อหาส่วนสุดท้ายต้องคงชื่อ ตัวเลข และเครื่องหมายวรรคตอน ๒๕ ไว้ครบ",
+          "bounds": [
+            305,
+            440,
+            50,
+            32
+          ]
+        }
+      ],
+      "textContainers": [
+        {
+          "regionId": "dense-a",
+          "bounds": [
+            300,
+            65,
+            115,
+            100
+          ]
+        },
+        {
+          "regionId": "dense-b",
+          "bounds": [
+            405,
+            225,
+            105,
+            105
+          ]
+        },
+        {
+          "regionId": "dense-c",
+          "bounds": [
+            280,
+            410,
+            110,
+            100
+          ]
+        }
+      ],
+      "protectedArtwork": [
+        {
+          "id": "top-thin-rule",
+          "bounds": [
+            0,
+            1,
+            800,
+            1
+          ]
+        },
+        {
+          "id": "left-thin-rule",
+          "bounds": [
+            151,
+            0,
+            1,
+            701
+          ]
+        },
+        {
+          "id": "right-thin-rule",
+          "bounds": [
+            649,
+            0,
+            1,
+            701
+          ]
+        },
+        {
+          "id": "center-art",
+          "bounds": [
+            185,
+            515,
+            430,
+            130
+          ]
+        }
+      ]
+    },
+    {
+      "id": "colored-balloon",
+      "fixturePath": "tests/replay/fixtures/cases.json",
+      "width": 620,
+      "height": 420,
+      "dpi": 96,
+      "zoom": 1,
+      "sourceLanguage": "ja",
+      "targetLanguage": "th",
+      "annotationOrigin": "authored-synthetic-source; not OCR output or independent human review",
+      "passages": [
+        {
+          "id": "color",
+          "regionId": "color",
+          "sourceText": "強調された台詞",
+          "expectedTranslation": "ถ้อยคำเน้นสี",
+          "bounds": [
+            270,
+            115,
+            65,
+            145
+          ]
+        }
+      ],
+      "textContainers": [
+        {
+          "regionId": "color",
+          "bounds": [
+            220,
+            65,
+            170,
+            245
+          ],
+          "requireCaptionInside": true
+        }
+      ],
+      "protectedArtwork": [
+        {
+          "id": "ornament-left",
+          "bounds": [
+            45,
+            60,
+            110,
+            275
+          ]
+        },
+        {
+          "id": "ornament-right",
+          "bounds": [
+            470,
+            60,
+            105,
+            275
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sparse-control",
+      "fixturePath": "tests/replay/fixtures/cases.json",
+      "width": 640,
+      "height": 420,
+      "dpi": 96,
+      "zoom": 1,
+      "sourceLanguage": "ja",
+      "targetLanguage": "th",
+      "annotationOrigin": "authored-synthetic-source; not OCR output or independent human review",
+      "passages": [
+        {
+          "id": "control",
+          "regionId": "control",
+          "sourceText": "ありがとう。",
+          "expectedTranslation": "ขอบคุณ",
+          "bounds": [
+            285,
+            155,
+            90,
+            85
+          ]
+        }
+      ],
+      "textContainers": [
+        {
+          "regionId": "control",
+          "bounds": [
+            245,
+            115,
+            175,
+            165
+          ],
+          "requireCaptionInside": true
+        }
+      ],
+      "protectedArtwork": []
+    },
+    {
+      "id": "stylized-completeness",
+      "fixturePath": "tests/replay/fixtures/cases.json",
+      "width": 700,
+      "height": 460,
+      "dpi": 96,
+      "zoom": 1,
+      "sourceLanguage": "ja",
+      "targetLanguage": "th",
+      "annotationOrigin": "authored-synthetic-source; not OCR output or independent human review",
+      "passages": [
+        {
+          "id": "body",
+          "regionId": "body",
+          "sourceText": "本文は認識された",
+          "expectedTranslation": "ข้อความหลักถูกรับรู้ครบ",
+          "bounds": [
+            275,
+            215,
+            150,
+            70
+          ]
+        },
+        {
+          "id": "stylized-heading",
+          "regionId": null,
+          "sourceText": "装飾見出し",
+          "expectedTranslation": null,
+          "bounds": null
+        }
+      ],
+      "textContainers": [
+        {
+          "regionId": "body",
+          "bounds": [
+            235,
+            175,
+            230,
+            150
+          ],
+          "requireCaptionInside": true
+        }
+      ],
+      "protectedArtwork": [
+        {
+          "id": "banner-art",
+          "bounds": [
+            90,
+            345,
+            520,
+            55
+          ]
+        }
+      ]
+    },
+    {
+      "id": "enclosed-bubble-coverage",
+      "fixturePath": "tests/replay/fixtures/cases.json",
+      "width": 600,
+      "height": 420,
+      "dpi": 96,
+      "zoom": 1,
+      "sourceLanguage": "ja",
+      "targetLanguage": "th",
+      "annotationOrigin": "authored-synthetic-source; not OCR output or independent human review",
+      "passages": [
+        {
+          "id": "dialogue",
+          "regionId": "dialogue",
+          "sourceText": "ここにいます。",
+          "expectedTranslation": "ฉันอยู่ที่นี่",
+          "bounds": [
+            260,
+            155,
+            72,
+            92
+          ]
+        }
+      ],
+      "textContainers": [
+        {
+          "regionId": "dialogue",
+          "bounds": [
+            220,
+            105,
+            155,
+            195
+          ],
+          "requireCaptionInside": true
+        }
+      ],
+      "protectedArtwork": [
+        {
+          "id": "face",
+          "bounds": [
+            45,
+            70,
+            105,
+            135
+          ]
+        },
+        {
+          "id": "panel-edge",
+          "bounds": [
+            465,
+            40,
+            10,
+            330
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dark-bubble-contrast",
+      "fixturePath": "tests/replay/fixtures/cases.json",
+      "width": 600,
+      "height": 420,
+      "dpi": 96,
+      "zoom": 1,
+      "sourceLanguage": "ja",
+      "targetLanguage": "th",
+      "annotationOrigin": "authored-synthetic-source; not OCR output or independent human review",
+      "passages": [
+        {
+          "id": "dialogue",
+          "regionId": "dialogue",
+          "sourceText": "ここにいます。",
+          "expectedTranslation": "ฉันอยู่ที่นี่",
+          "bounds": [
+            260,
+            155,
+            72,
+            92
+          ]
+        }
+      ],
+      "textContainers": [
+        {
+          "regionId": "dialogue",
+          "bounds": [
+            220,
+            105,
+            155,
+            195
+          ],
+          "requireCaptionInside": true
+        }
+      ],
+      "protectedArtwork": [
+        {
+          "id": "face",
+          "bounds": [
+            45,
+            70,
+            105,
+            135
+          ]
+        },
+        {
+          "id": "panel-edge",
+          "bounds": [
+            465,
+            40,
+            10,
+            330
+          ]
+        }
+      ]
+    },
+    {
+      "id": "automatic-source-ink",
+      "fixturePath": "tests/replay/fixtures/cases.json",
+      "width": 600,
+      "height": 420,
+      "dpi": 96,
+      "zoom": 1,
+      "sourceLanguage": "ja",
+      "targetLanguage": "th",
+      "annotationOrigin": "authored-synthetic-source; not OCR output or independent human review",
+      "passages": [
+        {
+          "id": "dialogue",
+          "regionId": "dialogue",
+          "sourceText": "ここにいます。",
+          "expectedTranslation": "ฉันอยู่ที่นี่",
+          "bounds": [
+            260,
+            155,
+            72,
+            92
+          ]
+        }
+      ],
+      "textContainers": [
+        {
+          "regionId": "dialogue",
+          "bounds": [
+            220,
+            105,
+            155,
+            195
+          ],
+          "requireCaptionInside": true
+        }
+      ],
+      "protectedArtwork": [
+        {
+          "id": "face",
+          "bounds": [
+            45,
+            70,
+            105,
+            135
+          ]
+        },
+        {
+          "id": "panel-edge",
+          "bounds": [
+            465,
+            40,
+            10,
+            330
+          ]
+        }
+      ]
+    }
+  ],
+  "corpus": {
+    "reviewedPassages": [],
+    "holdouts": []
+  },
+  "requirements": {
+    "minimumReviewedPassages": 100,
+    "minimumUntouchedHoldouts": 30
+  },
+  "pendingEvidence": [
+    "Independent Japanese/source, Thai critical-proposition and role, and visual review with explicit ambiguity",
+    "Frozen untouched holdouts and tuning exposure history",
+    "Executable baseline identity and exact settings/model/prompt/font",
+    "Reproducible stationary, scroll/reversal, movement, zoom, target change, connected/clipped, dense, textured, Stop and directly observed flicker actions",
+    "Fresh alternating baseline/candidate latency and co-resident resource measurements with predeclared counts/noise margins",
+    "Feasible budgets including quiet-gate cost and live caption-layer/compositor observations"
+  ],
+  "qualificationEvidence": {}
+}
