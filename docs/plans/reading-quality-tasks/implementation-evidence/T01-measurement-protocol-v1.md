@@ -31,8 +31,9 @@ Record these fields before either build starts:
 - Trial class, run/block/trial index, AB/BA order, clocks/sampling settings, observed
   deviations and links to complete raw timing, quality and resource evidence.
 
-Identity/configuration differences invalidate pairing; retain the run with its
-reason. Worker failures, placement failures, stale captions and timeouts remain
+Drift from either build's declared identity, or unmatched reading/runtime conditions,
+invalidate pairing; retain the run with its reason. Declared baseline/candidate
+production commits and binary hashes are expected to differ. Worker failures, placement failures, stale captions and timeouts remain
 failures in the denominator. An uneventful still is not an independent meaning or
 whole-view coverage pass. Private images/transcripts/recordings remain local.
 
