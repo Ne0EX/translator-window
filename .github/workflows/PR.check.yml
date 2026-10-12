@@ -42,6 +42,14 @@ jobs:
     - name: Check renderer measurement reporting
       run: dotnet run --project tests/replay/ReplayCheck.csproj --configuration Release --no-build -- --performance-self-check
 
+    - name: Install Python for evaluation image checks
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    - name: Install evaluation image dependency
+      run: python -m pip install Pillow==11.3.0
+
     - name: Check frozen synthetic evaluation controls
       run: python tests/replay/check-evaluation.py --self-check
 

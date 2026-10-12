@@ -638,7 +638,10 @@ Fixture-authored source/Thai controls are not an independently reviewed corpus.
 Private images, transcripts, reviews and results belong under ignored local paths.
 This package changes no production behavior.
 
-Run small checks without rendering or loading models:
+Run small checks without rendering or loading models. Image comparisons use the
+existing OCR dependency Pillow (11.3.0) with Python 3.12; for a standalone Python
+installation, install only that package with python -m pip install Pillow==11.3.0.
+CI installs that pin without the heavy inference requirements.
 
     .venv/Scripts/python.exe -X utf8 tests/replay/check-evaluation.py --self-check
     .venv/Scripts/python.exe -X utf8 tests/replay/check-evaluation.py --qualify
@@ -689,3 +692,19 @@ review metadata cannot establish measurement adequacy or review authenticity. Re
 the contents against T01's sampling, stage costs, cold/warm distinctions, peaks,
 headroom, limits and budgets before promotion. Clearing pendingEvidence alone cannot
 satisfy required artifact identity.
+
+Processing passages whose frozen regionId is null are associated independently by
+unique intersection with frozen source bounds, followed by exact source-literal
+verification. Output/report-assigned IDs cannot substitute for that evidence.
+Ambiguous regions or one region spanning separate annotated blocks fail grouping;
+a nearby corrupted literal fails recognition. Resolved output IDs also apply the
+frozen local-container constraints.
+
+Every capturedView image referenced by a frozen scene fixture needs exactly one
+local-private input with a raw file-byte SHA256. Paths are resolved relative to
+the fixture, as in the replay runner. The JSON lock cannot hide a changed image.
+When checking a report, capturedViewEvidence must identify a PNG with the same
+dimensions and every decoded RGBA byte as that frozen source. PNG compression or
+metadata may differ; no pixel tolerance, resizing or color correction is allowed.
+Missing/corrupt images and Pillow decompression-bomb errors fail explicitly, and
+the 16-million-pixel bound is checked before loading either image's pixels.

@@ -12,6 +12,9 @@ using Translumo.Local;
 
 internal static partial class Program
 {
+    private const int RepeatedSampleCount = 9;
+    private const double RepeatedMedianBudgetMilliseconds = 1000d / 60;
+
     private static object? _performanceIdentity;
     private static readonly List<PerformanceMeasurement> _performanceMeasurements = new();
 
@@ -114,10 +117,10 @@ internal static partial class Program
             succeeded = failure is null,
             failure,
             protocol = new {
-                predeclaredRepeatedSamplesPerInvocation = 9,
+                predeclaredRepeatedSamplesPerInvocation = RepeatedSampleCount,
                 initialSamplesPerInvocation = 1,
                 percentileMethod = "nearest-rank",
-                repeatedMedianBudgetMilliseconds = 1000d / 60,
+                repeatedMedianBudgetMilliseconds = RepeatedMedianBudgetMilliseconds,
                 comparisonNoiseMargin = "not-declared; declare before paired baseline/candidate comparisons",
                 interval = "SubtitleOverlay.Render plus UpdateLayout",
                 excluded = new[] { "frame clone/freeze", "process samples", "diagnostic PNG/file export", "rendered-view verification" },
@@ -130,7 +133,7 @@ internal static partial class Program
                 initialMilliseconds = item.FirstRenderMilliseconds,
                 repeatedMilliseconds = item.RepeatedMilliseconds,
                 repeatedSummary = Summarize(item.RepeatedMilliseconds),
-                complete = item.FirstRenderMilliseconds is not null && item.RepeatedMilliseconds.Count == 9 && item.After is not null,
+                complete = item.FirstRenderMilliseconds is not null && item.RepeatedMilliseconds.Count == RepeatedSampleCount && item.After is not null,
                 processBefore = item.Before,
                 processAfter = item.After,
                 allocatedBytesBetweenSamples = item.After is null ? (long?)null
@@ -158,8 +161,8 @@ internal static partial class Program
     private static void VerifyPerformanceReporting()
     {
         Require(Summarize(Array.Empty<double>()) is null, "Empty samples must not fabricate a baseline.");
-        var nine = Enumerable.Range(1, 9).Select(value => (double)value).ToArray();
-        Require(Percentile(nine, 0.5) == 5 && Percentile(nine, 0.95) == 9,
+        var nine = Enumerable.Range(1, RepeatedSampleCount).Select(value => (double)value).ToArray();
+        Require(Percentile(nine, 0.5) == (RepeatedSampleCount + 1) / 2 && Percentile(nine, 0.95) == RepeatedSampleCount,
             "Nearest-rank percentiles must retain the nine-sample tail.");
         using var summary = JsonDocument.Parse(JsonSerializer.Serialize(Summarize(new double[] { 4, 1, 3, 2 }), _jsonOptions));
         Require(summary.RootElement.GetProperty("sampleCount").GetInt32() == 4
@@ -181,7 +184,9 @@ internal static partial class Program
             using var failed = JsonDocument.Parse(File.ReadAllText(path));
             var root = failed.RootElement;
             var retained = root.GetProperty("measurements")[0];
-            Require(!root.GetProperty("succeeded").GetBoolean()
+            Require(root.GetProperty("protocol").GetProperty("predeclaredRepeatedSamplesPerInvocation").GetInt32() == RepeatedSampleCount
+                && root.GetProperty("protocol").GetProperty("repeatedMedianBudgetMilliseconds").GetDouble() == RepeatedMedianBudgetMilliseconds
+                && !root.GetProperty("succeeded").GetBoolean()
                 && root.GetProperty("failure").GetString() == "intentional assertion failure"
                 && retained.GetProperty("context").GetProperty("id").GetString() == "failed-case"
                 && retained.GetProperty("repeatedMilliseconds")[0].GetDouble() == 8

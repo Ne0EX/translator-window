@@ -1847,7 +1847,7 @@ internal static partial class Program
             {
                 Console.WriteLine($"TIMING {fixture.Id}: {(pendingRegionIndex is null ? "first layout" : "progressive completion")}={firstRender.Elapsed.TotalMilliseconds:F2} ms.");
                 var translations = fixture.Regions.Select(region => region.Translation).ToArray();
-                var elapsed = new double[9];
+                var elapsed = new double[RepeatedSampleCount];
                 for (int iteration = 0; iteration < elapsed.Length; iteration++)
                 {
                     var nextFrame = frame.Clone();
@@ -1863,9 +1863,9 @@ internal static partial class Program
                 }
                 RecordPerformanceMeasurement(measurement);
                 Array.Sort(elapsed);
-                Console.WriteLine($"TIMING {fixture.Id}: repeated captured view n={elapsed.Length}; median={elapsed[4]:F2} ms; p95={Percentile(elapsed, 0.95):F2} ms; worst={elapsed[^1]:F2} ms.");
-                Require(elapsed[4] <= 1000d / 60,
-                    $"{fixture.Id}: median repeated-view layout must fit one 60 Hz frame (16.67 ms), observed {elapsed[4]:F2} ms.");
+                Console.WriteLine($"TIMING {fixture.Id}: repeated captured view n={elapsed.Length}; median={elapsed[RepeatedSampleCount / 2]:F2} ms; p95={Percentile(elapsed, 0.95):F2} ms; worst={elapsed[^1]:F2} ms.");
+                Require(elapsed[RepeatedSampleCount / 2] <= RepeatedMedianBudgetMilliseconds,
+                    $"{fixture.Id}: median repeated-view layout must fit one 60 Hz frame ({RepeatedMedianBudgetMilliseconds:F2} ms), observed {elapsed[RepeatedSampleCount / 2]:F2} ms.");
             }
             var canvas = (Canvas)overlay.Content;
             var desktop = Forms.SystemInformation.VirtualScreen;
