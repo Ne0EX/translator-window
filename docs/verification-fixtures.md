@@ -40,3 +40,27 @@ the archive's terms must not be inferred to apply to them. The repository does
 not redistribute preview images, screenshots, OCR output, or derivatives. They
 remain local verification inputs under ignored `.cache/` and `artifacts/`
 directories; anyone reproducing those checks must follow the publisher's terms.
+
+## Independent source annotation work
+
+T01 source review uses the unchanged author-provided PDF above. Private rendered
+pages, exact Japanese transcripts, proposition annotations, and review records
+stay under ignored `.cache/implement-spec/corpus/`; none are included in this
+repository. An annotation denominator must come from direct source inspection,
+including visible passages that detection or recognition misses.
+
+The initial local draft records 60 passages and distinct chart/sign labels from
+12 PDF pages. It records PDF/image hashes, page indexes, rendered pixel bounds,
+ordered visual blocks, visible readings, completeness, role/proposition/negation/
+numeric meanings, and explicit source ambiguities. Its reviewer provenance is
+agent visual review independent of OCR results; it is not a claim of native
+Japanese or Thai review. Thirty passages are reserved before new tuning as
+holdout candidates. No recorded tuning exposure was found for the first six
+pages in the inspected repository evidence, but undocumented history remains
+unknown: the candidates do not yet qualify as verified untouched holdouts.
+
+This draft is incomplete. Sound effects, small incidental lettering, complete
+container/protected-artwork expectations, canonical Thai judgments, and a second
+source review remain open. Do not count it as a whole-page coverage denominator
+or as satisfying the approximately 100 reviewed passages / 30 untouched holdouts
+gate. Candidate exposure must be recorded if later tuning uses any of them.
