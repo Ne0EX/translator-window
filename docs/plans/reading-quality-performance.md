@@ -1,387 +1,237 @@
-# Reading quality and performance improvement plan
+# Local manga reading implementation specification
 
-Draft, 2026-10-12. Improve Japanese-to-Thai reading on the existing Windows
-machine by resolving caption flicker and meaning errors, then reducing delay
-and memory pressure without losing source coverage or readable placement.
-Processing remains local. This plan continues the existing ten-manga objective.
-The October 12 design update adopts whole-passage translation followed by natural
-Thai distribution across connected bubbles, broadens automatic caption styling,
-and evaluates a measured Rust acceleration path.
+Prepared 2026-10-13. Code checkpoint: 2e1f7b4bd261c2ae9ac109fcdeabc3362a33aff9
+on local-translator. This specification replaces the earlier improvement-plan
+draft and defines the remaining work; it does not claim these features pass today.
 
-## Starting point
+Publication status: the parent and task specifications are saved locally. GitHub
+publication is pending write access; the CLI is signed out and the connected app
+returned a permission error. No issue was created or changed by this spec task.
 
-The latest live chapter exposed wrong names and grammatical roles, reversed
-meaning, duplicated connected-passage translations, missed sound effects, and
-degraded margin placement. No chapter has passed the full reading gate.
-The captured punctuation size jump has a validated fix. Its separate visible
-glyph-size mismatch and the reader's repeated flicker remain unresolved.
+## Problem Statement
 
-The temporary trace observed a short-scroll suspension of about 1.25 seconds
-and a larger movement with first captions after about 2.94 seconds and complete
-captions after about 5.71 seconds. These are individual instrumented samples,
-not performance baselines. Whole-window visibility cannot detect every
-individual-caption blink, reflow, or compositor interruption.
+Repeated caption flicker interrupts the reader. Connected bubbles can repeat
+clauses or change who acted on whom. Names, relationships, negations, and details
+can be mistranslated. Sound effects and stylized lettering can be missed or
+recognized incorrectly. Captions can lose local association, visual hierarchy,
+or the source lettering's character. Delay and memory pressure on the existing
+laptop make the reading experience less reliable.
 
-Keep the improvements already demonstrated: OCR FP16, Q8 translation KV cache,
-disabled unused server RAM prompt cache, bounded translation caching, caption
-reuse, and the existing layout/publication fixes. Q4/Q6 weight trials and the
-tested TranslateGemma routes failed meaning checks; they are not accepted
-shortcuts to lower latency or memory use.
+The current app already has local OCR and translation, passage metadata, block
+translation with passage context, source verification, group fitting, caption
+reuse, Thai segmentation, a narrow colored-lettering treatment, and replay/session
+checks. The captured punctuation size jump has a validated fix. Those improvements
+are the implementation baseline. Flicker, visible glyph matching, semantic quality,
+broader styling, and full reading acceptance remain open. Zero complete chapters
+have passed the full reading criteria.
 
-Evidence: [live reading record](../reading-10-manga.md),
-[performance record](../performance-0.2.0.md),
-[translation trials](../../local-model/QUALITY.md), and
-[existing implementation record](../implementation-plan.md).
+## Solution
 
-## Work sequence
+Provide steady, coherent local Japanese-to-Thai manga reading on the existing
+Windows machine. Translate each confirmed connected passage once, then distribute
+natural Thai phrases across its visual blocks. Publish each passage consistently,
+retain its accepted layout during verified scrolling, and reject stale results
+after navigation or Stop.
 
-| Milestone | Work | Evidence required to finish |
-| --- | --- | --- |
-| 1. Establish a shared baseline | Freeze the diagnostic scenes and unseen evaluation scenes; measure time, memory, and reading quality on one identified build. | Repeatable scenarios, separate stage measurements, and an independently reviewed error inventory. |
-| 2. Resolve flicker | Match the reader's symptom to input, capture, publication, individual-caption changes, or compositor behavior; fix the reproduced cause. | The original failing sequence passes, stationary captions remain steady, navigation stays aligned, and Stop rejects late results. |
-| 3. Repair translation and presentation | Translate connected passages once, distribute Thai naturally across their visual blocks, improve OCR, and generalize source-derived caption styles. | Known failures and unseen controls pass independent meaning, reading-order, styling, and placement review. |
-| 4. Reduce delay and memory | Optimize unnecessary pixel work, frame copies, and duplicate inference; compare a small Rust kernel only if profiling justifies it. | Matched comparisons improve the selected metric without quality, stability, or resource regressions. |
-| 5. Qualify the release candidate | Run sustained reading and all ten complete chapters on the final build. | Every required reading criterion passes; temporary diagnostics are removed or disabled and the build is reproducible. |
+Extend automatic caption styling beyond the pink-yellow example to typeface
+character, weight, scale, foreground, outline, supported gradients, and meaningful
+phrase emphasis. Preserve Thai readability and source artwork. Reduce repeated
+pixel work, frame retention, and inference. Evaluate a small Rust component only
+when profiling and comparison with optimized C# show a useful benefit.
 
-After milestone 1, stability diagnosis and translation evaluation can proceed
-in parallel. Memory profiling can accompany both. Serialize heavy local model,
-OCR, replay, and live-app experiments on this machine to avoid contention.
-Integrate changes individually so their effects remain attributable.
+## User Stories
 
-## Establish the baseline
+1. As a reader, I want completed captions to remain steady on a stationary view, so that flashes do not interrupt reading.
+2. As a reader, I want captions to follow verified scrolling without changing wording or line arrangement, so that I keep my place.
+3. As a reader, I want stale captions hidden when the source changes, so that translations never attach to the wrong artwork.
+4. As a reader, I want matching captions restored promptly after navigation, so that movement does not create long pauses.
+5. As a reader, I want zoom and capture changes handled correctly, so that captions remain aligned and readable.
+6. As a reader, I want Stop to remove captions and reject late results, so that the session ends immediately from my perspective.
+7. As a reader, I want connected bubbles interpreted as one whole thought, so that incomplete Japanese fragments retain their context.
+8. As a reader, I want natural Thai phrases distributed across bubbles, so that the passage reads fluently in its intended order.
+9. As a reader, I want Thai word order respected across connected lobes, so that literal source-fragment boundaries do not distort the translation.
+10. As a reader, I want every translated phrase retained exactly as intended, so that splitting never duplicates or drops meaning.
+11. As a reader, I want independent speakers kept separate, so that nearby bubbles do not become one invented conversation.
+12. As a reader, I want incomplete source text treated explicitly, so that the app does not invent unseen continuation.
+13. As a reader, I want a connected passage displayed consistently, so that new and old sibling captions never mix.
+14. As a reader, I want unrelated ready passages shown progressively, so that one difficult passage does not delay the entire view.
+15. As a reader, I want names and their readings preserved, so that people are not translated into ordinary words.
+16. As a reader, I want actors, recipients, relationships, negation, numbers, and details preserved, so that natural Thai remains faithful.
+17. As a reader, I want OCR and translation errors distinguished, so that improvements address the actual cause.
+18. As a reader, I want required sound effects and stylized lettering included, so that important scene information is not missing.
+19. As a reader, I want voiced marks, furigana, and crop context handled reliably, so that recognition does not change after a small scroll.
+20. As a reader, I want captions inside their intended bubble or permitted local area, so that association with the scene is immediate.
+21. As a reader, I want complete source lettering covered only when a readable replacement exists, so that residual Japanese does not compete with Thai.
+22. As a reader, I want borders, faces, connectors, and illustrated insets preserved, so that translation protects the artwork.
+23. As a reader, I want complete associated fallback captions when local placement fails, so that difficult geometry does not hide meaning.
+24. As a reader, I want dialogue, titles, shouts, and small asides to retain their hierarchy, so that emphasis survives translation.
+25. As a reader, I want suitable Thai fonts matched to source appearance, so that captions fit the manga's visual character.
+26. As a reader, I want Thai vowels and tone marks displayed correctly, so that decorative fonts stay readable.
+27. As a reader, I want source colors, outlines, and supported gradients reproduced, so that expressive lettering works beyond one special case.
+28. As a reader, I want colored or heavier phrases attached to their Thai meaning, so that emphasis stays on the intended words.
+29. As a reader, I want uncertain style estimates to remain consistent, so that partial views do not cause style flicker.
+30. As a reader, I want explicit font, Normal weight, black foreground, and no-effect choices respected, so that Auto honors my preferences.
+31. As a reader, I want settings migration and missing-font fallback, so that updates preserve a usable configuration.
+32. As a reader, I want warm views and revisits to appear faster, so that I do not wait repeatedly for the same work.
+33. As a reader, I want smooth source scrolling while translation runs, so that processing does not interrupt navigation.
+34. As a reader, I want memory use to stabilize during sustained reading, so that the app does not exhaust the machine over time.
+35. As a reader, I want repeated Start and Stop cycles to release obsolete work, so that sessions do not accumulate frames or workers.
+36. As a reader, I want processing to remain local, so that captured images and recognized text stay on my computer.
+37. As a reader, I want speed improvements to preserve meaning and artwork, so that faster processing stays trustworthy.
+38. As a reader, I want Rust adopted only after a useful measured gain, so that extra complexity provides a real benefit.
+39. As a maintainer, I want an identified baseline and repeatable scenarios, so that each change's effect is attributable.
+40. As a maintainer, I want tests at existing reading-behavior boundaries, so that refactoring does not break incidental assertions.
+41. As a maintainer, I want known failures separated from unseen evaluation examples, so that fixes do not merely memorize scenes.
+42. As a reader, I want ten distinct complete chapters checked on the final candidate, so that a few screenshots do not substitute for working reading.
 
-Use a compact fixed set of scenarios: a stationary view, a short scroll and
-reversal, a larger page movement, zoom, connected and clipped passages, a dense
-view, textured lettering, and Stop during processing. Keep cold startup, warm
-uncached work, and cached revisits separate. Record build identity, source hashes,
-capture size, DPI, zoom, model/runtime configuration, and concurrent resource use.
+## Implementation Decisions
 
-For each scenario, measure navigation-end to first matching caption and to
-complete captions. Attribute time to input quieting, capture, pixel comparison,
-scroll verification, detection, recognition, translation, layout, and publication.
-Also measure source scrolling with translation off and on. Saved PNG exports
-run separately from timing trials. Use repeated, alternating baseline/candidate
-runs and report sample counts, median, p95, and worst observed delay. P95 means
-95% of measured samples are at or below that value.
+### Architecture and contracts
 
-Sample the app, OCR worker, and translation worker separately: physical working
-set, private commit, managed allocations and garbage collection, GPU allocation,
-and whole-machine available memory. Include paging and GPU-budget pressure;
-private commit is not physical RAM use. Reuse the existing measurement harnesses.
-For managed runtime telemetry, use a compatible version of
-[Microsoft's dotnet-counters](https://learn.microsoft.com/en-us/dotnet/core/diagnostics/dotnet-counters),
-with focused traces only when counters identify a problem.
+1. Retain the Windows .NET/WPF host, existing workers, native inference runtimes, and local processing. Preserve accepted FP16 OCR, Q8 weights/KV, bounded caches, source checks, and the validated source-size fix.
+2. Keep passages distinct from visual blocks. Recognition-only crop splits do not create bubbles; proximity or shared paper does not establish one thought.
+3. Extend passage assembly with ordered members, exact recognized text, grouping evidence, source-text completeness, container completeness, and content revision. A clipped border may contain a whole sentence; unseen or unreadable clauses cannot count as complete.
+4. Change translation's work unit to one complete confirmed passage. Retain indexed requests/results, cancellation, protocol draining, and bounded work. Return one plain Thai result rather than per-bubble JSON.
+5. Preserve canonical Thai independently of layout. Distribution uses ordered contiguous spans whose concatenation retains the canonical text. Thai phrases may move between lobes of the same thought without independently translating each Japanese fragment.
+6. Reuse Thai word/grapheme boundaries and real font measurement. Prefer natural phrase boundaries, then evaluate bounded fit candidates. Word segmentation is not a semantic parser. Try boundaries and permitted widths before reducing shared size; preserve the 12-DIP floor and never shorten or retranslate a bubble to fit.
+7. Retain complete associated fallback text or visible source with an explicit placement failure when natural local distribution fails. A margin result is not a local-typesetting pass.
+8. Separate translation and layout caches. Translation identity includes ordered source, languages, scope, model/prompt, and any adopted glossary revision; layout also depends on canonical Thai, ordered geometry, font/style, and scale/DPI. Screen coordinates are not semantic identity.
+9. Stage and commit all captions of a passage together through the existing publication mechanism. Other passages remain progressive. Preserve accepted distributions and styles through verified scrolling; recompute only for relevant changed inputs.
+10. Evaluate verified Japanese, actual OCR, and complete rendered scenes separately. Freeze approximately 100 reviewed passages, including at least 30 held out from tuning. A glossary may supply source-derived names/readings with provenance, never fixture answers or invented relationships.
+11. Whole-passage generation is the design direction, not proof of meaning. Run bounded hypotheses and independent review. Previously rejected precision/model routes remain rejected without new evidence. A failed candidate records a no-go and cannot satisfy the release's meaning requirement.
+12. Resolve one source-derived treatment across ordinary, display, and fallback rendering. Infer font character, foreground, outline, normalized weight, scale, and supported effects with confidence per property. Distinguish glyph interiors, outlines, halos, paper, and artwork.
+13. Preserve explicit-versus-Auto provenance through settings, resolution, and caches, including Normal, black, and None. Define migration without silently changing reader choices.
+14. Match appearance to a small set of installed, verified Thai-capable font categories. Check actual Thai marks, punctuation, numbers, and mixed Latin; keep a readable default when a category is unavailable. Exact source-font identification is unnecessary.
+15. Generalize solid colors and outlines first, then supported gradients, halos/shadows, and justified whole-run rotation. Fit effects and Thai marks as well as text advances. Preserve horizontal Thai instead of stacking individual characters.
+16. Apply phrase emphasis only when source-span evidence maps to meaning in canonical Thai. Proportional character offsets are invalid. Uncertain correspondence retains a consistent readable style and records the unreproduced emphasis.
+17. Qualify covers independently from style and placement. Preserve shared-paper, artwork-notch, darker/tinted, and crop-edge controls. A reliable color estimate does not justify reconstructing arbitrary artwork.
+18. Profile input quieting, capture, comparison, scroll verification, detection, recognition, translation, layout, and publication. Separate cold, warm uncached, cached, and dense scenarios; exports run outside timing trials.
+19. Audit real frame allocations, ownership, copies, and retained bytes. Remove unnecessary work and duplicate inference; move only proven pure CPU work off the UI thread. Reuse current caches, shared-memory transport, and background capture.
+20. Compare existing one-slot/four-slot modes with OCR and Comet resident. Fewer requests do not reclaim already allocated four-slot KV memory. Bound admission, cache bytes, and lifecycle retention; avoid per-scroll model unloading or forced GC.
+21. Evaluate Rust only after optimized C#. The initial candidate is scRGB-to-BGRA conversion if active and material. Keep capture lifecycle and WPF in their current owners; include interop overhead and exact color parity. A full rewrite requires separate evidence.
+22. Serialize heavy live-app, OCR, model, and replay experiments on this machine. Keep changes attributable, historical records intact, and remote-provider work deferred.
 
-Freeze a translation regression set from the observed errors and a separate
-holdout from unseen chapters. Start with approximately 100 reviewed passages,
-including at least 30 held out of prompt/model tuning. Include contrasting
-examples of names, speaker/recipient roles, passive voice, negation, numbers,
-relationships, idioms, and connected thoughts. Evaluate three inputs separately:
-verified Japanese text, actual OCR output, and the complete rendered view.
+### Implementation tasks
 
-## Resolve the reported flicker
+Each task has a separate implementation specification with scope, dependencies, behavior
+tests, acceptance checklist, and exclusions. Ready-for-agent means specified;
+prerequisites and promotion gates still apply.
 
-Extend the existing bounded trace only as needed to correlate caption identity,
-text, geometry, style, and visibility changes with navigation and capture
-generations. Match a recorded interval to the reader's observation. Preserve
-capture exclusion; native screenshots omit the caption layer, so acceptance
-also needs direct observation or a recording that can actually show it.
+| Task | Deliverable | Prerequisites | Completion evidence |
+| --- | --- | --- | --- |
+| [T01](reading-quality-tasks/T01.md) | Freeze evaluation scenes and establish timing, memory, and quality baseline | Checkpoint | Repeatable stage/resource measurements and reviewed development/holdout split. |
+| [T02](reading-quality-tasks/T02.md) | Reproduce and repair reported flicker | T01 | Original symptom correlated, repaired, and rechecked while stationary and navigating. |
+| [T03](reading-quality-tasks/T03.md) | Make passage membership and completeness explicit | T01 | Correct order/grouping through OCR, reuse, and progress, with independent-speaker controls. |
+| [T04](reading-quality-tasks/T04.md) | Translate each complete passage once | T03 | One canonical result, correct cache identity, bounded requests, and cancellation parity. |
+| [T05](reading-quality-tasks/T05.md) | Meet the Japanese-to-Thai meaning gate | T01, T04 | Independently reviewed critical meanings; failed candidates never promoted. |
+| [T06](reading-quality-tasks/T06.md) | Distribute canonical Thai naturally across visual blocks | T01, T03 | Lossless natural spans, readable fit, and complete fallback against reviewed Thai. |
+| [T07](reading-quality-tasks/T07.md) | Publish and reuse passages consistently | T04, T06 | No mixed revisions, stale publication, or unnecessary repartition during scrolling. |
+| [T08](reading-quality-tasks/T08.md) | Recover required OCR and stylized-text coverage | T01, T03 | Detection/recognition/downstream coverage against independent annotations. |
+| [T09](reading-quality-tasks/T09.md) | Recover safe local placement and complete covers | T01, T03 | Correct associations, artwork protection, readable fallback, and stable source scale. |
+| [T10](reading-quality-tasks/T10.md) | Generalize source-style evidence and user overrides | T01 | Consistent treatment, per-property confidence, and Normal/black/None migration controls. |
+| [T11](reading-quality-tasks/T11.md) | Match Thai font character and hierarchy | T09, T10 | Qualified glyphs and body/title/shout/aside hierarchy at reading size. |
+| [T12](reading-quality-tasks/T12.md) | Extend supported gradients, outlines, and halos | T09, T10, T11 | Positive/negative treatment matrix with complete effect bounds and protected artwork. |
+| [T13](reading-quality-tasks/T13.md) | Preserve meaningful inline emphasis | T04, T05, T06, T10 | Correct Thai phrase correspondence without invented or duplicated content. |
+| [T14](reading-quality-tasks/T14.md) | Reduce frame copying, retained memory, and measured UI pixel work | T01 | Matched allocation/timing gains without pixel or cancellation regressions. |
+| [T15](reading-quality-tasks/T15.md) | Reduce redundant inference and tune worker resource use | T04, T07, T14 | Safe rescans/reuse, justified concurrency, memory plateau, and clean lifecycle. |
+| [T16](reading-quality-tasks/T16.md) | Decide the Rust conversion experiment | T01, T14 | Measured adopt/no-port decision versus optimized C# with boundary and reading gates. |
+| [T17](reading-quality-tasks/T17.md) | Qualify final reading and prepare release evidence | T02–T15; T16 disposition | Sustained checks and ten complete chapters pass on the exact candidate. |
 
-Use the evidence to select the repair:
+After T01, flicker, passage contracts, source-style evidence, OCR diagnosis, and
+memory profiling can progress independently. T06 develops with reviewed Thai
+before T05 passes; promotion of integrated reading still requires semantic
+qualification. T16 may finish with a documented no-port decision. Failed meaning
+or source-coverage work cannot be waived by closing a task.
 
-- If input causes unnecessary suspension, correct input scoping or classification.
-- If stationary capture pixels repeatedly invalidate captions, reproduce the
-  changed pixels and correct capture/comparison behavior while retaining real
-  source-change detection.
-- If progressive results replace or move valid captions, preserve accepted
-  passage identity and commit the affected changes consistently.
-- If the caption tree stays stable while visible output flashes, investigate
-  WPF/window composition instead of changing OCR or translation.
+Reuse existing issues for navigation (T02), fitting (T06), OCR coverage (T08),
+containment (T09), style controls (T10), and release qualification (T17).
+Preserve the earlier planning issue as history. Existing Thai wrapping, readable
+floor, anchors, replay, and qualified-color behavior remain regression gates
+where implementation already exists. Remote-provider tasks remain deferred.
 
-Do not equate a shorter timeout with a flicker repair. Source matching,
-cancellation, generation checks, and artwork protection remain mandatory.
-Keep a regression that fails on the actual cause, test original navigation and
-layout-failure cases, and remove temporary tracing after diagnosis.
+## Testing Decisions
 
-## Repair translation and presentation
+### Test boundaries
 
-Prioritize meaning errors over stylistic polish: a name becoming an ordinary
-word, the recipient becoming the actor, praise becoming an insult, an affirmative
-answer becoming a question, and repeated or omitted clauses. Score fluency
-separately so natural Thai cannot compensate for an incorrect proposition.
+Use the existing captured-view/session-to-caption flow as the principal acceptance
+boundary. Fixed-text replay isolates layout and styling; complete-processing
+replay exercises OCR and translation; the session harness exercises navigation,
+progressive results, cancellation, and Stop. Avoid a parallel test framework.
 
-Use whole-passage translation followed by natural distribution across visual
-blocks as the design direction. Earlier whole-passage model trials failed meaning
-checks, so this architecture still requires a model/prompt combination that
-preserves the complete thought. Evaluate a source-derived name glossary with
-readings and confidence separately against unseen names and name/common-word
-ambiguities. Avoid title-specific replacement rules or putting expected answers
-into the prompt. Include model, prompt, and glossary identity in affected cache
-invalidation if those experiments are adopted.
+Good tests start with source content and reader actions and assert complete text,
+correct association, readable placement, protected artwork, stable presentation,
+and absence of stale results. They do not assert private helper calls or internal
+data structures. Fixed translations cannot establish model quality. Use small
+contract tests only where malformed worker input or native buffer safety cannot
+be reliably exercised through the higher boundary.
 
-If controlled context and scope changes cannot meet the meaning gate, evaluate
-a bounded model shortlist on verified Japanese before attempting integration.
-Require quality, OCR/model co-residency, and matched latency results before
-promotion. Do not repeat rejected configurations without a new hypothesis.
+Prior art includes fourteen captured-view replays, publication-order and source-
+scale controls, layout-hold/session checks, color-style controls, scroll alignment,
+OCR crop/scroll checks, and reviewed model trials. Extend these with synthetic or
+redistribution-safe controls. Private source images and transcripts stay local,
+including during issue publication.
 
-Handle detection and recognition failures independently: sound effects,
-stylized/textured text, voiced marks, furigana, crop context, and scroll-position
-variation. Compare human annotations with actual detected regions; a list of
-successful translations cannot expose text that was never detected.
+### Acceptance matrix
 
-For connected, open, and clipped containers, recover one correctly associated
-caption per intended visual block without joining unrelated speakers. Preserve
-source lettering until replacement is qualified. Check cover completeness,
-artwork/border preservation, local placement, Thai line breaking, and visible
-glyph dimensions independently. Keep the validated size fix and its darker/tinted
-controls; extend source-scale calibration only with paired visual evidence.
-Check source-derived weight and hierarchy, titles, and small asides separately
-from font size. Run the saved shared-paper, artwork-notch, and crop-edge negative
-controls before accepting container grouping changes.
-
-### Translate the complete thought and then place it
-
-The existing [Auto layout design](../auto-layout-redesign.md) translates each
-block with shared passage context. The new direction replaces that generation
-step for confirmed passages: treat the connected text as complete sentences,
-produce one coherent Thai rendering, then distribute its phrases across the
-original visual blocks. Keep the existing distinction between a passage and its
-visual blocks; recognition-only crop splits do not create more bubbles.
-
-```mermaid
-flowchart LR
-    A[Ordered source blocks in a confirmed passage] --> B[Translate the complete thought once]
-    B --> C[Choose natural Thai phrase boundaries]
-    D[Lobe interiors and source emphasis] --> C
-    C --> E[Measure and fit each visual block]
-    E --> F[Publish the complete passage together]
-```
-
-1. **Confirm the passage.** Use observed connections, reading order, and sentence
-   continuity. Proximity or shared white paper alone cannot combine independent
-   speakers. Preserve block identities, punctuation, and source emphasis. Do not
-   invent an unseen continuation when part of the passage is clipped. Track text
-   completeness separately from container completeness: a clipped border can
-   still contain the whole source sentence.
-2. **Generate one canonical translation.** Supply every recognized block in the
-   passage in order. Preserve names, actor/recipient roles, negation, and every
-   proposition. Other bubbles on the captured view remain separate requests.
-3. **Choose natural breaks in that translation.** Prefer clause and phrase
-   boundaries that preserve the buildup, reaction, or punchline. Thai word order
-   may differ from Japanese; source-character counts and lobe area are not
-   translation boundaries. Consider block association and safe capacity together.
-   A Thai phrase can move to another lobe of the same continuous thought; each
-   bubble need not independently translate its Japanese fragment or contain a
-   complete sentence. Preserve the passage's established reading order.
-   Explore boundary suggestions against fixed Thai text before introducing a
-   second model call; any such call must be bounded and included in latency tests.
-4. **Fit without changing the meaning.** Measure candidates with the existing
-   Thai layout path. Adjust boundaries, line breaks, and allowed width before
-   reducing the shared body size within existing limits. Never independently
-   retranslate or shorten a bubble just to fill it. If natural distribution cannot
-   fit, preserve the full translation in an associated readable fallback and
-   record the local-placement failure.
-5. **Validate and publish as one passage.** Require exactly one occurrence of
-   every translated phrase, correct reading order, valid block association, and
-   no lost words or marks. Compare the concatenated fragments with the canonical
-   text, allowing only defined layout separators; that structural check does not
-   establish semantic accuracy. Publish a passage's captions together while
-   unrelated ready passages can still appear progressively.
-
-Keep the existing indexed plain-text response protocol for the first experiment;
-submit one job per complete confirmed passage rather than requesting per-bubble
-JSON. Reuse the current group fitter, Thai word boundaries, deferred groups, and
-canvas commit. Update session readiness so a final OCR result cannot silently
-turn an incomplete declared passage into a complete one. Bound passage input and
-output sizes explicitly; report over-budget work rather than dropping clauses.
-
-Cache translation by the ordered source passage and translation configuration.
-Cache its distribution separately by text, source associations, style, and
-available geometry. A zoom or font change should normally trigger fitting only;
-newly recognized source text invalidates the passage translation. Preserve
-generation checks and source verification when a clipped sibling reappears.
-Pure scrolling should move the accepted captions without repartitioning their
-text. Do not use screen-coordinate passage IDs as semantic cache identity.
-
-First validate distribution using independently reviewed canonical Thai, then
-test the model and complete pipeline on unchanged Japanese sources. Start with
-two- and three-lobe chains, unequal lobe sizes, Thai/Japanese word-order
-differences, emphasis in one lobe, and the known duplicated ending. Include
-independent adjacent speakers and partially visible chains as negative controls.
-Review complete meaning and natural reading separately from geometric fit.
-Reuse the existing Thai segmentation and shaping: Unicode distinguishes legal
-break opportunities from width-based fitting, and Thai can require language-
-specific boundary analysis. [Unicode line breaking](https://www.unicode.org/reports/tr14/)
-
-### Broaden automatic caption styling
-
-The pink-yellow case already has a narrow source-derived treatment.
-[DisplayLettering](../../src/Translumo/Local/DisplayLettering.cs) recognizes
-yellow/white lettering on red or pink bands, samples its fill and outline, and
-renders a gradient and stroke/halo. Its color and geometry thresholds deliberately
-restrict coverage. This is a useful starting point for broader source styling;
-it does not identify arbitrary fonts or qualify arbitrary artwork reconstruction.
-
-Extend [CaptionStyle](../../src/Translumo/Local/CaptionStyle.cs) and the existing
-renderer in small deliveries:
-
-| Delivery | Automatic behavior | Required evidence |
-| --- | --- | --- |
-| A. General lettering treatment | Infer solid foreground, contrasting outline, relative stroke weight, and source-relative scale across ordinary dialogue, narration, reactions, titles, and small asides. | Separate lettering from paper, borders, and artwork; use paired ordinary/emphasized examples. |
-| B. Thai typeface matching | Choose among a small set of installed, verified Thai-capable faces with suitable regular, formal/serif, rounded, handwritten, or heavy display appearance. | Check the actual translated glyphs and tone/vowel marks; use the readable default when a suitable face is unavailable. |
-| C. Rich display treatment | Generalize supported two-color gradients, outline thickness/color, and simple shadow or halo; then assess modest whole-run rotation where source evidence warrants it. | Each added treatment needs positive examples, artwork negative controls, and live readability checks. |
-| D. Emphasized phrases | Preserve colored or heavier words inside a passage after source-span and Thai-phrase association are reliable. | Align the meaning of the emphasized phrase; never transfer a color by proportional Japanese/Thai character offsets. |
-
-Infer each property separately. Reliable color evidence does not imply reliable
-font identity, role, or permission to cover the background. Style describes the
-source lettering's visual character; it should not guess an emotion from the
-translation or treat every dark background as narration. Preserve deliberate
-emphasis within a passage while keeping ordinary body blocks consistent.
-The saved color example also has blue and pink/red phrases within ordinary
-dialogue and yellow/white heading runs. A single style for the whole text region
-cannot reproduce those distinctions; delivery D must preserve them explicitly.
-
-Retain explicit user choices, including explicit Normal weight or black text,
-instead of confusing them with unspecified defaults. Preserve that distinction
-through settings, style resolution, and cache keys, with a defined migration
-for existing settings. Use the current WPF text
-path for Thai shaping and font measurement. Avoid separating combining marks or
-imitating vertical Japanese by stacking individual Thai characters. WPF already
-provides international text layout and OpenType services; a new shaping engine
-is not required for this first delivery.
-[Microsoft text formatting](https://learn.microsoft.com/en-us/dotnet/desktop/wpf/advanced/advanced-text-formatting)
-Fit the actual glyph, Thai mark, outline, and halo bounds as well as the text
-advance so added decoration cannot clip marks or cross the protected artwork.
-
-Qualify the source cover independently. When a font/color match is confident but
-background reconstruction is unsafe, preserve the source artwork and provide a
-readable associated caption. Broader style detection must not widen the existing
-pink-yellow cover mask indiscriminately.
-Resolve one source-derived treatment for ordinary, display, and fallback paths.
-Reuse existing masks and estimates; distinguish glyph interiors from outlines,
-halos, paper, and artwork before sampling color or normalized stroke weight.
-
-Analyze small source regions once and cache the accepted treatment against source
-identity. Retain it through verified scrolling; remeasure for zoom or font changes.
-Do not resample a new style on every caption update. Use confidence thresholds
-that keep uncertain estimates from alternating between styles, and bound retained
-pixel/mask bytes. Include style analysis, text measurement, and effect drawing in
-the timing and memory baseline.
-
-Expand existing color-style and replay checks with unseen colored lettering,
-black/white outlined narration, body versus shout pairs, small asides, titles over
-artwork, textured sound effects, unavailable fonts, explicit overrides, and clipped
-or zoomed copies of the same text. Require intact Thai marks, readable contrast,
-correct hierarchy, protected artwork, and no style flicker in live reading.
-
-## Reduce delay and memory pressure
-
-Optimize in this order, promoting only measured improvements:
-
-1. **Remove repeated frame work.** Count full-frame copies, retained bitmaps,
-   snapshot conversions, hashing, and region comparisons. A single 3840 by 2160
-   BGRA buffer is about 31.6 MiB. Reuse safely owned unchanged data and release
-   obsolete generations promptly. Any no-new-frame fast path must still handle
-   target changes, navigation, capture recovery, and newly visible source text.
-2. **Keep expensive pixel analysis off the UI thread when justified.** Profile
-   comparison, scroll proofs, and cold cover analysis. Move pure work only after
-   defining frame ownership and cancellation; keep WPF measurement/publication
-   on its required thread. Preserve existing pixel and layout results.
-3. **Avoid redundant inference.** Audit the existing OCR, passage, translation,
-   and caption reuse paths. Investigate exposed-area recognition with enough
-   context for clipped and connected passages. Do not skip a rescan simply
-   because retained text matches: the observed short scroll revealed more regions.
-4. **Tune existing concurrency within a measured budget.** Compare supported
-   one-slot and four-slot translation modes under matched conditions with OCR
-   resident. Add other slot counts only if results justify the protocol and test
-   changes. Measure first-caption delay as well as throughput. Audit cache bytes
-   and frame retention before increasing caches or workers.
-5. **Evaluate worker lifecycle deliberately.** Measure Stop, idle, restart, and
-   close. Release session-owned frames and tasks; compare retaining warm workers
-   with unloading idle workers, including restart cost. Do not force collection
-   or unload/reload models on every scroll.
-
-The machine record describes roughly 14 GiB of host memory and a 6 GiB GPU.
-Set app resource budgets from current measured peaks with OCR, translation, and
-Comet together. Under pressure, bound the app's own work and retained data;
-never assume closing unrelated applications is the optimization. Smaller models,
-lower precision, shorter context, and smaller output limits must pass the same
-meaning and completeness gates as the baseline.
-
-The upstream [llama.cpp server documentation](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)
-describes slot, context, cache, and metrics controls. Verify every proposed
-option against the project's pinned executable before using it; this plan does
-not require a runtime upgrade.
-
-### Evaluate a focused Rust component
-
-The [Rust feasibility research](rust-performance-feasibility.md) recommends
-keeping WPF, Thai layout, and the existing native inference runtimes. Translation
-already executes in llama.cpp/CUDA; OCR already executes in ONNX Runtime with
-device I/O binding. Rewriting their orchestration alone cannot be assumed to
-reduce model memory or inference time.
-
-The first concrete candidate is the scRGB-to-BGRA conversion in
-[DesktopDuplicationCapture.ReadStaging](../../src/Translumo/Local/DesktopDuplicationCapture.cs).
-It currently copies rows through managed staging arrays. Confirm this conversion
-is active and material in normal reading before prototyping; other capture paths
-may receive no benefit. First remove avoidable copying in C#, then compare an
-equivalent Rust DLL using the same algorithm and borrowed buffers. Keep capture
-lifecycle, cancellation, and WPF rendering in their current owners.
-
-The comparison must include interop overhead, exact color parity, allocations,
-whole-capture latency, and source stutter with OCR and translation resident.
-Identical buffers can mean no Rust memory advantage. Adopt the DLL only for a
-repeatable useful gain over optimized C#, with a C# fallback and no quality or
-stability regression. A full rewrite is outside the recommended implementation
-sequence; model, paging, and navigation bottlenecks need their own remedies.
-
-## Proposed acceptance targets
-
-These are initial engineering targets, not achieved results or latency promises.
-Confirm their feasibility after milestone 1; record any revision explicitly.
-Safety, meaning, and completeness requirements do not relax to meet speed goals.
-
-| Area | Target |
+| Area | Required evidence or proposed performance target |
 | --- | --- |
-| Stationary stability | Zero unexplained caption flashes or reflows during a 5-minute stationary check after completion. |
-| Navigation correctness | Zero stale or misaligned captions and zero late publications after Stop in at least 30 mixed navigation/Stop trials. |
-| Cached short scroll | P95 matching-caption restoration at or below 500 ms after source motion ends. |
-| Warm ordinary view | P95 first matching caption at or below 1 second; complete captions at or below 3 seconds for the fixed 1-to-8-region scenario. |
-| Dense views and cold start | Establish separate baselines; seek at least 25% reduction in warm dense-view p95 completion, with no worse first-caption tail or quality. Report cold startup separately. |
-| UI work | Preserve the existing renderer-only 16.67 ms median repeated-view target; measure source stutter independently. |
-| Memory | No sustained upward trend across a 30-minute forward/back reading loop after cache warmup; no cumulative frames, tasks, workers, or GPU allocations across 10 Start/Stop cycles. |
-| Resource headroom | Initial goal: at least 1 GiB available host RAM and 512 MiB free GPU memory under the matched normal workload, with no sustained paging or GPU-budget spill attributable to the app. Set the app's budget after measuring other resident use. |
-| Translation meaning | Zero critical role, negation, relationship, numeric, or proposition-loss errors on the frozen regression and holdout sets; zero duplicated passage clauses. Track lesser wording errors separately. |
-| Connected bubbles | One complete passage translation distributed into natural Thai phrases, with no dropped or duplicated content, incorrect speaker association, or forced character-count splits. Check meaning, reading rhythm, and fit separately. |
-| Automatic style | Source-supported typeface character, weight, color, outline, and relative emphasis across the expanded scene matrix; intact Thai marks, respected user overrides, protected artwork, and stable style during navigation. |
-| Source and visual quality | All required passages in the annotated acceptance scenes detected, recognized, translated, and legibly associated; no artwork damage, missing replacement text, or unexplained size jumps. |
-| Reading acceptance | Ten distinct complete chapters pass source coverage, meaning, placement, navigation, zoom, and Stop checks on the final candidate. |
+| Flicker | No unexplained flash/reflow in a five-minute completed stationary view; retest the reader's actual failing sequence. |
+| Navigation and Stop | At least 30 mixed trials with no stale/misaligned captions or late publication. Preserve qualified two-physical-pixel drift checks under pure translation. |
+| Connected passages | Every canonical span used once in order; natural two/three-lobe reading, no mixed revisions, complete fallback for impossible fit. |
+| Meaning | Zero critical role, negation, relationship, numeric, or proposition-loss errors and no introduced duplicate clauses in regression and unseen holdouts; fluency scored separately. |
+| OCR | All required annotated passages detected, recognized, translated, and legibly associated; each failed stage reported separately. |
+| Presentation | No artwork damage, clipped marks/effects, unreadable fallback, unexplained size jumps, or guessed phrase emphasis in the qualified matrix. |
+| Cached scroll | Proposed p95 restoration within 500 ms after source motion ends; first measure the existing 450 ms quiet gate and capture observations. |
+| Warm ordinary view | Proposed p95 first matching caption within one second and complete captions within three seconds for fixed one-to-eight-region views. |
+| Dense views and startup | Separate baselines; seek at least 25% lower warm dense-view p95 completion without worse first-caption tail or quality. |
+| Rendering | Preserve renderer-only 16.67 ms median unchanged-view target; measure source stutter independently. |
+| Memory/lifecycle | No sustained growth after warmup across a 30-minute reading loop; no cumulative frames/tasks/workers/GPU allocations over ten Start/Stop cycles. |
+| Resource reserve | Initial goal: 1 GiB available RAM and 512 MiB free GPU memory under matched normal load, without sustained app-attributable paging/spill. |
+| Rust | Exact pixels, safe boundary validation, cancellation parity, and useful improvement over optimized C# including interop/copy costs; a fast isolated loop is insufficient. |
+| Final reading | Ten distinct complete chapters pass coverage, meaning, required local placement, styling, navigation, zoom, and Stop on one final candidate. |
 
-The cached-scroll target depends on the existing 450 ms input quiet gate and
-subsequent capture observations. Measure their overlap and contribution before
-choosing a repair; faster rendering or translation alone may not reach 500 ms.
-Any scheduling change must retain evidence that the source has settled.
+Performance numbers are proposed targets. T01 confirms feasibility and records
+revisions before judging optimizations. Meaning, complete text, artwork protection,
+and stale-result rejection cannot weaken to meet timing. Report sample counts,
+p50/p95, worst delay, noise, and matched load. Distinguish physical working set,
+private commit, GPU allocations, available system memory, and paging.
 
-Passing a finite translation set is a regression gate, not a guarantee for all
-Japanese text. Sustained live reading remains necessary. A margin fallback may
-preserve readability but cannot count as a local-typesetting pass where that
-scene requires local placement.
+Native screenshots currently omit the caption layer. Live acceptance therefore
+needs direct reader observation or a recording that shows the layer, preserving
+normal capture exclusion. Whole-window visibility tracing cannot prove individual
+captions did not flicker.
 
-## First implementation batch
+## Out of Scope
 
-1. Finish matching the reported flicker to an observed sequence, including
-   individual-caption changes; preserve the failing case before editing behavior.
-2. Freeze the semantic regression/holdout split and produce one baseline report
-   containing stage timings, source coverage, meaning verdicts, and memory peaks.
-3. Repair the first reproduced flicker cause. In parallel, run one bounded
-   whole-passage translation and distribution experiment. Extend automatic style
-   evidence on saved scenes, beginning with solid color, weight, outline, and
-   scale. Profile frame copies and allocations without changing model precision
-   or adding workers; use the result to decide whether a Rust comparison is useful.
+- Remote translation, paid API trials, provider integration, and reader-content uploads; that backlog remains independent and deferred.
+- A wholesale Rust rewrite, new UI framework, replacement shaping engine, or native inference rewrite merely to change language.
+- Exact arbitrary font identification/generation, unnecessary font downloads/bundling, and general artwork reconstruction.
+- Unbounded model sweeps, fixture-specific answer rules, or precision/context/output changes that bypass semantic gates.
+- New always-resident GPU models, unlimited workers, or settings/abstractions without a measured implementation need.
+- Universal quality claims, unsupported hardware/background claims, or release acceptance based only on saved replays.
+- Starting implementation, pushing the checkpoint, changing the launcher, or publishing a release during this specification-writing task.
 
-Then choose the next optimization from measured cost. Each change carries its
-reproduction, focused regression, relevant existing checks, before/after results,
-and a live recheck of the affected scenes. Finish with diagnostic cleanup,
-final-build identity checks, full reading qualification, and release verification.
-Dates and speedup estimates follow the baseline and confirmed causes.
+## Further Notes
+
+The local checkpoint preserves thirty source, test, and documentation files.
+Recorded fourteen-view replay and session/navigation checks passed before the
+checkpoint; no tests were rerun merely to commit it. Temporary bounded flicker
+tracing remains diagnostic work and must be removed or disabled before final
+qualification. The checkpoint has not been pushed.
+Implementation agents need a checkout containing this checkpoint; an older
+remote checkout must not be treated as the implementation baseline.
+
+Earlier whole-passage trials changed roles or omitted details; semantic quality
+and natural distribution therefore have independent gates. The pink-yellow
+treatment is an existing narrow implementation, while broader typeface, gradient,
+and phrase emphasis remain new work.
+
+Translation already executes in native llama.cpp/CUDA and OCR uses ONNX Runtime
+with device I/O binding. Replacing orchestration cannot be credited automatically
+with model-memory savings. One 3840 by 2160 BGRA buffer occupies about 31.6 MiB;
+removing real copies may matter more than changing an equivalent loop's language.
+
+Each task retains a reproduction, relevant existing checks, before/after evidence,
+and limitations. Final qualification prepares release evidence for the exact
+candidate; release publication follows its own applicable workflow. Older issues
+are not automatically closed, and the deferred API backlog remains unchanged.

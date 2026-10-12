@@ -6,7 +6,7 @@ Based on the [print-edition references](manga-typesetting-reference.md) and
 [live QA findings](performance-0.2.0.md#computer-use-retry-and-live-reference-qa--2026-10-01).
 Live screen QA and flicker fixes are in scope as of the user's October 8 continuation.
 
-The [October 12 improvement plan](plans/reading-quality-performance.md#translate-the-complete-thought-and-then-place-it)
+The [reading implementation specification](plans/reading-quality-performance.md#architecture-and-contracts)
 updates the translation design to generate one coherent passage and distribute
 its Thai phrases across visual blocks. The per-block generation described below
 records the earlier design and current implementation; the passage-first update
