@@ -4,9 +4,10 @@ Prepared 2026-10-13. Code checkpoint: 2e1f7b4bd261c2ae9ac109fcdeabc3362a33aff9
 on local-translator. This specification replaces the earlier improvement-plan
 draft and defines the remaining work; it does not claim these features pass today.
 
-Publication status: the parent and task specifications are saved locally. GitHub
-publication is pending write access; the CLI is signed out and the connected app
-returned a permission error. No issue was created or changed by this spec task.
+Publication status: published as [GitHub issue #19](https://github.com/Ne0EX/translator-window/issues/19)
+on 2026-10-13, with seventeen linked task issues (eleven new and six updated).
+The parent and all tasks carry the ready-for-agent label; task prerequisites and
+promotion gates still apply.
 
 ## Problem Statement
 
@@ -119,23 +120,23 @@ prerequisites and promotion gates still apply.
 
 | Task | Deliverable | Prerequisites | Completion evidence |
 | --- | --- | --- | --- |
-| [T01](reading-quality-tasks/T01.md) | Freeze evaluation scenes and establish timing, memory, and quality baseline | Checkpoint | Repeatable stage/resource measurements and reviewed development/holdout split. |
-| [T02](reading-quality-tasks/T02.md) | Reproduce and repair reported flicker | T01 | Original symptom correlated, repaired, and rechecked while stationary and navigating. |
-| [T03](reading-quality-tasks/T03.md) | Make passage membership and completeness explicit | T01 | Correct order/grouping through OCR, reuse, and progress, with independent-speaker controls. |
-| [T04](reading-quality-tasks/T04.md) | Translate each complete passage once | T03 | One canonical result, correct cache identity, bounded requests, and cancellation parity. |
-| [T05](reading-quality-tasks/T05.md) | Meet the Japanese-to-Thai meaning gate | T01, T04 | Independently reviewed critical meanings; failed candidates never promoted. |
-| [T06](reading-quality-tasks/T06.md) | Distribute canonical Thai naturally across visual blocks | T01, T03 | Lossless natural spans, readable fit, and complete fallback against reviewed Thai. |
-| [T07](reading-quality-tasks/T07.md) | Publish and reuse passages consistently | T04, T06 | No mixed revisions, stale publication, or unnecessary repartition during scrolling. |
-| [T08](reading-quality-tasks/T08.md) | Recover required OCR and stylized-text coverage | T01, T03 | Detection/recognition/downstream coverage against independent annotations. |
-| [T09](reading-quality-tasks/T09.md) | Recover safe local placement and complete covers | T01, T03 | Correct associations, artwork protection, readable fallback, and stable source scale. |
-| [T10](reading-quality-tasks/T10.md) | Generalize source-style evidence and user overrides | T01 | Consistent treatment, per-property confidence, and Normal/black/None migration controls. |
-| [T11](reading-quality-tasks/T11.md) | Match Thai font character and hierarchy | T09, T10 | Qualified glyphs and body/title/shout/aside hierarchy at reading size. |
-| [T12](reading-quality-tasks/T12.md) | Extend supported gradients, outlines, and halos | T09, T10, T11 | Positive/negative treatment matrix with complete effect bounds and protected artwork. |
-| [T13](reading-quality-tasks/T13.md) | Preserve meaningful inline emphasis | T04, T05, T06, T10 | Correct Thai phrase correspondence without invented or duplicated content. |
-| [T14](reading-quality-tasks/T14.md) | Reduce frame copying, retained memory, and measured UI pixel work | T01 | Matched allocation/timing gains without pixel or cancellation regressions. |
-| [T15](reading-quality-tasks/T15.md) | Reduce redundant inference and tune worker resource use | T04, T07, T14 | Safe rescans/reuse, justified concurrency, memory plateau, and clean lifecycle. |
-| [T16](reading-quality-tasks/T16.md) | Decide the Rust conversion experiment | T01, T14 | Measured adopt/no-port decision versus optimized C# with boundary and reading gates. |
-| [T17](reading-quality-tasks/T17.md) | Qualify final reading and prepare release evidence | T02–T15; T16 disposition | Sustained checks and ten complete chapters pass on the exact candidate. |
+| [T01](https://github.com/Ne0EX/translator-window/issues/20) | Freeze evaluation scenes and establish timing, memory, and quality baseline | Checkpoint | Repeatable stage/resource measurements and reviewed development/holdout split. |
+| [T02](https://github.com/Ne0EX/translator-window/issues/8) | Reproduce and repair reported flicker | T01 | Original symptom correlated, repaired, and rechecked while stationary and navigating. |
+| [T03](https://github.com/Ne0EX/translator-window/issues/21) | Make passage membership and completeness explicit | T01 | Correct order/grouping through OCR, reuse, and progress, with independent-speaker controls. |
+| [T04](https://github.com/Ne0EX/translator-window/issues/22) | Translate each complete passage once | T03 | One canonical result, correct cache identity, bounded requests, and cancellation parity. |
+| [T05](https://github.com/Ne0EX/translator-window/issues/23) | Meet the Japanese-to-Thai meaning gate | T01, T04 | Independently reviewed critical meanings; failed candidates never promoted. |
+| [T06](https://github.com/Ne0EX/translator-window/issues/7) | Distribute canonical Thai naturally across visual blocks | T01, T03 | Lossless natural spans, readable fit, and complete fallback against reviewed Thai. |
+| [T07](https://github.com/Ne0EX/translator-window/issues/24) | Publish and reuse passages consistently | T04, T06 | No mixed revisions, stale publication, or unnecessary repartition during scrolling. |
+| [T08](https://github.com/Ne0EX/translator-window/issues/12) | Recover required OCR and stylized-text coverage | T01, T03 | Detection/recognition/downstream coverage against independent annotations. |
+| [T09](https://github.com/Ne0EX/translator-window/issues/6) | Recover safe local placement and complete covers | T01, T03 | Correct associations, artwork protection, readable fallback, and stable source scale. |
+| [T10](https://github.com/Ne0EX/translator-window/issues/11) | Generalize source-style evidence and user overrides | T01 | Consistent treatment, per-property confidence, and Normal/black/None migration controls. |
+| [T11](https://github.com/Ne0EX/translator-window/issues/25) | Match Thai font character and hierarchy | T09, T10 | Qualified glyphs and body/title/shout/aside hierarchy at reading size. |
+| [T12](https://github.com/Ne0EX/translator-window/issues/26) | Extend supported gradients, outlines, and halos | T09, T10, T11 | Positive/negative treatment matrix with complete effect bounds and protected artwork. |
+| [T13](https://github.com/Ne0EX/translator-window/issues/27) | Preserve meaningful inline emphasis | T04, T05, T06, T10 | Correct Thai phrase correspondence without invented or duplicated content. |
+| [T14](https://github.com/Ne0EX/translator-window/issues/28) | Reduce frame copying, retained memory, and measured UI pixel work | T01 | Matched allocation/timing gains without pixel or cancellation regressions. |
+| [T15](https://github.com/Ne0EX/translator-window/issues/29) | Reduce redundant inference and tune worker resource use | T04, T07, T14 | Safe rescans/reuse, justified concurrency, memory plateau, and clean lifecycle. |
+| [T16](https://github.com/Ne0EX/translator-window/issues/30) | Decide the Rust conversion experiment | T01, T14 | Measured adopt/no-port decision versus optimized C# with boundary and reading gates. |
+| [T17](https://github.com/Ne0EX/translator-window/issues/13) | Qualify final reading and prepare release evidence | T02–T15; T16 disposition | Sustained checks and ten complete chapters pass on the exact candidate. |
 
 After T01, flicker, passage contracts, source-style evidence, OCR diagnosis, and
 memory profiling can progress independently. T06 develops with reviewed Thai
@@ -209,7 +210,7 @@ captions did not flicker.
 - Unbounded model sweeps, fixture-specific answer rules, or precision/context/output changes that bypass semantic gates.
 - New always-resident GPU models, unlimited workers, or settings/abstractions without a measured implementation need.
 - Universal quality claims, unsupported hardware/background claims, or release acceptance based only on saved replays.
-- Starting implementation, pushing the checkpoint, changing the launcher, or publishing a release during this specification-writing task.
+- Pushing the checkpoint, changing the launcher, or publishing a release as part of this specification. Implementation tasks prepare and qualify the candidate; release publication follows its own workflow.
 
 ## Further Notes
 
