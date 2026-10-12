@@ -186,6 +186,11 @@ failures. That mismatch is not evidence of stale source association.
 
 ## Repeated-view performance
 
+Before a new baseline/candidate comparison, use the frozen [T01 prospective
+measurement protocol v1](../../docs/plans/reading-quality-tasks/implementation-evidence/T01-measurement-protocol-v1.md).
+It declares paired counts/order/noise and resource/live observation limits.
+Existing renderer timing remains exploratory; future live measurements are uncollected.
+
 For the opt-in repeated-view rendering budget:
 
 ```powershell
