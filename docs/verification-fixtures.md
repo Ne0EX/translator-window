@@ -49,18 +49,29 @@ stay under ignored `.cache/implement-spec/corpus/`; none are included in this
 repository. An annotation denominator must come from direct source inspection,
 including visible passages that detection or recognition misses.
 
-The initial local draft records 60 passages and distinct chart/sign labels from
-12 PDF pages. It records PDF/image hashes, page indexes, rendered pixel bounds,
-ordered visual blocks, visible readings, completeness, role/proposition/negation/
-numeric meanings, and explicit source ambiguities. Its reviewer provenance is
-agent visual review independent of OCR results; it is not a claim of native
-Japanese or Thai review. Thirty passages are reserved before new tuning as
-holdout candidates. No recorded tuning exposure was found for the first six
-pages in the inspected repository evidence, but undocumented history remains
-unknown: the candidates do not yet qualify as verified untouched holdouts.
+The versioned local source draft now records 100 passages and distinct chart/
+sign labels from 23 PDF pages, plus 31 supplemental sound-effect or incidental
+text regions. Eleven unresolved region groups retain explicit unknown readings
+instead of disappearing from the denominator. Records include PDF/image hashes,
+page indexes, rendered pixel bounds, ordered visual blocks, visible readings,
+completeness, critical source meanings, and ambiguities.
 
-This draft is incomplete. Sound effects, small incidental lettering, complete
-container/protected-artwork expectations, canonical Thai judgments, and a second
-source review remain open. Do not count it as a whole-page coverage denominator
-or as satisfying the approximately 100 reviewed passages / 30 untouched holdouts
-gate. Candidate exposure must be recorded if later tuning uses any of them.
+Version 1 remains unchanged. A separate agent independently inspected its 60
+main source/English proposition records against the rendered source and reported
+one meaning clarification and missing source metadata. Version 2 links that
+review, applies the corrections, and adds 40 passage records pending independent
+review. This is source inspection independent of OCR output; T01 does not require
+a human or native reviewer by name. Canonical Thai judgments remain unreviewed.
+
+Thirty passages remain reserved before new tuning as holdout candidates. No
+recorded tuning exposure was found for the first six pages in the inspected
+repository evidence, but undocumented history remains unknown: the candidates
+do not yet qualify as verified untouched holdouts. Diagnostic inference has not
+been run on the new annotations.
+
+The draft is still incomplete. Stylized effects, small incidental lettering,
+complete container/protected-artwork expectations, canonical Thai judgments,
+and independent review of the 40 new passages remain open. Do not count the
+draft as a whole-page coverage denominator or as satisfying the approximately
+100 reviewed passages / 30 untouched holdouts gate. Record candidate exposure
+if later tuning uses any reserved passages.
