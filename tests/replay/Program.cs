@@ -17,7 +17,7 @@ using Translumo.Local;
 using Drawing = System.Drawing;
 using Forms = System.Windows.Forms;
 
-internal static class Program
+internal static partial class Program
 {
     private static readonly JsonSerializerOptions _jsonOptions = CreateJsonOptions();
 
@@ -35,8 +35,24 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        string? performanceReport = null;
+        string? failure = null;
         try
         {
+            if (args.Contains("--performance-self-check"))
+            {
+                VerifyPerformanceReporting();
+                return 0;
+            }
+            performanceReport = Value(args, "--performance-report");
+            if (performanceReport is not null)
+            {
+                Require(args.Contains("--performance") && Value(args, "--processing") is null
+                    && !args.Contains("--index-publication-only"),
+                    "--performance-report requires the fixed-text --performance mode.");
+                StartPerformanceReport(args, Value(args, "--fixtures")
+                    ?? Path.Combine(AppContext.BaseDirectory, "fixtures", "cases.json"));
+            }
             if (args.Contains("--index-publication-only"))
                 VerifyIndexPublication(Value(args, "--diagnostics"));
             else if (Value(args, "--processing") is { } manifest)
@@ -49,8 +65,14 @@ internal static class Program
         }
         catch (Exception error)
         {
+            failure = error.ToString();
             Console.Error.WriteLine(error);
             return 1;
+        }
+        finally
+        {
+            if (performanceReport is not null && _performanceIdentity is not null)
+                WritePerformanceReport(performanceReport, failure);
         }
     }
 
@@ -1804,6 +1826,7 @@ internal static class Program
                 }
             }
             VerifyPendingSource();
+            var measurement = performance ? BeginPerformanceMeasurement(fixture, frame, captionStyle, pendingRegionIndex) : null;
             var firstRender = Stopwatch.StartNew();
             try
             {
@@ -1819,6 +1842,7 @@ internal static class Program
             }
             overlay.UpdateLayout();
             firstRender.Stop();
+            if (measurement is not null) measurement.FirstRenderMilliseconds = firstRender.Elapsed.TotalMilliseconds;
             if (performance)
             {
                 Console.WriteLine($"TIMING {fixture.Id}: {(pendingRegionIndex is null ? "first layout" : "progressive completion")}={firstRender.Elapsed.TotalMilliseconds:F2} ms.");
@@ -1832,11 +1856,14 @@ internal static class Program
                     overlay.Render(capture, regions, translations, SubtitleStyle.Overwrite, 6, nextFrame,
                         japaneseToThai, captionStyle: captionStyle);
                     overlay.UpdateLayout();
+                    watch.Stop();
                     elapsed[iteration] = watch.Elapsed.TotalMilliseconds;
+                    measurement?.RepeatedMilliseconds.Add(elapsed[iteration]);
                     frame = nextFrame;
                 }
+                RecordPerformanceMeasurement(measurement);
                 Array.Sort(elapsed);
-                Console.WriteLine($"TIMING {fixture.Id}: repeated captured view median={elapsed[4]:F2} ms; worst={elapsed[^1]:F2} ms.");
+                Console.WriteLine($"TIMING {fixture.Id}: repeated captured view n={elapsed.Length}; median={elapsed[4]:F2} ms; p95={Percentile(elapsed, 0.95):F2} ms; worst={elapsed[^1]:F2} ms.");
                 Require(elapsed[4] <= 1000d / 60,
                     $"{fixture.Id}: median repeated-view layout must fit one 60 Hz frame (16.67 ms), observed {elapsed[4]:F2} ms.");
             }
@@ -1849,6 +1876,8 @@ internal static class Program
                 Require(visuals.Select(border => border.Child).OfType<TextBlock>().All(text => text.Effect is null),
                     "An explicit no-effect caption style must not introduce an outline or shadow.");
             var items = visuals.Select(border => SceneItem.From(border, fixture, capture, desktop, transform)).ToArray();
+            if (measurement is not null) measurement.EffectiveFonts = items.Where(item => item.Kind == "caption")
+                .Select(item => item.Typeface).Distinct().ToArray();
             var outcomes = overlay.Outcomes.ToArray();
             if (fixture.LocalHeadings is { Length: > 0 } headings)
             {

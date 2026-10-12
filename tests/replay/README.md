@@ -194,13 +194,74 @@ For the opt-in repeated-view rendering budget:
 
 Each case renders nine newly allocated, frozen copies of the same captured view
 through public `SubtitleOverlay.Render`, including WPF layout. The median must
-fit 16.67 ms, one 60 Hz frame; worst time is also printed. This is a development
+fit 16.67 ms, one 60 Hz frame; sample count, p95 and worst time are also printed. This is a development
 machine target, not a hardware-independent CI requirement. Existing assertions
 compare the final geometry, full caption text and pixels with a fresh render.
 Capture, OCR, translation and compositor presentation are outside this timer;
 passing does not establish smooth live scrolling in Comet.
 For a fixture with `progressiveRegion`, `--performance` also times completion
 after that passage becomes ready, separately from fresh and repeated layout.
+
+### Versioned timing/resource evidence
+
+Add `--performance-report <path>` to the same command to preserve structured
+measurements, including a run that fails an existing assertion:
+
+```powershell
+.\.tools\dotnet\dotnet.exe run --project tests\replay\ReplayCheck.csproj -c Release -- `
+  --performance --performance-report .cache\reading-baseline\renderer.json
+```
+
+Use a fresh path for each run. The report resolves it relative to the current
+working directory. Its schema version is 1. It records command arguments,
+fixture-manifest hash, exact replay/application assembly hashes and module IDs,
+assembly version, runtime, host, clock frequency, captured-view pixel hashes,
+fixture dimensions/DPI/zoom/languages, style and effective rendered typefaces.
+Model and prompt are `not-used`: this mode fixes recognized text and translations.
+Use `--diagnostics` separately for detailed actual font sizes, geometry and pixels.
+
+Each invocation retains one initial-layout measurement and nine repeated-layout
+measurements in execution order, with count, median, nearest-rank p95 and worst.
+Fresh-renderer layout and progressive completion are named separately. The first
+layout is not a cold app/model startup measurement. Repeated layout reuses the
+renderer cache with newly allocated frozen frames, rather than establishing live
+caption reuse. With nine samples, nearest-rank p95 equals the worst observation.
+The existing 16.67 ms median assertion remains unchanged; the report is written
+in the command's finalization path, including earlier failed assertions and
+partial sample sequences. A failure still produces a nonzero process exit code.
+
+Render intervals include `SubtitleOverlay.Render` and `UpdateLayout`. Frame
+cloning, process snapshots, output image encoding/writes and subsequent rendered
+view verification are outside the timer. Resource samples record this replay
+process's working set, private bytes, managed heap, lifetime OS working-set peak,
+allocated bytes and GC counts before/after each block. Point samples are not
+peaks. The OS peak covers the process lifetime, and allocation/GC deltas include
+cloning and measurement overhead. No worker, whole-machine, GPU, paging or
+retained-buffer measurement is inferred from these values.
+
+For a paired baseline/candidate comparison, predeclare independent run counts,
+noise margin and host/settings before collecting data; alternate baseline then
+candidate and candidate then baseline in one serialized resource-heavy lane.
+Retain every failure, raw report and matching executable. First perform a small
+repeatability run. This tool does not declare a noise margin or infer an
+optimization from a single run. Stop live diagnostic translation using the
+normal session controls before OCR/model/replay measurements and restore the
+reader's settings afterward. Do not stop unrelated applications to fabricate
+normal reader headroom.
+
+Run the small display-free reporting self-check without rendering or models:
+
+```powershell
+.\.tools\dotnet\dotnet.exe run --project tests\replay\ReplayCheck.csproj -c Release -- --performance-self-check
+```
+
+It checks empty results, even-count medians, nearest-rank tails and retention of
+an intentionally failed partial run. A renderer report alone does not complete
+T01: independently reviewed source/meaning/visual annotations, the unseen split,
+complete-processing/live navigation timing, app-off/on source stutter and
+co-resident CPU/GPU memory evidence are still required. Navigation-end first
+caption budgets (including the quiet gate's contribution to the proposed 500 ms
+cached-scroll goal) must be measured separately before being accepted or revised.
 
 ## Opt-in diagnostics
 
