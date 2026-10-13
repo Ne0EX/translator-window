@@ -268,6 +268,68 @@ co-resident CPU/GPU memory evidence are still required. Navigation-end first
 caption budgets (including the quiet gate's contribution to the proposed 500 ms
 cached-scroll goal) must be measured separately before being accepted or revised.
 
+### Whole-machine and declared-owner resource sampling
+
+The existing Windows PowerShell host can collect real counters without installing
+a dependency or starting/stopping an application. Declare the duration, app/OCR/
+translation owner PIDs and a fresh ignored JSON output. Empty worker arrays mean
+no declared workers, rather than zero worker cost. Multiple PIDs per owner are
+allowed; verify ownership before running. From this checkout root:
+
+```powershell
+$owners = @{ app = @(1234); ocr = @(2345); translation = @(3456, 4567) }
+.\tests\replay\measure-resources.ps1 -DurationSeconds 60 -ProcessOwners $owners `
+  -Output "$PWD/.cache/implement-spec/measurements/v1/resources-A-pair01.json"
+```
+
+Use actual PIDs from the identified running build and workers. The collector
+samples at monotonic one-second deadlines from t=0 through the declared duration
+(duration + 1 scheduled points; maximum duration one day). A missed full sampling
+slot remains missing; the collector does not burst samples to hide an overrun.
+Raw index, UTC/monotonic timestamps, provider timestamps, collection time and
+schedule lateness remain in the report. `samplingComplete` and
+`missedScheduledSamples` distinguish a successful command from complete cadence.
+A fresh output is mandatory: existing evidence is never overwritten. Samples
+stream to disk; normal completion or caught errors finalize the JSON and retain
+partial evidence. Forced termination/power loss may leave an incomplete JSON file.
+
+Reports identify the collector hash/host/runtime, declared owners, initial process
+identities and every observed lifetime. PID reuse is rejected using process start
+time; restarted workers with new PIDs require a new declaration/report. Per-owner
+working set, private bytes and OS process-lifetime working-set peaks stay distinct.
+Missing/exited/inaccessible processes retain null values and lifecycle/reason.
+GPU process instances are associated by their actual PID; missing instances do
+not imply zero use. No process command lines or source text/images are collected.
+
+Invariant CIM memory counters report available physical RAM, committed bytes and
+commit limit, plus whole-machine page-read/write operations and pages-in/out per
+second. Windows GPU adapter/process counters report dedicated/shared usage. The
+already-installed `nvidia-smi`, when present and responsive, supplies per-device
+free framebuffer/used/total bytes. Its UUIDs are not mapped to Windows adapter
+LUIDs, and its free framebuffer is not inferred to be the Windows budget reserve.
+Unsupported providers/properties/vendor counters remain null with status/reason.
+
+Summaries label ordinary maxima/minima as sampled extrema; OS working-set peaks
+keep the explicit process-lifetime scope. Sequential providers have independent
+refresh cadence and can miss pressure between points. Aggregate paging cannot
+attribute app/OCR/translation faults or prove pagefile-only I/O. Allocation/GC,
+retained-buffer ownership, per-process hard faults and non-NVIDIA free headroom
+remain unmeasured. Do not sum unrelated process lifetime peaks. Collector overhead
+can affect reading; retain its recorded timing and the normal source-app/background
+load rather than closing unrelated applications to improve headroom. Match this
+report with the frozen action/phase declaration; it cannot by itself establish
+live caption timing, meaning, source safety or feasible resource budgets.
+
+Run the bounded model-free self-check (one-second declaration, two native points):
+
+```powershell
+.\tests\replay\measure-resources.ps1 -SelfCheck
+```
+
+It checks malformed declarations, local output boundaries, no evidence overwrite,
+null/missing counters, sampled-extrema versus OS-peak semantics, PID reuse and
+actual declared-owner collection. It launches no OCR/model/application jobs.
+
 ## Opt-in diagnostics
 
 `--fixtures` also accepts local cases with `capturedView` (a path relative to the
