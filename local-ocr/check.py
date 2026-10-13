@@ -144,8 +144,47 @@ def check_progress_protocol():
         lambda event: passthrough_events.append(json.loads(json.dumps(event))),
     )
     assert len(passthrough_events) == 1 and "detected" in passthrough_events[0]
-    assert passthrough == {"regions": detected, "reused": 0}
+    assert passthrough['reused'] == 0
+    assert [{key: item[key] for key in detected[index]} for index, item in enumerate(passthrough['regions'])] == detected
+    assert all(item['textCompleteness'] == 'Complete' and item['containerCompleteness'] == 'Unknown'
+               and len(item['sourceAssociationId']) == 64 for item in passthrough['regions'])
     print("PASS: progressive OCR emits ordered geometry then 8-crop indexed chunks; final-only and non-Japanese paths remain stable.")
+
+
+def check_passage_evidence():
+    import numpy as np
+    import worker
+    image = np.full((180, 220, 3), 255, np.uint8)
+    complete = dict(x=40, y=40, width=30, height=60, containerCompleteness='Incomplete')
+    clipped = dict(x=0, y=40, width=30, height=60)
+    rows = worker.annotate_source_evidence(image, [complete, clipped])
+    assert rows[0]['textCompleteness'] == 'Complete' and rows[0]['containerCompleteness'] == 'Incomplete'
+    assert rows[1]['textCompleteness'] == 'Incomplete'
+    moved = np.full_like(image, 255)
+    original = dict(x=40, y=40, width=30, height=60)
+    image[55:80, 48:60] = 0
+    moved[75:100, 48:60] = 0
+    a = worker.annotate_source_evidence(image, [original])[0]
+    b = worker.annotate_source_evidence(moved, [{**original, 'y': 60}])[0]
+    assert a['sourceAssociationId'] == b['sourceAssociationId'], 'Pure verified movement must not key source identity by coordinates'
+    moved[80, 50] = 255
+    c = worker.annotate_source_evidence(moved, [{**original, 'y': 60}])[0]
+    assert c['sourceAssociationId'] != b['sourceAssociationId'], 'Changed source at same bounds must revise identity'
+    for members in [
+        [dict(x=20,y=20,width=20,height=20,passageId='x',passageOrder=0,passageCount=17)],
+        [dict(passageId='x',passageOrder=0,passageCount=2)]*2,
+        [dict(passageId='x',passageOrder=2,passageCount=2)],
+        [dict(passageId='x',passageOrder=0,passageCount=2), dict(passageId='x',passageOrder=1,passageCount=3)],
+    ]:
+        try: worker.validate_passages(members)
+        except ValueError: pass
+        else: raise AssertionError('Invalid passage contract was accepted')
+    native = {**complete, 'membershipEvidence': 'NativeParagraph', 'membershipConfidence': 'Confirmed'}
+    assert worker.passage_metadata(native)['membershipEvidence'] == 'NativeParagraph', 'Native known-region metadata must roundtrip'
+    try: worker.passage_metadata({**complete, 'sourceEvidenceBounds': [10, 10, 10, 10]})
+    except ValueError: pass
+    else: raise AssertionError('Support bounds excluding lettering were accepted')
+    print('PASS: separate text/container completeness, coordinate-independent source evidence, native metadata and bounded ordered passage validation.')
 
 
 def check_chart_split():
@@ -522,6 +561,7 @@ def main():
         check_device_selection()
         check_mapping_validation()
         check_progress_protocol()
+        check_passage_evidence()
         check_chart_split()
         check_joined_crops()
         check_visual_blocks()

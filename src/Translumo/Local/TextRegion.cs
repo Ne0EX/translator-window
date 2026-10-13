@@ -9,7 +9,7 @@ using System.Security.Cryptography;
 namespace Translumo.Local;
 
 public enum SourceCompleteness { Unknown, Complete, Incomplete }
-public enum PassageMembershipEvidence { Unknown, IndependentDetection, ObservedContainerConnection, SourceAnnotation }
+public enum PassageMembershipEvidence { Unknown, IndependentDetection, ObservedContainerConnection, SourceAnnotation, NativeParagraph }
 public enum PassageMembershipConfidence { Unknown, Confirmed }
 
 public sealed record TextRegion(string Text, Rectangle Bounds,
@@ -23,7 +23,7 @@ public sealed record TextRegion(string Text, Rectangle Bounds,
     // Only verified source movement may retain an already complete passage outside the view.
     internal string? VerifiedPassageContext { get; init; }
     public string ContentRevision => Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
-        $"{Text}\0{PassageId}\0{PassageOrder}\0{PassageCount}\0{TextCompleteness}\0{ContainerCompleteness}\0{MembershipEvidence}\0{MembershipConfidence}\0{SourceAssociationId}")));
+        $"{Text}\0{(PassageId is null ? "independent" : "group")}\0{PassageOrder}\0{PassageCount}\0{TextCompleteness}\0{ContainerCompleteness}\0{MembershipEvidence}\0{MembershipConfidence}\0{SourceAssociationId}")));
 
     internal static void ValidatePassages(IReadOnlyList<TextRegion> regions)
     {
@@ -49,6 +49,8 @@ public sealed record TextRegion(string Text, Rectangle Bounds,
         ValidatePassages(regions);
         var ready = regions.Select(region => region.PassageId is null
             && region.TextCompleteness == SourceCompleteness.Complete
+            && region.MembershipConfidence == PassageMembershipConfidence.Confirmed
+            && region.MembershipEvidence is PassageMembershipEvidence.IndependentDetection or PassageMembershipEvidence.SourceAnnotation or PassageMembershipEvidence.NativeParagraph
             && !string.IsNullOrWhiteSpace(region.Text)).ToArray();
         foreach (var group in regions.Select((region, index) => (Region: region, Index: index))
                      .Where(item => item.Region.PassageId is not null).GroupBy(item => item.Region.PassageId))
@@ -66,6 +68,13 @@ public sealed record TextRegion(string Text, Rectangle Bounds,
         }
         return ready;
     }
+
+    internal static TextRegion[] RetainVerifiedAssociations(IReadOnlyList<TextRegion> regions, IReadOnlyList<TextRegion> known)
+        => regions.Select(region => {
+            var matches = known.Where(item => item.Bounds == region.Bounds && item.ContentRevision == region.ContentRevision).Take(2).ToArray();
+            return matches.Length == 1 && matches[0].VerifiedPassageContext is { } context
+                ? region with { VerifiedPassageContext = context } : region with { VerifiedPassageContext = null };
+        }).ToArray();
 
     public static string[] Contexts(IReadOnlyList<TextRegion> regions)
     {
@@ -198,7 +207,9 @@ internal static class ScrollAlignment
             if (!image.Contains(newBounds)) continue;
             if (!RegionHash(previous, oldBounds).AsSpan().SequenceEqual(RegionHash(current, newBounds)))
                 return false;
-            keptRegions.Add(region with { Bounds = newBounds });
+            Rectangle? evidenceBounds = region.SourceEvidenceBounds;
+            if (evidenceBounds is { } evidence) { evidence.Offset(0, shift); evidenceBounds = evidence; }
+            keptRegions.Add(region with { Bounds = newBounds, SourceEvidenceBounds = evidenceBounds });
             keptIndices.Add(i);
         }
         if (keptRegions.Count == 0) return false;
@@ -208,7 +219,7 @@ internal static class ScrollAlignment
     }
 
     internal static OcrRegionProof[] FingerprintOcrInputs(Bitmap bitmap, IReadOnlyList<TextRegion> regions)
-        => regions.Select(region => FingerprintOcrInput(bitmap, region.Bounds)).ToArray();
+        => regions.Select(region => FingerprintOcrInput(bitmap, region)).ToArray();
 
     internal static OcrRegionProof[] ShiftOcrProofs(Bitmap previous, Bitmap current,
         IReadOnlyList<TextRegion> previousRegions, IReadOnlyList<OcrRegionProof> previousProofs,
@@ -218,7 +229,7 @@ internal static class ScrollAlignment
         var proofs = new OcrRegionProof[retainedRegions.Count];
         for (int i = 0; i < retainedRegions.Count; i++)
         {
-            var currentProof = FingerprintOcrInput(current, retainedRegions[i].Bounds);
+            var currentProof = FingerprintOcrInput(current, retainedRegions[i]);
             int sourceIndex = retainedIndices[i];
             if ((uint)sourceIndex >= (uint)previousRegions.Count || (uint)sourceIndex >= (uint)previousProofs.Count
                 || previousProofs[sourceIndex].Hash.Length == 0)
@@ -226,14 +237,16 @@ internal static class ScrollAlignment
                 proofs[i] = currentProof with { Hash = Array.Empty<byte>() };
                 continue;
             }
-            var expectedPrevious = FingerprintOcrInput(previous, previousRegions[sourceIndex].Bounds);
+            var expectedPrevious = FingerprintOcrInput(previous, previousRegions[sourceIndex]);
             var oldProof = previousProofs[sourceIndex];
-            proofs[i] = oldProof.CropBounds == expectedPrevious.CropBounds
-                && oldProof.CropBounds.Size == currentProof.CropBounds.Size
+            var previousVisible = currentProof.CropBounds;
+            previousVisible.Offset(previousRegions[sourceIndex].Bounds.X - retainedRegions[i].Bounds.X,
+                previousRegions[sourceIndex].Bounds.Y - retainedRegions[i].Bounds.Y);
+            bool verified = oldProof.CropBounds == expectedPrevious.CropBounds
                 && oldProof.Hash.AsSpan().SequenceEqual(expectedPrevious.Hash)
-                && oldProof.Hash.AsSpan().SequenceEqual(currentProof.Hash)
-                    ? currentProof
-                    : currentProof with { Hash = Array.Empty<byte>() };
+                && oldProof.CropBounds.Contains(previousVisible)
+                && RegionHash(previous, previousVisible).AsSpan().SequenceEqual(currentProof.Hash);
+            proofs[i] = verified ? currentProof : currentProof with { Hash = Array.Empty<byte>() };
         }
         return proofs;
     }
@@ -246,17 +259,17 @@ internal static class ScrollAlignment
         for (int i = 0; i < regions.Count; i++)
         {
             if (string.IsNullOrWhiteSpace(regions[i].Text) || proofs[i].Hash.Length == 0) continue;
-            var current = FingerprintOcrInput(bitmap, regions[i].Bounds);
+            var current = FingerprintOcrInput(bitmap, regions[i]);
             if (proofs[i].CropBounds == current.CropBounds
                 && proofs[i].Hash.AsSpan().SequenceEqual(current.Hash)) valid.Add(regions[i]);
         }
         return valid.ToArray();
     }
 
-    private static OcrRegionProof FingerprintOcrInput(Bitmap bitmap, Rectangle bounds)
+    private static OcrRegionProof FingerprintOcrInput(Bitmap bitmap, TextRegion region)
     {
         var image = new Rectangle(0, 0, bitmap.Width, bitmap.Height);
-        var crop = Rectangle.Intersect(image, Rectangle.Inflate(bounds, ComicCropPadding, ComicCropPadding));
+        var crop = Rectangle.Intersect(image, Rectangle.Inflate(region.SourceEvidenceBounds ?? region.Bounds, ComicCropPadding, ComicCropPadding));
         return crop.Width > 0 && crop.Height > 0
             ? new(crop, RegionHash(bitmap, crop))
             : new(crop, Array.Empty<byte>());

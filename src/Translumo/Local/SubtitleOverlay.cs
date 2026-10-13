@@ -414,8 +414,7 @@ public sealed class SubtitleOverlay : Window
             foreach (var group in regions.Select((region, index) => (Region: region, Index: index))
                          .Where(item => item.Region.PassageId is not null).GroupBy(item => item.Region.PassageId))
             {
-                bool unavailable = group.Count() != group.First().Region.PassageCount
-                    || group.Any(item => string.IsNullOrWhiteSpace(item.Region.Text));
+                bool unavailable = group.Any(item => !translationReady[item.Index]);
                 if (unavailable || group.Any(item => string.IsNullOrWhiteSpace(translations[item.Index])))
                     foreach (var item in group)
                     {
@@ -996,6 +995,7 @@ public sealed class SubtitleOverlay : Window
         {
             rollbackOutcomes ??= Outcomes;
             Outcomes = Enumerable.Range(0, regions.Count).Select(index => {
+                if (!translationReady[index]) return new CaptionOutcome("visible-source", allowMissingTranslations ? "pending" : "unresolved");
                 bool pending = deferredAuto.Contains(index) || string.IsNullOrWhiteSpace(translations[index]);
                 bool caption = visuals.Any(visual => Equals(visual.Border.Tag, index) && visual.Border.Child is TextBlock
                     && visual.Border.Uid != "association-badge");

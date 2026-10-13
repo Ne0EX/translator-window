@@ -83,11 +83,21 @@ public sealed class SpatialOcr : IDisposable
             if (vertical || language.EndsWith("-comic", StringComparison.OrdinalIgnoreCase))
                 return await RecognizeComicAsync(bitmap, baseLanguage, vertical, token, knownRegions, progress);
             if (!OcrEngine.IsLanguageSupported(ocrLanguage))
-                return (await Task.Run(() => RecognizeTesseract(bitmap, language, vertical, token), token), false);
-            return (await RecognizeWindowsAsync(bitmap, language, token), false);
+                return (ObservedIndependentRegions(bitmap, await Task.Run(() => RecognizeTesseract(bitmap, language, vertical, token), token)), false);
+            return (ObservedIndependentRegions(bitmap, await RecognizeWindowsAsync(bitmap, language, token)), false);
         }
         finally { recognitionGate.Release(); }
     }
+
+    internal static TextRegion[] ObservedIndependentRegions(Bitmap bitmap, IReadOnlyList<TextRegion> regions)
+        => regions.Select(region => region with {
+            TextCompleteness = region.Bounds.Left <= 0 || region.Bounds.Top <= 0 || region.Bounds.Right >= bitmap.Width || region.Bounds.Bottom >= bitmap.Height
+                ? SourceCompleteness.Incomplete : SourceCompleteness.Complete,
+            ContainerCompleteness = SourceCompleteness.Unknown,
+            MembershipEvidence = region.MembershipEvidence,
+            MembershipConfidence = region.MembershipConfidence,
+            SourceAssociationId = Convert.ToHexString(ScrollAlignment.FingerprintOcrInputs(bitmap, new[] { region })[0].Hash)
+        }).ToArray();
 
     private async Task<(IReadOnlyList<TextRegion> Regions, bool HasOcrInputProof)> RecognizeComicAsync(Bitmap bitmap,
         string language, bool verticalJapanese, CancellationToken token, IReadOnlyList<TextRegion> knownRegions,
@@ -201,9 +211,9 @@ public sealed class SpatialOcr : IDisposable
                 && OcrEngine.IsLanguageSupported(new Language("ja")))
             {
                 var columns = VerticalComicColumns(await RecognizeWindowsAsync(bitmap, "ja", token), bitmap.Size);
-                if (columns.Length >= 12) return (columns, false);
+                if (columns.Length >= 12) return (ObservedIndependentRegions(bitmap, columns), false);
             }
-            return (result, true);
+            return (TextRegion.RetainVerifiedAssociations(result, knownRegions), true);
         }
         catch (ComicProgressCallbackException error)
         {
@@ -254,7 +264,12 @@ public sealed class SpatialOcr : IDisposable
             }
             var known = knownRegions.Select(region => new { x = region.Bounds.X, y = region.Bounds.Y,
                 width = region.Bounds.Width, height = region.Bounds.Height, text = region.Text,
-                passageId = region.PassageId, passageOrder = region.PassageOrder, passageCount = region.PassageCount }).ToArray();
+                passageId = region.PassageId, passageOrder = region.PassageOrder, passageCount = region.PassageCount,
+                textCompleteness = region.TextCompleteness.ToString(), containerCompleteness = region.ContainerCompleteness.ToString(),
+                membershipEvidence = region.MembershipEvidence.ToString(), membershipConfidence = region.MembershipConfidence.ToString(),
+                sourceAssociationId = region.SourceAssociationId,
+                sourceEvidenceBounds = region.SourceEvidenceBounds is { } proof
+                    ? new[] { Math.Max(0, proof.X), Math.Max(0, proof.Y), Math.Min(bitmap.Width, proof.Right) - Math.Max(0, proof.X), Math.Min(bitmap.Height, proof.Bottom) - Math.Max(0, proof.Y) } : null }).ToArray();
             var mapping = new { name, width = bitmap.Width, height = bitmap.Height, stride, length,
                 pixelFormat = "bgra32" };
             string payload = progressive
@@ -398,7 +413,38 @@ public sealed class SpatialOcr : IDisposable
             || item.TryGetProperty("passageCount", out var countValue) && !countValue.TryGetInt32(out count)
             || count is < 1 or > 16 || order < 0 || order >= count || passage is null && (order != 0 || count != 1))
             throw new InvalidOperationException("Local manga detector returned invalid passage membership.");
-        return new TextRegion(text, bounds, passage, order, count);
+        T Evidence<T>(string key) where T : struct, Enum
+        {
+            if (!item.TryGetProperty(key, out var value)) return default;
+            if (value.ValueKind != JsonValueKind.String || !Enum.TryParse<T>(value.GetString(), out var parsed)
+                || !Enum.IsDefined(parsed) || value.GetString() != parsed.ToString()) throw new InvalidOperationException("Invalid passage source evidence.");
+            return parsed;
+        }
+        string? association = null;
+        if (item.TryGetProperty("sourceAssociationId", out var associationValue) && associationValue.ValueKind != JsonValueKind.Null)
+        {
+            if (associationValue.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(associationValue.GetString())
+                || associationValue.GetString()!.Length > 128) throw new InvalidOperationException("Invalid source association.");
+            association = associationValue.GetString();
+        }
+        Rectangle? evidenceBounds = null;
+        if (item.TryGetProperty("sourceEvidenceBounds", out var evidenceValue) && evidenceValue.ValueKind != JsonValueKind.Null)
+        {
+            if (evidenceValue.ValueKind != JsonValueKind.Array || evidenceValue.GetArrayLength() != 4
+                || evidenceValue.EnumerateArray().Any(value => !value.TryGetInt32(out _)))
+                throw new InvalidOperationException("Invalid source evidence bounds.");
+            int[] values = evidenceValue.EnumerateArray().Select(value => value.GetInt32()).ToArray();
+            var proof = new Rectangle(values[0], values[1], values[2], values[3]);
+            if (proof.X < 0 || proof.Y < 0 || proof.Width <= 0 || proof.Height <= 0
+                || (long)proof.X + proof.Width > image.Width || (long)proof.Y + proof.Height > image.Height
+                || (long)proof.Width * proof.Height > 2_000_000 || !proof.Contains(bounds))
+                throw new InvalidOperationException("Invalid source evidence bounds.");
+            evidenceBounds = proof;
+        }
+        return new TextRegion(text, bounds, passage, order, count,
+            Evidence<SourceCompleteness>("textCompleteness"), Evidence<SourceCompleteness>("containerCompleteness"),
+            Evidence<PassageMembershipEvidence>("membershipEvidence"), Evidence<PassageMembershipConfidence>("membershipConfidence"),
+            association, evidenceBounds);
     }
 
     private static async Task<Exception?> InvokeComicProgressAsync(Func<IReadOnlyList<TextRegion>, Task> progress,
@@ -422,6 +468,9 @@ public sealed class SpatialOcr : IDisposable
             bool finalRecognized = !string.IsNullOrWhiteSpace(final.Text);
             if (final.Bounds != detected[index].Bounds || final.PassageId != detected[index].PassageId
                 || final.PassageOrder != detected[index].PassageOrder || final.PassageCount != detected[index].PassageCount
+                || final.TextCompleteness != detected[index].TextCompleteness || final.ContainerCompleteness != detected[index].ContainerCompleteness
+                || final.MembershipEvidence != detected[index].MembershipEvidence || final.MembershipConfidence != detected[index].MembershipConfidence
+                || final.SourceAssociationId != detected[index].SourceAssociationId || final.SourceEvidenceBounds != detected[index].SourceEvidenceBounds
                 || recognized[index] != finalRecognized
                 || recognized[index] && final.Text != detected[index].Text)
                 throw new InvalidOperationException("Local manga detector final response did not match recognition progress.");
@@ -483,7 +532,7 @@ public sealed class SpatialOcr : IDisposable
                 var rect = word.BoundingRect;
                 var bounds = OcrGeometry.ToSourceBounds(new System.Windows.Rect(rect.X, rect.Y, rect.Width, rect.Height),
                     new Size((int)width, (int)height), bitmap.Size, result.TextAngle ?? 0);
-                AppendWord(lines, ref segment, new TextRegion(word.Text, bounds), joiner, false);
+                AppendWord(lines, ref segment, new TextRegion(word.Text, bounds, MembershipEvidence: PassageMembershipEvidence.IndependentDetection, MembershipConfidence: PassageMembershipConfidence.Confirmed), joiner, false);
             }
             if (segment is not null)
                 lines.Add(segment);
@@ -536,7 +585,7 @@ public sealed class SpatialOcr : IDisposable
             if (!string.IsNullOrWhiteSpace(text) && iterator.TryGetBoundingBox(PageIteratorLevel.Word, out var rect))
             {
                 var bounds = Rectangle.Intersect(imageBounds, new Rectangle(rect.X1, rect.Y1, rect.Width, rect.Height));
-                AppendWord(lines, ref segment, new TextRegion(text, bounds), joiner, vertical);
+                AppendWord(lines, ref segment, new TextRegion(text, bounds, MembershipEvidence: PassageMembershipEvidence.IndependentDetection, MembershipConfidence: PassageMembershipConfidence.Confirmed), joiner, vertical);
             }
         } while (iterator.Next(PageIteratorLevel.Word));
         if (segment is not null)
@@ -575,17 +624,17 @@ public sealed class SpatialOcr : IDisposable
                 segment = null;
             }
         }
-        segment = segment is null ? word : new TextRegion(segment.Text + joiner + word.Text, Rectangle.Union(segment.Bounds, bounds));
+        segment = segment is null ? word : segment with { Text = segment.Text + joiner + word.Text, Bounds = Rectangle.Union(segment.Bounds, bounds) };
     }
 
     public static IReadOnlyList<TextRegion> GroupLines(IEnumerable<TextRegion> lines, string joiner = " ", bool vertical = false)
     {
         // Rotate geometry for right-to-left vertical columns, then restore physical image bounds.
         if (vertical)
-            return GroupLines(lines.Select(line => new TextRegion(line.Text,
-                    new Rectangle(line.Bounds.Top, -line.Bounds.Right, line.Bounds.Height, line.Bounds.Width))), joiner)
-                .Select(block => new TextRegion(block.Text,
-                    new Rectangle(-block.Bounds.Bottom, block.Bounds.Left, block.Bounds.Height, block.Bounds.Width))).ToArray();
+            return GroupLines(lines.Select(line => line with { Bounds =
+                    new Rectangle(line.Bounds.Top, -line.Bounds.Right, line.Bounds.Height, line.Bounds.Width) }), joiner)
+                .Select(block => block with { Bounds =
+                    new Rectangle(-block.Bounds.Bottom, block.Bounds.Left, block.Bounds.Height, block.Bounds.Width) }).ToArray();
         var blocks = new List<TextRegion>();
         var lastLines = new List<Rectangle>();
         // ponytail: conservative O(n^2) geometry handles separated text; touching speech bubbles need image-based bubble segmentation.
@@ -620,7 +669,8 @@ public sealed class SpatialOcr : IDisposable
             else
             {
                 var block = blocks[match];
-                blocks[match] = new TextRegion(block.Text + joiner + line.Text, Rectangle.Union(block.Bounds, line.Bounds));
+                blocks[match] = block with { Text = block.Text + joiner + line.Text, Bounds = Rectangle.Union(block.Bounds, line.Bounds),
+                    MembershipConfidence = PassageMembershipConfidence.Confirmed, MembershipEvidence = PassageMembershipEvidence.NativeParagraph };
                 lastLines[match] = line.Bounds;
             }
         }
