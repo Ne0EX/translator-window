@@ -377,6 +377,114 @@ def check_visual_blocks():
     print('PASS: vertical, right-to-left and offset two/three-lobe chains keep ordered visual blocks; independent bubbles, narration and folded crops stay distinct.')
 
 
+def membership_source_cases():
+    """Authored source geometry/order, independent of detector/recognizer output."""
+    import cv2
+    import numpy as np
+    for count in (2, 3):
+        image = np.full((750, 500, 3), 100, np.uint8)
+        glyphs = []
+        silhouette = np.zeros(image.shape[:2], np.uint8)
+        for index in range(count):
+            center = (220, 140 + index * 190)
+            axes = [(52, 90), (78, 110), (62, 98)][index]
+            cv2.ellipse(silhouette, center, axes, 0, 0, 360, 255, -1)
+            glyphs.append((205, 95+index*190, 31, 63))
+        image[silhouette != 0] = 0
+        image[cv2.erode(silhouette, np.ones((5, 5), np.uint8)) != 0] = 255
+        for index in range(count):
+            for top in range(95+index*190, 170+index*190, 25):
+                image[top:top+13, 205:216] = 0
+                image[top:top+13, 225:236] = 0
+        region = dict(x=195, y=90, width=50, height=(count-1)*190+90)
+        yield f'unequal-vertical-{count}', image, region, glyphs
+        rotated = cv2.rotate(image, cv2.ROTATE_90_CLOCKWISE)
+        bounds = dict(x=image.shape[0]-region['y']-region['height'], y=region['x'], width=region['height'], height=region['width'])
+        rotated_glyphs = [(image.shape[0]-y-h, x, h, w) for x, y, w, h in glyphs]
+        yield f'unequal-horizontal-rtl-{count}', rotated, bounds, rotated_glyphs
+    for count in (2, 3):
+        image = np.full((600, 650, 3), 100, np.uint8)
+        silhouette = np.zeros(image.shape[:2], np.uint8)
+        centers = [(430, 120), (340, 235), (220, 360)][:count]
+        axes = [(50, 75), (100, 100), (100, 100)][:count]
+        glyphs = []
+        for (cx, cy), radius in zip(centers, axes):
+            cv2.ellipse(silhouette, (cx, cy), radius, 0, 0, 360, 255, -1)
+            glyphs.append((cx-5 if len(glyphs) == 0 else cx-50, cy-35 if len(glyphs) == 0 else cy-30, 29 if len(glyphs) == 0 else 69, 45))
+        image[silhouette != 0] = 0
+        image[cv2.erode(silhouette, np.ones((5, 5), np.uint8)) != 0] = 255
+        for left, top, _, _ in glyphs:
+            image[top:top+45, left:left+9] = 0
+            image[top:top+45, left+20:left+29] = 0
+            if left != glyphs[0][0]:
+                image[top:top+45, left+60:left+69] = 0
+        left, top = min(g[0] for g in glyphs)-5, min(g[1] for g in glyphs)-5
+        right, bottom = max(g[0]+g[2] for g in glyphs)+5, max(g[1]+g[3] for g in glyphs)+5
+        yield f'unequal-diagonal-{count}', image, dict(x=left, y=top, width=right-left, height=bottom-top), glyphs
+
+
+def check_membership_matrix():
+    import hashlib
+    import math
+    from types import SimpleNamespace
+    import cv2
+    import numpy as np
+    import worker
+    golden = json.loads((Path(__file__).resolve().parent.parent / 'tests/replay/fixtures/passage-membership-source-v1.json').read_text())
+    sources = list(membership_source_cases())
+    assert [case[0] for case in sources] == [case['id'] for case in golden['cases']]
+    for (name, image, region, glyphs), expected in zip(sources, golden['cases']):
+        assert hashlib.sha256(image.tobytes()).hexdigest() == expected['rawBgrSha256'], name
+        assert region == expected['detectorRegion'] and list(image.shape) == expected['shape'], name
+        assert [list(box) for box in glyphs] == expected['expected']['orderedSourceInkBounds'], name
+        count = expected['expected']['count']
+        # Fresh observations at each zoom: transformed pixels do not reuse old source hashes.
+        for scale in expected['zoomSequence']:
+            frame = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_NEAREST)
+            bounds = {key: round(value*scale) for key, value in region.items()}
+            saved = frame.copy()
+            detector = SimpleNamespace(detect=lambda _: [bounds.copy()])
+            recognizer = SimpleNamespace(recognize=lambda crops: [f'clause-{i}' for i in range(len(crops))])
+            events = []
+            result = worker.process_image(frame, 'ja', None, detector, lambda: recognizer, True, events.append)
+            blocks = result['regions']
+            assert len(blocks) == count, (name, scale, blocks)
+            assert [b['passageOrder'] for b in blocks] == list(range(count)), (name, scale, blocks)
+            assert all(b['passageCount'] == count and b['membershipConfidence'] == 'Confirmed' for b in blocks)
+            for block, glyph in zip(blocks, glyphs):
+                gx, gy = [math.ceil(v*scale) for v in glyph[:2]]
+                right, bottom = [math.ceil((glyph[i]+glyph[i+2])*scale) for i in (0, 1)]
+                assert block['x'] <= gx and block['y'] <= gy and block['x']+block['width'] >= right and block['y']+block['height'] >= bottom, (name, scale, block, glyph)
+            assert np.array_equal(frame, saved)
+            assert result['reused'] == 0
+            assert [worker.passage_metadata(b) for b in events[0]['detected']] == [worker.passage_metadata(b) for b in blocks]
+    # Fresh first-two lettering crop cannot invent completeness for the unseen third.
+    cropped = image[:300].copy()
+    cropped_bounds = dict(x=285, y=80, width=174, height=175)
+    detector = SimpleNamespace(detect=lambda _: [cropped_bounds.copy()])
+    result = worker.process_image(cropped, 'ja', None, detector, lambda: recognizer)
+    assert all(b['membershipConfidence'] == 'Unknown' for b in result['regions']), result
+    assert all(b['textCompleteness'] == 'Complete' for b in result['regions']), result
+    assert not any(b.get('passageCount') == 2 and b['membershipConfidence'] == 'Confirmed' for b in result['regions']), result
+    # Plain shared paper never supplies grouping evidence or an unknown continuation.
+    for role in ('narration', 'chart-label', 'sign'):
+        paper = np.full((300, 400, 3), 255, np.uint8)
+        paper[95:140, 180:189] = 0
+        paper[95:140, 200:209] = 0
+        bounds = dict(x=175, y=90, width=39, height=55)
+        result = worker.process_image(paper, 'ja', None, SimpleNamespace(detect=lambda _: [bounds.copy()]), lambda: recognizer)
+        assert len(result['regions']) == 1 and result['regions'][0]['membershipConfidence'] == 'Confirmed' and result['regions'][0]['textCompleteness'] == 'Complete', (role, result)
+        assert result['regions'][0].get('passageId') is None, (role, result)
+    single = np.full((300, 400, 3), 100, np.uint8)
+    cv2.ellipse(single, (200, 30), (100, 125), 0, 0, 360, (0, 0, 0), -1)
+    cv2.ellipse(single, (200, 30), (97, 122), 0, 0, 360, (255, 255, 255), -1)
+    single[95:140, 180:189] = 0
+    single[95:140, 200:209] = 0
+    result = worker.process_image(single, 'ja', None, SimpleNamespace(detect=lambda _: [bounds.copy()]), lambda: recognizer)
+    assert result['regions'][0]['textCompleteness'] == 'Complete' and result['regions'][0]['membershipConfidence'] == 'Confirmed', result
+    print('PASS: source-annotated unequal two/three-lobe vertical/horizontal/diagonal membership and order survive fresh zoom observations; hidden-third source stays unresolved; neutral narration/chart/sign paper and complete lettering in a clipped single container remain eligible.')
+
+
 def check_paragraph_refinement():
     import types
     import numpy as np
@@ -565,6 +673,7 @@ def main():
         check_chart_split()
         check_joined_crops()
         check_visual_blocks()
+        check_membership_matrix()
         check_paragraph_refinement()
         check_narrow_container()
         check_angled_crop()

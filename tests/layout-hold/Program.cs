@@ -932,6 +932,7 @@ internal static class Program
         await CheckInvalidPassageMembership();
         await CheckPassageSourceChange();
         await CheckVerifiedClippedPassage();
+        await CheckFreshZoomPassage();
     }
 
     static async Task CheckInvalidPassageMembership()
@@ -1031,6 +1032,49 @@ internal static class Program
             ScreenCapture.ScrollOffset = 0;
         }
         Console.WriteLine("PASS: source-verified clipped passage reuse keeps its complete canonical context and visible caption without new inference.");
+    }
+
+    static async Task CheckFreshZoomPassage()
+    {
+        var overlay = new SubtitleOverlay();
+        var statuses = new List<string>();
+        using var cancellation = new CancellationTokenSource();
+        LocalTranslator.Requests.Clear();
+        LocalTranslator.ContextBatches.Clear();
+        ScreenCapture.Marker = 22;
+        ScreenCapture.ZoomScale = 1;
+        var running = new LiveTranslationSession(new LocalTranslator(), overlay, statuses.Add)
+            .RunAsync(() => new Rectangle(80, 60, 1280, 800), "ja-comic", "th", SubtitleStyle.Overwrite, 6,
+                cancellation.Token, hideOriginals: true);
+        try
+        {
+            await Until(() => statuses.Any(status => status.Contains("3 translated blocks")), running);
+            foreach (double scale in new[] { 1.5, 2.0, 1.0 })
+            {
+                int completed = statuses.Count(status => status.Contains("3 translated blocks"));
+                int scans = SpatialOcr.RecognizeCalls;
+                int batches = LocalTranslator.ContextBatches.Count;
+                ScreenCapture.ZoomScale = scale;
+                await Until(() => statuses.Count(status => status.Contains("3 translated blocks")) > completed, running);
+                var captions = ((Canvas)overlay.Content).Children.OfType<Border>()
+                    .Where(border => border.Child is TextBlock).Select(border => ((TextBlock)border.Child).Text).ToArray();
+                Require(SpatialOcr.RecognizeCalls > scans && captions.Contains("Read 0") && captions.Contains("Read 1") && captions.Contains("Recovered caption"),
+                    "Changed zoom pixels must be freshly observed before publishing the same confirmed passage.");
+                var contexts = LocalTranslator.ContextBatches.Skip(batches).SelectMany(batch => batch).Where(context => context.Length > 0).ToArray();
+                Console.WriteLine($"OBSERVED zoom {scale}: scans={SpatialOcr.RecognizeCalls-scans}; contexts=[{string.Join("|", contexts)}].");
+                Require(contexts.Length == 2 && contexts.All(context => context.Contains("[1] 7-0\n[2] 7-1", StringComparison.Ordinal)),
+                    "Fresh zoom observations must preserve the annotated membership and reading order.");
+            }
+        }
+        finally
+        {
+            cancellation.Cancel();
+            try { await running; } catch (OperationCanceledException) { }
+            overlay.Close();
+            ScreenCapture.Marker = 1;
+            ScreenCapture.ZoomScale = 1;
+        }
+        Console.WriteLine("PASS: captured zoom 1/1.5/2/1 invalidates pixel proof, freshly observes membership/order and publishes only qualified captions.");
     }
 
     private static byte[][] RegionFingerprints(Bitmap bitmap, IReadOnlyList<TextRegion> regions)
@@ -1169,6 +1213,7 @@ namespace Translumo.Local
         public static TaskCompletionSource? RescanFinalGate;
         public static List<string> Requests { get; } = new();
         public static List<string[]> RequestBatches { get; } = new();
+        public static List<string[]> ContextBatches { get; } = new();
         private int _parallelism = 1;
         internal int Parallelism => _parallelism;
         public async Task<string[]> TranslateAsync(string[] texts, string source, string target, CancellationToken token,
@@ -1182,6 +1227,7 @@ namespace Translumo.Local
             }
             Requests.AddRange(texts);
             RequestBatches.Add(texts.ToArray());
+            ContextBatches.Add(contexts?.ToArray() ?? Array.Empty<string>());
             if (texts.Any(text => text is "8-B" or "8-C") && RescanGate is { } rescanGate)
             {
                 RescanStarted?.TrySetResult();
@@ -1201,6 +1247,7 @@ namespace Translumo.Local
         {
             Requests.AddRange(texts);
             RequestBatches.Add(texts.ToArray());
+            ContextBatches.Add(contexts?.ToArray() ?? Array.Empty<string>());
             var translations = texts.Select(text => text.StartsWith("7-", StringComparison.Ordinal) ? $"Read {text[2..]}"
                 : text switch {
                     "1" => "First translated caption", "2" => new string('W', 5000),
@@ -1281,7 +1328,7 @@ namespace Translumo.Local
             return (regions, true);
         }
         private static IReadOnlyList<TextRegion> Regions(Bitmap bitmap)
-            => ScreenCapture.Marker is >= 10 and <= 21 ? PassageRegions(ScreenCapture.Marker)                : ScreenCapture.Marker == 6 ? Array.Empty<TextRegion>()
+            => ScreenCapture.Marker is >= 10 and <= 22 ? PassageRegions(ScreenCapture.Marker)                : ScreenCapture.Marker == 6 ? Array.Empty<TextRegion>()
                 : ScreenCapture.Marker == 7
                     ? Enumerable.Range(0, 5).Select(i => new TextRegion($"7-{i}", new Rectangle(25 + i * 110, 100, 80, 40), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed)).ToArray()
                     : ScreenCapture.Marker == 8
@@ -1305,6 +1352,14 @@ namespace Translumo.Local
             if (marker == 14) first = first with { TextCompleteness = SourceCompleteness.Unknown };
             if (marker == 15) first = first with { MembershipConfidence = PassageMembershipConfidence.Unknown };
             if (marker == 16) independent = independent with { MembershipConfidence = PassageMembershipConfidence.Unknown };
+            if (marker == 22)
+            {
+                double scale = ScreenCapture.ZoomScale;
+                return new[] { first, second, independent }.Select(region => region with {
+                    Bounds = new Rectangle((int)(region.Bounds.X*scale), (int)(region.Bounds.Y*scale), (int)(region.Bounds.Width*scale), (int)(region.Bounds.Height*scale)),
+                    PassageId = region.PassageId is null ? null : $"zoom:{scale}",
+                    SourceAssociationId = $"fresh-source-scale:{scale}" }).ToArray();
+            }
             if (marker == 21)
             {
                 first = first with { Bounds = new Rectangle(250, 50 + ScreenCapture.ScrollOffset, 80, 40) };
@@ -1357,6 +1412,7 @@ namespace Translumo.Local
         public static int CaptureCalls;
         public static int Marker;
         public static int ScrollOffset;
+        public static double ZoomScale = 1;
         public static Func<int>? ScrollOffsetProvider;
         public static Func<bool>? ScrollCorruptionProvider;
         public static bool ScrollPaddingChanged;
@@ -1380,7 +1436,7 @@ namespace Translumo.Local
             CaptureGate?.Task.GetAwaiter().GetResult();
             if (CaptureDelayMs > 0) Thread.Sleep(CaptureDelayMs);
             var bitmap = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppArgb);
-            if (markerValue is 8 or 9 or 21)
+            if (markerValue is 8 or 9 or 21 or 22)
             {
                 var pixels = new byte[bitmap.Width * bitmap.Height * 4];
                 var random = new Random(ScrollReplacementPage ? 43 : 17);
@@ -1401,6 +1457,12 @@ namespace Translumo.Local
                         drawing.FillRectangle(Brushes.White, 40, 40, 100, 60);
                         drawing.FillRectangle(Brushes.White, 240, 110, 100, 60);
                     }
+                    else if (markerValue == 22)
+                    {
+                        drawing.FillRectangle(Brushes.White, 190, 90, 170, 80);
+                        drawing.FillRectangle(Brushes.White, 20, 90, 170, 80);
+                        drawing.FillRectangle(Brushes.White, 410, 190, 170, 80);
+                    }
                     else if (markerValue == 21)
                     {
                         drawing.FillRectangle(Brushes.White, 240, 40, 100, 60);
@@ -1410,6 +1472,18 @@ namespace Translumo.Local
                     else
                         for (int index = 0; index < 5; index++)
                             drawing.FillRectangle(Brushes.White, 24 + index * 115, 94, 97, 57);
+                }
+                if (markerValue == 22)
+                {
+                    var zoomed = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppArgb);
+                    using (var drawing = Graphics.FromImage(zoomed))
+                    {
+                        drawing.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.NearestNeighbor;
+                        drawing.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.Half;
+                        drawing.DrawImage(bitmap, new Rectangle(0, 0, (int)(bounds.Width*ZoomScale), (int)(bounds.Height*ZoomScale)));
+                    }
+                    bitmap.Dispose();
+                    return zoomed;
                 }
                 if (scrollOffset == 0)
                 {

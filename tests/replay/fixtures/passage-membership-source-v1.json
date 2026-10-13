@@ -1,0 +1,286 @@
+{
+  "schema": "source-membership-v1",
+  "sourceFreezeSha256": "1b6ead7174cc4906f606a09f9c5408c873f96d9773f137884db5c2a8b3c5ed6d",
+  "scope": "authored synthetic source geometry before producer changes; no model outputs",
+  "cases": [
+    {
+      "id": "unequal-vertical-2",
+      "rawBgrSha256": "560a6ca98ae97d8eb9e84ab98dbe14ea66b71e975ad07c21fec0c3a538f09600",
+      "shape": [
+        750,
+        500,
+        3
+      ],
+      "detectorRegion": {
+        "x": 195,
+        "y": 90,
+        "width": 50,
+        "height": 280
+      },
+      "expected": {
+        "count": 2,
+        "orders": [
+          0,
+          1
+        ],
+        "orderedSourceInkBounds": [
+          [
+            205,
+            95,
+            31,
+            63
+          ],
+          [
+            205,
+            285,
+            31,
+            63
+          ]
+        ],
+        "membership": "one-observed-connected-passage"
+      },
+      "zoomSequence": [
+        1,
+        1.5,
+        2,
+        1
+      ]
+    },
+    {
+      "id": "unequal-horizontal-rtl-2",
+      "rawBgrSha256": "faf43ff85946af4dc7c5f68097ef322eaa2bc769e1fe7adc412f6234f428ef05",
+      "shape": [
+        500,
+        750,
+        3
+      ],
+      "detectorRegion": {
+        "x": 380,
+        "y": 195,
+        "width": 280,
+        "height": 50
+      },
+      "expected": {
+        "count": 2,
+        "orders": [
+          0,
+          1
+        ],
+        "orderedSourceInkBounds": [
+          [
+            592,
+            205,
+            63,
+            31
+          ],
+          [
+            402,
+            205,
+            63,
+            31
+          ]
+        ],
+        "membership": "one-observed-connected-passage"
+      },
+      "zoomSequence": [
+        1,
+        1.5,
+        2,
+        1
+      ]
+    },
+    {
+      "id": "unequal-vertical-3",
+      "rawBgrSha256": "5cf7e152c9714c3b3f95813b02aad0c5c8af6c61796be91816446ff5d262e98c",
+      "shape": [
+        750,
+        500,
+        3
+      ],
+      "detectorRegion": {
+        "x": 195,
+        "y": 90,
+        "width": 50,
+        "height": 470
+      },
+      "expected": {
+        "count": 3,
+        "orders": [
+          0,
+          1,
+          2
+        ],
+        "orderedSourceInkBounds": [
+          [
+            205,
+            95,
+            31,
+            63
+          ],
+          [
+            205,
+            285,
+            31,
+            63
+          ],
+          [
+            205,
+            475,
+            31,
+            63
+          ]
+        ],
+        "membership": "one-observed-connected-passage"
+      },
+      "zoomSequence": [
+        1,
+        1.5,
+        2,
+        1
+      ]
+    },
+    {
+      "id": "unequal-horizontal-rtl-3",
+      "rawBgrSha256": "3a7b908d0e3a4c54147444da4bdb5701b7e775f9ef70d825f3ae8e29603b214a",
+      "shape": [
+        500,
+        750,
+        3
+      ],
+      "detectorRegion": {
+        "x": 190,
+        "y": 195,
+        "width": 470,
+        "height": 50
+      },
+      "expected": {
+        "count": 3,
+        "orders": [
+          0,
+          1,
+          2
+        ],
+        "orderedSourceInkBounds": [
+          [
+            592,
+            205,
+            63,
+            31
+          ],
+          [
+            402,
+            205,
+            63,
+            31
+          ],
+          [
+            212,
+            205,
+            63,
+            31
+          ]
+        ],
+        "membership": "one-observed-connected-passage"
+      },
+      "zoomSequence": [
+        1,
+        1.5,
+        2,
+        1
+      ]
+    },
+    {
+      "id": "unequal-diagonal-2",
+      "rawBgrSha256": "7adcf15346f95c2521d420b19625a06af23e0da91c507a51ead331b57ee4cdfb",
+      "shape": [
+        600,
+        650,
+        3
+      ],
+      "detectorRegion": {
+        "x": 285,
+        "y": 80,
+        "width": 174,
+        "height": 175
+      },
+      "expected": {
+        "count": 2,
+        "orders": [
+          0,
+          1
+        ],
+        "orderedSourceInkBounds": [
+          [
+            425,
+            85,
+            29,
+            45
+          ],
+          [
+            290,
+            205,
+            69,
+            45
+          ]
+        ],
+        "membership": "one-observed-connected-passage"
+      },
+      "zoomSequence": [
+        1,
+        1.5,
+        2,
+        1
+      ]
+    },
+    {
+      "id": "unequal-diagonal-3",
+      "rawBgrSha256": "9b1c95cdd8d80fbebf3024f29360ca4ae1fe99bf61197d23f7209d3df1e53ccc",
+      "shape": [
+        600,
+        650,
+        3
+      ],
+      "detectorRegion": {
+        "x": 165,
+        "y": 80,
+        "width": 294,
+        "height": 300
+      },
+      "expected": {
+        "count": 3,
+        "orders": [
+          0,
+          1,
+          2
+        ],
+        "orderedSourceInkBounds": [
+          [
+            425,
+            85,
+            29,
+            45
+          ],
+          [
+            290,
+            205,
+            69,
+            45
+          ],
+          [
+            170,
+            330,
+            69,
+            45
+          ]
+        ],
+        "membership": "one-observed-connected-passage"
+      },
+      "zoomSequence": [
+        1,
+        1.5,
+        2,
+        1
+      ]
+    }
+  ]
+}
