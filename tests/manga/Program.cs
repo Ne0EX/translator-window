@@ -17,11 +17,13 @@ using Translumo.Local;
 using Drawing = System.Drawing;
 using Forms = System.Windows.Forms;
 
-internal static class Program
+internal static partial class Program
 {
     [STAThread]
     private static int Main(string[] args)
     {
+        if (args.Contains("--source-viewer-self-check")) return VerifySourceViewer();
+        if (args.Contains("--source-viewer")) return RunSourceViewer(args);
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         int code = 0;
         app.Startup += async (_, _) =>
