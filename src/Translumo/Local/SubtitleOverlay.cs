@@ -790,7 +790,7 @@ public sealed class SubtitleOverlay : Window
             paper.Freeze();
             // First an opaque paper box that may grow only over clean paper; over artwork, as in a printed edition, only
             // the lettering is patched and the Thai is typeset over the art with a paper halo.
-            foreach (int tier in new[] { 0, 1, 2 })
+            foreach (int tier in new[] { 0, 1, 2, 3 })
             for (double size = Math.Clamp(Math.Round(sourceScale), 12, 40); size >= 12; size--)
                 foreach (double factor in new[] { 1.0, 1.5, 2.0, 2.5, 3.0 })
                 {
@@ -817,6 +817,7 @@ public sealed class SubtitleOverlay : Window
                     if (!captureBounds.Contains(bounds) || others.Any(other => other.IntersectsWith(bounds))) continue;
                     // Over art, first keep the Thai near its lettering; grow freely only when nothing else keeps it on the page.
                     if (tier == 1 && !Drawing.Rectangle.Inflate(source, source.Width / 8, source.Height / 8).Contains(bounds)) continue;
+                    if (tier == 2 && CrossesFrameLine(bounds, source, paperColor)) continue;
                     if (!overArt && (!PrintLike(source, paperColor) || !source.Contains(bounds)
                         && !MostlyPaper(bounds, source, paperColor))) continue;
                     if (overArt)
@@ -832,6 +833,35 @@ public sealed class SubtitleOverlay : Window
                         Padding = new Thickness(4 * scaleX, 4 * scaleY, 4 * scaleX, 4 * scaleY), Child = text }, bounds, size, text.Text);
                 }
             return null;
+        }
+
+        // Panel borders and frame rules are long straight dark runs; a caption growing over art must stay inside its panel.
+        bool CrossesFrameLine(Drawing.Rectangle bounds, Drawing.Rectangle source, Color paper)
+        {
+            if (backgroundPixels is null) return true;
+            bool Dark(int x, int y)
+            {
+                int lx = x - captureBounds.X, ly = y - captureBounds.Y;
+                if (lx < 0 || ly < 0 || lx >= captureBounds.Width || ly >= captureBounds.Height) return false;
+                int at = (ly * captureBounds.Width + lx) * 4;
+                return Math.Max(Math.Abs(backgroundPixels[at] - paper.B), Math.Max(Math.Abs(backgroundPixels[at + 1] - paper.G),
+                    Math.Abs(backgroundPixels[at + 2] - paper.R))) >= 140;
+            }
+            int minimumRow = Math.Max(40, bounds.Width * 6 / 10), minimumColumn = Math.Max(40, bounds.Height * 6 / 10);
+            for (int y = bounds.Top; y < bounds.Bottom; y++)
+            {
+                if (y >= source.Top && y < source.Bottom) continue;
+                int run = 0;
+                for (int x = bounds.Left; x < bounds.Right; x++) if ((run = Dark(x, y) ? run + 1 : 0) >= minimumRow) return true;
+            }
+            for (int x = bounds.Left; x < bounds.Right; x++)
+            {
+                if (x >= source.Left && x < source.Right) continue;
+                int run = 0;
+                for (int y = bounds.Top; y < bounds.Bottom; y++) if ((run = Dark(x, y) ? run + 1 : 0) >= minimumColumn) return true;
+            }
+            workBudget.SampleBackgroundRow(bounds.Width * bounds.Height / 4);
+            return false;
         }
 
         // Printed lettering on paper is bimodal (paper or ink); hatching, gradients and tone inside the box are artwork.
