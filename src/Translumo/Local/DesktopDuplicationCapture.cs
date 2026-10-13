@@ -247,26 +247,9 @@ internal sealed class DesktopDuplicationCapture : IDisposable
             {
                 data = bitmap.LockBits(new Rectangle(Point.Empty, bitmap.Size), ImageLockMode.WriteOnly,
                     PixelFormat.Format32bppArgb);
-                int rowBytes = checked(_bounds.Width * 4);
-                byte[] convert = _scRgbToByte
-                    ?? throw new InvalidOperationException("scRGB lookup table was not initialized.");
-                var halfRow = new short[checked(_bounds.Width * 4)];
-                var bgraRow = new byte[rowBytes];
-                for (int y = 0; y < _bounds.Height; y++)
-                {
-                    if ((y & 31) == 0) token.ThrowIfCancellationRequested();
-                    Marshal.Copy(mapped.Data + checked((int)(y * mapped.RowPitch)), halfRow, 0, halfRow.Length);
-                    for (int x = 0; x < _bounds.Width; x++)
-                    {
-                        int input = x * 4;
-                        int output = x * 4;
-                        bgraRow[output] = convert[unchecked((ushort)halfRow[input + 2])];
-                        bgraRow[output + 1] = convert[unchecked((ushort)halfRow[input + 1])];
-                        bgraRow[output + 2] = convert[unchecked((ushort)halfRow[input])];
-                        bgraRow[output + 3] = 255;
-                    }
-                    Marshal.Copy(bgraRow, 0, data.Scan0 + y * data.Stride, bgraRow.Length);
-                }
+                ConvertScRgbToBgra(mapped.Data, checked((int)mapped.RowPitch), data.Scan0, data.Stride,
+                    _bounds.Width, _bounds.Height,
+                    _scRgbToByte ?? throw new InvalidOperationException("scRGB lookup table was not initialized."), token);
                 bitmap.UnlockBits(data);
                 data = null;
                 token.ThrowIfCancellationRequested();
@@ -282,6 +265,30 @@ internal sealed class DesktopDuplicationCapture : IDisposable
         finally
         {
             Method<UnmapDelegate>(_context, 15)(_context, _staging, 0);
+        }
+    }
+
+    // Converts mapped FP16 RGBA rows straight into locked BGRA rows; the caller keeps both mappings alive.
+    internal static unsafe void ConvertScRgbToBgra(nint source, int sourcePitch, nint destination,
+        int destinationStride, int width, int height, byte[] lookup, CancellationToken token)
+    {
+        if (lookup.Length != ushort.MaxValue + 1 || width <= 0 || height <= 0
+            || sourcePitch < checked(width * 8) || Math.Abs((long)destinationStride) < checked(width * 4L))
+            throw new ArgumentOutOfRangeException(nameof(width), "Invalid scRGB conversion layout.");
+        fixed (byte* convert = lookup)
+        {
+            for (int y = 0; y < height; y++)
+            {
+                if ((y & 31) == 0) token.ThrowIfCancellationRequested();
+                var input = (ulong*)(source + (nint)y * sourcePitch);
+                var output = (uint*)(destination + (nint)y * destinationStride);
+                for (int x = 0; x < width; x++)
+                {
+                    ulong pixel = input[x];
+                    output[x] = 0xFF000000u | (uint)convert[(ushort)pixel] << 16
+                        | (uint)convert[(ushort)(pixel >> 16)] << 8 | convert[(ushort)(pixel >> 32)];
+                }
+            }
         }
     }
 

@@ -194,8 +194,59 @@ internal static partial class Program
         Console.WriteLine("PASS frame comparison: exact equality, changed final color/alpha pixels, partial strip, cancellation and bounded owned scratch; no models/window.");
     }
 
+    private static void VerifyScRgbConversion()
+    {
+        const int width = 1021, height = 70, pitch = width * 8 + 24; // Odd width, padded source rows.
+        var lookup = Enumerable.Range(0, 65536).Select(value => (byte)(value * 31 ^ value >> 8)).ToArray();
+        var source = new ushort[pitch / 2 * height];
+        for (int y = 0; y < height; y++)
+            for (int x = 0; x < width; x++)
+            {
+                int pixel = y * width + x, at = y * (pitch / 2) + x * 4;
+                source[at] = (ushort)pixel; source[at + 1] = (ushort)(pixel * 7 + 1);
+                source[at + 2] = (ushort)(pixel * 13 + 5); source[at + 3] = (ushort)(pixel * 3);
+            }
+        var output = new byte[width * 4 * height];
+        var sourceHandle = GCHandle.Alloc(source, GCHandleType.Pinned);
+        var outputHandle = GCHandle.Alloc(output, GCHandleType.Pinned);
+        try
+        {
+            nint input = sourceHandle.AddrOfPinnedObject(), bottomRow = outputHandle.AddrOfPinnedObject() + (height - 1) * width * 4;
+            DesktopDuplicationCapture.ConvertScRgbToBgra(input, pitch, bottomRow, -width * 4, width, height, lookup, CancellationToken.None);
+            var seen = new bool[3, 65536];
+            for (int y = 0; y < height; y++)
+                for (int x = 0; x < width; x++)
+                {
+                    int at = y * (pitch / 2) + x * 4, pixel = ((height - 1 - y) * width + x) * 4;
+                    for (int channel = 0; channel < 3; channel++) seen[channel, source[at + channel]] = true;
+                    Require(output[pixel] == lookup[source[at + 2]] && output[pixel + 1] == lookup[source[at + 1]]
+                        && output[pixel + 2] == lookup[source[at]] && output[pixel + 3] == 255,
+                        $"scRGB conversion changed BGRA output at {x},{y}.");
+                }
+            for (int channel = 0; channel < 3; channel++)
+                for (int value = 0; value < 65536; value++)
+                    Require(seen[channel, value], "scRGB parity input must cover every half value in every channel.");
+            Array.Clear(output);
+            using var canceled = new CancellationTokenSource(); canceled.Cancel();
+            bool rejected = false;
+            try { DesktopDuplicationCapture.ConvertScRgbToBgra(input, pitch, bottomRow, -width * 4, width, height, lookup, canceled.Token); }
+            catch (OperationCanceledException) { rejected = true; }
+            Require(rejected && output.All(value => value == 0), "Canceled scRGB conversion must stop before writing pixels.");
+            foreach (var (rowPitch, table) in new[] { (width * 8 - 1, lookup), (pitch, new byte[65535]) })
+            {
+                rejected = false;
+                try { DesktopDuplicationCapture.ConvertScRgbToBgra(input, rowPitch, bottomRow, -width * 4, width, height, table, CancellationToken.None); }
+                catch (ArgumentOutOfRangeException) { rejected = true; }
+                Require(rejected && output.All(value => value == 0), "Malformed scRGB layouts must be rejected before access.");
+            }
+        }
+        finally { sourceHandle.Free(); outputHandle.Free(); }
+        Console.WriteLine("PASS scRGB conversion: every half value per channel, padded source, signed destination stride, opaque alpha, cancellation and malformed layouts.");
+    }
+
     private static void VerifyPerformanceReporting()
     {
+        VerifyScRgbConversion();
         VerifyFrameComparisonReporting();
         VerifyProcessingMeasurement();
         VerifyProcessingSequence();
