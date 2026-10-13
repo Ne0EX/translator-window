@@ -810,3 +810,62 @@ existing diagnostics. The existing `--performance-self-check` additionally verif
 positive raw processing ticks, failed-report/schema retention and null unmeasured
 boundaries without starting workers. One run does not establish median/p95 tails,
 feasible budgets, meaning, source safety or chapter acceptance.
+
+### Ordered offline warm/cache processing
+
+Use `--processing-sequence <json>` instead of `--processing`, with a required
+`--processing-report`. The ordered schema is deliberately small; fixture paths
+resolve relative to the sequence JSON:
+
+```json
+{
+  "schemaVersion": 1,
+  "trials": [
+    { "fixturePath": "original-development.json", "trialClass": "warmup" },
+    { "fixturePath": "dense-development-v2.json", "trialClass": "warm-uncached" },
+    { "fixturePath": "original-development.json", "trialClass": "cached-revisit" },
+    { "fixturePath": "dense-development-v2.json", "trialClass": "cached-revisit" }
+  ]
+}
+```
+
+Use only frozen development fixtures, preserving their source/meaning/visual
+expectations. Every intended passage requires a known `expectedStage`; missing
+or unknown oracles reject before OCR. The earlier dense v1 fixture omitted that
+field: preserve its bytes and cold reports, and declare a private v2/hash with
+source-driven expectations before collecting new trials.
+
+```powershell
+.\.tools\dotnet\dotnet.exe run --project tests\replay\ReplayCheck.csproj -c Release -- `
+  --processing-sequence .cache\implement-spec\baseline\warm-sequence-v1.json --root . `
+  --diagnostics .cache\implement-spec\baseline\warm-sequence-run-01 `
+  --processing-report .cache\implement-spec\baseline\warm-sequence-run-01.timing.json
+```
+
+The first trial is explicit warmup, a first-use fixture is declared warm-uncached,
+and an earlier fixture is declared cached-revisit. These labels describe the
+recipe: unchanged source/settings and matching completed translation request keys
+are recorded separately. Existing worker cache hits, eviction and restart state
+are not exposed and remain unknown. A new scene can share some prior keys.
+For both scenes' warm uncached samples, predeclare independent sequences with
+opposite warmup order. Do not mix warmup with subsequent trial statistics.
+
+One OCR/translation wrapper pair remains alive for the sequence and is disposed
+at its end; owner points provide actual process evidence. OCR reruns every trial
+without known-region reuse. Translation uses its existing worker cache; this is
+not the live session's caption restoration. Every Replay window is fresh, so
+renderer cache lifetime is fresh per trial. Stage events carry trial order/class
+and known request-key history; raw per-trial timings retain observer overhead.
+Identity hashing precedes the first trial, warming OS caches. Diagnostics are
+separated under `trial-01`, `trial-02`, etc. Completed-phase quality assertion
+failures remain failures and permit later trials; failed/canceled processing
+stops the sequence and records its unattempted tail. Any retained failure exits 1.
+
+The existing `--performance-self-check` verifies shared lazy worker wrappers,
+ordered trial classes, actual request-key history with null hit telemetry,
+retained post-processing/canceled failures and invalid oracles without models.
+The single-fixture CLI remains unchanged. Root owns all actual heavy collection;
+use fresh declared output paths and preserve the frozen six cold-process reports.
+This offline sequence does not establish live warm/cache first-caption budgets,
+source scrolling app off/on, quieting/capture/publication/compositor timing,
+sustained resources, correct meaning/placement or chapter acceptance.

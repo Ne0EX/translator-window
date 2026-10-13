@@ -20,7 +20,7 @@ internal static partial class Program
         using var stream = File.OpenRead(path);
         return new { path, sha256 = Convert.ToHexString(SHA256.HashData(stream)), bytes = stream.Length, status = "available" };
     }
-    private static void StartProcessingMeasurement(string[] args, string manifest, string root)
+    private static void StartProcessingMeasurement(string[] args, string manifest, string root, bool sequence = false)
     {
         root = Path.GetFullPath(root);
         _processingMeasurement = new ProcessingMeasurement(new {
@@ -29,7 +29,7 @@ internal static partial class Program
             runtime = RuntimeInformation.FrameworkDescription, operatingSystem = RuntimeInformation.OSDescription,
             machine = Environment.MachineName, replayProcessId = Environment.ProcessId,
             stopwatchFrequency = Stopwatch.Frequency, stopwatchHighResolution = Stopwatch.IsHighResolution
-        }, root);
+        }, root) { IsSequence = sequence, SampleCount = sequence ? 0 : 1 };
         var files = new[] { manifest, ".venv/Scripts/python.exe", ".venv/pyvenv.cfg", "local-ocr/worker.py", "local-ocr/manga_recognizer.py", "local-ocr/onnx_recognizer.py", "local-model/worker.py", "local-model/native_server.py", ".tools/llama-server/llama-server.exe" }
             .Select(path => Path.GetFullPath(Path.Combine(root, path))).ToList();
         foreach (string folder in new[] { "models/comic-text-detector", "models/manga-ocr", "models/hy-mt2" })
@@ -43,7 +43,7 @@ internal static partial class Program
             ocrDeviceEnvironment = Environment.GetEnvironmentVariable("LOCAL_OCR_DEVICE"), detectorDeviceEnvironment = Environment.GetEnvironmentVariable("LOCAL_OCR_DETECTOR_DEVICE"), translatorDeviceEnvironment = Environment.GetEnvironmentVariable("LOCAL_TRANSLATOR_DEVICE"),
             selection = "Asset hashes identify the configured input/runtime candidates. Actual OCR provider/precision, fallback choice and effective expanded prompt are not exposed by the worker API. Worker/native source hashes pin their settings and prompt implementation."
         });
-        _processingMeasurement.Begin("processing");
+        if (!sequence) _processingMeasurement.Begin("processing");
     }
     private sealed class ProcessingMeasurement
     {
@@ -52,17 +52,38 @@ internal static partial class Program
         private readonly Stopwatch clock = Stopwatch.StartNew();
         private readonly ConcurrentQueue<object> events = new();
         private readonly Dictionary<string, long> active = new();
+        public bool IsSequence { get; set; }
+        public int SampleCount { get; set; } = 1;
+        public object? Trial { get; set; }
+        public bool ProcessingCompleted { get; set; }
         public bool TranslationOwnersObserved { get; set; }
-        public bool NativeChildObserved { get; private set; }
+        public bool NativeChildObserved { get; set; }
         public ProcessingMeasurement(object identity, string root) { this.identity = identity; this.root = root; }
-        public void Record(string stage, object? data = null) => events.Enqueue(new { stage, elapsedTicks = clock.ElapsedTicks, elapsedMilliseconds = clock.Elapsed.TotalMilliseconds, observedUtc = DateTimeOffset.UtcNow, data });
+        public void Record(string stage, object? data = null) => events.Enqueue(new { stage, trial = Trial, elapsedTicks = clock.ElapsedTicks, elapsedMilliseconds = clock.Elapsed.TotalMilliseconds, observedUtc = DateTimeOffset.UtcNow, data });
         public void Begin(string stage) { active[stage] = clock.ElapsedTicks; Record(stage + "-start"); }
         public void End(string stage, bool succeeded)
         {
             if (!active.Remove(stage, out long start)) return;
             long ticks = clock.ElapsedTicks - start;
+            if (stage == "processing") ProcessingCompleted = succeeded;
             Record(stage + "-end", new { succeeded, durationTicks = ticks, durationMilliseconds = ticks * 1000d / Stopwatch.Frequency });
         }
+        private readonly HashSet<string> completedTranslationKeys = new(StringComparer.Ordinal);
+        private string[] translationKeys = Array.Empty<string>();
+        public void TranslationRequest(string[] texts, string[] contexts, string source, string target)
+        {
+            string normalizedSource = source.Split('-')[0].ToLowerInvariant(), normalizedTarget = target.Split('-')[0].ToLowerInvariant();
+            bool comic = source.EndsWith("-comic", StringComparison.OrdinalIgnoreCase) || source.EndsWith("-vert", StringComparison.OrdinalIgnoreCase);
+            translationKeys = texts.Select((text, index) => new { text, context = contexts[index] })
+                .Where(item => !string.IsNullOrWhiteSpace(item.text) && normalizedSource != normalizedTarget)
+                .Select(item => Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
+                    new { source = normalizedSource, target = normalizedTarget, comic, item.context, item.text }, _jsonOptions))))
+                .Distinct().ToArray();
+            Record("translation-cache-condition", new { requestKeysSha256 = translationKeys,
+                eligibleDistinctKeys = translationKeys.Length, previouslyCompletedDistinctKeys = translationKeys.Count(completedTranslationKeys.Contains),
+                cacheHits = (int?)null, condition = "Matching keys from completed calls in this sequence; worker cache hit/eviction/restart not exposed. Not live caption restoration." });
+        }
+        public void TranslationCompleted() { foreach (string key in translationKeys) completedTranslationKeys.Add(key); }
         public void Inventory(string stage)
         {
             var watch = Stopwatch.StartNew();
@@ -95,11 +116,11 @@ internal static partial class Program
             End("processing", failure is null);
             string destination = Path.GetFullPath(path); Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
             File.WriteAllText(destination, JsonSerializer.Serialize(new {
-                schemaVersion = 1, mode = "complete-processing-measurement", identity, succeeded = failure is null, failure,
-                sampleCount = 1, events = events.ToArray(), unfinishedStages = active.Keys.ToArray(),
+                schemaVersion = 1, mode = IsSequence ? "complete-processing-sequence-measurement" : "complete-processing-measurement", identity, succeeded = failure is null, failure,
+                sampleCount = SampleCount, events = events.ToArray(), unfinishedStages = active.Keys.ToArray(),
                 unmeasured = new { detectionOnlyMilliseconds = (double?)null, quieting = (double?)null, liveCapture = (double?)null, comparison = (double?)null, scrollVerification = (double?)null, navigationEndToFirstCaption = (double?)null, livePublication = (double?)null, compositorPresentation = (double?)null },
                 limitations = new[] {
-                    "Fresh replay process/worker instances; OCR remains resident during translation. No warm/cache/live-navigation evidence.",
+                    IsSequence ? "Ordered offline sequence with shared worker wrappers; PID continuity/cache hits are only evidenced where exposed. Renderer window is fresh each trial; no live caption restoration or live-navigation budget evidence." : "Fresh replay process/worker instances; OCR remains resident during translation. No warm/cache/live-navigation evidence.",
                     "OCR call includes worker/model initialization, transport, detection and recognition. Public progress starts after recognized text; it does not expose detection-only completion.",
                     "Translation callback times are region arrivals after shared/concurrent jobs, not isolated per-region inference duration. Callback inventory overhead remains in the translation call and is reported separately.",
                     "WPF render/layout completion is measured; replay-call also includes renderer setup, snapshot generation and assertions. Neither is live publication or compositor visibility.",

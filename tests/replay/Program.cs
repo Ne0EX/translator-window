@@ -46,11 +46,15 @@ internal static partial class Program
                 return 0;
             }
             processingReport = Value(args, "--processing-report");
-            Require(processingReport is null || (Value(args, "--processing") is not null && !args.Contains("--index-publication-only")), "--processing-report requires --processing without --index-publication-only.");
+            string? processingSequence = Value(args, "--processing-sequence");
+            Require(processingSequence is null || (processingReport is not null && Value(args, "--processing") is null),
+                "--processing-sequence requires --processing-report and excludes --processing.");
+            Require(processingReport is null || ((Value(args, "--processing") is not null || processingSequence is not null) && !args.Contains("--index-publication-only")),
+                "--processing-report requires --processing or --processing-sequence without --index-publication-only.");
             performanceReport = Value(args, "--performance-report");
             if (performanceReport is not null)
             {
-                Require(args.Contains("--performance") && Value(args, "--processing") is null
+                Require(args.Contains("--performance") && Value(args, "--processing") is null && processingSequence is null
                     && !args.Contains("--index-publication-only"),
                     "--performance-report requires the fixed-text --performance mode.");
                 StartPerformanceReport(args, Value(args, "--fixtures")
@@ -58,6 +62,8 @@ internal static partial class Program
             }
             if (args.Contains("--index-publication-only"))
                 VerifyIndexPublication(Value(args, "--diagnostics"));
+            else if (processingSequence is not null)
+                RunProcessingSequence(args, processingSequence, Value(args, "--root") ?? Directory.GetCurrentDirectory(), Value(args, "--diagnostics"));
             else if (Value(args, "--processing") is { } manifest)
             {
                 string root = Value(args, "--root") ?? Directory.GetCurrentDirectory();
@@ -1683,18 +1689,17 @@ internal static partial class Program
         Console.WriteLine($"PASS fixed-text replay: {suite.Cases.Length} captured views repeated exactly.");
     }
 
-    private static void RunProcessing(string manifestPath, string root, string? diagnostics)
+    private static void RunProcessing(string manifestPath, string root, string? diagnostics,
+        SpatialOcr? sharedOcr = null, LocalTranslator? sharedTranslator = null)
     {
-        var input = Read<ProcessingInput>(manifestPath);
+        var input = ReadProcessingInput(manifestPath);
         string viewPath = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(manifestPath))!, input.CapturedView));
         _processingMeasurement?.Record("source-input", new { input.Id, input.Dpi, input.Zoom, input.AutoStyle, input.SourceLanguage, input.TargetLanguage, image = ProcessingFileIdentity(viewPath), settingsSha256 = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(input, _jsonOptions))) });
         using var bitmap = new Drawing.Bitmap(viewPath);
         var frame = ToBitmapSource(bitmap);
         using var cancellation = new CancellationTokenSource(TimeSpan.FromMinutes(5));
-        using var ocr = new SpatialOcr(Path.Combine(root, "models", "tessdata"),
-            Path.Combine(root, ".venv", "Scripts", "python.exe"),
-            Path.Combine(root, "local-ocr", "worker.py"),
-            Path.Combine(root, "models", "comic-text-detector", "comictextdetector.onnx"));
+        using var ownedOcr = sharedOcr is null ? CreateProcessingOcr(root) : null;
+        var ocr = sharedOcr ?? ownedOcr!;
         Box[]? detected = null;
         IReadOnlyList<TextRegion> regions;
         _processingMeasurement?.Begin("ocr-call");
@@ -1715,13 +1720,14 @@ internal static partial class Program
         }
         _processingMeasurement?.End("ocr-call", true);
         _processingMeasurement?.Inventory("ocr-ready");
-        using var translator = new LocalTranslator(Path.Combine(root, ".venv", "Scripts", "python.exe"),
-            Path.Combine(root, "local-model", "worker.py"), Path.Combine(root, "models", "hy-mt2"));
+        using var ownedTranslator = sharedTranslator is null ? CreateProcessingTranslator(root) : null;
+        var translator = sharedTranslator ?? ownedTranslator!;
         string[] translations;
         _processingMeasurement?.Begin("translation-call");
         try
         {
             var texts = regions.Select(region => region.Text).ToArray();
+            _processingMeasurement?.TranslationRequest(texts, TextRegion.Contexts(regions), input.SourceLanguage, input.TargetLanguage);
             translations = _processingMeasurement is null
                 ? translator.TranslateAsync(texts, input.SourceLanguage, input.TargetLanguage, cancellation.Token, TextRegion.Contexts(regions)).GetAwaiter().GetResult()
                 : translator.TranslateProgressiveAsync(texts, input.SourceLanguage, input.TargetLanguage, (index, text) => {
@@ -1738,6 +1744,7 @@ internal static partial class Program
             throw;
         }
         _processingMeasurement?.End("translation-call", true);
+        _processingMeasurement?.TranslationCompleted();
         _processingMeasurement?.Record("translation-runtime", new { observedParallelism = translator.Parallelism, nativeModeObserved = translator.Parallelism == 4 && _processingMeasurement.NativeChildObserved ? (bool?)true : null });
         var processingRegions = regions.Select((region, index) => new RegionFixture(index.ToString(), Box.From(region.Bounds),
             region.Text, translations[index], region.PassageId, region.PassageOrder, region.PassageCount)).ToArray();

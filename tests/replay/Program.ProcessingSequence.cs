@@ -1,0 +1,157 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text.Json;
+using Translumo.Local;
+
+internal static partial class Program
+{
+    private sealed record ProcessingSequence(int SchemaVersion, ProcessingTrial[] Trials);
+    private sealed record ProcessingTrial(string FixturePath, string TrialClass);
+
+    private static SpatialOcr CreateProcessingOcr(string root) => new(Path.Combine(root, "models", "tessdata"),
+        Path.Combine(root, ".venv", "Scripts", "python.exe"), Path.Combine(root, "local-ocr", "worker.py"),
+        Path.Combine(root, "models", "comic-text-detector", "comictextdetector.onnx"));
+    private static LocalTranslator CreateProcessingTranslator(string root) => new(Path.Combine(root, ".venv", "Scripts", "python.exe"),
+        Path.Combine(root, "local-model", "worker.py"), Path.Combine(root, "models", "hy-mt2"));
+
+    private static ProcessingInput ReadProcessingInput(string path)
+    {
+        var input = Read<ProcessingInput>(path);
+        string[] stages = { "caption-complete", "caption-placement-failure", "unresolved-before-recognized-text",
+            "detection-miss", "region-grouping-error", "recognition-error", "unreadable-region", "translation-failure" };
+        Require(input.IntendedPassages is not null && input.IntendedPassages.All(passage =>
+            passage is not null && stages.Contains(passage.ExpectedStage, StringComparer.Ordinal)),
+            "Every intended passage needs a known expectedStage from frozen source expectations; missing/unknown oracles cannot be measured as quality failures.");
+        return input;
+    }
+
+    private static ProcessingTrial[] ReadProcessingSequence(string path)
+    {
+        var sequence = Read<ProcessingSequence>(path);
+        Require(sequence.SchemaVersion == 1 && sequence.Trials is { Length: >= 2 },
+            "Processing sequence requires schemaVersion 1, a warmup and subsequent trials.");
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        return sequence.Trials.Select((trial, index) => {
+            ArgumentNullException.ThrowIfNull(trial);
+            Require(!string.IsNullOrWhiteSpace(trial.FixturePath), "Each trial needs a fixturePath.");
+            string fixture = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(path))!, trial.FixturePath));
+            Require(File.Exists(fixture), "Each processing trial must reference an existing frozen development fixture.");
+            bool revisit = !seen.Add(fixture);
+            Require(index == 0 ? trial.TrialClass == "warmup"
+                : trial.TrialClass == (revisit ? "cached-revisit" : "warm-uncached"),
+                "Declare first trial warmup, new fixtures warm-uncached, and repeated fixtures cached-revisit.");
+            return trial with { FixturePath = fixture };
+        }).ToArray();
+    }
+
+    private static void RunProcessingSequence(string[] args, string path, string root, string? diagnostics)
+    {
+        var trials = ReadProcessingSequence(path);
+        StartProcessingMeasurement(args, path, root, sequence: true);
+        _processingMeasurement!.Record("sequence-inputs", new {
+            fixtures = trials.Select(trial => trial.FixturePath).Distinct().Select(ProcessingFileIdentity).ToArray(),
+            workerLifetime = "Same OCR/translation wrapper instances across trials; observed owner points, not assumed PID continuity.",
+            ocrCache = "OCR reruns each view with no known regions; no OCR-result or live-caption cache reuse.",
+            translationCache = "Existing worker cache may serve previously completed matching keys; hits/eviction/restarts are not exposed."
+        });
+        RunProcessingTrials(trials, root, _processingMeasurement, (trial, index, ocr, translator) =>
+            RunProcessing(trial.FixturePath, root, diagnostics is null ? null : Path.Combine(diagnostics, $"trial-{index + 1:D2}"),
+                ocr, translator));
+    }
+
+    // Shared boundary also supports a bounded model-free control: constructors start no workers.
+    private static void RunProcessingTrials(ProcessingTrial[] trials, string root, ProcessingMeasurement measurement,
+        Action<ProcessingTrial, int, SpatialOcr, LocalTranslator> run)
+    {
+        using var ocr = CreateProcessingOcr(root);
+        using var translator = CreateProcessingTranslator(root);
+        var failures = new List<Exception>();
+        for (int index = 0; index < trials.Length; index++)
+        {
+            measurement.Trial = new { order = index + 1, trials[index].TrialClass, trials[index].FixturePath,
+                rendererLifetime = "fresh Replay window per trial", workerLifetime = "shared wrapper instances" };
+            measurement.SampleCount++;
+            measurement.ProcessingCompleted = false;
+            measurement.TranslationOwnersObserved = false;
+            measurement.NativeChildObserved = false;
+            measurement.Begin("processing");
+            string? failure = null;
+            try { run(trials[index], index, ocr, translator); }
+            catch (Exception error) { failure = error.ToString(); failures.Add(error); }
+            finally {
+                measurement.End("processing", failure is null);
+                measurement.Record("trial-end", new { succeeded = failure is null, processingCompleted = measurement.ProcessingCompleted, failure });
+            }
+            // Post-processing assertions retain their failure and allow further trials. Failed/canceled
+            // processing stops: worker health/cache continuity cannot be assumed after that boundary.
+            if (failure is not null && !measurement.ProcessingCompleted) break;
+        }
+        measurement.Record("sequence-end", new { attemptedTrials = measurement.SampleCount, declaredTrials = trials.Length,
+            unattemptedTrials = trials.Length - measurement.SampleCount });
+        if (failures.Count > 0) throw new AggregateException("Processing sequence retained failed trials.", failures);
+    }
+
+    private static void VerifyProcessingSequence()
+    {
+        string folder = Path.Combine(Path.GetTempPath(), "replay-sequence-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        var saved = _processingMeasurement;
+        try
+        {
+            string first = Path.Combine(folder, "first.json"), second = Path.Combine(folder, "second.json");
+            File.WriteAllText(first, "{}"); File.WriteAllText(second, "{}");
+            string manifest = Path.Combine(folder, "sequence.json");
+            File.WriteAllText(manifest, JsonSerializer.Serialize(new ProcessingSequence(1, new[] {
+                new ProcessingTrial("first.json", "warmup"), new ProcessingTrial("second.json", "warm-uncached"),
+                new ProcessingTrial("first.json", "cached-revisit"), new ProcessingTrial("second.json", "cached-revisit") }), _jsonOptions));
+            var trials = ReadProcessingSequence(manifest);
+            var measurement = new ProcessingMeasurement(new { mode = "sequence-self-check" }, folder) { IsSequence = true, SampleCount = 0 };
+            SpatialOcr? firstOcr = null; LocalTranslator? firstTranslator = null;
+            int calls = 0;
+            try {
+                RunProcessingTrials(trials, folder, measurement, (_, index, ocr, translator) => {
+                    firstOcr ??= ocr; firstTranslator ??= translator;
+                    Require(ReferenceEquals(ocr, firstOcr) && ReferenceEquals(translator, firstTranslator), "Sequence must retain the same worker wrappers.");
+                    calls++;
+                    measurement.TranslationRequest(new[] { index == 1 ? "second" : "first" }, new[] { "" }, "ja-comic", "th");
+                    if (index == 2) throw new OperationCanceledException("intentional canceled trial");
+                    measurement.TranslationCompleted();
+                    measurement.End("processing", true);
+                    if (index == 0) throw new InvalidOperationException("intentional post-processing assertion");
+                });
+            } catch (AggregateException) { }
+            string report = Path.Combine(folder, "report.json"); measurement.Write(report, "intentional retained failures");
+            using var document = JsonDocument.Parse(File.ReadAllText(report));
+            var events = document.RootElement.GetProperty("events").EnumerateArray().ToArray();
+            var ended = events.Where(item => item.GetProperty("stage").GetString() == "trial-end").ToArray();
+            var cache = events.Where(item => item.GetProperty("stage").GetString() == "translation-cache-condition").ToArray();
+            Require(cache[0].GetProperty("data").GetProperty("previouslyCompletedDistinctKeys").GetInt32() == 0
+                && cache[1].GetProperty("data").GetProperty("previouslyCompletedDistinctKeys").GetInt32() == 0
+                && cache[2].GetProperty("data").GetProperty("previouslyCompletedDistinctKeys").GetInt32() == 1
+                && cache[2].GetProperty("data").GetProperty("cacheHits").ValueKind == JsonValueKind.Null,
+                "Completed request-key history must distinguish new/revisited keys without fabricating cache-hit telemetry.");
+            Require(calls == 3 && ended.Length == 3 && ended[0].GetProperty("data").GetProperty("processingCompleted").GetBoolean()
+                && !ended[0].GetProperty("data").GetProperty("succeeded").GetBoolean()
+                && !ended[2].GetProperty("data").GetProperty("processingCompleted").GetBoolean()
+                && ended.Select(item => item.GetProperty("trial").GetProperty("trialClass").GetString())
+                    .SequenceEqual(new[] { "warmup", "warm-uncached", "cached-revisit" })
+                && events.Single(item => item.GetProperty("stage").GetString() == "sequence-end").GetProperty("data").GetProperty("unattemptedTrials").GetInt32() == 1
+                && !document.RootElement.GetProperty("succeeded").GetBoolean(),
+                "Sequence must preserve ordered classes, completed-phase assertion failures and canceled trial evidence.");
+            File.WriteAllText(manifest, JsonSerializer.Serialize(new ProcessingSequence(1, new[] {
+                new ProcessingTrial("first.json", "warmup"), new ProcessingTrial("first.json", "warm-uncached") }), _jsonOptions));
+            bool rejected = false;
+            try { ReadProcessingSequence(manifest); } catch (InvalidOperationException) { rejected = true; }
+            Require(rejected, "A revisit must not be relabeled as warm-uncached.");
+            File.WriteAllText(first, "{\"intendedPassages\":[{\"id\":\"oracle\",\"sourceText\":\"independent\"}]}");
+            rejected = false;
+            try { ReadProcessingInput(first); } catch (InvalidOperationException) { rejected = true; }
+            Require(rejected, "Missing expectedStage must reject before worker processing.");
+            Console.WriteLine("PASS processing sequence: shared lazy worker lifetime, ordered classes, retained assertion/cancellation failures and invalid revisit label; no models.");
+        }
+        finally { _processingMeasurement = saved; foreach (string file in Directory.GetFiles(folder)) File.Delete(file); Directory.Delete(folder); }
+    }
+}
