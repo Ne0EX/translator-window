@@ -775,3 +775,38 @@ dimensions and every decoded RGBA byte as that frozen source. PNG compression or
 metadata may differ; no pixel tolerance, resizing or color correction is allowed.
 Missing/corrupt images and Pillow decompression-bomb errors fail explicitly, and
 the 16-million-pixel bound is checked before loading either image's pixels.
+
+### Complete-processing timing report
+
+Add `--processing-report` to the existing saved-view processing command:
+
+```powershell
+.\.tools\dotnet\dotnet.exe run --project tests\replay\ReplayCheck.csproj -c Release -- `
+  --processing .cache\implement-spec\local-manga\page-01-processing-v1.json --root . `
+  --diagnostics .cache\implement-spec\baseline\processing-original-01 `
+  --processing-report .cache\implement-spec\baseline\processing-original-01.timing.json
+```
+
+Use a fresh report/diagnostics path for every declared run; root owns the single
+heavy lane. Normal processing without the option retains its original requests.
+The opt-in report retains raw Stopwatch ticks, OCR call/progress, per-region
+translation arrival, combined translation/replay call times and WPF render/layout
+completion. Recognition progress arrives after recognized text; detection-only
+cost is unmeasured. Translation callbacks add progress messages to the same jobs;
+arrival times are not isolated inference durations. Point inventories identify
+observed worker descendants/PIDs after OCR and the first translation, print them
+for the existing resource sampler, and retain inventory overhead. Its first-result
+callback cost remains inside translation wall time. No transient peak is inferred.
+
+Binary/module/runtime, configured model/worker/native assets, source/settings hashes
+and actual rendered fonts are retained. Asset hashing occurs before processing
+start and warms file caches; actual provider/precision, expanded prompts and worker
+runtime version are unobserved where the existing APIs do not expose them. Each run
+uses fresh worker instances; OCR remains resident during translation. This is not
+warm/cache/live-navigation evidence. Quieting, live capture/comparison, scroll proof,
+visible first caption, live publication and compositor costs stay explicitly null.
+Stage timers end before diagnostic export; failure reports preserve raw events and
+existing diagnostics. The existing `--performance-self-check` additionally verifies
+positive raw processing ticks, failed-report/schema retention and null unmeasured
+boundaries without starting workers. One run does not establish median/p95 tails,
+feasible budgets, meaning, source safety or chapter acceptance.

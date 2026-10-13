@@ -36,6 +36,7 @@ internal static partial class Program
     private static int Main(string[] args)
     {
         string? performanceReport = null;
+        string? processingReport = null;
         string? failure = null;
         try
         {
@@ -44,6 +45,8 @@ internal static partial class Program
                 VerifyPerformanceReporting();
                 return 0;
             }
+            processingReport = Value(args, "--processing-report");
+            Require(processingReport is null || (Value(args, "--processing") is not null && !args.Contains("--index-publication-only")), "--processing-report requires --processing without --index-publication-only.");
             performanceReport = Value(args, "--performance-report");
             if (performanceReport is not null)
             {
@@ -56,8 +59,11 @@ internal static partial class Program
             if (args.Contains("--index-publication-only"))
                 VerifyIndexPublication(Value(args, "--diagnostics"));
             else if (Value(args, "--processing") is { } manifest)
-                RunProcessing(manifest, Value(args, "--root") ?? Directory.GetCurrentDirectory(),
-                    Value(args, "--diagnostics"));
+            {
+                string root = Value(args, "--root") ?? Directory.GetCurrentDirectory();
+                if (processingReport is not null) StartProcessingMeasurement(args, manifest, root);
+                RunProcessing(manifest, root, Value(args, "--diagnostics"));
+            }
             else
                 RunFixed(Value(args, "--fixtures") ?? Path.Combine(AppContext.BaseDirectory, "fixtures", "cases.json"),
                     Value(args, "--diagnostics"), args.Contains("--performance"), args.Contains("--source-scale-only"));
@@ -73,6 +79,8 @@ internal static partial class Program
         {
             if (performanceReport is not null && _performanceIdentity is not null)
                 WritePerformanceReport(performanceReport, failure);
+            if (processingReport is not null && _processingMeasurement is not null)
+                _processingMeasurement.Write(processingReport, failure);
         }
     }
 
@@ -1679,6 +1687,7 @@ internal static partial class Program
     {
         var input = Read<ProcessingInput>(manifestPath);
         string viewPath = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(manifestPath))!, input.CapturedView));
+        _processingMeasurement?.Record("source-input", new { input.Id, input.Dpi, input.Zoom, input.AutoStyle, input.SourceLanguage, input.TargetLanguage, image = ProcessingFileIdentity(viewPath), settingsSha256 = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(input, _jsonOptions))) });
         using var bitmap = new Drawing.Bitmap(viewPath);
         var frame = ToBitmapSource(bitmap);
         using var cancellation = new CancellationTokenSource(TimeSpan.FromMinutes(5));
@@ -1688,31 +1697,48 @@ internal static partial class Program
             Path.Combine(root, "models", "comic-text-detector", "comictextdetector.onnx"));
         Box[]? detected = null;
         IReadOnlyList<TextRegion> regions;
+        _processingMeasurement?.Begin("ocr-call");
         try
         {
             regions = ocr.RecognizeProgressiveAsync(bitmap, input.SourceLanguage, cancellation.Token, progress => {
                 detected ??= progress.Select(region => Box.From(region.Bounds)).ToArray();
+                _processingMeasurement?.Record("recognition-progress", new { detectedCount = progress.Count, recognizedIndices = progress.Select((region, index) => (region, index)).Where(item => !string.IsNullOrWhiteSpace(item.region.Text)).Select(item => item.index).ToArray() });
                 return System.Threading.Tasks.Task.CompletedTask;
             }).GetAwaiter().GetResult();
         }
         catch (Exception error)
         {
+            _processingMeasurement?.End("ocr-call", false);
+            _processingMeasurement?.End("processing", false);
             WriteFailureDiagnostics(diagnostics, input, frame, detected, null, null, "text-recognition", error);
             throw;
         }
+        _processingMeasurement?.End("ocr-call", true);
+        _processingMeasurement?.Inventory("ocr-ready");
         using var translator = new LocalTranslator(Path.Combine(root, ".venv", "Scripts", "python.exe"),
             Path.Combine(root, "local-model", "worker.py"), Path.Combine(root, "models", "hy-mt2"));
         string[] translations;
+        _processingMeasurement?.Begin("translation-call");
         try
         {
-            translations = translator.TranslateAsync(regions.Select(region => region.Text).ToArray(),
-                input.SourceLanguage, input.TargetLanguage, cancellation.Token, TextRegion.Contexts(regions)).GetAwaiter().GetResult();
+            var texts = regions.Select(region => region.Text).ToArray();
+            translations = _processingMeasurement is null
+                ? translator.TranslateAsync(texts, input.SourceLanguage, input.TargetLanguage, cancellation.Token, TextRegion.Contexts(regions)).GetAwaiter().GetResult()
+                : translator.TranslateProgressiveAsync(texts, input.SourceLanguage, input.TargetLanguage, (index, text) => {
+                    _processingMeasurement.Record("translation-region-ready", new { index, characterCount = text.Length });
+                    if (!_processingMeasurement.TranslationOwnersObserved) { _processingMeasurement.TranslationOwnersObserved = true; _processingMeasurement.Inventory("first-translation-ready"); }
+                    return System.Threading.Tasks.Task.CompletedTask;
+                }, cancellation.Token, TextRegion.Contexts(regions)).GetAwaiter().GetResult();
         }
         catch (Exception error)
         {
+            _processingMeasurement?.End("translation-call", false);
+            _processingMeasurement?.End("processing", false);
             WriteFailureDiagnostics(diagnostics, input, frame, detected, regions, null, "translation", error);
             throw;
         }
+        _processingMeasurement?.End("translation-call", true);
+        _processingMeasurement?.Record("translation-runtime", new { observedParallelism = translator.Parallelism });
         var processingRegions = regions.Select((region, index) => new RegionFixture(index.ToString(), Box.From(region.Bounds),
             region.Text, translations[index], region.PassageId, region.PassageOrder, region.PassageCount)).ToArray();
         var fixture = new ReplayCase(input.Id, "complete-processing", bitmap.Width, bitmap.Height, input.Dpi,
@@ -1722,13 +1748,18 @@ internal static partial class Program
                 RegionId = processingRegions.FirstOrDefault(region => region.RecognizedText == passage.SourceText)?.Id
             }).ToArray(), false, false, detected ?? Array.Empty<Box>(), AutoStyle: input.AutoStyle);
         ReplayResult result;
-        try { result = Replay(fixture, frame); }
+        _processingMeasurement?.Begin("replay-call");
+        try { result = Replay(fixture, frame); _processingMeasurement?.End("replay-call", true); }
         catch (SubtitleLayoutException error)
         {
+            _processingMeasurement?.End("replay-call", false);
+            _processingMeasurement?.End("processing", false);
             WriteFailureDiagnostics(diagnostics, input, frame, detected, regions, translations,
                 "caption-placement", error);
             throw;
         }
+        _processingMeasurement?.End("processing", true);
+        _processingMeasurement?.Record("renderer-result", new { captionCount = result.Items.Count(item => item.Kind == "caption"), fonts = result.Items.Where(item => item.Kind == "caption").Select(item => new { item.Typeface, item.FontWeight, item.FontSize }).Distinct().ToArray() });
         if (diagnostics is not null) WriteDiagnostics(diagnostics, fixture, frame, result, "complete-processing");
         Verify(fixture, result);
         Console.WriteLine($"PASS complete processing: {regions.Count} recognized regions reached {result.Items.Count(item => item.Kind == "caption")} captions.");
@@ -1842,6 +1873,7 @@ internal static partial class Program
             }
             overlay.UpdateLayout();
             firstRender.Stop();
+            _processingMeasurement?.Record("wpf-render-layout-complete", new { durationTicks = firstRender.ElapsedTicks, durationMilliseconds = firstRender.Elapsed.TotalMilliseconds });
             if (measurement is not null) measurement.FirstRenderMilliseconds = firstRender.Elapsed.TotalMilliseconds;
             if (performance)
             {
