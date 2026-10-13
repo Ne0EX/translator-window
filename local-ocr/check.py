@@ -239,6 +239,39 @@ def check_joined_crops():
     print("PASS: a narrow clear joined-passage gap splits without altering pixels or splitting ordinary spacing/interior ink.")
 
 
+def check_long_column_glyph_gap():
+    from types import SimpleNamespace
+    import numpy as np
+    import worker
+
+    # Development-page geometry: a 36px column whose 二 has a 13px gap between its two thin strokes.
+    def column(runs):
+        # runs: (ink rows, clear rows after) from the top of the column.
+        image = np.full((440, 100, 3), 255, np.uint8)
+        top = 30
+        for ink, clear in runs:
+            image[top:top+ink, 35:61] = 0
+            top += ink + clear
+        return image, dict(x=30, y=30, width=36, height=380)
+
+    calls = []
+    recognizer = SimpleNamespace(recognize=lambda crops: calls.append(len(crops)) or ['column'] * len(crops))
+    image, region = column([(25, 5)]*5 + [(5, 13), (4, 5)] + [(25, 5)]*7)
+    saved = image.copy()
+    assert len(worker.recognition_crops(image, region)) == 1, 'A gap inside one glyph is not a recognition seam.'
+    result = worker.process_image(image, 'ja', None, SimpleNamespace(detect=lambda _: [region.copy()]), lambda: recognizer)
+    block, = result['regions']
+    assert (block['membershipEvidence'], block['membershipConfidence'], block['textCompleteness']) == ('IndependentDetection', 'Confirmed', 'Complete'), block
+    assert block.get('passageId') is None and block['text'] == 'column' and calls == [1], (block, calls)
+    assert np.array_equal(image, saved)
+    # The same gap between full-height glyphs remains a separator and leaves membership unresolved.
+    image, region = column([(25, 5)]*5 + [(25, 13)] + [(25, 5)]*6)
+    assert len(worker.recognition_crops(image, region)) == 2
+    block, = worker.process_image(image, 'ja', None, SimpleNamespace(detect=lambda _: [region.copy()]), lambda: recognizer)['regions']
+    assert block['membershipConfidence'] == 'Unknown', block
+    print("PASS: a long column keeps one crop and independent membership across a glyph-internal gap; a real separator still splits.")
+
+
 def check_visual_blocks():
     from types import SimpleNamespace
     import cv2
@@ -570,6 +603,9 @@ def check_angled_crop():
     assert crop.shape[:2] == tuple(reversed(region['recognitionSize']))
     assert (cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) >= 230).any()
     assert set(np.unique(crop)) == {0, 255}, 'Qualified bright lettering must have a clean recognition background.'
+    plain, = worker.recognition_crops(image, dict(region, recognitionSize=[2000, 1001]))
+    assert plain.shape[:2] == (min(320, region['y']+region['height']+8)-max(0, region['y']-8),
+                               min(150, region['x']+region['width']+8)-max(0, region['x']-8)), 'Over-budget rectification must use the plain crop.'
     assert np.array_equal(image, before)
     assert worker.angled_region(image, segmentation, worker.vertical_quad(
         [[70, 30], [90, 30], [90, 280], [70, 280]])) is None
@@ -672,6 +708,7 @@ def main():
         check_passage_evidence()
         check_chart_split()
         check_joined_crops()
+        check_long_column_glyph_gap()
         check_visual_blocks()
         check_membership_matrix()
         check_paragraph_refinement()
