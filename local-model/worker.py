@@ -9,13 +9,14 @@ from pathlib import Path
 import sys
 
 from native_server import NativeServer, NativeServerError
+import names
 
 
 os.environ['HF_HUB_OFFLINE'] = '1'
 os.environ['TRANSFORMERS_OFFLINE'] = '1'
 os.environ['HF_HUB_DISABLE_TELEMETRY'] = '1'
 
-CANONICAL_PROMPT_REVISION = 'canonical-passage-v1'
+CANONICAL_PROMPT_REVISION = 'canonical-passage-v2'
 CANONICAL_CONTEXT_TOKENS = 2048
 
 LANGUAGES = {'ja': 'Japanese', 'ko': 'Korean', 'en': 'English', 'th': 'Thai'}
@@ -184,16 +185,18 @@ class Translator:
                          'backend': 'native' if self.using_native else 'compatibility',
                          'cuda': self.using_cuda, 'context': CANONICAL_CONTEXT_TOKENS,
                          'temperature': 0, 'topP': 0.6, 'topK': 20, 'repeatPenalty': 1.05,
-                         'promptRevision': CANONICAL_PROMPT_REVISION, 'grammarRevision': 'thai-manga-v1'}
+                         'promptRevision': CANONICAL_PROMPT_REVISION, 'grammarRevision': 'thai-manga-v1',
+                         'glossary': names.identity()}
         return hashlib.sha256(json.dumps(configuration, sort_keys=True).encode('utf-8')).hexdigest().upper()
 
     @staticmethod
     def _canonical_prompt(source, target, comic, text):
-        kind = 'manga passage' if comic else 'passage'
-        return (f'Translate the complete ordered {LANGUAGES[source]} {kind} into natural {LANGUAGES[target]}. '
-                f'Express every source proposition once. Preserve actors, recipients, relationships, '
-                f'negation, names, numbers and tone. Transliterate proper names into {LANGUAGES[target]}. '
-                f'Output only the complete passage translation:\n{text}')
+        # Hy-MT2's documented default and terminology templates; source-derived name readings use the latter.
+        pairs = names.glossary(text) if source == 'ja' and names.available() else []
+        reference = ''.join(f'{name} translates to {thai}\n' for name, thai in pairs)
+        prefix = f'Reference the following translations:\n{reference}\n' if reference else ''
+        return (f'{prefix}Translate the following text into {LANGUAGES[target]}. Note that you must ONLY output '
+                f'the translated result without any additional explanation:\n\n{text}')
 
     def _legacy_chat_tokens(self, prompt):
         from llama_cpp.llama_chat_format import Jinja2ChatFormatter
@@ -331,7 +334,7 @@ class Translator:
                     if canonical:
                         metadata = {'sourceRevision': self.source_revision(scopes[index], blocks[index]),
                                     'configurationIdentity': self._configuration_identity(),
-                                    'promptRevision': CANONICAL_PROMPT_REVISION, 'glossaryIdentity': 'none',
+                                    'promptRevision': CANONICAL_PROMPT_REVISION, 'glossaryIdentity': names.identity(),
                                     'finishReason': 'stop', 'mangaMode': comic, **capacities[key]}
                         self.reply_metadata[index] = metadata
                     if progress and progress_callback is not None and index not in emitted:

@@ -12,7 +12,7 @@ namespace Translumo.Local;
 
 public sealed partial class LocalTranslator
 {
-    private const string CanonicalPromptRevision = "canonical-passage-v1";
+    private const string CanonicalPromptRevision = "canonical-passage-v2";
     private readonly object _canonicalLock = new();
     private readonly Dictionary<string, CanonicalWork> _canonicalPending = new(StringComparer.Ordinal);
     private readonly Dictionary<string, CanonicalCached> _canonicalCache = new(StringComparer.Ordinal);
@@ -60,7 +60,7 @@ public sealed partial class LocalTranslator
             comic = source.EndsWith("-comic", StringComparison.OrdinalIgnoreCase) || source.EndsWith("-vert", StringComparison.OrdinalIgnoreCase),
             model = _modelPath, worker = _workerPath, python = _pythonPath,
             device = Environment.GetEnvironmentVariable("LOCAL_TRANSLATOR_DEVICE") ?? "auto",
-            promptRevision = CanonicalPromptRevision, glossaryIdentity = "none" });
+            promptRevision = CanonicalPromptRevision, glossary = "source-derived-names" });
 
     private string RuntimeLaunchIdentity()
     {
@@ -231,9 +231,9 @@ public sealed partial class LocalTranslator
     {
         string Field(string name) => proof.ValueKind == JsonValueKind.Object && proof.TryGetProperty(name, out var value)
             && value.ValueKind == JsonValueKind.String ? value.GetString()! : throw InvalidResponse();
-        string configuration = Field("configurationIdentity");
+        string configuration = Field("configurationIdentity"), glossary = Field("glossaryIdentity");
         if (Field("sourceRevision") != passage.SourceRevision || !Digest(configuration)
-            || Field("promptRevision") != CanonicalPromptRevision || Field("glossaryIdentity") != "none"
+            || Field("promptRevision") != CanonicalPromptRevision || glossary != "none" && !glossary.StartsWith("unidic-names-v1+", StringComparison.Ordinal) || glossary.Length > 64
             || Field("finishReason") != "stop" || string.IsNullOrWhiteSpace(text) || text.Length > 16000) throw InvalidResponse();
         int Number(string name) => proof.TryGetProperty(name, out var value) && value.TryGetInt32(out int number) ? number : throw InvalidResponse();
         bool manga = source.EndsWith("-comic", StringComparison.OrdinalIgnoreCase) || source.EndsWith("-vert", StringComparison.OrdinalIgnoreCase);
@@ -241,7 +241,7 @@ public sealed partial class LocalTranslator
             || mode.GetBoolean() != manga) throw InvalidResponse();
         int prompt = Number("promptTokens"), output = Number("outputTokenLimit"), context = Number("contextTokenLimit");
         if (prompt < 1 || output is < 1 or > 512 || context != 2048 || prompt + output > context) throw InvalidResponse();
-        return new(passage, BaseLanguage(source), BaseLanguage(target), configuration, CanonicalPromptRevision, "none", "stop", text,
+        return new(passage, BaseLanguage(source), BaseLanguage(target), configuration, CanonicalPromptRevision, glossary, "stop", text,
             manga, prompt, output, context);
     }
     private void RemoveCanonicalCache(string key)
