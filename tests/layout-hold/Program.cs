@@ -14,12 +14,12 @@ using Translumo.Local;
 
 internal static class Program
 {
-    [STAThread] static void Main()
+    [STAThread] static void Main(string[] args)
     {
         SetProcessDpiAwarenessContext(new nint(-4));
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         app.Startup += async (_, _) => {
-            try { await Check(); }
+            try { if (args.Contains("--incomplete-passage-only")) await CheckIncompleteFinalPassages(); else await Check(); }
             catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }
             finally { app.Shutdown(); }
         };
@@ -871,6 +871,56 @@ internal static class Program
             stopOverlay.Close();
             ScreenCapture.ScrollOffset = 0;
         }
+        await CheckIncompleteFinalPassages();
+    }
+
+    static async Task CheckIncompleteFinalPassages()
+    {
+        var failures = new List<string>();
+        foreach (bool blankSibling in new[] { false, true })
+        {
+            string scenario = blankSibling ? "blank sibling" : "missing sibling";
+            var overlay = new SubtitleOverlay();
+            var statuses = new List<string>();
+            using var cancellation = new CancellationTokenSource();
+            LocalTranslator.Requests.Clear();
+            LocalTranslator.RequestBatches.Clear();
+            ScreenCapture.Marker = blankSibling ? 11 : 10;
+            var running = new LiveTranslationSession(new LocalTranslator(), overlay, statuses.Add)
+                .RunAsync(() => new Rectangle(80, 60, 600, 300), "ja-comic", "th",
+                    SubtitleStyle.Overwrite, 6, cancellation.Token, hideOriginals: true);
+            try
+            {
+                await Until(() => statuses.Any(status => status.Contains("translated blocks")), running);
+                await overlay.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+                var canvas = (Canvas)overlay.Content;
+                canvas.UpdateLayout();
+                string[] requests = LocalTranslator.Requests.ToArray();
+                string[] captions = canvas.Children.OfType<Border>()
+                    .Where(border => border.Child is TextBlock)
+                    .Select(border => ((TextBlock)border.Child).Text).ToArray();
+                var dpi = System.Windows.Media.VisualTreeHelper.GetDpi(overlay);
+                var unresolvedSource = new System.Windows.Rect(200 / dpi.DpiScaleX, 100 / dpi.DpiScaleY,
+                    150 / dpi.DpiScaleX, 60 / dpi.DpiScaleY);
+                bool sourceCovered = canvas.Children.OfType<FrameworkElement>().Any(visual =>
+                    !double.IsNaN(Canvas.GetLeft(visual)) && !double.IsNaN(Canvas.GetTop(visual))
+                    && new System.Windows.Rect(Canvas.GetLeft(visual), Canvas.GetTop(visual),
+                        visual.ActualWidth, visual.ActualHeight).IntersectsWith(unresolvedSource));
+                Console.WriteLine($"OBSERVED final {scenario}: requests=[{string.Join(",", requests)}]; captions=[{string.Join("|", captions)}]; unresolved source covered={sourceCovered}.");
+                if (!requests.SequenceEqual(new[] { "3" })
+                    || !captions.SequenceEqual(new[] { "Recovered caption" }) || sourceCovered)
+                    failures.Add($"Final OCR with {scenario} must request/caption only independent passage 3 and leave unresolved group source visible.");
+            }
+            finally
+            {
+                cancellation.Cancel();
+                try { await running; } catch (OperationCanceledException) { } catch (InvalidOperationException) { }
+                overlay.Close();
+                ScreenCapture.Marker = 1;
+            }
+        }
+        Require(failures.Count == 0, string.Join(Environment.NewLine, failures));
+        Console.WriteLine("PASS: final OCR never translates or covers a passage with a missing/blank declared sibling; independent passage remains eligible.");
     }
 
     private static byte[][] RegionFingerprints(Bitmap bitmap, IReadOnlyList<TextRegion> regions)
@@ -1099,6 +1149,12 @@ namespace Translumo.Local
             Bitmap bitmap, string language, CancellationToken token, IReadOnlyList<TextRegion> knownRegions,
             Func<IReadOnlyList<TextRegion>, Task> progress)
         {
+            if (ScreenCapture.Marker is 10 or 11)
+            {
+                var incomplete = Regions(bitmap);
+                await progress(incomplete);
+                return (incomplete, true);
+            }
             if (ScreenCapture.Marker != 9)
                 return await RecognizeFrameAsync(bitmap, language, token, knownRegions);
             var regions = Enumerable.Range(0, 5)
@@ -1115,7 +1171,13 @@ namespace Translumo.Local
             return (regions, true);
         }
         private static IReadOnlyList<TextRegion> Regions(Bitmap bitmap)
-            => ScreenCapture.Marker == 6 ? Array.Empty<TextRegion>()
+            => ScreenCapture.Marker is 10 or 11
+                ? new[] { new TextRegion("7-0", new Rectangle(200, 100, 150, 60), "unresolved", 0, 2) }
+                    .Concat(ScreenCapture.Marker == 11
+                        ? new[] { new TextRegion("", new Rectangle(30, 100, 150, 60), "unresolved", 1, 2) }
+                        : Array.Empty<TextRegion>())
+                    .Concat(new[] { new TextRegion("3", new Rectangle(420, 200, 150, 60)) }).ToArray()
+                : ScreenCapture.Marker == 6 ? Array.Empty<TextRegion>()
                 : ScreenCapture.Marker == 7
                     ? Enumerable.Range(0, 5).Select(i => new TextRegion($"7-{i}", new Rectangle(25 + i * 110, 100, 80, 40))).ToArray()
                     : ScreenCapture.Marker == 8
@@ -1250,7 +1312,7 @@ namespace Translumo.Local
                     using var animation = new SolidBrush(Color.FromArgb(background(), 0, 0));
                     drawing.FillRectangle(animation, BackgroundBounds);
                 }
-                using var marker = new SolidBrush(Color.FromArgb(markerValue * 30, 0, 0));
+                using var marker = new SolidBrush(Color.FromArgb(Math.Min(255, markerValue * 30), 0, 0));
                 // Keep marker 7 inside its declared OCR region; adjacent artwork must remain protected.
                 drawing.FillRectangle(marker, markerValue == 7 ? 180 : 210, 110, 12, 12);
             }
