@@ -70,21 +70,25 @@ proposition scope only. T01 does not require a human or native reviewer by name.
 Canonical Thai judgments, complete visible-text coverage, exact visual safety,
 and untouched tuning provenance remain open.
 
-A separate frozen private target-meaning draft covers all 100 source IDs before
-observing application recognition or translation outputs. It provides 99 full
-Thai reference drafts and one explicitly ambiguous partial reference. Thirty-one
-entries carry 33 meaning ambiguity notes. The draft records 153 required source
-proposition constraints, actors and recipients, negation scopes, numbers and
-thresholds, identity/relationship requirements, acceptable paraphrases, and 203
-critical failure descriptions. Source and target artifacts have separate hashes
-and integrity checks. The Thai references are awaiting independent review; they
-are not yet counted as accepted canonical targets or cleared untouched holdouts.
+The separate private target-meaning artifact preserves all 100 source IDs. Its
+first version received independent agent review: 98 full references were
+accepted, one needed a source-specificity correction, and one retained explicit
+drug/dose ambiguity. Target version 2 uses the recommended correction and seven
+meaning-preserving naturalness suggestions while retaining alternatives and all
+31 ambiguity records. Its 99 full references and one partial reference keep
+153 source proposition constraints and 204 critical failure descriptions.
 
-Thirty passages remain reserved before new tuning as holdout candidates. No
-recorded tuning exposure was found for the first six pages in the inspected
-repository evidence, but undocumented history remains unknown: the candidates
-do not yet qualify as verified untouched holdouts. Diagnostic inference has not
-been run on the new annotations.
+The versioned integrity check verifies unchanged IDs/propositions, source and
+review hashes, retained alternatives, and numeric/payment invariants. A negative
+control rejects an invented four-way junction where the source says only a road
+intersection. Reference review does not establish application translation
+accuracy, full-page source coverage, rendered Thai, or visual safety.
+
+All current PDF-derived examples are classified as development cases because
+the reader confirms prior tuning exposure is unknown. The thirty earlier
+reserved candidate IDs remain frozen for provenance; none qualifies as an
+untouched holdout. No application inference outputs were used to draft or
+reconcile these target references.
 
 The draft is still incomplete. Stylized effects, small incidental lettering,
 complete container/protected-artwork expectations, and canonical Thai judgments
