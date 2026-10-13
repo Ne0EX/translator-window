@@ -50,6 +50,7 @@ internal static partial class Program
             if (args.Contains("--placement-footprint-check"))
             {
                 VerifyPlacementFootprints();
+                VerifyPlacementNegatives();
                 return 0;
             }
             if (args.Contains("--performance-self-check"))
@@ -2168,6 +2169,13 @@ internal static partial class Program
         Require(!captions.Where((caption, index) => captions.Skip(index + 1)
                 .Any(other => caption.Bounds.Drawing.IntersectsWith(other.Bounds.Drawing))).Any(),
             $"{fixture.Id}: captions collided.");
+        var labels = result.Items.Where(item => item.Kind is "caption" or "association-badge").ToArray();
+        Require(!labels.Where((label, index) => labels.Skip(index + 1)
+                .Any(other => label.Bounds.Drawing.IntersectsWith(other.Bounds.Drawing))).Any(),
+            $"{fixture.Id}: an association badge collided with a caption or badge.");
+        Require(result.Items.Where(item => item.Kind == "association-badge").All(badge => captions.Any(caption
+                => caption.RegionId == badge.RegionId && caption.FallbackReason == "readable-margin")),
+            $"{fixture.Id}: an association badge has no margin caption.");
         foreach (var protectedArea in fixture.ProtectedArtwork)
             Require(result.Items.All(item => !item.Bounds.Drawing.IntersectsWith(protectedArea.Bounds.Drawing)),
                 $"{fixture.Id}: caption layer intersected protected artwork {protectedArea.Id}.");

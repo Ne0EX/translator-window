@@ -232,6 +232,29 @@ public sealed class SourceCoverPlan
             bounds, clipped, reconstruction, covered);
     }
 
+    /// <summary>Bounds of covered pixels that visibly differ from the reconstruction: the source lettering to replace.</summary>
+    internal Rectangle ChangedBounds(byte[] pixels, int width, Action<int> sampleRow, CancellationToken token)
+    {
+        int left = int.MaxValue, top = int.MaxValue, right = int.MinValue, bottom = int.MinValue;
+        for (int y = FootprintBounds.Top; y < FootprintBounds.Bottom; y++)
+        {
+            token.ThrowIfCancellationRequested();
+            sampleRow(FootprintBounds.Width);
+            for (int x = FootprintBounds.Left; x < FootprintBounds.Right; x++)
+            {
+                int maskOffset = (y - PermittedArea.Top) * PermittedArea.Width + x - PermittedArea.Left;
+                if (!mask[maskOffset]) continue;
+                int source = (y * width + x) * 4, rebuilt = maskOffset * 4;
+                if (Math.Abs(pixels[source] - reconstruction[rebuilt]) <= 24
+                    && Math.Abs(pixels[source + 1] - reconstruction[rebuilt + 1]) <= 24
+                    && Math.Abs(pixels[source + 2] - reconstruction[rebuilt + 2]) <= 24) continue;
+                left = Math.Min(left, x); right = Math.Max(right, x);
+                top = Math.Min(top, y); bottom = Math.Max(bottom, y);
+            }
+        }
+        return left > right ? Rectangle.Empty : Rectangle.FromLTRB(left, top, right + 1, bottom + 1);
+    }
+
     public byte[] CreatePatch(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();

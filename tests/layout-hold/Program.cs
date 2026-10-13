@@ -20,7 +20,12 @@ internal static class Program
         SetProcessDpiAwarenessContext(new nint(-4));
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         app.Startup += async (_, _) => {
-            try { if (args.Contains("--incomplete-passage-only")) await CheckIncompleteFinalPassages(); else await Check(); }
+            try
+            {
+                if (args.Contains("--atomic-publication-only")) await CheckAtomicPublication();
+                else if (args.Contains("--incomplete-passage-only")) await CheckIncompleteFinalPassages();
+                else await Check();
+            }
             catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }
             finally { app.Shutdown(); }
         };
@@ -238,14 +243,14 @@ internal static class Program
             Require(!overlay.IsVisible,
                 "A no-text page must remain visible without stale translated artwork.");
             ScreenCapture.Marker = 2;
-            await Until(() => statuses.Any(s => s.Contains("not enough space")), running);
+            await Until(() => statuses.Any(s => s.Contains("1 unplaced")), running);
             await overlay.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
             Require(!running.IsCompleted, "A layout failure must leave the live session running.");
             var failedVisuals = ((Canvas)overlay.Content).Children.OfType<Border>().ToArray();
             Require(!overlay.IsVisible && failedVisuals.Length == 0,
                 "A failed layout must leave the live manga visible without stale captions.");
-            Require(statuses.Last().Contains("Watching for changes") || statuses.Last().Contains("Waiting for a readable frame"),
-                "A layout failure must explain that the app is waiting for a readable frame.");
+            Require(overlay.Outcomes.Single().Placement == "layout-failed",
+                "An over-budget caption must be reported as its own passage layout failure.");
             int completed = statuses.Count(s => s.Contains("translated blocks"));
             ScreenCapture.Marker = 3;
             await Until(() => statuses.Count(s => s.Contains("translated blocks")) > completed, running);
@@ -934,6 +939,150 @@ internal static class Program
         await CheckPassageSourceChange();
         await CheckVerifiedClippedPassage();
         await CheckFreshZoomPassage();
+        await CheckAtomicPublication();
+    }
+
+    sealed record PublishedVisual(int? Tag, string Uid, bool Cover, string? Text);
+
+    static async Task CheckAtomicPublication()
+    {
+        var failures = new List<string>();
+        foreach (string scenario in new[] { "out-of-order slow passage", "duplicate completion", "layout failure",
+                     "sibling recognition failure", "source change at same coordinates", "cancellation", "stop before commit" })
+        {
+            var overlay = new SubtitleOverlay();
+            var statuses = new List<string>();
+            var delivered = new HashSet<string>();
+            var violations = new List<string>();
+            using var stop = new CancellationTokenSource();
+            var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            bool boundsAvailable = true, mustStayEmpty = false, stopRequested = false;
+            int passageDeliveries = 0, states = 0;
+            CanonicalPassageResult? deferred = null;
+            static string Norm(string value) => string.Concat(value.Where(character => !char.IsWhiteSpace(character)));
+            LocalTranslator.DeliverPassage = async (value, progress) =>
+            {
+                bool joined = value.Translation.Source.Blocks.Length > 1;
+                if (joined && scenario == "layout failure")
+                    value = value with { Translation = value.Translation with { Text = new string('W', 2000) } };
+                if (joined && Interlocked.Increment(ref passageDeliveries) == 1)
+                {
+                    if (scenario == "out-of-order slow passage") { deferred = value; held.TrySetResult(); return; }
+                    if (scenario is "source change at same coordinates" or "cancellation") { held.TrySetResult(); await release.Task; }
+                    if (scenario == "stop before commit") { stopRequested = true; stop.Cancel(); }
+                }
+                lock (delivered) delivered.Add(Norm(value.Translation.Text));
+                await progress(value);
+                if (scenario == "duplicate completion" && joined) await progress(value);
+                if (!joined && deferred is { } late)
+                {
+                    held.TrySetResult();
+                    await release.Task;
+                    deferred = null;
+                    lock (delivered) delivered.Add(Norm(late.Translation.Text));
+                    await progress(late);
+                }
+            };
+            string[] Captions() => ((Canvas)overlay.Content).Children.OfType<Border>()
+                .Where(border => border.Child is TextBlock && border.Uid != "association-badge")
+                .OrderBy(border => border.Tag as int? ?? -1).Select(border => ((TextBlock)border.Child).Text).ToArray();
+            void Observe()
+            {
+                if (!overlay.Dispatcher.CheckAccess()) return;
+                var state = ((Canvas)overlay.Content).Children.OfType<Border>().Select(border => new PublishedVisual(
+                    border.Tag as int?, border.Uid ?? "", border.Child is null, (border.Child as TextBlock)?.Text)).ToArray();
+                states++;
+                var captions = state.Where(visual => visual.Text is not null && visual.Uid != "association-badge").ToArray();
+                string joinedText = Norm(string.Concat(captions.Where(caption => caption.Tag is 0 or 1)
+                    .OrderBy(caption => caption.Tag).Select(caption => caption.Text)));
+                bool known;
+                lock (delivered) known = delivered.Contains(joinedText);
+                string? problem = joinedText.Length > 0 && !known ? $"partial or mixed passage '{joinedText}'"
+                    : state.Any(visual => visual.Cover && visual.Tag is 0 or 1) && joinedText.Length == 0 ? "passage cover without its caption"
+                    : state.Any(visual => visual.Cover && visual.Tag is 2) && !captions.Any(caption => caption.Tag == 2) ? "independent cover without its caption"
+                    : (mustStayEmpty || stopRequested) && state.Length > 0 ? "publication after cancellation or Stop"
+                    : scenario == "source change at same coordinates" && joinedText.Contains("Read0") ? "stale source passage published"
+                    : null;
+                if (problem is not null && violations.Count < 8)
+                    violations.Add(problem + $" in [{string.Join("|", captions.Select(caption => caption.Text))}]");
+            }
+            DispatcherHookEventHandler hook = (_, _) => Observe();
+            overlay.Dispatcher.Hooks.OperationCompleted += hook;
+            ScreenCapture.Marker = scenario == "sibling recognition failure" ? 11 : 19;
+            var running = new LiveTranslationSession(new LocalTranslator(), overlay, statuses.Add)
+                .RunAsync(() => boundsAvailable ? new Rectangle(80, 60, 600, 300) : null, "ja-comic", "th",
+                    SubtitleStyle.Overwrite, 6, stop.Token, hideOriginals: true);
+            string[] expected = scenario switch {
+                "layout failure" or "sibling recognition failure" => new[] { "Recovered caption" },
+                "source change at same coordinates" => new[] { "Read 2", "Read 1", "Recovered caption" },
+                "stop before commit" => Array.Empty<string>(),
+                _ => new[] { "Read 0", "Read 1", "Recovered caption" }
+            };
+            try
+            {
+                bool Settled() => statuses.Any(status => status.Contains("translated blocks") || status.Contains("Watching for changes"));
+                if (scenario == "out-of-order slow passage")
+                {
+                    await Until(() => held.Task.IsCompleted && Captions().SequenceEqual(new[] { "Recovered caption" }), running);
+                    await overlay.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+                    Require(Captions().SequenceEqual(new[] { "Recovered caption" }) && overlay.IsVisible,
+                        "A ready independent passage must publish while the joined passage is still pending.");
+                    release.TrySetResult();
+                }
+                else if (scenario == "source change at same coordinates")
+                {
+                    await Until(() => held.Task.IsCompleted, running);
+                    int captures = ScreenCapture.CaptureCalls;
+                    ScreenCapture.SourceInk = true;
+                    await Until(() => ScreenCapture.CaptureCalls >= captures + 3, running);
+                    release.TrySetResult();
+                }
+                else if (scenario == "cancellation")
+                {
+                    await Until(() => held.Task.IsCompleted, running);
+                    boundsAvailable = false;
+                    await Until(() => statuses.Any(status => status.StartsWith("Waiting for the selected window", StringComparison.Ordinal)), running);
+                    await overlay.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+                    mustStayEmpty = true;
+                    release.TrySetResult();
+                    await Task.Delay(400);
+                    mustStayEmpty = false;
+                    statuses.Clear();
+                    boundsAvailable = true;
+                }
+                if (scenario == "stop before commit")
+                {
+                    try { await running.WaitAsync(TimeSpan.FromSeconds(10)); } catch (OperationCanceledException) { }
+                }
+                else
+                {
+                    await Until(Settled, running);
+                    await Until(() => Captions().SequenceEqual(expected), running).ContinueWith(_ => { });
+                }
+                await overlay.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+                var final = Captions();
+                Console.WriteLine($"OBSERVED atomic {scenario}: states={states}; captions=[{string.Join("|", final)}]; outcomes=[{string.Join(",", overlay.Outcomes)}]; canonical=[{string.Join(",", overlay.CanonicalOutcomes.Select(outcome => $"{outcome.AssociationId}:{outcome.Placement}:{outcome.Reason}"))}].");
+                if (!final.SequenceEqual(expected)) violations.Add($"final captions [{string.Join("|", final)}]");
+                if (scenario == "layout failure" && !(overlay.Outcomes.Take(2).All(outcome => outcome.Placement == "layout-failed")
+                        && overlay.CanonicalOutcomes.Any(outcome => outcome.Placement == "layout-failed")))
+                    violations.Add("layout failure lacks its bounded passage outcome");
+                if (violations.Count > 0) failures.Add($"{scenario}: {string.Join("; ", violations)}");
+            }
+            finally
+            {
+                release.TrySetResult();
+                overlay.Dispatcher.Hooks.OperationCompleted -= hook;
+                stop.Cancel();
+                try { await running; } catch (OperationCanceledException) { } catch (InvalidOperationException) { }
+                overlay.Close();
+                LocalTranslator.DeliverPassage = null;
+                ScreenCapture.SourceInk = false;
+                ScreenCapture.Marker = 1;
+            }
+        }
+        Require(failures.Count == 0, string.Join(Environment.NewLine, failures));
+        Console.WriteLine("PASS: every observed publication holds a joined passage absent or complete; ready independent passages, stale, canceled, duplicate, failed and post-Stop results publish atomically.");
     }
 
     static async Task CheckInvalidPassageMembership()
@@ -1288,6 +1437,9 @@ namespace Translumo.Local
             return translations;
         }
         public static List<string[]> PassageBatches { get; } = new();
+        public static Func<CanonicalPassageResult, Func<CanonicalPassageResult, Task>, Task>? DeliverPassage;
+        private static Task Deliver(CanonicalPassageResult value, Func<CanonicalPassageResult, Task> progress)
+            => DeliverPassage?.Invoke(value, progress) ?? progress(value);
         internal async Task<ImmutableArray<CanonicalPassageResult>> TranslatePassagesAsync(IReadOnlyList<TextRegion> regions,
             string source, string target, CancellationToken token,
             Func<CanonicalPassageResult, Task>? progress = null, IReadOnlyList<CanonicalPassageResult>? retained = null)
@@ -1300,7 +1452,7 @@ namespace Translumo.Local
             {
                 if (CanonicalPassages.Reuse(binding, retained, source, target) is not { } reused) { bindings.Add(binding); continue; }
                 reusedResults.Add(reused);
-                if (progress is not null) await progress(reused);
+                if (progress is not null) await Deliver(reused, progress);
             }
             var results = new CanonicalPassageResult?[bindings.Count];
             for (int offset = 0; offset < bindings.Count;)
@@ -1314,7 +1466,7 @@ namespace Translumo.Local
                         "layout-hold", "canonical-passage-v1", "none", "stop", text),
                         binding.RegionIndices, binding.SourceOrders, binding.AssociationId);
                     results[start + index] = value;
-                    if (progress is not null) await progress(value);
+                    if (progress is not null) await Deliver(value, progress);
                 }, token);
                 offset += count;
             }
@@ -1380,7 +1532,7 @@ namespace Translumo.Local
             TextRegion Annotated(string text, Rectangle bounds, string? passage = null, int order = 0, int count = 1)
                 => new(text, bounds, passage, order, count, SourceCompleteness.Complete, SourceCompleteness.Unknown,
                     PassageMembershipEvidence.SourceAnnotation, PassageMembershipConfidence.Confirmed);
-            var first = Annotated(marker == 20 ? "7-2" : "7-0", new Rectangle(200, 100, 150, 60), "unresolved", 0, marker == 17 ? 17 : 2);
+            var first = Annotated(marker == 20 || ScreenCapture.SourceInk ? "7-2" : "7-0", new Rectangle(200, 100, 150, 60), "unresolved", 0, marker == 17 ? 17 : 2);
             var second = Annotated(marker == 11 ? "" : "7-1", new Rectangle(30, 100, 150, 60), "unresolved", marker == 18 ? 0 : 1, marker == 17 ? 17 : 2);
             var independent = Annotated("3", new Rectangle(420, 200, 150, 60));
             if (marker == 12) { first = first with { ContainerCompleteness = SourceCompleteness.Incomplete }; second = second with { ContainerCompleteness = SourceCompleteness.Incomplete }; }
@@ -1456,6 +1608,7 @@ namespace Translumo.Local
         public static bool ScrollRegionPixelChanged;
         public static Action<int, bool>? ScrollCaptured;
         public static int CaptureDelayMs;
+        public static bool SourceInk;
         public static Func<int>? MarkerProvider;
         public static Func<int>? BackgroundProvider;
         public static Rectangle BackgroundBounds = new(10, 10, 12, 12);
@@ -1548,6 +1701,7 @@ namespace Translumo.Local
             {
                 drawing.Clear(markerValue == 5 ? Color.FromArgb(176, 32, 81) : Color.White);
                 if (markerValue is 19 or 20) drawing.FillRectangle(markerValue == 19 ? Brushes.Red : Brushes.Blue, 0, 0, bounds.Width, 10);
+                if (SourceInk) drawing.FillRectangle(Brushes.Black, 260, 120, 20, 20);
                 if (markerValue == 5)
                     for (int x = 0; x < bounds.Width; x += 12)
                         drawing.FillRectangle(Brushes.Black, x, 0, 6, bounds.Height);
