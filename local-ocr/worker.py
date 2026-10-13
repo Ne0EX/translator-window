@@ -856,7 +856,10 @@ def reconcile_known_regions(regions, known, width, height):
         if index in claimed:
             item = claimed[index]
             output.append({**region, "x": item["x"], "y": item["y"], "width": item["width"],
-                           "height": item["height"], "text": item["text"]})
+                           "height": item["height"], "text": item["text"],
+                           **(passage_metadata(item) if all(region.get(key) == item.get(key) for key in
+                               ("passageOrder", "passageCount", "membershipEvidence", "membershipConfidence", "sourceAssociationId"))
+                              else passage_metadata(region))})
         else:
             output.append(region)
     output.extend({"x": item["x"], "y": item["y"], "width": item["width"],
@@ -869,9 +872,72 @@ def passage_metadata(item):
     order, count = item.get('passageOrder', 0), item.get('passageCount', 1)
     if (type(order) is not int or type(count) is not int or not 1 <= count <= 16
             or not 0 <= order < count or (passage is None and (order != 0 or count != 1))
-            or (passage is not None and (not isinstance(passage, str) or not passage or len(passage) > 128))):
+            or (passage is not None and (not isinstance(passage, str) or not passage.strip() or len(passage) > 128))):
         raise ValueError('Invalid passage membership.')
-    return {} if passage is None else dict(passageId=passage, passageOrder=order, passageCount=count)
+    output = {} if passage is None else dict(passageId=passage, passageOrder=order, passageCount=count)
+    for key, allowed in [('textCompleteness', ('Unknown', 'Complete', 'Incomplete')),
+                         ('containerCompleteness', ('Unknown', 'Complete', 'Incomplete')),
+                         ('membershipEvidence', ('Unknown', 'IndependentDetection', 'ObservedContainerConnection', 'SourceAnnotation', 'NativeParagraph')),
+                         ('membershipConfidence', ('Unknown', 'Confirmed'))]:
+        value = item.get(key, 'Unknown')
+        if value not in allowed:
+            raise ValueError('Invalid passage source evidence.')
+        if key in item:
+            output[key] = value
+    association = item.get('sourceAssociationId')
+    if association is not None:
+        if not isinstance(association, str) or not association.strip() or len(association) > 128:
+            raise ValueError('Invalid source association.')
+        output['sourceAssociationId'] = association
+    bounds = item.get('sourceEvidenceBounds')
+    if bounds is not None:
+        if (not isinstance(bounds, list) or len(bounds) != 4 or any(type(v) is not int for v in bounds)
+                or min(bounds[:2]) < 0 or min(bounds[2:]) <= 0 or bounds[2]*bounds[3] > 2_000_000):
+            raise ValueError('Invalid source evidence bounds.')
+        if all(key in item for key in ('x', 'y', 'width', 'height')):
+            x, y, width, height = (item[key] for key in ('x', 'y', 'width', 'height'))
+            if not (bounds[0] <= x and bounds[1] <= y and x+width <= bounds[0]+bounds[2] and y+height <= bounds[1]+bounds[3]):
+                raise ValueError('Source evidence does not contain its lettering.')
+        output['sourceEvidenceBounds'] = bounds
+    return output
+
+
+def validate_passages(regions):
+    groups = {}
+    for region in regions:
+        passage_metadata(region)
+        if region.get('passageId') is not None:
+            groups.setdefault(region['passageId'], []).append(region)
+    for members in groups.values():
+        counts = {member.get('passageCount', 1) for member in members}
+        orders = [member.get('passageOrder', 0) for member in members]
+        if len(counts) != 1 or len(set(orders)) != len(orders) or len(members) > next(iter(counts)):
+            raise ValueError('Inconsistent passage membership.')
+
+
+def annotate_source_evidence(image, regions):
+    height, width = image.shape[:2]
+    output = []
+    for region in regions:
+        x, y, w, h = (region[key] for key in ('x', 'y', 'width', 'height'))
+        # This is a bounded detection-footprint observation, not an OCR/meaning verdict.
+        state = 'Incomplete' if x <= 0 or y <= 0 or x+w >= width or y+h >= height else 'Complete'
+        proof = [int(value) for value in region.get('sourceEvidenceBounds', [x, y, w, h])]
+        px, py, pw, ph = proof
+        x0, y0 = max(0, px-8), max(0, py-8)
+        x1, y1 = min(width, px+pw+8), min(height, py+ph+8)
+        if x1 <= x0 or y1 <= y0 or (x1-x0)*(y1-y0) > 2_000_000:
+            raise ValueError('Source association footprint exceeds its bound.')
+        identity = hashlib.sha256(f'{x1-x0}:{y1-y0}:'.encode() + image[y0:y1, x0:x1].tobytes()).hexdigest()
+        ambiguous = region.get('passageId') is None and len(recognition_parts(image, region)) > 1
+        annotated = {**region, 'textCompleteness': state,
+                     'containerCompleteness': region.get('containerCompleteness', 'Unknown'),
+                     'membershipEvidence': region.get('membershipEvidence', 'Unknown' if ambiguous else 'IndependentDetection'),
+                     'membershipConfidence': region.get('membershipConfidence', 'Confirmed' if region.get('passageId') is None and not ambiguous else 'Unknown'),
+                     'sourceAssociationId': identity, 'sourceEvidenceBounds': proof}
+        passage_metadata(annotated)
+        output.append(annotated)
+    return output
 
 
 def request_progress(request):
@@ -957,7 +1023,7 @@ def recognition_crops(image, region):
     return [crop for crop, _ in recognition_parts(image, region)]
 
 
-def visual_regions(image, regions):
+def visual_regions(image, regions, _depth=0, _paper_clip=None):
     """Keep recognition cuts as visual blocks only inside an observed joined contour."""
     result = []
     for region in regions:
@@ -970,17 +1036,21 @@ def visual_regions(image, regions):
             if (x1-x0)*(y1-y0) <= 2_000_000 or pad == 32:
                 break
             pad = max(32, pad//2)
-        if width >= height*1.5 and not any(key in region for key in
+        if _paper_clip is None and width >= height*1.5 and not any(key in region for key in
                 ('foldColumn', 'recognitionPerspective', 'recognitionAffine')):
             # Reuse the same contour test for horizontal chains; rotate only a bounded geometry crop.
             if (x1-x0)*(y1-y0) <= 2_000_000:
                 rotated = cv2.rotate(image[y0:y1, x0:x1], cv2.ROTATE_90_CLOCKWISE)
                 children = visual_regions(rotated, [dict(x=y1-y-height, y=x-x0, width=height, height=width)])
                 if len(children) > 1:
+                    cx, cy, cw, ch = children[0]['sourceEvidenceBounds']
+                    evidence = list(map(int, [x0+cy, y1-cx-cw, ch, cw]))
                     for order, child in enumerate(reversed(children)):
                         result.append(dict(x=x0+child['y'], y=y1-child['x']-child['width'],
                                            width=child['height'], height=child['width'], vertical=True,
-                                           passageId=f'joined:{x}:{y}', passageOrder=order, passageCount=len(children)))
+                                           passageId=f'joined:{x}:{y}', passageOrder=order, passageCount=len(children),
+                                           membershipEvidence=child['membershipEvidence'], membershipConfidence=child['membershipConfidence'],
+                                           containerCompleteness=child['containerCompleteness'], sourceEvidenceBounds=evidence))
                     continue
         parts = recognition_parts(image, region, all_separators=True)
         boxes = [bounds for _, bounds in parts]
@@ -993,6 +1063,14 @@ def visual_regions(image, regions):
             result.append(region)
             continue
         paper = np.uint8(image[y0:y1, x0:x1].min(axis=2) >= 232)
+        if _paper_clip is not None:
+            cx, cy, clipped = _paper_clip
+            support = np.zeros_like(paper)
+            left, top = max(x0, cx), max(y0, cy)
+            right, bottom = min(x1, cx+clipped.shape[1]), min(y1, cy+clipped.shape[0])
+            if right > left and bottom > top:
+                support[top-y0:bottom-y0, left-x0:right-x0] = clipped[top-cy:bottom-cy, left-cx:right-cx]
+            paper &= support
         _, labels, stats, _ = cv2.connectedComponentsWithStats(paper)
         selected = []
         for bx, by, bw, bh in boxes:
@@ -1004,12 +1082,22 @@ def visual_regions(image, regions):
             result.append(region)
             continue
         sx, sy, sw, sh, _ = stats[label]
-        if sx == 0 or sy == 0 or sx+sw == x1-x0 or sy+sh == y1-y0:
-            result.append(region)
-            continue
+        open_support = sx == 0 or sy == 0 or sx+sw == x1-x0 or sy+sh == y1-y0
+        clipped_view = x0+sx == 0 or y0+sy == 0 or x0+sx+sw == image.shape[1] or y0+sy+sh == image.shape[0]
         silhouette = np.uint8(labels == label)
         contours, _ = cv2.findContours(silhouette, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         cv2.drawContours(silhouette, contours, -1, 1, cv2.FILLED)
+        if not diagonal:
+            # Recognition separators can hide an offset neck inside one former child.
+            # Use only actual lettering inside this observed connected contour.
+            ink_boxes = []
+            for bx, by, bw, bh in boxes:
+                part_ink = ((image[by:by+bh, bx:bx+bw].min(axis=2) < 220)
+                            & (silhouette[by-y0:by-y0+bh, bx-x0:bx-x0+bw] != 0))
+                if np.count_nonzero(part_ink) >= 16:
+                    tx, ty, tw, th = cv2.boundingRect(np.uint8(part_ink))
+                    ink_boxes.append((bx+tx, by+ty, tw, th))
+            diagonal = any(b[0]+b[2] <= a[0] for a, b in zip(ink_boxes, ink_boxes[1:]))
         if diagonal:
             # Find a unique lettering partition; ordinary speech tails add concavities too.
             contour = max(contours, key=cv2.contourArea)
@@ -1030,6 +1118,7 @@ def visual_regions(image, regions):
                    & (silhouette[y-y0:y-y0+height, x-x0:x-x0+width] != 0))
             yy, xx = np.indices(ink.shape)
             candidates = []
+            candidate_lines = []
             shortest_neck = shortest_clear = float("inf")
             for index, a in enumerate(corners):
                 for b in corners[index+1:]:
@@ -1054,14 +1143,40 @@ def visual_regions(image, regions):
                         shortest_clear = min(shortest_clear, length)
                         if lettering not in candidates:
                             candidates.append(lettering)
+                            positive_first = cv2.boundingRect(np.uint8(sides[0]))[0] > cv2.boundingRect(np.uint8(sides[1]))[0]
+                            candidate_lines.append((a, b, positive_first))
+            # Neutral paper touching the viewport proves no continuation. Only an
+            # observed lettering-partition neck makes an open association unresolved.
+            if open_support and shortest_neck < float('inf'):
+                region = dict(region, containerCompleteness='Incomplete' if clipped_view else 'Unknown',
+                              membershipEvidence='Unknown', membershipConfidence='Unknown')
             # A wider tail cut cannot bypass lettering across the actual narrower neck.
             if len(candidates) != 1 or shortest_clear != shortest_neck:
                 result.append(region)
                 continue
             lettering = candidates[0]
+            # Revisit only source-verified children, bounded by the passage budget.
+            # A nested neck may expose a third lobe; recognition cuts alone cannot.
+            if _depth < 4:
+                children = []
+                a, b, positive_first = candidate_lines[0]
+                yy_support, xx_support = np.indices(silhouette.shape)
+                distance_support = (xx_support-a[0])*(b[1]-a[1]) - (yy_support-a[1])*(b[0]-a[0])
+                for child_index, box in enumerate(lettering):
+                    child = dict(zip(('x', 'y', 'width', 'height'), map(int, box)))
+                    positive = positive_first if child_index == 0 else not positive_first
+                    partition = silhouette & np.uint8(distance_support > 0 if positive else distance_support < 0)
+                    parts = visual_regions(image, [child], _depth+1, (x0, y0, partition))
+                    children.extend((part['x'], part['y'], part['width'], part['height']) for part in parts)
+                if len(children) > 16:
+                    result.append(region)
+                    continue
+                lettering = children
             for order, box in enumerate(lettering):
                 result.append(dict(zip(('x', 'y', 'width', 'height'), map(int, box)), vertical=True,
-                                   passageId=f'joined:{x}:{y}', passageOrder=order, passageCount=2))
+                                   passageId=f'joined:{x}:{y}', passageOrder=order, passageCount=len(lettering),
+                                   membershipEvidence='Unknown' if open_support else 'ObservedContainerConnection', membershipConfidence='Unknown' if open_support else 'Confirmed',
+                                   containerCompleteness=('Incomplete' if clipped_view else 'Unknown') if open_support else 'Complete', sourceEvidenceBounds=list(map(int, [x0+sx, y0+sy, sw, sh]))))
             continue
         widths = silhouette.sum(axis=1)
         cuts = set()
@@ -1083,6 +1198,9 @@ def visual_regions(image, regions):
                 necks[-1] = (necks[-1]+cut)//2
             else:
                 necks.append(cut)
+        if open_support and necks:
+            region = dict(region, containerCompleteness='Incomplete' if clipped_view else 'Unknown',
+                          membershipEvidence='Unknown', membershipConfidence='Unknown')
         edges = [y, *necks, y+height]
         boxes = [(x, start, width, stop-start) for start, stop in zip(edges, edges[1:])]
         lettering = []
@@ -1099,7 +1217,9 @@ def visual_regions(image, regions):
         passage = f'joined:{x}:{y}'
         for order, box in enumerate(lettering):
             result.append(dict(zip(('x', 'y', 'width', 'height'), map(int, box)), vertical=True,
-                               passageId=passage, passageOrder=order, passageCount=len(boxes)))
+                               passageId=passage, passageOrder=order, passageCount=len(boxes),
+                               membershipEvidence='Unknown' if open_support else 'ObservedContainerConnection', membershipConfidence='Unknown' if open_support else 'Confirmed',
+                               containerCompleteness=('Incomplete' if clipped_view else 'Unknown') if open_support else 'Complete', sourceEvidenceBounds=list(map(int, [x0+sx, y0+sy, sw, sh]))))
     return result
 
 
@@ -1109,7 +1229,9 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
         regions = split_chart_regions(image, regions)
         regions = visual_regions(image, regions)
     height, width = image.shape[:2]
+    regions = annotate_source_evidence(image, regions)
     regions, reused = reconcile_known_regions(regions, known, width, height)
+    validate_passages(regions)
     if progress:
         detected = [{**region, "vertical": region.get(
             "vertical", bool(region["height"] > region["width"] * 0.8),

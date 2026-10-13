@@ -90,8 +90,31 @@ internal static partial class Program
         }
     }
 
+    private static void VerifyNativeParagraphPublication()
+    {
+        using var source = new Drawing.Bitmap(600, 300);
+        var lines = new[] {
+            new TextRegion("first line", new Drawing.Rectangle(40, 40, 180, 20), MembershipEvidence: PassageMembershipEvidence.IndependentDetection, MembershipConfidence: PassageMembershipConfidence.Confirmed),
+            new TextRegion("second line", new Drawing.Rectangle(45, 68, 170, 20), MembershipEvidence: PassageMembershipEvidence.IndependentDetection, MembershipConfidence: PassageMembershipConfidence.Confirmed)
+        };
+        var blocks = SpatialOcr.ObservedIndependentRegions(source, SpatialOcr.GroupLines(lines));
+        Require(blocks.Length == 1 && blocks[0].MembershipEvidence == PassageMembershipEvidence.NativeParagraph,
+            "Native line assembly must remain one ordinary text block without claiming a connected manga passage.");
+        var block = blocks[0];
+        var fixture = new ReplayCase("native-paragraph-publication", "native-lines-to-caption", 600, 300, 96, 1,
+            "en", "th", "white", new[] { new RegionFixture("paragraph", Box.From(block.Bounds), block.Text, "Native paragraph caption",
+                TextCompleteness: block.TextCompleteness, ContainerCompleteness: block.ContainerCompleteness,
+                MembershipEvidence: block.MembershipEvidence, MembershipConfidence: block.MembershipConfidence) },
+            Array.Empty<ContainerFixture>(), Array.Empty<ProtectedFixture>(), Array.Empty<PassageFixture>());
+        var rendered = Replay(fixture, BuildFrame(fixture));
+        Require(rendered.Items.Count(item => item.Kind == "caption" && CaptionText(item.Text) == "Native paragraph caption") == 1,
+            "Ordinary native multi-line paragraphs must still publish a complete caption through the real renderer.");
+        Console.WriteLine("PASS native-paragraph-publication: native multi-line assembly remains one caption without joined manga membership.");
+    }
+
     private static void VerifyIndexPublication(string? diagnostics)
     {
+        VerifyNativeParagraphPublication();
         var fixture = new ReplayCase("index-publication", "progressive-final-reflow", 1200, 900, 96, 1,
             "ja", "th", "private", new[] { 160, 200, 240, 280, 320, 360, 760, 800, 840, 880, 920, 960 }
                 .Select((x, index) => new RegionFixture($"entry-{index}", new Box(x, 180, 20, 500),
@@ -109,7 +132,9 @@ internal static partial class Program
         Require(fixture.Width <= screen.Width && fixture.Height <= screen.Height,
             "The index publication fixture must fit the primary display.");
         var capture = new Drawing.Rectangle(screen.Location, new Drawing.Size(fixture.Width, fixture.Height));
-        var regions = fixture.Regions.Select(region => new TextRegion(region.RecognizedText, region.Bounds.Drawing)).ToArray();
+        var regions = fixture.Regions.Select(region => new TextRegion(region.RecognizedText, region.Bounds.Drawing,
+            region.PassageId, region.PassageOrder, region.PassageCount, region.TextCompleteness, region.ContainerCompleteness,
+            region.MembershipEvidence, region.MembershipConfidence, region.SourceAssociationId, region.SourceEvidenceBounds?.Drawing)).ToArray();
         var translations = fixture.Regions.Select(region => region.Translation).ToArray();
         var captionStyle = CaptionStyles.ResolveInstalled(new CaptionStyleOptions(CaptionRole.Auto));
         var overlay = new SubtitleOverlay();
@@ -1455,7 +1480,7 @@ internal static partial class Program
                 {
                     var incompleteResult = Replay(incompleteChain, mixedFrame, allowMissing: allowPartial);
                     Require(incompleteResult.Items.All(item => item.RegionId != "upper")
-                        && incompleteResult.Outcomes[0].Placement == "pending"
+                        && incompleteResult.Outcomes[0].Placement == (allowPartial ? "pending" : "unresolved")
                         && incompleteResult.Outcomes[1].Placement == "local",
                         "An incomplete connected passage must preserve its source even when every visible block has a translation.");
                     foreach (int inkTop in new[] { 160, 232 })
@@ -1726,15 +1751,22 @@ internal static partial class Program
         _processingMeasurement?.Begin("translation-call");
         try
         {
-            var texts = regions.Select(region => region.Text).ToArray();
-            _processingMeasurement?.TranslationRequest(texts, TextRegion.Contexts(regions), input.SourceLanguage, input.TargetLanguage);
-            translations = _processingMeasurement is null
-                ? translator.TranslateAsync(texts, input.SourceLanguage, input.TargetLanguage, cancellation.Token, TextRegion.Contexts(regions)).GetAwaiter().GetResult()
+            var ready = TextRegion.TranslationReady(regions);
+            int[] indices = Enumerable.Range(0, regions.Count).Where(index => ready[index]).ToArray();
+            var texts = indices.Select(index => regions[index].Text).ToArray();
+            var contexts = TextRegion.Contexts(regions);
+            var selectedContexts = indices.Select(index => contexts[index]).ToArray();
+            _processingMeasurement?.TranslationRequest(texts, selectedContexts, input.SourceLanguage, input.TargetLanguage);
+            string[] values = _processingMeasurement is null
+                ? translator.TranslateAsync(texts, input.SourceLanguage, input.TargetLanguage, cancellation.Token, selectedContexts).GetAwaiter().GetResult()
                 : translator.TranslateProgressiveAsync(texts, input.SourceLanguage, input.TargetLanguage, (index, text) => {
-                    _processingMeasurement.Record("translation-region-ready", new { index, characterCount = text.Length });
+                    _processingMeasurement.Record("translation-region-ready", new { index = indices[index], characterCount = text.Length });
                     if (!_processingMeasurement.TranslationOwnersObserved) { _processingMeasurement.TranslationOwnersObserved = true; _processingMeasurement.Inventory("first-translation-ready"); }
                     return System.Threading.Tasks.Task.CompletedTask;
-                }, cancellation.Token, TextRegion.Contexts(regions)).GetAwaiter().GetResult();
+                }, cancellation.Token, selectedContexts).GetAwaiter().GetResult();
+            translations = new string[regions.Count];
+            Array.Fill(translations, "");
+            for (int i = 0; i < indices.Length; i++) translations[indices[i]] = values[i];
         }
         catch (Exception error)
         {
@@ -1747,7 +1779,9 @@ internal static partial class Program
         _processingMeasurement?.TranslationCompleted();
         _processingMeasurement?.Record("translation-runtime", new { observedParallelism = translator.Parallelism, nativeModeObserved = translator.Parallelism == 4 && _processingMeasurement.NativeChildObserved ? (bool?)true : null });
         var processingRegions = regions.Select((region, index) => new RegionFixture(index.ToString(), Box.From(region.Bounds),
-            region.Text, translations[index], region.PassageId, region.PassageOrder, region.PassageCount)).ToArray();
+            region.Text, translations[index], region.PassageId, region.PassageOrder, region.PassageCount,
+            region.TextCompleteness, region.ContainerCompleteness, region.MembershipEvidence, region.MembershipConfidence, region.SourceAssociationId,
+            region.SourceEvidenceBounds is { } evidence ? Box.From(evidence) : null)).ToArray();
         var fixture = new ReplayCase(input.Id, "complete-processing", bitmap.Width, bitmap.Height, input.Dpi,
             input.Zoom, input.SourceLanguage, input.TargetLanguage, "local-capture",
             processingRegions, Array.Empty<ContainerFixture>(), input.ProtectedArtwork,
@@ -1813,7 +1847,8 @@ internal static partial class Program
             $"{fixture.Id}: the synthetic captured view must fit the primary display.");
         var capture = new Drawing.Rectangle(screen.X, screen.Y, fixture.Width, fixture.Height);
         var regions = fixture.Regions.Select(region => new TextRegion(region.RecognizedText, region.Bounds.Drawing,
-            region.PassageId, region.PassageOrder, region.PassageCount)).ToArray();
+            region.PassageId, region.PassageOrder, region.PassageCount, region.TextCompleteness, region.ContainerCompleteness,
+            region.MembershipEvidence, region.MembershipConfidence, region.SourceAssociationId, region.SourceEvidenceBounds?.Drawing)).ToArray();
         var overlay = new SubtitleOverlay();
         try
         {
@@ -2280,6 +2315,14 @@ internal static partial class Program
 
     private static string Stage(ReplayCase fixture, ReplayResult result, PassageFixture passage)
     {
+        if (passage.RegionId is not null && fixture.Regions.FirstOrDefault(region => region.Id == passage.RegionId) is { } matched)
+        {
+            var contract = fixture.Regions.Select(region => new TextRegion(region.RecognizedText, region.Bounds.Drawing,
+                region.PassageId, region.PassageOrder, region.PassageCount, region.TextCompleteness, region.ContainerCompleteness,
+                region.MembershipEvidence, region.MembershipConfidence, region.SourceAssociationId, region.SourceEvidenceBounds?.Drawing)).ToArray();
+            int index = Array.FindIndex(fixture.Regions, region => region.Id == matched.Id);
+            if (!TextRegion.TranslationReady(contract)[index]) return "unresolved-passage";
+        }
         if (passage.RegionId is not null)
             return result.Items.Any(item => item.Kind == "caption" && item.RegionId == passage.RegionId)
                 ? "caption-complete" : "caption-placement-failure";
@@ -2297,6 +2340,12 @@ internal static partial class Program
     private static string FailureStage(PassageFixture passage, Box[]? detected,
         IReadOnlyList<TextRegion>? regions, string failedStage)
     {
+        if (regions is not null)
+        {
+            int index = regions.Select((region, position) => (region, position)).Where(item => item.region.Text == passage.SourceText)
+                .Select(item => item.position).DefaultIfEmpty(-1).First();
+            if (index >= 0 && !TextRegion.TranslationReady(regions)[index]) return "unresolved-passage";
+        }
         if (regions?.Any(region => region.Text == passage.SourceText) == true)
             return failedStage == "translation" ? "translation-failure" : "caption-placement-failure";
         if (passage.Bounds is not { } intended || detected is null)
@@ -2349,7 +2398,10 @@ internal static partial class Program
         public int SchemaVersion => 1;
     }
     private sealed record RegionFixture(string Id, Box Bounds, string RecognizedText, string Translation,
-        string? PassageId = null, int PassageOrder = 0, int PassageCount = 1);
+        string? PassageId = null, int PassageOrder = 0, int PassageCount = 1,
+        SourceCompleteness TextCompleteness = SourceCompleteness.Complete, SourceCompleteness ContainerCompleteness = SourceCompleteness.Unknown,
+        PassageMembershipEvidence MembershipEvidence = PassageMembershipEvidence.SourceAnnotation,
+        PassageMembershipConfidence MembershipConfidence = PassageMembershipConfidence.Confirmed, string? SourceAssociationId = null, Box? SourceEvidenceBounds = null);
     private sealed record ContainerFixture(string RegionId, Box Bounds, bool RequireCaptionInside = false);
     private sealed record ProtectedFixture(string Id, Box Bounds);
     private sealed record PassageFixture(string Id, string SourceText, string? RegionId, string ExpectedStage, Box? Bounds = null);
