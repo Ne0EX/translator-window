@@ -264,8 +264,13 @@ def check_long_column_glyph_gap():
     assert (block['membershipEvidence'], block['membershipConfidence'], block['textCompleteness']) == ('IndependentDetection', 'Confirmed', 'Complete'), block
     assert block.get('passageId') is None and block['text'] == 'column' and calls == [1], (block, calls)
     assert np.array_equal(image, saved)
-    # The same gap between full-height glyphs remains a separator and leaves membership unresolved.
+    # The same gap between full-height glyphs is ordinary character spacing: it splits recognition only.
     image, region = column([(25, 5)]*5 + [(25, 13)] + [(25, 5)]*6)
+    assert len(worker.recognition_crops(image, region)) == 2
+    block, = worker.process_image(image, 'ja', None, SimpleNamespace(detect=lambda _: [region.copy()]), lambda: recognizer)['regions']
+    assert (block['membershipEvidence'], block['membershipConfidence']) == ('IndependentDetection', 'Confirmed'), block
+    # Blank paper wider than 1.5 character cells inside one detection may separate two thoughts.
+    image, region = column([(25, 5)]*5 + [(25, 60)] + [(25, 5)]*4)
     assert len(worker.recognition_crops(image, region)) == 2
     block, = worker.process_image(image, 'ja', None, SimpleNamespace(detect=lambda _: [region.copy()]), lambda: recognizer)['regions']
     assert block['membershipConfidence'] == 'Unknown', block

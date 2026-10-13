@@ -931,7 +931,7 @@ def annotate_source_evidence(image, regions):
         if x1 <= x0 or y1 <= y0 or (x1-x0)*(y1-y0) > 2_000_000:
             raise ValueError('Source association footprint exceeds its bound.')
         identity = hashlib.sha256(f'{x1-x0}:{y1-y0}:'.encode() + image[y0:y1, x0:x1].tobytes()).hexdigest()
-        ambiguous = region.get('passageId') is None and len(recognition_parts(image, region)) > 1
+        ambiguous = region.get('passageId') is None and separated_thoughts(image, region)
         annotated = {**region, 'textCompleteness': state,
                      'containerCompleteness': region.get('containerCompleteness', 'Unknown'),
                      'membershipEvidence': region.get('membershipEvidence', 'Unknown' if ambiguous else 'IndependentDetection'),
@@ -940,6 +940,30 @@ def annotate_source_evidence(image, regions):
         passage_metadata(annotated)
         output.append(annotated)
     return output
+
+
+def separated_thoughts(image, region):
+    """A recognition cut is only membership evidence when paper wider than 1.5 character cells separates the parts.
+
+    Ordinary character spacing, punctuation and ellipses inside one column also produce clear-row cuts.
+    """
+    parts = recognition_parts(image, region)
+    if len(parts) < 2:
+        return False
+    if any(bounds is None for _, bounds in parts):
+        return True
+    x, width = region['x'], region['width']
+    gray = cv2.cvtColor(image[:, x:x + width], cv2.COLOR_BGR2GRAY)
+    clear = np.all(gray >= 220, axis=1)
+    for _, (_, top, _, height) in parts[1:]:
+        above, below = top, top
+        while above > region['y'] and clear[above - 1]:
+            above -= 1
+        while below < region['y'] + region['height'] and clear[below]:
+            below += 1
+        if below - above >= width * 1.5:
+            return True
+    return False
 
 
 def request_progress(request):

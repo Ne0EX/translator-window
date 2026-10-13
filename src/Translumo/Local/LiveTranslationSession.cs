@@ -214,6 +214,15 @@ public sealed class LiveTranslationSession
                                 captionsSuppressedForMotion = true;
                                 _overlay.Suspend();
                                 TraceFlicker("suspend-pixel-text-change");
+                                // DEBUG-flicker-1012: opt-in frame pair for an input-free suspension; at most six pairs.
+                                if (tracePath is not null && traceEvents < 512 && _navigation?.Generation == navigationGeneration
+                                    && File.Exists(Path.Combine(_diagnosticsDirectory!, "trace-request"))
+                                    && Directory.GetFiles(_diagnosticsDirectory!, "suspend-*.png").Length < 12)
+                                {
+                                    string stem = Path.Combine(_diagnosticsDirectory!, $"suspend-{traceEvents:D3}");
+                                    bitmap.Save(stem + "-current.png", ImageFormat.Png);
+                                    previousFrame?.Save(stem + "-previous.png", ImageFormat.Png);
+                                }
                                 _status("Scrolling detected; captions will return when the page stops.");
                             }
                             int expectedVersion = _version;

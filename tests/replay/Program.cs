@@ -1753,6 +1753,15 @@ internal static partial class Program
         Console.WriteLine($"PASS fixed-text replay: {suite.Cases.Length} captured views repeated exactly.");
     }
 
+    // Recognition conventions fixed before evaluation: width forms, spacing and ellipsis dot styles are not misreads.
+    internal static bool SameSourceText(string? recognized, string? source)
+    {
+        static string Normalize(string value) => System.Text.RegularExpressions.Regex.Replace(
+            System.Text.RegularExpressions.Regex.Replace(value.Normalize(System.Text.NormalizationForm.FormKC), @"\s+", ""),
+            @"[.\u30fb\uff65\u2025\u2026]+", "\u2026");
+        return recognized is not null && source is not null && Normalize(recognized) == Normalize(source);
+    }
+
     private static void RunProcessing(string manifestPath, string root, string? diagnostics,
         SpatialOcr? sharedOcr = null, LocalTranslator? sharedTranslator = null)
     {
@@ -1822,7 +1831,7 @@ internal static partial class Program
             input.Zoom, input.SourceLanguage, input.TargetLanguage, "local-capture",
             processingRegions, Array.Empty<ContainerFixture>(), input.ProtectedArtwork,
             input.IntendedPassages.Select(passage => passage.RegionId is not null ? passage : passage with {
-                RegionId = processingRegions.FirstOrDefault(region => region.RecognizedText == passage.SourceText)?.Id
+                RegionId = processingRegions.FirstOrDefault(region => SameSourceText(region.RecognizedText, passage.SourceText))?.Id
             }).ToArray(), false, false, detected ?? Array.Empty<Box>(), AutoStyle: input.AutoStyle);
         ReplayResult result;
         _processingMeasurement?.Begin("replay-call");
@@ -2430,11 +2439,11 @@ internal static partial class Program
     {
         if (regions is not null)
         {
-            int index = regions.Select((region, position) => (region, position)).Where(item => item.region.Text == passage.SourceText)
+            int index = regions.Select((region, position) => (region, position)).Where(item => SameSourceText(item.region.Text, passage.SourceText))
                 .Select(item => item.position).DefaultIfEmpty(-1).First();
             if (index >= 0 && !TextRegion.TranslationReady(regions)[index]) return "unresolved-passage";
         }
-        if (regions?.Any(region => region.Text == passage.SourceText) == true)
+        if (regions?.Any(region => SameSourceText(region.Text, passage.SourceText)) == true)
             return failedStage == "translation" ? "translation-failure" : "caption-placement-failure";
         if (passage.Bounds is not { } intended || detected is null)
             return "unresolved-before-recognized-text";

@@ -46,6 +46,9 @@ internal static partial class Program
             && ThaiPassageDistribution.LayoutText(first[1].Slice(lobes)) == "เมื่อเสร็จแล้ว ก็ต้องตรวจความเข้ากันได้ของเลือด!!",
             "A model line break between lobes must be the first-ranked distribution boundary.");
         Require(ThaiPassageDistribution.LayoutText("ก  \nข\r\n ค") == "ก ข ค", "Line breaks display as one space.");
+        Require(SameSourceText("あ...・・あの・・・", "あ……あの……") && SameSourceText("今夜は２人!!", "今夜は2人!!")
+            && !SameSourceText("ハイドロコーン100ミリ", "ハイドロコーン1000ミリ") && !SameSourceText("べッド", "ベッド"),
+            "Ellipsis/width conventions must match while real character errors stay recognition errors.");
         var budgetSource = new CanonicalSourcePassage(ImmutableArray.Create("a", "b"), "joined:2");
         var budgetText = string.Join("! แต่", Enumerable.Repeat("ไป", 80));
         var budgetCanonical = new CanonicalTranslation(budgetSource, "ja", "th", "recorded-fixture-v1", "not-used", "not-used", "fixture-reference", budgetText);
