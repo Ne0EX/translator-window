@@ -104,7 +104,7 @@ internal static partial class Program
             Loaded += (_, _) => {
                 var screen = Forms.Screen.PrimaryScreen?.WorkingArea ?? throw new InvalidOperationException("No primary screen is available.");
                 var bounds = new Drawing.Rectangle(screen.Left + 40, screen.Top + 60,
-                    Math.Min(1200, screen.Width - 80), Math.Min(1800, screen.Height - 120));
+                    Math.Min(1200, screen.Width - 80), Math.Min(1200, screen.Height - 120));
                 Require(SetWindowPos(new WindowInteropHelper(this).Handle, nint.Zero, bounds.X, bounds.Y,
                     bounds.Width, bounds.Height, 0x0044), "Could not position the source viewer.");
                 LoadPage(0);
@@ -159,10 +159,21 @@ internal static partial class Program
             Require(Title.Contains("page-02.png", StringComparison.Ordinal), "Next must show the next frozen filename.");
             var scale = PresentationSource.FromVisual(this)!.CompositionTarget!.TransformToDevice;
             Require(Math.Abs(image.ActualWidth * scale.M11 - 16) < 0.1, "100% must map each image pixel to one physical display pixel.");
-            scroll.ScrollToVerticalOffset(120); UpdateLayout();
-            Require(scroll.VerticalOffset > 0, "The tall source page must scroll.");
-            scroll.ScrollToTop(); UpdateLayout();
-            Require(scroll.VerticalOffset == 0, "Reversal/Home must restore the source position.");
+            Require(Math.Abs(image.ActualHeight * scale.M22 - 1536) < 0.1, "The 1536-pixel page must retain native height at 100%.");
+            void Press(Key key)
+            {
+                RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(this)!, 0, key)
+                    { RoutedEvent = Keyboard.PreviewKeyDownEvent });
+                UpdateLayout();
+            }
+            Press(Key.PageDown);
+            Require(scroll.VerticalOffset > 0, "The 1536-pixel source page must scroll at 100%.");
+            Press(Key.PageUp);
+            Require(scroll.VerticalOffset == 0, "PageUp reversal must restore the exact source position at 100%.");
+            Press(Key.PageDown);
+            Require(scroll.VerticalOffset > 0, "The source page must scroll again before Home.");
+            Press(Key.Home);
+            Require(scroll.VerticalOffset == 0, "Home must restore the exact source position at 100%.");
             ChangeZoom(1.25); UpdateLayout();
             Require(Math.Abs(image.ActualWidth * scale.M11 - 20) < 0.1, "125% must enlarge source pixels predictably.");
             ChangeZoom(1); ChangePage(-1); UpdateLayout();
@@ -208,7 +219,7 @@ internal static partial class Program
         {
             foreach (string name in new[] { "page-10.png", "page-02.png", "page-01.png" })
             {
-                int height = name == "page-02.png" ? 2400 : 24;
+                int height = name == "page-02.png" ? 1536 : 24;
                 var pixels = Enumerable.Repeat((byte)255, 16 * height * 4).ToArray();
                 var bitmap = BitmapSource.Create(16, height, 144, 144, PixelFormats.Bgra32, null, pixels, 16 * 4);
                 using var stream = File.Create(Path.Combine(folder, name));

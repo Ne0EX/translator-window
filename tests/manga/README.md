@@ -35,7 +35,9 @@ number, filename and zoom. Its borderless client area contains only the page and
 white unused space, with hidden scrollbars. It is not always on top. Physical
 window bounds are fixed initially inside the primary working area; normal app
 Start/settings controls can remain above it. At 100%, one source pixel occupies
-one physical display pixel, independently of PNG DPI or display scale.
+one physical display pixel, independently of PNG DPI or display scale. The viewport
+height is capped at 1200 physical pixels so a 1536-pixel page can scroll at 100%
+even on a tall display.
 
 Focus the viewer to use these controls:
 
