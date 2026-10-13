@@ -1,0 +1,186 @@
+using System;
+using System.Collections.Immutable;
+using System.Linq;
+using System.Threading;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using Translumo.Local;
+using Drawing = System.Drawing;
+using Forms = System.Windows.Forms;
+
+internal static partial class Program
+{
+    private static void VerifyCanonicalDistribution(string? diagnostics)
+    {
+        // Recorded fixed text exercises layout; it is not a new model-quality or Thai-review verdict.
+        const string reference = "น้องสาวช่วยพี่ชายไว้น่ะ! แต่เดินอีกสองร้อยเมตรก็ถึงสถานี";
+        const string name = "สมชายใจดี";
+        foreach (string unit in new[] { "พี่ชาย", "น้องสาว", "สองร้อยเมตร", "125 กิโลเมตร", name })
+        {
+            string value = "ไป" + unit + "แล้วกลับ";
+            var words = SubtitleOverlay.ThaiWords(value, new[] { name });
+            Require(string.Concat(words) == value, "Protected segmentation must preserve every character.");
+            int offset = 0, start = value.IndexOf(unit, StringComparison.Ordinal);
+            foreach (string word in words.Take(words.Length - 1))
+            {
+                offset += word.Length;
+                Require(offset <= start || offset >= start + unit.Length, "A relationship, number-unit or qualified name must not split.");
+            }
+        }
+        var protectedText = "ไป" + name + "แล้วกลับ! แต่ไม่ทิ้งใคร";
+        var proposals = ThaiPassageDistribution.Propose(protectedText, 2, default, new[] { name });
+        Require(proposals.Length > 0 && proposals.Length <= 64, "Clause proposals must be nonempty and bounded.");
+        foreach (var spans in proposals)
+        {
+            var source = new CanonicalSourcePassage(ImmutableArray.Create("a", "b"), "joined:2");
+            new CanonicalDistribution(new(source, "ja", "th", "recorded-fixture-v1", "not-used", "not-used", "fixture-reference", protectedText), spans).Validate();
+        }
+        Require(ThaiPassageDistribution.Propose("น้องสาวช่วยพี่ชาย", 3, default).Length == 0,
+            "More lobes than natural clauses must not force arbitrary word cuts.");
+        var budgetSource = new CanonicalSourcePassage(ImmutableArray.Create("a", "b"), "joined:2");
+        var budgetText = string.Join("! แต่", Enumerable.Repeat("ไป", 80));
+        var budgetCanonical = new CanonicalTranslation(budgetSource, "ja", "th", "recorded-fixture-v1", "not-used", "not-used", "fixture-reference", budgetText);
+        int calls = 0;
+        Require(ThaiPassageDistribution.Fit<object>(budgetCanonical, new[] { 0, 1 }, 48,
+            (_, _, _) => { calls++; return null; }, default, out _, out int measured) is null
+            && measured <= 64 && calls <= 64, "Rejected distribution work must stop at sixty-four group measurements.");
+
+        var screen = Forms.Screen.PrimaryScreen?.Bounds ?? throw new InvalidOperationException("No display.");
+        var capture = new Drawing.Rectangle(screen.X, screen.Y, 1000, 650);
+        Require(screen.Width >= capture.Width && screen.Height >= capture.Height, "Canonical controls must fit the physical display.");
+        var style = CaptionStyles.ResolveInstalled(new CaptionStyleOptions(CaptionRole.Auto));
+        var overlay = new SubtitleOverlay();
+        try
+        {
+            ReplayCase Fixture(int blocks) => new("canonical-" + blocks, "recorded-canonical-layout", 1000, 650, 96, 1,
+                "ja", "th", "dense-margins",
+                Enumerable.Range(0, blocks).Select(index => new RegionFixture("lobe-" + index,
+                    new Box(370 + index * 190, 210, 24, 90), "source-" + index, "", "chain", index, blocks)).ToArray(),
+                Enumerable.Range(0, blocks).Select(index => new ContainerFixture("lobe-" + index,
+                    new Box(300 + index * 190, 160, 175, index == 0 ? 185 : 170), true)).ToArray(),
+                Array.Empty<ProtectedFixture>(), Array.Empty<PassageFixture>(), AutoStyle: true);
+
+            BitmapSource Frame(ReplayCase fixture)
+            {
+                var pixels = Pixels(BuildFrame(fixture));
+                foreach (var container in fixture.TextContainers)
+                {
+                    var box = container.Bounds.Drawing;
+                    Paint(pixels, fixture.Width, fixture.Height, box, (_, _) => ((byte)18, (byte)18, (byte)18));
+                    box.Inflate(-3, -3);
+                    Paint(pixels, fixture.Width, fixture.Height, box, (_, _) => ((byte)255, (byte)255, (byte)255));
+                }
+                foreach (var region in fixture.Regions)
+                    Paint(pixels, fixture.Width, fixture.Height,
+                        new Drawing.Rectangle(region.Bounds.X + 4, region.Bounds.Y + 5, 4, 12),
+                        (_, _) => ((byte)18, (byte)18, (byte)18));
+                var frame = BitmapSource.Create(fixture.Width, fixture.Height, 96, 96, PixelFormats.Bgra32,
+                    null, pixels, fixture.Width * 4);
+                frame.Freeze();
+                return frame;
+            }
+
+            TextRegion[] Regions(ReplayCase fixture) => fixture.Regions.Select(region => new TextRegion(
+                region.RecognizedText, region.Bounds.Drawing, region.PassageId, region.PassageOrder, region.PassageCount,
+                region.TextCompleteness, region.ContainerCompleteness, region.MembershipEvidence, region.MembershipConfidence)).ToArray();
+
+            CanonicalPassageResult Canonical(TextRegion[] regions, string text) => new(
+                new(new(regions.OrderBy(region => region.PassageOrder).Select(region => region.Text).ToImmutableArray(),
+                    "joined:" + regions.Length), "ja", "th", "recorded-fixture-v1", "not-used", "not-used", "fixture-reference", text),
+                Enumerable.Range(0, regions.Length).OrderBy(index => regions[index].PassageOrder).ToImmutableArray(),
+                regions.Select(region => region.PassageOrder).Order().ToImmutableArray(), "chain");
+
+            ReplayResult Publish(ReplayCase fixture, BitmapSource frame, TextRegion[] regions, CanonicalPassageResult canonical,
+                Drawing.Rectangle? target = null, CancellationToken token = default)
+            {
+                overlay.Render(target ?? capture, regions, Enumerable.Repeat("", regions.Length).ToArray(),
+                    SubtitleStyle.Overwrite, 6, frame, japaneseToThai: true, allowMissingTranslations: true,
+                    captionStyle: style, cancellationToken: token, canonicalPassages: new[] { canonical });
+                overlay.ConfirmRender();
+                overlay.UpdateLayout();
+                var transform = HwndSource.FromHwnd(new WindowInteropHelper(overlay).Handle)?.CompositionTarget?.TransformFromDevice
+                    ?? throw new InvalidOperationException("Canonical renderer has no transform.");
+                var visuals = ((Canvas)overlay.Content).Children.OfType<Border>().ToArray();
+                var items = visuals.Select(border => SceneItem.From(border, fixture, target ?? capture,
+                    Forms.SystemInformation.VirtualScreen, transform)).ToArray();
+                var rendered = RenderCapturedView(frame, visuals, items, fixture.Width, fixture.Height);
+                var result = new ReplayResult(items, Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Pixels(rendered))),
+                    rendered, overlay.Outcomes.ToArray());
+                if (diagnostics is not null) WriteDiagnostics(diagnostics, fixture, frame, result, "recorded-canonical-layout");
+                return result;
+            }
+
+            var two = Fixture(2);
+            var twoFrame = Frame(two);
+            var twoRegions = Regions(two);
+            var twoCanonical = Canonical(twoRegions, reference);
+            var local = Publish(two, twoFrame, twoRegions, twoCanonical);
+            CheckLocal(local, twoCanonical);
+            var spans = overlay.CanonicalOutcomes.Single().Spans;
+            var repeated = Publish(two, twoFrame.Clone(), twoRegions, twoCanonical);
+            Require(repeated.RenderHash == local.RenderHash && overlay.CanonicalOutcomes.Single().Spans.SequenceEqual(spans),
+                "Unchanged rendering must preserve accepted cuts and exact pixels.");
+            var shifted = Publish(two, twoFrame, twoRegions, twoCanonical,
+                new Drawing.Rectangle(capture.X, capture.Y + 20, capture.Width, capture.Height));
+            Require(overlay.CanonicalOutcomes.Single().Spans.SequenceEqual(spans), "Verified relocation must preserve cuts.");
+
+            var three = Fixture(3);
+            var threeFrame = Frame(three);
+            var threeRegions = Regions(three);
+            var threeCanonical = Canonical(threeRegions, reference + "! แล้วกลับบ้าน");
+            var threeLocal = Publish(three, threeFrame, threeRegions, threeCanonical);
+            CheckLocal(threeLocal, threeCanonical);
+            var threeSpans = overlay.CanonicalOutcomes.Single().Spans;
+            var retained = threeRegions.Skip(1).Select(region => region with {
+                VerifiedPassageContext = string.Join("\n", threeRegions.Select((source, order) => $"[{order + 1}] {source.Text}"))
+            }).ToArray();
+            var subsetCanonical = threeCanonical with { RegionIndices = ImmutableArray.Create(0, 1), SourceOrders = ImmutableArray.Create(1, 2) };
+            var subset = Publish(three with { Id = "canonical-verified-subset", Regions = three.Regions.Skip(1).ToArray() },
+                threeFrame, retained, subsetCanonical);
+            Require(subset.Outcomes.All(outcome => outcome.Placement == "local")
+                && overlay.CanonicalOutcomes.Single().Spans.SequenceEqual(threeSpans), "Verified subset must reuse original source-order spans.");
+
+            var incomplete = twoRegions.Select((region, index) => index == 1 ? region with { TextCompleteness = SourceCompleteness.Incomplete } : region).ToArray();
+            var pending = Publish(two with { Id = "canonical-incomplete" }, twoFrame, incomplete, twoCanonical);
+            Require(pending.Items.Count == 0 && Pixels(pending.Rendered).AsSpan().SequenceEqual(Pixels(twoFrame)),
+                "A failed sibling must remove every associated caption and cover, leaving all source pixels intact.");
+
+            var fallbackCanonical = Canonical(twoRegions, "น้องสาวช่วยพี่ชายไว้น่ะ");
+            var fallback = Publish(two with { Id = "canonical-complete-fallback" }, twoFrame, twoRegions, fallbackCanonical);
+            Require(fallback.Items.Count(item => item.Kind == "caption") == 1
+                && CaptionText(fallback.Items.Single(item => item.Kind == "caption").Text) == fallbackCanonical.Translation.Text
+                && fallback.Items.Count(item => item.Kind == "association-badge") == 2
+                && fallback.Items.Where(item => item.Kind == "association-badge").Select(item => item.Text).Distinct().Count() == 1
+                && fallback.Outcomes.All(outcome => outcome.Placement == "margin")
+                && overlay.CanonicalOutcomes.Single().Placement == "local-placement-failure",
+                "Impossible natural distribution must show one complete fallback with all associations and fail local placement.");
+            using var canceled = new CancellationTokenSource();
+            canceled.Cancel();
+            try { Publish(two, twoFrame, twoRegions, twoCanonical, token: canceled.Token); throw new Exception("Cancellation was ignored."); }
+            catch (OperationCanceledException) { }
+            Require(((Canvas)overlay.Content).Children.OfType<Border>().Count(border => border.Uid == "association-badge") == 2,
+                "Canceled planning must not partially replace the previous caption layer.");
+            Console.WriteLine("PASS canonical-distribution: exact two/three-lobe spans, stable revisit/subset, unit guards, bounded work, failed-sibling source preservation, complete fallback/all badges, cancellation.");
+        }
+        finally { overlay.Close(); }
+
+        void CheckLocal(ReplayResult result, CanonicalPassageResult canonical)
+        {
+            var outcome = overlay.CanonicalOutcomes.Single();
+            Require(result.Items.Count(item => item.Kind == "caption") == canonical.RegionIndices.Length
+                && result.Outcomes.All(item => item.Placement == "local") && outcome.Placement == "local"
+                && outcome.MeasuredDistributions <= 64
+                && string.Concat(outcome.Spans.Select(span => span.Slice(canonical.Translation.Text))) == canonical.Translation.Text,
+                "Actual local renderer must preserve complete ordered canonical text exactly once.");
+            Require(result.Items.Where(item => item.Kind == "caption").Select(item => item.FontSize).Distinct().Count() == 1,
+                "Connected body captions must retain the existing shared readable size.");
+            foreach (var caption in result.Items.Where(item => item.Kind == "caption"))
+                foreach (string unit in new[] { "พี่ชาย", "น้องสาว", "สองร้อยเมตร" })
+                    Require(!caption.Text!.Contains(unit[..1] + "\r\n" + unit[1..], StringComparison.Ordinal),
+                        "A canonical body line must not split protected relationship/numeric units.");
+        }
+    }
+}

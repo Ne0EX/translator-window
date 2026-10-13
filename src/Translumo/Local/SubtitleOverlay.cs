@@ -6,6 +6,7 @@ using System.Globalization;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -95,6 +96,10 @@ public sealed class SubtitleOverlay : Window
     private sealed record CachedCaption(string Translation, string SourceText, Drawing.Rectangle Source,
         Border? Caption, Drawing.Rectangle Bounds, Border? Badge, Drawing.Rectangle BadgeBounds,
         double FontSize, string DisplayText, SourceCoverPlan[]? NeighborCovers = null);
+    private readonly Dictionary<(CanonicalTranslation Translation, CaptionStyleProfile Style, double ScaleX, double ScaleY, string? Association, string Evidence), CanonicalDistribution> canonicalDistributions = new();
+    internal IReadOnlyList<CanonicalPlacementOutcome> CanonicalOutcomes { get; private set; } = Array.Empty<CanonicalPlacementOutcome>();
+    internal sealed record CanonicalPlacementOutcome(string SourceRevision, string CanonicalText, int[] RegionIndices,
+        int[] SourceOrders, CanonicalTextSpan[] Spans, int MeasuredDistributions, string Placement, string? Reason);
     private readonly Dictionary<int, CachedCaption> captionCache = new();
     private nint handle;
     public nint ControlsHandle { get; set; }
@@ -165,6 +170,8 @@ public sealed class SubtitleOverlay : Window
         sourcePlanCache.Clear();
         plainMarginMasks = plainMargins = null;
         captionCache.Clear();
+        canonicalDistributions.Clear();
+        CanonicalOutcomes = Array.Empty<CanonicalPlacementOutcome>();
         Hide();
     }
 
@@ -288,11 +295,12 @@ public sealed class SubtitleOverlay : Window
     public void Render(Drawing.Rectangle captureBounds, IReadOnlyList<TextRegion> regions,
         IReadOnlyList<string> translations, SubtitleStyle style, int padding = 6, BitmapSource? frame = null,
         bool japaneseToThai = false, bool allowMissingTranslations = false,
-        CaptionStyleProfile? captionStyle = null, CancellationToken cancellationToken = default)
+        CaptionStyleProfile? captionStyle = null, CancellationToken cancellationToken = default,
+        IReadOnlyList<CanonicalPassageResult>? canonicalPassages = null)
     {
         RenderCore(captureBounds, regions, translations, style, padding, frame,
             japaneseToThai, allowMissingTranslations, captionStyle ?? CaptionStyles.ResolveInstalled(new CaptionStyleOptions()),
-            cancellationToken);
+            cancellationToken, canonicalPassages);
         if (canvas.Children.Count == 0) Hide();
         else if (!IsVisible) Show();
     }
@@ -300,7 +308,7 @@ public sealed class SubtitleOverlay : Window
     private void RenderCore(Drawing.Rectangle captureBounds, IReadOnlyList<TextRegion> regions,
         IReadOnlyList<string> translations, SubtitleStyle style, int padding, BitmapSource? frame,
         bool japaneseToThai, bool allowMissingTranslations, CaptionStyleProfile captionStyle,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, IReadOnlyList<CanonicalPassageResult>? canonicalPassages)
     {
         Dispatcher.VerifyAccess();
         cancellationToken.ThrowIfCancellationRequested();
@@ -309,9 +317,49 @@ public sealed class SubtitleOverlay : Window
         if (regions.Count != translations.Count)
             throw new ArgumentException("Each recognized text region needs one translation.");
         TextRegion.ValidatePassages(regions);
+        var canonicalByRegion = new Dictionary<int, CanonicalPassageResult>();
+        var canonicalValues = new Dictionary<int, string>();
+        var canonicalFallbacks = new Dictionary<int, int[]>();
+        var canonicalOutcomes = new List<CanonicalPlacementOutcome>();
+        CanonicalOutcomes = Array.Empty<CanonicalPlacementOutcome>();
+        foreach (var passage in canonicalPassages ?? Array.Empty<CanonicalPassageResult>())
+        {
+            passage.Translation.Source.Validate();
+            if (passage.Translation.FinishReason != "stop"
+                && !(passage.Translation.FinishReason == "fixture-reference" && passage.Translation.ConfigurationIdentity == "recorded-fixture-v1"))
+                throw new ArgumentException("Canonical text needs completed worker or explicit recorded-fixture provenance.");
+            if (string.IsNullOrWhiteSpace(passage.Translation.Text) || passage.RegionIndices.IsDefaultOrEmpty
+                || passage.RegionIndices.Length != passage.SourceOrders.Length
+                || passage.SourceOrders.Distinct().Count() != passage.SourceOrders.Length
+                || !passage.SourceOrders.SequenceEqual(passage.SourceOrders.Order()))
+                throw new ArgumentException("Canonical passage needs nonempty ordered view/source associations.");
+            for (int block = 0; block < passage.RegionIndices.Length; block++)
+            {
+                int index = passage.RegionIndices[block], order = passage.SourceOrders[block];
+                if (index < 0 || index >= regions.Count || order < 0 || order >= passage.Translation.Source.Blocks.Length
+                    || regions[index].Text != passage.Translation.Source.Blocks[order]
+                    || regions[index].PassageCount != passage.Translation.Source.Blocks.Length
+                    || regions[index].PassageOrder != order || regions[index].PassageId != passage.AssociationId
+                    || canonicalByRegion.ContainsKey(index))
+                    throw new ArgumentException("Canonical passage source associations do not match this view.");
+                canonicalByRegion[index] = passage;
+            }
+            var visible = Enumerable.Range(0, regions.Count).Where(index => passage.AssociationId is null
+                ? passage.RegionIndices.Contains(index) : regions[index].PassageId == passage.AssociationId)
+                .OrderBy(index => regions[index].PassageOrder).ToArray();
+            if (!visible.SequenceEqual(passage.RegionIndices))
+                throw new ArgumentException("Canonical association must include every visible passage member in source order.");
+            if (!passage.ProtectedTargetUnits.IsDefaultOrEmpty && (string.IsNullOrWhiteSpace(passage.LayoutEvidenceIdentity)
+                || passage.ProtectedTargetUnits.Length > 32 || passage.ProtectedTargetUnits.Any(unit =>
+                    string.IsNullOrWhiteSpace(unit) || unit.Length > 256 || !passage.Translation.Text.Contains(unit, StringComparison.Ordinal))))
+                throw new ArgumentException("Protected target units require bounded recorded layout evidence and exact canonical text.");
+            if (passage.Translation.Text.Length > MaxCaptionLength)
+                throw new SubtitleLayoutException();
+        }
+
         var translationReady = TextRegion.TranslationReady(regions);
         // Ineligible source is never covered, even when a caller supplies a translation.
-        translations = translations.Select((value, index) => translationReady[index] ? value : "").ToArray();
+        translations = translations.Select((value, index) => translationReady[index] && !canonicalByRegion.ContainsKey(index) ? value : "").ToArray();
         long textLayoutWork = 0;
         foreach (string? translation in translations)
         {
@@ -319,6 +367,9 @@ public sealed class SubtitleOverlay : Window
             if (length > MaxCaptionLength || (textLayoutWork += (long)length * length) > MaxTextLayoutWork)
                 throw new SubtitleLayoutException();
         }
+        foreach (var passage in canonicalByRegion.Values.Distinct())
+            if ((textLayoutWork += (long)passage.Translation.Text.Length * passage.Translation.Text.Length) > MaxTextLayoutWork)
+                throw new SubtitleLayoutException();
         if (regions.Count > MaxCaptionRegions) throw new SubtitleLayoutException();
         if (captureBounds.Width <= 0 || captureBounds.Height <= 0 || padding < 0 || padding > 100)
             throw new ArgumentOutOfRangeException(nameof(captureBounds));
@@ -415,7 +466,7 @@ public sealed class SubtitleOverlay : Window
                          .Where(item => item.Region.PassageId is not null).GroupBy(item => item.Region.PassageId))
             {
                 bool unavailable = group.Any(item => !translationReady[item.Index]);
-                if (unavailable || group.Any(item => string.IsNullOrWhiteSpace(translations[item.Index])))
+                if (unavailable || group.Any(item => string.IsNullOrWhiteSpace(translations[item.Index]) && !canonicalByRegion.ContainsKey(item.Index)))
                     foreach (var item in group)
                     {
                         deferredAuto.Add(item.Index);
@@ -423,6 +474,14 @@ public sealed class SubtitleOverlay : Window
                     }
             }
             deferredAuto.UnionWith(unavailableAuto);
+        }
+        foreach (var passage in canonicalByRegion.Values.Distinct())
+        {
+            if (passage.RegionIndices.Any(index => !translationReady[index])
+                || (frame is null || !autoOverwrite) && passage.Translation.Source.Blocks.Length > 1)
+                deferredAuto.UnionWith(passage.RegionIndices);
+            else if (passage.Translation.Source.Blocks.Length == 1)
+                canonicalValues[passage.RegionIndices[0]] = passage.Translation.Text;
         }
         var sourceCovers = new (Brush Patch, Drawing.Rectangle Bounds, Brush Caption, Color Background, SourceCoverPlan? Plan, bool LetteringComplete)?[masks.Length];
         var workBudget = new RenderWorkBudget((long)captureBounds.Width * captureBounds.Height);
@@ -449,7 +508,7 @@ public sealed class SubtitleOverlay : Window
                     if (frame?.IsFrozen == true) displayCache[sources[i]] = lettering;
                 }
                 sourceDisplayStyles[i] = lettering;
-                if (!deferredAuto.Contains(i) && !string.IsNullOrWhiteSpace(translations[i])) displayStyles[i] = lettering;
+                if (!deferredAuto.Contains(i) && (!string.IsNullOrWhiteSpace(translations[i]) || canonicalByRegion.ContainsKey(i))) displayStyles[i] = lettering;
             }
         }
 
@@ -489,7 +548,7 @@ public sealed class SubtitleOverlay : Window
             for (int i = 0; i < masks.Length; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                bool ready = !deferredAuto.Contains(i) && !string.IsNullOrWhiteSpace(translations[i]);
+                bool ready = !deferredAuto.Contains(i) && (!string.IsNullOrWhiteSpace(translations[i]) || canonicalByRegion.ContainsKey(i));
                 bool calibrate = autoOverwrite && !unavailableAuto.Contains(i) && sourceDisplayStyles[i] is null;
                 if (masks[i].Width > 0 && masks[i].Height > 0 && (ready || calibrate))
                 {
@@ -519,12 +578,13 @@ public sealed class SubtitleOverlay : Window
                     // Source evidence is available before translation; only ready covers can be painted or borrowed.
                     if (ready) sourceCovers[i] = cover;
                     if (ready && cover is { } sourceCover
-                        && (!autoOverwrite || sourceCover.Plan is null || sourceCover.LetteringComplete))
+                        && (!autoOverwrite || sourceCover.Plan is null || sourceCover.LetteringComplete)
+                        && (!canonicalByRegion.ContainsKey(i) || sourceCover.Plan is not null && sourceCover.LetteringComplete))
                         visuals.Add((new Border { Background = sourceCover.Patch, Tag = i }, sourceCover.Bounds));
                 }
             }
 
-        if (deferredAuto.Count == 0 && japaneseToThai && style == SubtitleStyle.Overwrite && frame is not null
+        if (canonicalByRegion.Count == 0 && deferredAuto.Count == 0 && japaneseToThai && style == SubtitleStyle.Overwrite && frame is not null
             && translations.All(translation => !string.IsNullOrWhiteSpace(translation))
             && backgroundPixels is not null && TryRenderVerticalIndex(captureBounds, regions, translations,
                 sources, backgroundPixels, desktop, scaleX, scaleY, visuals, captionStyle, cancellationToken))
@@ -539,7 +599,7 @@ public sealed class SubtitleOverlay : Window
             && backgroundPixels is not null && frame is not null)
         {
             var body = regions.Select((region, index) => (Region: region, Index: index))
-                .Where(item => !deferredAuto.Contains(item.Index) && sourceDisplayStyles[item.Index] is null && sources[item.Index].Width > 0
+                .Where(item => !deferredAuto.Contains(item.Index) && (sourceDisplayStyles[item.Index] is null || canonicalByRegion.ContainsKey(item.Index)) && sources[item.Index].Width > 0
                     && sources[item.Index].Height > 0).ToArray();
             // ponytail: only a clear scale difference with ordinary controls promotes source lettering;
             // sparse or uncertain samples retain the shared body treatment, without guessing weight or role.
@@ -556,7 +616,7 @@ public sealed class SubtitleOverlay : Window
             {
                 var indices = group.OrderBy(item => item.Region.PassageOrder).ThenBy(item => item.Region.Bounds.Top)
                     .ThenByDescending(item => item.Region.Bounds.Left).Select(item => item.Index).ToArray();
-                if (allowMissingTranslations && indices.Any(index => string.IsNullOrWhiteSpace(translations[index])))
+                if (allowMissingTranslations && indices.Any(index => string.IsNullOrWhiteSpace(translations[index]) && !canonicalByRegion.ContainsKey(index)))
                 {
                     foreach (int index in indices) deferredAuto.Add(index);
                     continue;
@@ -564,6 +624,68 @@ public sealed class SubtitleOverlay : Window
                 double groupSize = indices.All(enlarged.ContainsKey)
                     ? SubtitleLayout.BodySize(indices.Select(index => enlarged[index])) : baseline;
                 var trial = new List<Drawing.Rectangle>();
+                if (canonicalByRegion.TryGetValue(indices[0], out var canonical))
+                {
+                    if (!indices.SequenceEqual(canonical.RegionIndices)
+                        || canonical.RegionIndices.Any(index => !translationReady[index]))
+                    {
+                        deferredAuto.UnionWith(canonical.RegionIndices);
+                        visuals.RemoveAll(visual => visual.Border.Tag is int index && canonical.RegionIndices.Contains(index));
+                        continue;
+                    }
+                    var key = (canonical.Translation, captionStyle, scaleX, scaleY, canonical.AssociationId,
+                        (canonical.LayoutEvidenceIdentity ?? "") + "\n" + string.Join("\n", canonical.ProtectedTargetUnits.IsDefault
+                            ? Array.Empty<string>() : canonical.ProtectedTargetUnits));
+                    canonicalDistributions.TryGetValue(key, out var previous);
+                    CanonicalDistribution? accepted = null;
+                    PlannedCaption[]? canonicalPlan = null;
+                    int measured = 0;
+                    if (indices.Length == canonical.Translation.Source.Blocks.Length)
+                        canonicalPlan = ThaiPassageDistribution.Fit(canonical.Translation, indices, groupSize,
+                            (index, value, size) => {
+                                if (index == indices[0]) trial.Clear();
+                                var candidate = FitAutoBlock(index, size, reserved.Concat(trial).ToArray(), value);
+                                if (candidate is not null) trial.Add(candidate.Bounds);
+                                return candidate;
+                            }, cancellationToken, out accepted, out measured, previous, canonical.ProtectedTargetUnits.IsDefault ? null : canonical.ProtectedTargetUnits);
+                    else if (previous is not null)
+                    {
+                        previous.Validate();
+                        canonicalPlan = SubtitleLayout.PlanGroup(indices, groupSize, (index, size) => {
+                            if (index == indices[0]) { trial.Clear(); measured++; }
+                            int at = Array.IndexOf(indices, index), order = canonical.SourceOrders[at];
+                            var candidate = FitAutoBlock(index, size, reserved.Concat(trial).ToArray(),
+                                previous.Spans[order].Slice(canonical.Translation.Text));
+                            if (candidate is not null) trial.Add(candidate.Bounds);
+                            return candidate;
+                        }, cancellationToken);
+                        if (canonicalPlan is not null) accepted = previous;
+                    }
+                    for (int block = 0; block < indices.Length; block++)
+                    {
+                        int index = indices[block];
+                        autoPlans[index] = canonicalPlan?[block];
+                        if (accepted is not null) canonicalValues[index] = accepted.Spans[canonical.SourceOrders[block]].Slice(canonical.Translation.Text);
+                    }
+                    if (canonicalPlan is not null)
+                    {
+                        reserved.AddRange(canonicalPlan.Select(caption => caption.Bounds));
+                        if (canonicalDistributions.Count >= 32 && !canonicalDistributions.ContainsKey(key)) canonicalDistributions.Clear();
+                        canonicalDistributions[key] = accepted!;
+                    }
+                    else
+                    {
+                        canonicalFallbacks[indices[0]] = indices;
+                        canonicalValues[indices[0]] = canonical.Translation.Text;
+                    }
+                    canonicalOutcomes.Add(new(canonical.Translation.Source.SourceRevision, canonical.Translation.Text,
+                        canonical.RegionIndices.ToArray(), canonical.SourceOrders.ToArray(),
+                        accepted?.Spans.ToArray() ?? Array.Empty<CanonicalTextSpan>(), measured,
+                        canonicalPlan is null ? "local-placement-failure" : "local",
+                        canonicalPlan is null ? previous is null && indices.Length < canonical.Translation.Source.Blocks.Length
+                            ? "no-accepted-distribution-for-verified-subset" : "no-safe-readable-distribution" : null));
+                    continue;
+                }
                 var plan = SubtitleLayout.PlanGroup(indices, groupSize, (index, size) => {
                     if (index == indices[0]) trial.Clear();
                     var candidate = FitAutoBlock(index, size, reserved.Concat(trial).ToArray());
@@ -576,14 +698,16 @@ public sealed class SubtitleOverlay : Window
             }
         }
 
-        PlannedCaption? FitAutoBlock(int index, double size, Drawing.Rectangle[] reserved)
+        PlannedCaption? FitAutoBlock(int index, double size, Drawing.Rectangle[] reserved, string? canonicalValue = null)
         {
             var source = sources[index];
             var sourceCover = sourceCovers[index];
-            if (string.IsNullOrWhiteSpace(translations[index]) || sourceCover is null
+            if ((canonicalValue ?? translations[index]).Length > MaxCaptionLength
+                || string.IsNullOrWhiteSpace(canonicalValue ?? translations[index]) || sourceCover is null
+                || canonicalValue is not null && sourceCover.Value.Plan is null
                 || sourceCover is { Plan: not null, LetteringComplete: false }) return null;
             var plan = sourceCover?.Plan;
-            string value = japaneseToThai ? SafeThaiTranslation(translations[index]) : translations[index];
+            string value = canonicalValue ?? (japaneseToThai ? SafeThaiTranslation(translations[index]) : translations[index]);
             var area = plan?.Classification == SourceCoverClass.Plain && sourceCover!.Value.Bounds.Contains(source)
                 ? SubtitleLayout.ContainerArea(source, sourceCover.Value.Bounds, sources) : source;
             bool container = area != source;
@@ -603,7 +727,8 @@ public sealed class SubtitleOverlay : Window
                 captionStyle.Foreground == Colors.Black && sourceCover is { } cover
                     ? SourceInk(source, captureBounds, backgroundPixels!, cover.Background) : null);
             bool thai = value.Any(character => character is >= '\u0e00' and <= '\u0e7f');
-            var words = thai ? ThaiWords(value) : null;
+            var words = thai ? ThaiWords(value, canonicalByRegion.TryGetValue(index, out var owner)
+                && !owner.ProtectedTargetUnits.IsDefault ? owner.ProtectedTargetUnits : null) : null;
             var widths = new Dictionary<string, double>();
             TextBlock Text() => new() { Text = value, FontFamily = appearance.Font, FontWeight = appearance.Weight,
                 FontSize = size, Language = XmlLanguage.GetLanguage(thai ? "th-TH" : "en-US"),
@@ -669,7 +794,8 @@ public sealed class SubtitleOverlay : Window
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (sources[i].Width <= 0 || sources[i].Height <= 0 || !translationReady[i]) continue;
-            if (string.IsNullOrWhiteSpace(translations[i]))
+            if (deferredAuto.Contains(i)) continue;
+            if (string.IsNullOrWhiteSpace(translations[i]) && !canonicalByRegion.ContainsKey(i))
             {
                 if (string.IsNullOrWhiteSpace(regions[i].Text)
                     || allowMissingTranslations && style == SubtitleStyle.Overwrite) continue;
@@ -702,8 +828,8 @@ public sealed class SubtitleOverlay : Window
                 captionStyle.Role == CaptionRole.Auto && captionStyle.Foreground == Colors.Black
                     && backgroundPixels is not null && sourceCovers[i] is { } qualified
                     ? SourceInk(source, captureBounds, backgroundPixels, qualified.Background) : null);
-            string translation = japaneseToThai && style == SubtitleStyle.Overwrite
-                ? SafeThaiTranslation(translations[i]) : translations[i];
+            string translation = canonicalValues.TryGetValue(i, out var canonicalValue) ? canonicalValue
+                : japaneseToThai && style == SubtitleStyle.Overwrite ? SafeThaiTranslation(translations[i]) : translations[i];
             if (deferredAuto.Contains(i)) continue;
             if (autoPlans.TryGetValue(i, out var planned))
             {
@@ -965,9 +1091,15 @@ public sealed class SubtitleOverlay : Window
 
         if (marginIndices.Count > 0)
         {
-            if (TryRenderThaiMargin(captureBounds, masks, sources, translations, marginIndices,
+            foreach (var fallback in canonicalFallbacks)
+            {
+                marginIndices.RemoveAll(index => fallback.Value.Contains(index));
+                marginIndices.Add(fallback.Key);
+            }
+            var marginValues = translations.Select((value, index) => canonicalValues.GetValueOrDefault(index, value)).ToArray();
+            if (TryRenderThaiMargin(captureBounds, masks, sources, marginValues, marginIndices,
                     backgroundPixels!, frame, desktop, scaleX, scaleY, visuals, captionStyle, regions,
-                    workBudget, cancellationToken))
+                    workBudget, cancellationToken, canonicalFallbacks, canonicalByRegion))
             {
                 UpdateOutcomes();
                 return;
@@ -975,9 +1107,11 @@ public sealed class SubtitleOverlay : Window
             if (captionStyle.Role != CaptionRole.Auto) throw new SubtitleLayoutException();
             // Keep other passages readable when one has neither local space nor a safe margin.
             // ponytail: margin packing remains all-or-nothing; overflow is explicit and its source stays visible.
-            visuals.RemoveAll(visual => visual.Border.Tag is int index && marginIndices.Contains(index));
+            visuals.RemoveAll(visual => visual.Border.Tag is int index && (marginIndices.Contains(index)
+                || canonicalFallbacks.Values.Any(group => group.Contains(index))));
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         UpdateOutcomes();
         // Commit the accepted passages together.
         rollbackChildren ??= canvas.Children.Cast<UIElement>().ToArray();
@@ -993,11 +1127,16 @@ public sealed class SubtitleOverlay : Window
 
         void UpdateOutcomes()
         {
+            CanonicalOutcomes = canonicalOutcomes;
             rollbackOutcomes ??= Outcomes;
             Outcomes = Enumerable.Range(0, regions.Count).Select(index => {
                 if (!translationReady[index]) return new CaptionOutcome("visible-source", allowMissingTranslations ? "pending" : "unresolved");
-                bool pending = deferredAuto.Contains(index) || string.IsNullOrWhiteSpace(translations[index]);
-                bool caption = visuals.Any(visual => Equals(visual.Border.Tag, index) && visual.Border.Child is TextBlock
+                bool pending = deferredAuto.Contains(index) || string.IsNullOrWhiteSpace(translations[index]) && !canonicalByRegion.ContainsKey(index);
+                int associatedLeader = canonicalFallbacks.FirstOrDefault(group => group.Value.Contains(index)).Key;
+                bool passageMargin = canonicalFallbacks.ContainsKey(associatedLeader) && canonicalFallbacks[associatedLeader].Contains(index)
+                    && visuals.Any(visual => Equals(visual.Border.Tag, associatedLeader) && visual.Border.Child is TextBlock
+                        && visual.Border.Uid != "association-badge");
+                bool caption = passageMargin || visuals.Any(visual => Equals(visual.Border.Tag, index) && visual.Border.Child is TextBlock
                     && visual.Border.Uid != "association-badge");
                 bool covered = visuals.Any(visual => Equals(visual.Border.Tag, index) && visual.Border.Child is null);
                 string cover = style != SubtitleStyle.Overwrite ? "not-applicable" : pending ? "pending"
@@ -1005,7 +1144,7 @@ public sealed class SubtitleOverlay : Window
                     : !covered ? "unresolved" : sourceCovers[index] is { Plan: not null, LetteringComplete: true }
                         ? "qualified-lettering-covered" : sourceCovers[index]?.Plan is null ? "legacy-neutral" : "incomplete-footprint";
                 string placement = pending ? "pending" : !caption ? "unresolved"
-                    : marginIndices.Contains(index) ? "margin" : "local";
+                    : passageMargin || marginIndices.Contains(index) ? "margin" : "local";
                 return new CaptionOutcome(cover, placement);
             }).ToArray();
         }
@@ -1115,7 +1254,9 @@ public sealed class SubtitleOverlay : Window
         BitmapSource? frame, Drawing.Rectangle desktop, double scaleX, double scaleY,
         List<(Border Border, Drawing.Rectangle Bounds)> visuals,
         CaptionStyleProfile captionStyle, IReadOnlyList<TextRegion> regions,
-        RenderWorkBudget workBudget, CancellationToken cancellationToken)
+        RenderWorkBudget workBudget, CancellationToken cancellationToken,
+        IReadOnlyDictionary<int, int[]>? canonicalGroups = null,
+        IReadOnlyDictionary<int, CanonicalPassageResult>? canonicalOwners = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var margins = PlainMarginsForFrame(capture, masks, pixels, frame, workBudget, cancellationToken);
@@ -1152,7 +1293,9 @@ public sealed class SubtitleOverlay : Window
                 int i = readingOrder[orderIndex];
                 var appearance = CaptionAppearance(CaptionStyles.ForRegion(captionStyle, regions[i]));
                 var margin = margins[column];
-                string translation = $"{numbers[i]}. {SafeThaiTranslation(translations[i])}";
+                string value = canonicalOwners?.ContainsKey(i) == true ? translations[i] : SafeThaiTranslation(translations[i]);
+                if (value.Length > MaxCaptionLength) return false;
+                string translation = $"{numbers[i]}. {value}";
                 var text = new TextBlock {
                     Text = translation, FontFamily = appearance.Font, FontWeight = appearance.Weight,
                     FontSize = fontSize, Language = XmlLanguage.GetLanguage("th-TH"),
@@ -1164,7 +1307,8 @@ public sealed class SubtitleOverlay : Window
                 var key = (translation, fontSize, contentWidth, appearance.Font.Source, appearance.Weight);
                 if (!wrappedCache.TryGetValue(key, out string? wrapped))
                 {
-                    wrapped = WrapWords(text, ThaiWords(translation), contentWidth,
+                    wrapped = WrapWords(text, ThaiWords(translation, canonicalOwners?.TryGetValue(i, out var owner) == true
+                        && !owner.ProtectedTargetUnits.IsDefault ? owner.ProtectedTargetUnits : null), contentWidth,
                         cancellationToken: cancellationToken) ? text.Text : null;
                     wrappedCache[key] = wrapped;
                 }
@@ -1186,17 +1330,19 @@ public sealed class SubtitleOverlay : Window
                 tops[column] += height + 1;
             }
             if (!fits) continue;
+            cancellationToken.ThrowIfCancellationRequested();
             visuals.AddRange(placed);
             var badges = new List<(Border Border, Drawing.Rectangle Bounds)>();
-            foreach (int i in readingOrder)
+            foreach (int leader in readingOrder)
+            foreach (int i in canonicalGroups?.GetValueOrDefault(leader) ?? new[] { leader })
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var source = sources[i];
-                var badge = Badge(numbers[i], i);
+                var badge = Badge(numbers[leader], i);
                 var badgeBounds = new Drawing.Rectangle(source.Left, source.Top,
                     Math.Min(source.Width, 24), Math.Min(source.Height, 24));
                 badges.Add((badge, badgeBounds));
-                if (captionCache.TryGetValue(i, out var cached))
+                if (i == leader && captionCache.TryGetValue(i, out var cached))
                 {
                     var marginCaption = placed.Single(item => Equals(item.Border.Tag, i));
                     captionCache[i] = cached with { Caption = marginCaption.Border, Bounds = marginCaption.Bounds,
@@ -1318,7 +1464,7 @@ public sealed class SubtitleOverlay : Window
         for (double size = 24; size >= 8; size -= 1) yield return size;
     }
 
-    internal static string[] ThaiWords(string value)
+    internal static string[] ThaiWords(string value, IReadOnlyList<string>? protectedUnits = null)
     {
         const int IcuWordBreakIterator = 1;
         const int IcuBreakDone = -1;
@@ -1344,6 +1490,14 @@ public sealed class SubtitleOverlay : Window
                 if (!breakPositions.Contains(at) || end < value.Length && !breakPositions.Contains(end)) continue;
                 for (int inside = at + 1; inside < end; inside++) breakPositions.Remove(inside);
             }
+            const string numbers = @"(?:\p{Nd}+(?:[.,:/\-]\p{Nd}+)*|(?:ศูนย์|หนึ่ง|สอง|ยี่|สาม|สี่|ห้า|หก|เจ็ด|แปด|เก้า|สิบ|ร้อย|พัน|หมื่น|แสน|ล้าน|เอ็ด)+)";
+            const string units = @"(?:กิโลเมตร|เซนติเมตร|มิลลิเมตร|เมตร|กิโลกรัม|กรัม|บาท|ปี|เดือน|วัน|ชั่วโมง|นาที|วินาที|คน|ครั้ง|ชิ้น|เปอร์เซ็นต์|%)";
+            foreach (Match unit in Regex.Matches(value, @"(?:พี่|น้อง|ลูก|หลาน)(?:ชาย|สาว)|ตั้งแต่|[A-Za-z][A-Za-z0-9_-]*|" + numbers + @"(?:\s*" + units + @")?"))
+                breakPositions.RemoveWhere(at => at > unit.Index && at < unit.Index + unit.Length);
+            foreach (string unit in protectedUnits ?? Array.Empty<string>())
+                for (int at = value.IndexOf(unit, StringComparison.Ordinal); at >= 0;
+                     at = value.IndexOf(unit, at + unit.Length, StringComparison.Ordinal))
+                    breakPositions.RemoveWhere(inside => inside > at && inside < at + unit.Length);
             var starts = new List<int> { 0 };
             int previous = IcuBreakFirst(iterator);
             bool sawWord = false;
