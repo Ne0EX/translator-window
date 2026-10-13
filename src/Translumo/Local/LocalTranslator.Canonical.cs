@@ -1,0 +1,216 @@
+using System;
+using System.Collections.Generic;
+using System.Collections.Immutable;
+using System.Linq;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace Translumo.Local;
+
+public sealed partial class LocalTranslator
+{
+    private const string CanonicalPromptRevision = "canonical-passage-v1";
+    private readonly object _canonicalLock = new();
+    private readonly Dictionary<string, CanonicalWork> _canonicalPending = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, CanonicalCached> _canonicalCache = new(StringComparer.Ordinal);
+    private readonly LinkedList<string> _canonicalOrder = new();
+    private string? _canonicalConfiguration;
+    private int _canonicalBytes, _canonicalPendingBytes;
+    private int _canonicalEntryLimit = 128, _canonicalByteLimit = 2 * 1024 * 1024;
+    private const int CanonicalPendingLimit = 64, CanonicalPendingByteLimit = 1024 * 1024;
+    internal (int Entries, int AccountedRetentionBytes, int Inflight, int AccountedInflightBytes) CanonicalCacheState
+    { get { lock (_canonicalLock) return (_canonicalCache.Count, _canonicalBytes, _canonicalPending.Count, _canonicalPendingBytes); } }
+    internal void ConfigureCanonicalCache(int entries, int bytes)
+    {
+        if (entries < 1 || bytes < 1) throw new ArgumentOutOfRangeException();
+        lock (_canonicalLock)
+        {
+            if (_canonicalPending.Count != 0) throw new InvalidOperationException("Cannot change a running canonical cache budget.");
+            _canonicalEntryLimit = entries; _canonicalByteLimit = bytes; ClearCanonicalCache();
+        }
+    }
+    // Conservative UTF16/text + bounded entry allowance; not a measured managed heap.
+    private static int RetentionAllowance(string text, string key)
+        => checked(2 * (Encoding.UTF8.GetByteCount(text) + Encoding.UTF8.GetByteCount(key)) + 2048);
+    private void ClearCanonicalCache()
+    { _canonicalCache.Clear(); _canonicalOrder.Clear(); _canonicalBytes = 0; _canonicalConfiguration = null; }
+    private void InvalidateCanonicalCache() { lock (_canonicalLock) ClearCanonicalCache(); }
+    private sealed class CanonicalBatch
+    {
+        internal readonly CancellationTokenSource Cancellation = new();
+        internal readonly List<CanonicalWork> Work = new();
+        internal bool Complete;
+    }
+    private sealed class CanonicalWork
+    {
+        internal required string Key;
+        internal required CanonicalSourcePassage Source;
+        internal required int SourceBytes;
+        internal readonly TaskCompletionSource<CanonicalTranslation> Completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal int Waiters;
+        internal CanonicalBatch? Batch;
+    }
+    private sealed record CanonicalCached(CanonicalTranslation Value, int Bytes, LinkedListNode<string> Position);
+    private static string BaseLanguage(string value) => value.Split('-', 2)[0].ToLowerInvariant();
+    private string CanonicalKey(CanonicalSourcePassage passage, string source, string target)
+        => JsonSerializer.Serialize(new { passage.SourceRevision, source = BaseLanguage(source), target = BaseLanguage(target),
+            comic = source.EndsWith("-comic", StringComparison.OrdinalIgnoreCase) || source.EndsWith("-vert", StringComparison.OrdinalIgnoreCase),
+            model = _modelPath, worker = _workerPath, python = _pythonPath,
+            device = Environment.GetEnvironmentVariable("LOCAL_TRANSLATOR_DEVICE") ?? "auto",
+            promptRevision = CanonicalPromptRevision, glossaryIdentity = "none" });
+
+    public async Task<CanonicalTranslation> TranslateCanonicalAsync(CanonicalSourcePassage passage,
+        string source, string target, CancellationToken token)
+        => (await TranslateCanonicalBatchAsync(new[] { passage }, source, target, token).ConfigureAwait(false))[0];
+
+    internal async Task<ImmutableArray<CanonicalPassageResult>> TranslatePassagesAsync(IReadOnlyList<TextRegion> regions,
+        string source, string target, CancellationToken token,
+        Func<CanonicalPassageResult, Task>? progress = null, IReadOnlyList<CanonicalPassageResult>? retained = null)
+    {
+        var bindings = CanonicalPassages.Bind(regions, retained);
+        var values = await TranslateCanonicalBatchAsync(bindings.Select(binding => binding.Source).ToArray(), source, target, token).ConfigureAwait(false);
+        var result = ImmutableArray.CreateBuilder<CanonicalPassageResult>(bindings.Length);
+        for (int index = 0; index < bindings.Length; index++)
+        {
+            token.ThrowIfCancellationRequested();
+            var binding = bindings[index];
+            var value = new CanonicalPassageResult(values[index], binding.RegionIndices, binding.SourceOrders, binding.AssociationId);
+            result.Add(value);
+            if (progress is not null) await progress(value).ConfigureAwait(false);
+        }
+        return result.ToImmutable();
+    }
+
+    private async Task<ImmutableArray<CanonicalTranslation>> TranslateCanonicalBatchAsync(IReadOnlyList<CanonicalSourcePassage> passages,
+        string source, string target, CancellationToken token)
+    {
+        ArgumentNullException.ThrowIfNull(passages);
+        ArgumentException.ThrowIfNullOrWhiteSpace(source); ArgumentException.ThrowIfNullOrWhiteSpace(target);
+        token.ThrowIfCancellationRequested(); ObjectDisposedException.ThrowIf(_disposed, this);
+        if (passages.Count > 64) throw new ArgumentException("At most 64 complete passage jobs may be submitted together.");
+        foreach (var passage in passages) { ArgumentNullException.ThrowIfNull(passage); passage.Validate(); }
+        var batch = new CanonicalBatch();
+        var work = new List<CanonicalWork>(passages.Count);
+        lock (_canonicalLock)
+        {
+            // Admission precedes mutation, so over-budget requests leave no orphaned inflight jobs.
+            var needed = passages.Select(passage => (Source: passage, Key: CanonicalKey(passage, source, target)))
+                .DistinctBy(item => item.Key).Where(item => !_canonicalPending.ContainsKey(item.Key)
+                    && (_canonicalConfiguration is null || !_canonicalCache.ContainsKey(item.Key + _canonicalConfiguration))).ToArray();
+            int requiredBytes = needed.Sum(item => RetentionAllowance(item.Source.SourceText, item.Key));
+            if (_canonicalPending.Count + needed.Length > CanonicalPendingLimit || _canonicalPendingBytes + requiredBytes > CanonicalPendingByteLimit)
+                throw new InvalidOperationException("Complete passage requests exceed the bounded inflight source budget.");
+            foreach (var passage in passages)
+            {
+                string key = CanonicalKey(passage, source, target);
+                if (_canonicalConfiguration is not null && _canonicalCache.TryGetValue(key + _canonicalConfiguration, out var cached))
+                {
+                    _canonicalOrder.Remove(cached.Position); _canonicalOrder.AddLast(cached.Position);
+                    var hit = new CanonicalWork { Key = key, Source = passage, SourceBytes = 0, Waiters = 1 };
+                    hit.Completion.SetResult(cached.Value); work.Add(hit); continue;
+                }
+                if (!_canonicalPending.TryGetValue(key, out var pending))
+                {
+                    pending = new CanonicalWork { Key = key, Source = passage,
+                        SourceBytes = RetentionAllowance(passage.SourceText, key), Batch = batch };
+                    _canonicalPending.Add(key, pending); _canonicalPendingBytes += pending.SourceBytes; batch.Work.Add(pending);
+                }
+                pending.Waiters++; work.Add(pending);
+            }
+        }
+        if (batch.Work.Count != 0) _ = RunCanonicalBatchAsync(batch, source, target);
+        else batch.Cancellation.Dispose();
+        bool canceled = false;
+        try
+        {
+            var values = await Task.WhenAll(work.Select(item => item.Completion.Task)).WaitAsync(token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested(); return values.ToImmutableArray();
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { canceled = true; throw; }
+        finally
+        {
+            lock (_canonicalLock)
+                foreach (var item in work)
+                {
+                    item.Waiters--;
+                    if (canceled && item.Waiters == 0)
+                    {
+                        foreach (var key in _canonicalCache.Keys.Where(key => key.StartsWith(item.Key, StringComparison.Ordinal)).ToArray()) RemoveCanonicalCache(key);
+                        if (item.Batch is { Complete: false } owner && owner.Work.All(entry => entry.Waiters == 0)) owner.Cancellation.Cancel();
+                    }
+                }
+        }
+    }
+
+    private async Task RunCanonicalBatchAsync(CanonicalBatch batch, string source, string target)
+    {
+        try
+        {
+            var inputs = batch.Work.Select(item => item.Source).ToArray();
+            var reply = await TranslateRequestAsync(inputs.Select(input => input.SourceText).ToArray(), source, target,
+                null, batch.Cancellation.Token, null, inputs).ConfigureAwait(false);
+            if (reply.CanonicalProofs is null || reply.CanonicalProofs.Length != inputs.Length || !Digest(reply.ActiveConfigurationIdentity)) throw InvalidResponse();
+            var values = inputs.Select((input, index) => CanonicalValue(input, source, target, reply.Translations[index], reply.CanonicalProofs[index])).ToArray();
+            lock (_canonicalLock)
+            {
+                _canonicalConfiguration = reply.ActiveConfigurationIdentity;
+                batch.Complete = true;
+                for (int index = 0; index < batch.Work.Count; index++)
+                {
+                    var item = batch.Work[index];
+                    _canonicalPending.Remove(item.Key); _canonicalPendingBytes -= item.SourceBytes;
+                    if (item.Waiters > 0 && !batch.Cancellation.IsCancellationRequested) RememberCanonical(item.Key, values[index]);
+                    item.Completion.TrySetResult(values[index]);
+                }
+            }
+        }
+        catch (Exception error)
+        {
+            StopWorker();
+            lock (_canonicalLock)
+            {
+                batch.Complete = true;
+                foreach (var item in batch.Work)
+                {
+                    _canonicalPending.Remove(item.Key); _canonicalPendingBytes -= item.SourceBytes;
+                    item.Completion.TrySetException(error);
+                }
+            }
+        }
+        finally { batch.Cancellation.Dispose(); }
+    }
+    private static bool Digest(string? value) => value is { Length: 64 } && value.All(Uri.IsHexDigit);
+    private static CanonicalTranslation CanonicalValue(CanonicalSourcePassage passage, string source, string target, string text, JsonElement proof)
+    {
+        string Field(string name) => proof.ValueKind == JsonValueKind.Object && proof.TryGetProperty(name, out var value)
+            && value.ValueKind == JsonValueKind.String ? value.GetString()! : throw InvalidResponse();
+        string configuration = Field("configurationIdentity");
+        if (Field("sourceRevision") != passage.SourceRevision || !Digest(configuration)
+            || Field("promptRevision") != CanonicalPromptRevision || Field("glossaryIdentity") != "none"
+            || Field("finishReason") != "stop" || string.IsNullOrWhiteSpace(text) || text.Length > 16000) throw InvalidResponse();
+        int Number(string name) => proof.TryGetProperty(name, out var value) && value.TryGetInt32(out int number) ? number : throw InvalidResponse();
+        bool manga = source.EndsWith("-comic", StringComparison.OrdinalIgnoreCase) || source.EndsWith("-vert", StringComparison.OrdinalIgnoreCase);
+        if (!proof.TryGetProperty("mangaMode", out var mode) || mode.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
+            || mode.GetBoolean() != manga) throw InvalidResponse();
+        int prompt = Number("promptTokens"), output = Number("outputTokenLimit"), context = Number("contextTokenLimit");
+        if (prompt < 1 || output is < 1 or > 512 || context != 2048 || prompt + output > context) throw InvalidResponse();
+        return new(passage, BaseLanguage(source), BaseLanguage(target), configuration, CanonicalPromptRevision, "none", "stop", text,
+            manga, prompt, output, context);
+    }
+    private void RemoveCanonicalCache(string key)
+    {
+        if (!_canonicalCache.Remove(key, out var old)) return;
+        _canonicalOrder.Remove(old.Position); _canonicalBytes -= old.Bytes;
+    }
+    private void RememberCanonical(string semanticKey, CanonicalTranslation value)
+    {
+        string key = semanticKey + value.ConfigurationIdentity;
+        int bytes = checked(2 * (Encoding.UTF8.GetByteCount(key) + JsonSerializer.SerializeToUtf8Bytes(value).Length) + 2048);
+        RemoveCanonicalCache(key);
+        if (bytes > _canonicalByteLimit) return;
+        while (_canonicalCache.Count >= _canonicalEntryLimit || _canonicalBytes + bytes > _canonicalByteLimit) RemoveCanonicalCache(_canonicalOrder.First!.Value);
+        var position = _canonicalOrder.AddLast(key); _canonicalCache.Add(key, new(value, bytes, position)); _canonicalBytes += bytes;
+    }
+}

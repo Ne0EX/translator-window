@@ -1,6 +1,8 @@
 """Offline JSON-lines translation worker. stdout is reserved for protocol replies."""
 
 import argparse
+import hashlib
+import importlib.metadata
 from collections import OrderedDict
 import json
 import os
@@ -13,6 +15,9 @@ from native_server import NativeServer, NativeServerError
 os.environ['HF_HUB_OFFLINE'] = '1'
 os.environ['TRANSFORMERS_OFFLINE'] = '1'
 os.environ['HF_HUB_DISABLE_TELEMETRY'] = '1'
+
+CANONICAL_PROMPT_REVISION = 'canonical-passage-v1'
+CANONICAL_CONTEXT_TOKENS = 2048
 
 LANGUAGES = {'ja': 'Japanese', 'ko': 'Korean', 'en': 'English', 'th': 'Thai'}
 THAI_MANGA_GRAMMAR = r'root ::= [^\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]+'
@@ -29,6 +34,11 @@ class Translator:
         self.using_native = False
         self.native_failed = False
         self.cache = OrderedDict()
+        self.cache_bytes = 0
+        self.cache_entry_limit = 2048
+        self.cache_byte_limit = 2 * 1024 * 1024
+        self.reply_metadata = None
+        self.asset_hashes = {}
         self.dll_directories = []
 
     @property
@@ -153,6 +163,10 @@ class Translator:
         if not isinstance(request, dict):
             raise ValueError('Request must be a JSON object.')
         texts, source, target = request.get('texts'), request.get('source'), request.get('target')
+        canonical = request.get('canonical', False)
+        if not isinstance(canonical, bool):
+            raise ValueError('canonical must be true or false.')
+        self.reply_metadata = None
         progress = request.get('progress', False)
         if not isinstance(progress, bool):
             raise ValueError('progress must be true or false.')
@@ -172,13 +186,29 @@ class Translator:
         source, target = source.split('-', 1)[0].lower(), target.split('-', 1)[0].lower()
         if source not in LANGUAGES or target not in LANGUAGES:
             raise ValueError('Supported language codes: ja, ko, en, th.')
+        blocks, scopes = request.get('blocks'), request.get('scopes')
+        if canonical:
+            if (any(contexts) or request.get('cache') is not False or not isinstance(blocks, list)
+                    or not isinstance(scopes, list) or len(blocks) != len(texts) or len(scopes) != len(texts)):
+                raise ValueError('Canonical jobs require unchanged ordered blocks, scopes, no contextual neighbors and caller-owned cancellation-safe caching.')
+            for text, passage, scope in zip(texts, blocks, scopes):
+                if (not isinstance(passage, list) or not 1 <= len(passage) <= 16
+                        or any(not isinstance(block, str) or not block.strip() or len(block) > 4000 for block in passage)
+                        or '\n'.join(passage) != text or not isinstance(scope, str) or not scope or len(scope) > 64):
+                    raise ValueError('Invalid complete canonical passage; source blocks must remain unchanged and ordered.')
         # The overlay removes Japanese lettering; constrain generation before it can lose words.
         grammar = THAI_MANGA_GRAMMAR if comic and source == 'ja' and target == 'th' else None
         self.load()
 
         keys = [(source, target, comic, context, text) for text, context in zip(texts, contexts)]
+        capacities = {}
+        if canonical:
+            if source == target:
+                raise ValueError('Canonical model completion requires different source and target languages; source passthrough is not a generated stop result.')
+            keys = [(source, target, comic, scopes[index], text) for index, text in enumerate(texts)]
+            self.reply_metadata = [None] * len(texts)
         missing = list(dict.fromkeys(
-            key for key, text in zip(keys, texts) if text.strip() and source != target and key not in self.cache))
+            key for key, text in zip(keys, texts) if text.strip() and source != target and (canonical or key not in self.cache)))
         def prepare_jobs():
             prepared = []
             for key in missing:
@@ -187,7 +217,13 @@ class Translator:
                 if len(self._tokens(text + '\n' + context)) > 512:
                     raise ValueError('A text region and its passage context exceed 512 model tokens.')
                 max_tokens = min(512, max(128, input_tokens * 3 + 32))
-                prepared.append((key, self._prompt(source, target, comic, text, context), max_tokens))
+                prompt = self._canonical_prompt(source, target, comic, text) if canonical else self._prompt(source, target, comic, text, context)
+                if canonical:
+                    tokens = self.engine.chat_prompt_tokens(prompt) if self.using_native else self._legacy_chat_tokens(prompt)[0]
+                    if len(tokens) + max_tokens > CANONICAL_CONTEXT_TOKENS:
+                        raise ValueError('The complete prompt and requested output exceed the pinned runtime context; no passage was dispatched.')
+                    capacities[key] = {'promptTokens': len(tokens), 'outputTokenLimit': max_tokens, 'contextTokenLimit': CANONICAL_CONTEXT_TOKENS}
+                prepared.append((key, prompt, max_tokens))
             return prepared
 
         try:
@@ -204,17 +240,19 @@ class Translator:
         emitted = set()
 
         def publish_key(key, translated):
+            if canonical and (not isinstance(translated, str) or not translated.strip() or len(translated) > 16000):
+                raise ValueError('Invalid or over-budget canonical output.')
             for index, item_key in enumerate(keys):
                 if item_key == key:
                     output[index] = translated
                     if progress and progress_callback is not None and index not in emitted:
-                        progress_callback(index, translated)
+                        progress_callback(index, translated, metadata) if canonical else progress_callback(index, translated)
                         emitted.add(index)
 
         for key, text in zip(keys, texts):
             if not text.strip() or source == target:
                 publish_key(key, text)
-            elif key in self.cache:
+            elif not canonical and key in self.cache:
                 publish_key(key, self.cache[key])
 
         completed = set()
@@ -261,6 +299,9 @@ def serve(translator, input_stream, output_stream):
 
                 translations = translator.translate(request, progress)
                 reply = {'translations': translations, 'parallelism': translator.parallelism}
+                if request.get('canonical') is True:
+                    reply['canonical'] = translator.reply_metadata
+                    reply['activeConfigurationIdentity'] = translator._configuration_identity()
             except Exception as error:
                 reply = {'error': str(error)}
             print(json.dumps(reply, ensure_ascii=False), file=output_stream, flush=True)

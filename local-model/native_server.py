@@ -138,6 +138,23 @@ class NativeServer:
             raise NativeServerError('Native translation server returned invalid tokens.')
         return tokens
 
+    def chat_prompt_tokens(self, prompt):
+        """Count the actual server-applied chat template, not just the source text."""
+        try:
+            applied = self._request('/apply-template', {
+                'messages': [{'role': 'user', 'content': prompt}], 'add_generation_prompt': True,
+            })
+            rendered = applied.get('prompt') if isinstance(applied, dict) else None
+            if not isinstance(rendered, str):
+                raise NativeServerError('Native runtime did not expose its complete chat prompt.')
+            response = self._request('/tokenize', {'content': rendered, 'add_special': False, 'parse_special': True})
+            tokens = response.get('tokens') if isinstance(response, dict) else None
+            if not isinstance(tokens, list) or any(not isinstance(token, int) for token in tokens):
+                raise NativeServerError('Native runtime returned invalid complete-prompt tokens.')
+            return tokens
+        except (OSError, urllib.error.URLError, json.JSONDecodeError) as error:
+            raise NativeServerError(f'Native complete-prompt tokenization failed: {error}') from error
+
     def _complete(self, key, prompt, max_tokens, grammar=None):
         response = self._request('/v1/chat/completions', {
             'messages': [{'role': 'user', 'content': prompt}],
@@ -157,7 +174,7 @@ class NativeServer:
             raise ValueError('The local model returned an empty translation.')
         return key, translated
 
-    def complete_many(self, jobs, grammar=None):
+    def complete_many(self, jobs, grammar=None, strict_completion=False):
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=self.parallelism)
         futures = [executor.submit(self._complete, *job, grammar=grammar) for job in jobs]
         failed = False
@@ -170,6 +187,8 @@ class NativeServer:
                     self.close()
                     for pending in futures:
                         pending.cancel()
+                    if strict_completion and isinstance(error, ValueError):
+                        raise
                     raise NativeServerError(f'Native translation failed: {error}') from error
         finally:
             executor.shutdown(wait=True, cancel_futures=failed)
