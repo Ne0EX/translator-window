@@ -1,0 +1,81 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Collections.Immutable;
+using System.Security.Cryptography;
+using System.Text;
+
+namespace Translumo.Local;
+
+// Semantic source excludes coordinates, source-proof locators, zoom and caption styling.
+public sealed record CanonicalSourcePassage(ImmutableArray<string> Blocks, string Scope)
+{
+    public const string Separator = "\n";
+    public string SourceText => string.Join(Separator, Blocks);
+    public string SourceRevision
+    {
+        get
+        {
+            var value = new StringBuilder().Append(Encoding.UTF8.GetByteCount(Scope)).Append(':').Append(Scope);
+            foreach (var block in Blocks) value.Append(Encoding.UTF8.GetByteCount(block)).Append(':').Append(block);
+            return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value.ToString())));
+        }
+    }
+    internal void Validate()
+    {
+        if (Blocks.IsDefaultOrEmpty || Blocks.Length > 16 || string.IsNullOrWhiteSpace(Scope) || Scope.Length > 64)
+            throw new ArgumentException("Invalid canonical passage scope or source blocks.");
+        foreach (string block in Blocks)
+            if (string.IsNullOrWhiteSpace(block) || block.Length > 4000)
+                throw new ArgumentException("Canonical passage requires unchanged, complete, bounded source blocks.");
+        if (SourceText.Length > 4000) throw new ArgumentException("The complete source passage exceeds the explicit input character limit.");
+    }
+}
+
+// 'stop' is transport/completion evidence, not a semantic correctness verdict.
+public sealed record CanonicalTranslation(CanonicalSourcePassage Source, string SourceLanguage,
+    string TargetLanguage, string ConfigurationIdentity, string PromptRevision,
+    string GlossaryIdentity, string FinishReason, string Text, bool MangaMode = false,
+    int PromptTokens = 0, int OutputTokenLimit = 0, int ContextTokenLimit = 0);
+
+// Geometry-dependent distribution is a separate consumer. Both arrays are in source order;
+// SourceOrders retain original block positions when verified scroll retains a subset.
+public sealed record CanonicalPassageResult(CanonicalTranslation Translation,
+    ImmutableArray<int> RegionIndices, ImmutableArray<int> SourceOrders, string? AssociationId,
+    ImmutableArray<string> ProtectedTargetUnits = default, string? LayoutEvidenceIdentity = null);
+
+internal sealed record CanonicalPassageBinding(CanonicalSourcePassage Source,
+    ImmutableArray<int> RegionIndices, ImmutableArray<int> SourceOrders, string? AssociationId);
+
+internal static class CanonicalPassages
+{
+    internal static ImmutableArray<CanonicalPassageBinding> Bind(IReadOnlyList<TextRegion> regions,
+        IReadOnlyList<CanonicalPassageResult>? retained = null)
+    {
+        bool[] ready = TextRegion.TranslationReady(regions);
+        var result = ImmutableArray.CreateBuilder<CanonicalPassageBinding>();
+        foreach (var group in regions.Select((region, index) => (Region: region, Index: index))
+                     .GroupBy(item => item.Region.PassageId ?? $"independent:{item.Index}", StringComparer.Ordinal))
+        {
+            var blocks = group.OrderBy(item => item.Region.PassageOrder).ToArray();
+            if (!blocks.All(item => ready[item.Index])) continue;
+            int count = blocks[0].Region.PassageCount;
+            CanonicalSourcePassage? source = null;
+            if (blocks.Length == count && blocks.Select(item => item.Region.PassageOrder).SequenceEqual(Enumerable.Range(0, count)))
+                source = new(blocks.Select(item => item.Region.Text).ToImmutableArray(), count == 1 ? "independent" : $"joined:{count}");
+            else if (retained is not null && blocks[0].Region.VerifiedPassageContext is { } context)
+            {
+                var known = retained.Where(item => item.AssociationId == blocks[0].Region.PassageId
+                    && item.Translation.Source.Blocks.Length == count
+                    && string.Join("\n", item.Translation.Source.Blocks.Select((text, order) => $"[{order + 1}] {text}")) == context
+                    && blocks.All(block => item.Translation.Source.Blocks[block.Region.PassageOrder] == block.Region.Text)).Take(2).ToArray();
+                if (known.Length == 1) source = known[0].Translation.Source;
+            }
+            if (source is null) continue; // No parsing or guessed reconstruction of an unseen continuation.
+            source.Validate();
+            result.Add(new(source, blocks.Select(item => item.Index).ToImmutableArray(),
+                blocks.Select(item => item.Region.PassageOrder).ToImmutableArray(), blocks[0].Region.PassageId));
+        }
+        return result.ToImmutable();
+    }
+}

@@ -1,6 +1,7 @@
 """Offline JSON-lines translation worker. stdout is reserved for protocol replies."""
 
 import argparse
+import hashlib
 from collections import OrderedDict
 import json
 import os
@@ -13,6 +14,9 @@ from native_server import NativeServer, NativeServerError
 os.environ['HF_HUB_OFFLINE'] = '1'
 os.environ['TRANSFORMERS_OFFLINE'] = '1'
 os.environ['HF_HUB_DISABLE_TELEMETRY'] = '1'
+
+CANONICAL_PROMPT_REVISION = 'canonical-passage-v1'
+CANONICAL_CONTEXT_TOKENS = 2048
 
 LANGUAGES = {'ja': 'Japanese', 'ko': 'Korean', 'en': 'English', 'th': 'Thai'}
 THAI_MANGA_GRAMMAR = r'root ::= [^\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]+'
@@ -29,6 +33,11 @@ class Translator:
         self.using_native = False
         self.native_failed = False
         self.cache = OrderedDict()
+        self.cache_bytes = 0
+        self.cache_entry_limit = 2048
+        self.cache_byte_limit = 2 * 1024 * 1024
+        self.reply_metadata = None
+        self.asset_hashes = {}
         self.dll_directories = []
 
     @property
@@ -149,10 +158,98 @@ class Translator:
         self.native_failed = True
         self.load()
 
+    @staticmethod
+    def source_revision(scope, blocks):
+        data = ''.join(f'{len(value.encode("utf-8"))}:{value}' for value in [scope, *blocks])
+        return hashlib.sha256(data.encode('utf-8')).hexdigest().upper()
+
+    def _configuration_identity(self):
+        def asset(path):
+            path = Path(path).resolve()
+            if path not in self.asset_hashes:
+                digest = hashlib.sha256()
+                with path.open('rb') as stream:
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                        digest.update(chunk)
+                self.asset_hashes[path] = digest.hexdigest()
+            return self.asset_hashes[path]
+        assets = [self._model_file(), Path(__file__), Path(__file__).with_name('native_server.py'), Path(sys.executable)]
+        if self.using_native:
+            assets.append(self.native_path)
+        else:
+            import llama_cpp
+            from llama_cpp import llama_cpp as runtime
+            assets.extend([Path(llama_cpp.__file__), Path(runtime._lib._name)])
+        configuration = {'assets': [asset(path) for path in assets],
+                         'backend': 'native' if self.using_native else 'compatibility',
+                         'cuda': self.using_cuda, 'context': CANONICAL_CONTEXT_TOKENS,
+                         'temperature': 0, 'topP': 0.6, 'topK': 20, 'repeatPenalty': 1.05,
+                         'promptRevision': CANONICAL_PROMPT_REVISION, 'grammarRevision': 'thai-manga-v1'}
+        return hashlib.sha256(json.dumps(configuration, sort_keys=True).encode('utf-8')).hexdigest().upper()
+
+    @staticmethod
+    def _canonical_prompt(source, target, comic, text):
+        kind = 'manga passage' if comic else 'passage'
+        return (f'Translate the complete ordered {LANGUAGES[source]} {kind} into natural {LANGUAGES[target]}. '
+                f'Express every source proposition once. Preserve actors, recipients, relationships, '
+                f'negation, names, numbers and tone. Transliterate proper names into {LANGUAGES[target]}. '
+                f'Output only the complete passage translation:\n{text}')
+
+    def _legacy_chat_tokens(self, prompt):
+        from llama_cpp.llama_chat_format import Jinja2ChatFormatter
+        template = self.engine.metadata.get('tokenizer.chat_template')
+        if not isinstance(template, str) or not template:
+            raise ValueError('The compatibility runtime has no qualified chat template; no passage was dispatched.')
+        formatter = Jinja2ChatFormatter(template=template,
+            eos_token=self.engine._model.token_get_text(self.engine.token_eos()),
+            bos_token=self.engine._model.token_get_text(self.engine.token_bos()),
+            stop_token_ids=[self.engine.token_eos()])
+        formatted = formatter(messages=[{'role': 'user', 'content': prompt}])
+        tokens = self.engine.tokenize(formatted.prompt.encode('utf-8'),
+                                      add_bos=not formatted.added_special, special=True)
+        return tokens, formatted
+
+    def _canonical_complete(self, prompt, max_tokens, grammar):
+        tokens, formatted = self._legacy_chat_tokens(prompt)
+        if len(tokens) + max_tokens > CANONICAL_CONTEXT_TOKENS:
+            raise ValueError('The complete prompt and requested output exceed the pinned runtime context.')
+        options = {}
+        if grammar:
+            from llama_cpp import LlamaGrammar
+            options['grammar'] = LlamaGrammar.from_string(grammar, verbose=False)
+        # Dispatch exactly the tokenized template used for capacity checking.
+        response = self.engine.create_completion(prompt=tokens, stop=formatted.stop,
+            stopping_criteria=formatted.stopping_criteria, temperature=0, top_p=0.6, top_k=20,
+            repeat_penalty=1.05, max_tokens=max_tokens, **options)
+        try:
+            choice = response['choices'][0]
+            return {'choices': [{'finish_reason': choice['finish_reason'], 'message': {'content': choice['text']}}]}
+        except (KeyError, IndexError, TypeError) as error:
+            raise ValueError('Invalid complete-passage response.') from error
+
+    def _remember(self, key, text):
+        def retained(item, value):
+            return len(json.dumps(item, ensure_ascii=False).encode('utf-8')) + len(value.encode('utf-8'))
+        previous = self.cache.pop(key, None)
+        if previous is not None:
+            self.cache_bytes -= retained(key, previous)
+        size = retained(key, text)
+        if size > self.cache_byte_limit:
+            return
+        while self.cache and (len(self.cache) >= self.cache_entry_limit or self.cache_bytes + size > self.cache_byte_limit):
+            old_key, old_text = self.cache.popitem(last=False)
+            self.cache_bytes -= retained(old_key, old_text)
+        self.cache[key] = text
+        self.cache_bytes += size
+
     def translate(self, request, progress_callback=None):
         if not isinstance(request, dict):
             raise ValueError('Request must be a JSON object.')
         texts, source, target = request.get('texts'), request.get('source'), request.get('target')
+        canonical = request.get('canonical', False)
+        if not isinstance(canonical, bool):
+            raise ValueError('canonical must be true or false.')
+        self.reply_metadata = None
         progress = request.get('progress', False)
         if not isinstance(progress, bool):
             raise ValueError('progress must be true or false.')
@@ -172,22 +269,44 @@ class Translator:
         source, target = source.split('-', 1)[0].lower(), target.split('-', 1)[0].lower()
         if source not in LANGUAGES or target not in LANGUAGES:
             raise ValueError('Supported language codes: ja, ko, en, th.')
+        blocks, scopes = request.get('blocks'), request.get('scopes')
+        if canonical:
+            if (any(contexts) or request.get('cache') is not False or not isinstance(blocks, list)
+                    or not isinstance(scopes, list) or len(blocks) != len(texts) or len(scopes) != len(texts)):
+                raise ValueError('Canonical jobs require unchanged ordered blocks, scopes, no contextual neighbors and caller-owned cancellation-safe caching.')
+            for text, passage, scope in zip(texts, blocks, scopes):
+                if (not isinstance(passage, list) or not 1 <= len(passage) <= 16
+                        or any(not isinstance(block, str) or not block.strip() or len(block) > 4000 for block in passage)
+                        or '\n'.join(passage) != text or not isinstance(scope, str) or not scope or len(scope) > 64):
+                    raise ValueError('Invalid complete canonical passage; source blocks must remain unchanged and ordered.')
         # The overlay removes Japanese lettering; constrain generation before it can lose words.
         grammar = THAI_MANGA_GRAMMAR if comic and source == 'ja' and target == 'th' else None
         self.load()
 
         keys = [(source, target, comic, context, text) for text, context in zip(texts, contexts)]
+        capacities = {}
+        if canonical:
+            if source == target:
+                raise ValueError('Canonical model completion requires different source and target languages; source passthrough is not a generated stop result.')
+            keys = [(source, target, comic, scopes[index], text) for index, text in enumerate(texts)]
+            self.reply_metadata = [None] * len(texts)
         missing = list(dict.fromkeys(
-            key for key, text in zip(keys, texts) if text.strip() and source != target and key not in self.cache))
+            key for key, text in zip(keys, texts) if text.strip() and source != target and (canonical or key not in self.cache)))
         def prepare_jobs():
             prepared = []
             for key in missing:
                 context, text = key[-2:]
                 input_tokens = len(self._tokens(text))
-                if len(self._tokens(text + '\n' + context)) > 512:
+                if (input_tokens if canonical else len(self._tokens(text + '\n' + context))) > 512:
                     raise ValueError('A text region and its passage context exceed 512 model tokens.')
                 max_tokens = min(512, max(128, input_tokens * 3 + 32))
-                prepared.append((key, self._prompt(source, target, comic, text, context), max_tokens))
+                prompt = self._canonical_prompt(source, target, comic, text) if canonical else self._prompt(source, target, comic, text, context)
+                if canonical:
+                    tokens = self.engine.chat_prompt_tokens(prompt) if self.using_native else self._legacy_chat_tokens(prompt)[0]
+                    if len(tokens) + max_tokens > CANONICAL_CONTEXT_TOKENS:
+                        raise ValueError('The complete prompt and requested output exceed the pinned runtime context; no passage was dispatched.')
+                    capacities[key] = {'promptTokens': len(tokens), 'outputTokenLimit': max_tokens, 'contextTokenLimit': CANONICAL_CONTEXT_TOKENS}
+                prepared.append((key, prompt, max_tokens))
             return prepared
 
         try:
@@ -204,24 +323,36 @@ class Translator:
         emitted = set()
 
         def publish_key(key, translated):
+            if canonical and (not isinstance(translated, str) or not translated.strip() or len(translated) > 16000):
+                raise ValueError('Invalid or over-budget canonical output.')
             for index, item_key in enumerate(keys):
                 if item_key == key:
                     output[index] = translated
+                    if canonical:
+                        metadata = {'sourceRevision': self.source_revision(scopes[index], blocks[index]),
+                                    'configurationIdentity': self._configuration_identity(),
+                                    'promptRevision': CANONICAL_PROMPT_REVISION, 'glossaryIdentity': 'none',
+                                    'finishReason': 'stop', 'mangaMode': comic, **capacities[key]}
+                        self.reply_metadata[index] = metadata
                     if progress and progress_callback is not None and index not in emitted:
-                        progress_callback(index, translated)
+                        progress_callback(index, translated, metadata) if canonical else progress_callback(index, translated)
                         emitted.add(index)
 
         for key, text in zip(keys, texts):
             if not text.strip() or source == target:
                 publish_key(key, text)
-            elif key in self.cache:
+            elif not canonical and key in self.cache:
                 publish_key(key, self.cache[key])
 
         completed = set()
         if self.using_native and jobs:
             try:
-                for key, translated in self.engine.complete_many(jobs, grammar=grammar):
-                    self.cache[key] = translated
+                for key, translated in self.engine.complete_many(jobs, grammar=grammar,
+                        **({'strict_completion': True} if canonical else {})):
+                    if key in completed or key not in missing:
+                        raise ValueError('Native translation returned an unexpected or duplicate job completion.')
+                    if not canonical:
+                        self._remember(key, translated)
                     completed.add(key)
                     publish_key(key, translated)
             except NativeServerError:
@@ -234,16 +365,24 @@ class Translator:
         for key, prompt, max_tokens in jobs:
             if key in completed:
                 continue
-            response = self.complete(prompt, max_tokens, grammar)
+            if canonical:
+                # A native fallback needs a fresh check against the effective compatibility template.
+                prompt_tokens, _ = self._legacy_chat_tokens(prompt)
+                if len(self._tokens(key[-1])) > 512 or len(prompt_tokens) + max_tokens > CANONICAL_CONTEXT_TOKENS:
+                    raise ValueError('The complete passage exceeds the effective fallback runtime capacity.')
+                capacities[key] = {'promptTokens': len(prompt_tokens), 'outputTokenLimit': max_tokens,
+                                   'contextTokenLimit': CANONICAL_CONTEXT_TOKENS}
+                response = self._canonical_complete(prompt, max_tokens, grammar)
+            else:
+                response = self.complete(prompt, max_tokens, grammar)
             translated = self._legacy_result(response)
-            self.cache[key] = translated
+            if not canonical:
+                self._remember(key, translated)
             publish_key(key, translated)
 
         for key in keys:
             if key in self.cache:
                 self.cache.move_to_end(key)
-        while len(self.cache) > 2048:
-            self.cache.popitem(last=False)
         if any(value is None for value in output):
             raise RuntimeError('Translation did not produce every requested result.')
         return output
@@ -255,12 +394,18 @@ def serve(translator, input_stream, output_stream):
             try:
                 request = json.loads(line)
 
-                def progress(index, translation):
-                    print(json.dumps({'index': index, 'translation': translation}, ensure_ascii=False),
+                def progress(index, translation, canonical=None):
+                    value = {'index': index, 'translation': translation}
+                    if canonical is not None:
+                        value['canonical'] = canonical
+                    print(json.dumps(value, ensure_ascii=False),
                           file=output_stream, flush=True)
 
                 translations = translator.translate(request, progress)
                 reply = {'translations': translations, 'parallelism': translator.parallelism}
+                if request.get('canonical') is True:
+                    reply['canonical'] = translator.reply_metadata
+                    reply['activeConfigurationIdentity'] = translator._configuration_identity()
             except Exception as error:
                 reply = {'error': str(error)}
             print(json.dumps(reply, ensure_ascii=False), file=output_stream, flush=True)

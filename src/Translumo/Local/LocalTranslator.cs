@@ -11,7 +11,7 @@ using System.Threading.Tasks;
 
 namespace Translumo.Local;
 
-public sealed class LocalTranslator : IDisposable
+public sealed partial class LocalTranslator : IDisposable
 {
     private readonly string _pythonPath;
     private readonly string _workerPath;
@@ -22,6 +22,7 @@ public sealed class LocalTranslator : IDisposable
     private Task<string>? _standardError;
     private Task<TranslationReply>? _pendingResponse;
     private int _parallelism = 1;
+    private string? _workerLaunchIdentity;
     private bool _disposed;
 
     public LocalTranslator(string pythonPath, string workerPath, string modelPath)
@@ -46,6 +47,11 @@ public sealed class LocalTranslator : IDisposable
 
     private async Task<string[]> TranslateAsync(IReadOnlyList<string> texts, string source, string target,
         Func<int, string, Task>? progress, CancellationToken token, IReadOnlyList<string>? contexts)
+        => (await TranslateRequestAsync(texts, source, target, progress, token, contexts).ConfigureAwait(false)).Translations;
+
+    private async Task<TranslationReply> TranslateRequestAsync(IReadOnlyList<string> texts, string source, string target,
+        Func<int, string, Task>? progress, CancellationToken token, IReadOnlyList<string>? contexts,
+        IReadOnlyList<CanonicalSourcePassage>? canonical = null)
     {
         ArgumentNullException.ThrowIfNull(texts);
         if (contexts is not null && (contexts.Count != texts.Count
@@ -53,6 +59,7 @@ public sealed class LocalTranslator : IDisposable
             throw new ArgumentException("Each translation needs one bounded passage context.", nameof(contexts));
         ArgumentException.ThrowIfNullOrWhiteSpace(source);
         ArgumentException.ThrowIfNullOrWhiteSpace(target);
+        if (canonical is null && texts.Any(text => !string.IsNullOrWhiteSpace(text))) InvalidateCanonicalCache();
         await _gate.WaitAsync(token).ConfigureAwait(false);
         bool responseComplete = false;
         try
@@ -67,22 +74,35 @@ public sealed class LocalTranslator : IDisposable
             }
             token.ThrowIfCancellationRequested();
             Process process = StartWorker();
-            string request = progress is null
-                ? JsonSerializer.Serialize(new { texts, source, target, contexts })
+            string request = canonical is not null
+                ? JsonSerializer.Serialize(new { texts, source, target, canonical = true, cache = false, progress = true,
+                    blocks = canonical.Select(passage => passage.Blocks).ToArray(), scopes = canonical.Select(passage => passage.Scope).ToArray() })
+                : progress is null ? JsonSerializer.Serialize(new { texts, source, target, contexts })
                 : JsonSerializer.Serialize(new { texts, source, target, contexts, progress = true });
             await process.StandardInput.WriteLineAsync(request).ConfigureAwait(false);
             await process.StandardInput.FlushAsync().ConfigureAwait(false);
-            var responseTask = ReadResponseAsync(process, texts.Count, progress, token);
+            var responseTask = ReadResponseAsync(process, texts.Count, progress, token, canonical is not null);
             _pendingResponse = responseTask;
             var response = await responseTask.WaitAsync(token).ConfigureAwait(false);
             if (ReferenceEquals(_pendingResponse, responseTask)) _pendingResponse = null;
+            if (canonical is not null)
+            {
+                if (response.CanonicalProofs is null || response.CanonicalProofs.Length != canonical.Count
+                    || !Digest(response.ActiveConfigurationIdentity)) throw InvalidResponse();
+                for (int index = 0; index < canonical.Count; index++)
+                    _ = CanonicalValue(canonical[index], source, target, response.Translations[index], response.CanonicalProofs[index]);
+            }
             responseComplete = true;
             token.ThrowIfCancellationRequested();
             if (response.CallbackError is not null)
                 ExceptionDispatchInfo.Capture(response.CallbackError).Throw();
-            return response.Translations;
+            return response;
         }
-        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            if (canonical is not null) StopWorker();
+            throw;
+        }
         catch when (responseComplete) { throw; }
         catch
         {
@@ -94,10 +114,11 @@ public sealed class LocalTranslator : IDisposable
     }
 
     private async Task<TranslationReply> ReadResponseAsync(Process process, int count,
-        Func<int, string, Task>? progress, CancellationToken callerToken)
+        Func<int, string, Task>? progress, CancellationToken callerToken, bool canonical = false)
     {
         var received = new string?[count];
         var seen = new bool[count];
+        var progressProofs = canonical ? new JsonElement?[count] : null;
         Exception? callbackError = null;
         while (true)
         {
@@ -124,6 +145,19 @@ public sealed class LocalTranslator : IDisposable
                 for (int index = 0; index < count; index++)
                     if (seen[index] && !string.Equals(received[index], translations[index], StringComparison.Ordinal))
                         throw new InvalidOperationException("Local translation worker final response did not match its progress.");
+                JsonElement[]? proofs = null;
+                string? activeConfiguration = null;
+                if (canonical)
+                {
+                    if (!root.TryGetProperty("canonical", out var proofArray) || proofArray.ValueKind != JsonValueKind.Array
+                        || proofArray.GetArrayLength() != count || !root.TryGetProperty("activeConfigurationIdentity", out var active)
+                        || active.ValueKind != JsonValueKind.String) throw InvalidResponse();
+                    proofs = proofArray.EnumerateArray().Select(proof => proof.Clone()).ToArray();
+                    activeConfiguration = active.GetString();
+                    for (int index = 0; index < count; index++)
+                        if (progressProofs![index] is { } staged && staged.GetRawText() != proofs[index].GetRawText())
+                            throw new InvalidOperationException("Canonical completion provenance did not match its staged progress.");
+                }
                 Volatile.Write(ref _parallelism, parallelism);
                 if (progress is not null && callbackError is null)
                 {
@@ -135,9 +169,9 @@ public sealed class LocalTranslator : IDisposable
                         catch (Exception errorFromCallback) { callbackError = errorFromCallback; break; }
                     }
                 }
-                return new TranslationReply(translations, callbackError);
+                return new TranslationReply(translations, callbackError, proofs, activeConfiguration);
             }
-            if (progress is null || !root.TryGetProperty("index", out var indexElement)
+            if (!canonical && progress is null || !root.TryGetProperty("index", out var indexElement)
                 || !indexElement.TryGetInt32(out int responseIndex) || responseIndex < 0 || responseIndex >= count
                 || !root.TryGetProperty("translation", out var translationElement)
                 || translationElement.ValueKind != JsonValueKind.String)
@@ -149,9 +183,15 @@ public sealed class LocalTranslator : IDisposable
                     : "Local translation worker returned an invalid response.");
             seen[responseIndex] = true;
             received[responseIndex] = translation;
+            if (canonical)
+            {
+                if (!root.TryGetProperty("canonical", out var proof) || proof.ValueKind != JsonValueKind.Object) throw InvalidResponse();
+                progressProofs![responseIndex] = proof.Clone();
+                continue; // Canonical results publish only after the complete transport/final proof validates.
+            }
             if (callbackError is null && !callerToken.IsCancellationRequested)
             {
-                try { await progress(responseIndex, translation).ConfigureAwait(false); }
+                try { await progress!(responseIndex, translation).ConfigureAwait(false); }
                 catch (Exception errorFromCallback) { callbackError = errorFromCallback; }
             }
         }
@@ -191,6 +231,7 @@ public sealed class LocalTranslator : IDisposable
             info.Environment["TRANSFORMERS_OFFLINE"] = "1";
             info.Environment["HF_HUB_DISABLE_TELEMETRY"] = "1";
             _process = Process.Start(info) ?? throw new InvalidOperationException("Could not start the local translation worker.");
+            _workerLaunchIdentity = RuntimeLaunchIdentity();
             _standardError = _process.StandardError.ReadToEndAsync();
             return _process;
         }
@@ -204,8 +245,13 @@ public sealed class LocalTranslator : IDisposable
 
     private void StopWorker()
     {
+        InvalidateCanonicalCache();
         lock (_processLock)
         {
+            if (_pendingResponse is { } abandoned)
+                _ = abandoned.ContinueWith(task => { _ = task.Exception; }, CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+
             if (_process == null)
             {
                 _pendingResponse = null;
@@ -214,6 +260,7 @@ public sealed class LocalTranslator : IDisposable
             Kill(_process);
             _process.Dispose();
             _process = null;
+            _workerLaunchIdentity = null;
             _pendingResponse = null;
             Volatile.Write(ref _parallelism, 1);
         }
@@ -225,5 +272,6 @@ public sealed class LocalTranslator : IDisposable
         StopWorker();
     }
 
-    private sealed record TranslationReply(string[] Translations, Exception? CallbackError);
+    private sealed record TranslationReply(string[] Translations, Exception? CallbackError,
+        JsonElement[]? CanonicalProofs = null, string? ActiveConfigurationIdentity = null);
 }
