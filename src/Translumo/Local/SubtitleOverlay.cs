@@ -406,9 +406,14 @@ public sealed class SubtitleOverlay : Window
                 throw new SubtitleLayoutException();
         }
 
+        // A one-block passage has nothing to distribute; it keeps the established per-block cover, heading and index paths.
+        var singleCanonical = canonicalByRegion.Where(item => item.Value.Translation.Source.Blocks.Length == 1)
+            .ToDictionary(item => item.Key, item => item.Value.Translation.Text);
+        foreach (int index in singleCanonical.Keys) canonicalByRegion.Remove(index);
         var translationReady = TextRegion.TranslationReady(regions);
         // Ineligible source is never covered, even when a caller supplies a translation.
-        translations = translations.Select((value, index) => translationReady[index] && !canonicalByRegion.ContainsKey(index) ? value : "").ToArray();
+        translations = translations.Select((value, index) => !translationReady[index] || canonicalByRegion.ContainsKey(index) ? ""
+            : singleCanonical.GetValueOrDefault(index, value)).ToArray();
         long textLayoutWork = 0;
         foreach (string? translation in translations)
         {
@@ -520,13 +525,24 @@ public sealed class SubtitleOverlay : Window
             }
             deferredAuto.UnionWith(unavailableAuto);
         }
+        var passageFollowers = new HashSet<int>();
         foreach (var passage in canonicalByRegion.Values.Distinct())
         {
-            if (passage.RegionIndices.Any(index => !translationReady[index])
-                || (frame is null || !autoOverwrite) && passage.Translation.Source.Blocks.Length > 1)
+            if (passage.RegionIndices.Any(index => !translationReady[index]))
                 deferredAuto.UnionWith(passage.RegionIndices);
-            else if (passage.Translation.Source.Blocks.Length == 1)
-                canonicalValues[passage.RegionIndices[0]] = passage.Translation.Text;
+            else if (frame is null || !autoOverwrite)
+            {
+                // Without measured Auto fitting, place the best-ranked natural spans through the per-block path.
+                var spans = ThaiPassageDistribution.Propose(passage.Translation.Text, passage.Translation.Source.Blocks.Length,
+                    cancellationToken, passage.ProtectedTargetUnits.IsDefault ? null : passage.ProtectedTargetUnits).FirstOrDefault();
+                for (int block = 0; block < passage.RegionIndices.Length; block++)
+                {
+                    int index = passage.RegionIndices[block];
+                    if (!spans.IsDefault) canonicalValues[index] = spans[passage.SourceOrders[block]].Slice(passage.Translation.Text).Trim();
+                    else if (block == 0) canonicalValues[index] = passage.Translation.Text;
+                    else passageFollowers.Add(index);
+                }
+            }
         }
         var sourceCovers = new (Brush Patch, Drawing.Rectangle Bounds, Brush Caption, Color Background, SourceCoverPlan? Plan, bool LetteringComplete)?[masks.Length];
         var workBudget = new RenderWorkBudget((long)captureBounds.Width * captureBounds.Height);
@@ -837,7 +853,7 @@ public sealed class SubtitleOverlay : Window
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (sources[i].Width <= 0 || sources[i].Height <= 0 || !translationReady[i]) continue;
-            if (deferredAuto.Contains(i)) continue;
+            if (deferredAuto.Contains(i) || passageFollowers.Contains(i)) continue;
             if (string.IsNullOrWhiteSpace(translations[i]) && !canonicalByRegion.ContainsKey(i))
             {
                 if (string.IsNullOrWhiteSpace(regions[i].Text)
@@ -1166,6 +1182,8 @@ public sealed class SubtitleOverlay : Window
             rollbackOutcomes ??= Outcomes;
             Outcomes = Enumerable.Range(0, regions.Count).Select(index => {
                 if (!translationReady[index]) return new CaptionOutcome("visible-source", allowMissingTranslations ? "pending" : "unresolved");
+                // The leader carries the complete passage; this member is an explicit local-placement failure.
+                if (passageFollowers.Contains(index)) return new CaptionOutcome("visible-source", "passage-fallback");
                 bool pending = deferredAuto.Contains(index) || string.IsNullOrWhiteSpace(translations[index]) && !canonicalByRegion.ContainsKey(index);
                 int associatedLeader = canonicalFallbacks.FirstOrDefault(group => group.Value.Contains(index)).Key;
                 bool passageMargin = canonicalFallbacks.ContainsKey(associatedLeader) && canonicalFallbacks[associatedLeader].Contains(index)

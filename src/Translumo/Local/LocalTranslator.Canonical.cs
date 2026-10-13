@@ -89,11 +89,18 @@ public sealed partial class LocalTranslator
         string source, string target, CancellationToken token,
         Func<CanonicalPassageResult, Task>? progress = null, IReadOnlyList<CanonicalPassageResult>? retained = null)
     {
-        var bindings = CanonicalPassages.Bind(regions, retained);
-        var result = ImmutableArray.CreateBuilder<CanonicalPassageResult>(bindings.Length);
-        for (int offset = 0; offset < bindings.Length;)
+        var all = CanonicalPassages.Bind(regions, retained);
+        var result = ImmutableArray.CreateBuilder<CanonicalPassageResult>(all.Length);
+        var bindings = new List<CanonicalPassageBinding>();
+        foreach (var binding in all)
         {
-            int count = Math.Min(Math.Clamp(Parallelism, 1, 4), bindings.Length - offset);
+            if (CanonicalPassages.Reuse(binding, retained, source, target) is not { } reused) { bindings.Add(binding); continue; }
+            result.Add(reused);
+            if (progress is not null) await progress(reused).ConfigureAwait(false);
+        }
+        for (int offset = 0; offset < bindings.Count;)
+        {
+            int count = Math.Min(Math.Clamp(Parallelism, 1, 4), bindings.Count - offset);
             var batch = bindings.Skip(offset).Take(count).ToArray();
             var values = await TranslateCanonicalBatchAsync(batch.Select(binding => binding.Source).ToArray(), source, target, token).ConfigureAwait(false);
             for (int index = 0; index < count; index++)

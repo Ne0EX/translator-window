@@ -78,7 +78,7 @@ internal static class Program
         {
             bool regionBudgetObserved = false, textBudgetObserved = false;
             var tooManyRegions = Enumerable.Range(0, 257)
-                .Select(_ => new TextRegion("source", new Drawing.Rectangle(0, 0, 10, 10))).ToArray();
+                .Select(_ => new TextRegion("source", new Drawing.Rectangle(0, 0, 10, 10), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed)).ToArray();
             try
             {
                 budgetOverlay.Render(new Drawing.Rectangle(0, 0, 100, 100), tooManyRegions,
@@ -88,7 +88,7 @@ internal static class Program
             try
             {
                 budgetOverlay.Render(new Drawing.Rectangle(0, 0, 100, 100),
-                    new[] { new TextRegion("source", new Drawing.Rectangle(0, 0, 10, 10)) },
+                    new[] { new TextRegion("source", new Drawing.Rectangle(0, 0, 10, 10), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) },
                     new[] { new string('x', 1_025) }, SubtitleStyle.Overlay);
             }
             catch (SubtitleLayoutException) { textBudgetObserved = true; }
@@ -147,7 +147,7 @@ internal static class Program
         SetWindowPos(controlsHandle, nint.Zero, 100, 80, 40, 30, 0x0010);
         var overlay = new SubtitleOverlay { Opacity = 0, ControlsHandle = controlsHandle };
         var capture = new Drawing.Rectangle(80, 60, 600, 300);
-        var regions = new[] { new TextRegion("source", new Drawing.Rectangle(120, 100, 160, 60)) };
+        var regions = new[] { new TextRegion("source", new Drawing.Rectangle(120, 100, 160, 60), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) };
         string expectedCaption = "First caption";
         bool prematureShow = false;
         int shows = 0;
@@ -183,7 +183,7 @@ internal static class Program
             try
             {
                 overlay.Render(new Drawing.Rectangle(0, 0, 5000, 1000),
-                    new[] { new TextRegion("source", new Drawing.Rectangle(0, 0, 5000, 1000)) },
+                    new[] { new TextRegion("source", new Drawing.Rectangle(0, 0, 5000, 1000), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) },
                     new[] { "Cannot fit" }, SubtitleStyle.Overwrite);
             }
             catch (SubtitleLayoutException) { rejected = true; }
@@ -237,9 +237,9 @@ internal static class Program
         var screen = Forms.Screen.PrimaryScreen!.Bounds;
         var capture = new Drawing.Rectangle(screen.Left + 80, screen.Top + 60, 720, Math.Min(800, screen.Height - 100));
         var regions = new[] {
-            new TextRegion("ここはどこ？", new Drawing.Rectangle(80, 80, 180, 55)),
-            new TextRegion("一緒に行こう！", new Drawing.Rectangle(360, 260, 220, 55)),
-            new TextRegion("君を待っていた。", new Drawing.Rectangle(100, 480, 240, 60))
+            new TextRegion("ここはどこ？", new Drawing.Rectangle(80, 80, 180, 55), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed),
+            new TextRegion("一緒に行こう！", new Drawing.Rectangle(360, 260, 220, 55), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed),
+            new TextRegion("君を待っていた。", new Drawing.Rectangle(100, 480, 240, 60), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed)
         };
         var translations = new[] { "Where am I?", "Let's go together!", "I have been waiting for you." };
         var sourceVisual = new DrawingVisual();
@@ -391,7 +391,7 @@ internal static class Program
         try
         {
             overlay.Render(new Drawing.Rectangle(0, 0, width, height),
-                new[] { new TextRegion("縦書き", new Drawing.Rectangle(280, 90, 40, 120)) },
+                new[] { new TextRegion("縦書き", new Drawing.Rectangle(280, 90, 40, 120), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) },
                 new[] { "นี่คือคำแปล" }, SubtitleStyle.Overwrite, 6, frame);
             overlay.UpdateLayout();
             var children = ((Canvas)overlay.Content).Children.OfType<Border>().ToArray();
@@ -412,7 +412,7 @@ internal static class Program
             var emphasis = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Emphasis),
                 new[] { "Leelawadee UI" });
             overlay.Render(new Drawing.Rectangle(0, 0, width, height),
-                new[] { new TextRegion("縦書き", new Drawing.Rectangle(280, 90, 40, 120)) },
+                new[] { new TextRegion("縦書き", new Drawing.Rectangle(280, 90, 40, 120), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) },
                 new[] { "นี่คือคำแปล" }, SubtitleStyle.Overwrite, 6, frame, captionStyle: emphasis);
             overlay.UpdateLayout();
             caption = (TextBlock)((Canvas)overlay.Content).Children.OfType<Border>()
@@ -424,7 +424,7 @@ internal static class Program
 
             var custom = emphasis with { Foreground = Colors.Coral, Effect = CaptionEffect.None };
             overlay.Render(new Drawing.Rectangle(0, 0, width, height),
-                new[] { new TextRegion("source", new Drawing.Rectangle(280, 90, 40, 120)) },
+                new[] { new TextRegion("source", new Drawing.Rectangle(280, 90, 40, 120), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) },
                 new[] { "Custom caption" }, SubtitleStyle.Overwrite, 6, frame, captionStyle: custom);
             caption = (TextBlock)((Canvas)overlay.Content).Children.OfType<Border>()
                 .Single(border => border.Child is TextBlock).Child;
@@ -437,7 +437,7 @@ internal static class Program
             try
             {
                 overlay.Render(new Drawing.Rectangle(0, 0, width, height),
-                    new[] { new TextRegion("縦書き", new Drawing.Rectangle(280, 90, 40, 120)) },
+                    new[] { new TextRegion("縦書き", new Drawing.Rectangle(280, 90, 40, 120), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) },
                     new[] { "นี่คือคำแปล" }, SubtitleStyle.Overwrite, 6, frame,
                     cancellationToken: cancelled.Token);
             }
@@ -497,7 +497,7 @@ internal static class Program
                     try
                     {
                         protectedOverlay.Render(new Drawing.Rectangle(0, 0, width, height),
-                            new[] { new TextRegion("縦書き", new Drawing.Rectangle(280, 90, 40, 120)) },
+                            new[] { new TextRegion("縦書き", new Drawing.Rectangle(280, 90, 40, 120), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) },
                             new[] { "นี่คือคำแปลยาวที่ต้องวางนอกกรอบข้อความเดิมบนหน้าการ์ตูน" },
                             SubtitleStyle.Overwrite, 6, candidateFrame, japaneseToThai: true);
                         return false;
@@ -539,7 +539,7 @@ internal static class Program
                 try
                 {
                     paddedOverlay.Render(new Drawing.Rectangle(0, 0, width, height),
-                        new[] { new TextRegion("横書き", new Drawing.Rectangle(220, 120, 160, 30)) },
+                        new[] { new TextRegion("横書き", new Drawing.Rectangle(220, 120, 160, 30), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) },
                         new[] { "นี่คือคำแปลยาวสำหรับกรอบข้อความแนวนอนบนหน้าการ์ตูน" },
                         SubtitleStyle.Overwrite, 6, paddedArtworkFrame, japaneseToThai: true);
                 }
@@ -652,7 +652,7 @@ internal static class Program
         try
         {
             overlay.Render(new Drawing.Rectangle(0, 0, width, height),
-                new[] { new TextRegion("縦書き", new Drawing.Rectangle(280, 90, 40, 120)) },
+                new[] { new TextRegion("縦書き", new Drawing.Rectangle(280, 90, 40, 120), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) },
                 new[] { "นี่คือคำแปล" }, SubtitleStyle.Overwrite, 6, frame);
             var children = ((Canvas)overlay.Content).Children.OfType<Border>().ToArray();
             Require(ReferenceEquals(children.Single(child => child.Child is TextBlock).Background, Brushes.Transparent)
@@ -688,8 +688,8 @@ internal static class Program
             {
                 overlay.Render(new Drawing.Rectangle(0, 0, width, height),
                     new[] {
-                        new TextRegion("縦書き", new Drawing.Rectangle(280, 90, 40, 120)),
-                        new TextRegion("本文", new Drawing.Rectangle(340, 90, 40, 120))
+                        new TextRegion("縦書き", new Drawing.Rectangle(280, 90, 40, 120), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed),
+                        new TextRegion("本文", new Drawing.Rectangle(340, 90, 40, 120), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed)
                     },
                     new[] { "นี่คือคำแปล", "ข้อความ" }, SubtitleStyle.Overwrite, 6, frame);
             }
@@ -728,7 +728,7 @@ internal static class Program
             try
             {
                 overlay.Render(new Drawing.Rectangle(0, 0, width, height),
-                    new[] { new TextRegion("本文", new Drawing.Rectangle(290, 60, 20, 20)) },
+                    new[] { new TextRegion("本文", new Drawing.Rectangle(290, 60, 20, 20), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) },
                     new[] { string.Join(" ", Enumerable.Repeat("สวัสดี", 40)) },
                     SubtitleStyle.Overwrite, 6, frame, japaneseToThai: true);
             }
@@ -758,7 +758,7 @@ internal static class Program
             for (int column = 0; column < 3; column++)
             {
                 int x = 310 + column * 130, y = 42 + row * 80;
-                regions.Add(new TextRegion("original", new Drawing.Rectangle(x, y, 50, 50)));
+                regions.Add(new TextRegion("original", new Drawing.Rectangle(x, y, 50, 50), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed));
                 int index = row * 3 + column;
                 int repeats = index switch { 5 => 24, 8 => 23, 12 => 22, 16 or 20 => 15, _ => 2 };
                 translations.Add(index == 0
@@ -976,7 +976,7 @@ internal static class Program
         try
         {
             overlay.Render(new Drawing.Rectangle(0, 0, width, height),
-                new[] { new TextRegion("vertical", new Drawing.Rectangle(480, 250, 38, 108)) },
+                new[] { new TextRegion("vertical", new Drawing.Rectangle(480, 250, 38, 108), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) },
                 new[] { "\u0e17\u0e23\u0e07\u0e1c\u0e21\u0e22\u0e32\u0e27\u0e02\u0e2d\u0e07\u0e1e\u0e23\u0e30\u0e19\u0e32\u0e07\u0e1a\u0e34\u0e2a\u0e40\u0e1a\u0e30" },
                 SubtitleStyle.Overwrite, 6, frame, japaneseToThai: true);
             var caption = ((Canvas)overlay.Content).Children.OfType<Border>()
@@ -999,7 +999,7 @@ internal static class Program
             try
             {
                 overlay.Render(new Drawing.Rectangle(0, 0, width, height),
-                    new[] { new TextRegion("vertical", new Drawing.Rectangle(480, 250, 38, 108)) },
+                    new[] { new TextRegion("vertical", new Drawing.Rectangle(480, 250, 38, 108), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) },
                     new[] { "\u0e17\u0e23\u0e07\u0e1c\u0e21\u0e22\u0e32\u0e27\u0e02\u0e2d\u0e07\u0e1e\u0e23\u0e30\u0e19\u0e32\u0e07\u0e1a\u0e34\u0e2a\u0e40\u0e1a\u0e30" },
                     SubtitleStyle.Overwrite, 6, noMarginFrame, japaneseToThai: true);
             }
@@ -1007,7 +1007,7 @@ internal static class Program
             Require(noMarginFailed && ((Canvas)overlay.Content).Children.Count == 0,
                 "A page without a readable local or margin fit must leave its source visible.");
 
-            var roomyRegions = new[] { new TextRegion("short", new Drawing.Rectangle(350, 450, 160, 50)) };
+            var roomyRegions = new[] { new TextRegion("short", new Drawing.Rectangle(350, 450, 160, 50), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) };
             var roomyTranslations = new[] { "\u0e2a\u0e27\u0e31\u0e2a\u0e14\u0e35" };
             overlay.Render(new Drawing.Rectangle(0, 0, width, height), roomyRegions,
                 roomyTranslations, SubtitleStyle.Overwrite, 6, frame, japaneseToThai: true);
@@ -1091,7 +1091,7 @@ internal static class Program
             Require(!ReferenceEquals(firstCaption, resizedCaption),
                 "Changed available reading space must invalidate cached caption layout.");
 
-            var edgeRegion = new[] { new TextRegion("edge", new Drawing.Rectangle(width - 8, 200, 8, 40)) };
+            var edgeRegion = new[] { new TextRegion("edge", new Drawing.Rectangle(width - 8, 200, 8, 40), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) };
             overlay.Render(new Drawing.Rectangle(0, 0, width, height), edgeRegion,
                 new[] { "\u0e02\u0e2d\u0e1a\u0e04\u0e38\u0e13" }, SubtitleStyle.Overwrite, 20, frame, japaneseToThai: true);
             Require(((Canvas)overlay.Content).Children.OfType<Border>().All(border => {
@@ -1111,7 +1111,7 @@ internal static class Program
                 try
                 {
                     impossibleOverlay.Render(new Drawing.Rectangle(0, 0, 100, 60),
-                        new[] { new TextRegion("tiny", new Drawing.Rectangle(45, 25, 10, 10)) },
+                        new[] { new TextRegion("tiny", new Drawing.Rectangle(45, 25, 10, 10), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) },
                         new[] { string.Concat(Enumerable.Repeat("\u0e21\u0e2b\u0e32\u0e27\u0e34\u0e17\u0e22\u0e32\u0e25\u0e31\u0e22", 20)) },
                         SubtitleStyle.Overwrite, 6, tinyFrame, japaneseToThai: true);
                 }
@@ -1132,7 +1132,7 @@ internal static class Program
                 try
                 {
                     universalFloorOverlay.Render(new Drawing.Rectangle(0, 0, 100, 28),
-                        new[] { new TextRegion("thai", new Drawing.Rectangle(30, 9, 40, 10)) },
+                        new[] { new TextRegion("thai", new Drawing.Rectangle(30, 9, 40, 10), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) },
                         new[] { "\u0e02\u0e2d\u0e1a\u0e04\u0e38\u0e13" }, SubtitleStyle.Overwrite, 0, lowFrame);
                 }
                 catch (SubtitleLayoutException) { failed = true; }
@@ -1157,7 +1157,7 @@ internal static class Program
                 "A punctuation-only translation must remain intact inside its source bubble.");
 
             overlay.Render(new Drawing.Rectangle(0, 0, width, height),
-                new[] { new TextRegion("...", new Drawing.Rectangle(480, 250, 3, 3)) },
+                new[] { new TextRegion("...", new Drawing.Rectangle(480, 250, 3, 3), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) },
                 new[] { "..." }, SubtitleStyle.Overwrite, 6, frame, japaneseToThai: true);
             var punctuationBorders = ((Canvas)overlay.Content).Children.OfType<Border>().ToArray();
             var punctuationCaption = punctuationBorders.Single(border => border.Tag is 0
@@ -1180,11 +1180,11 @@ internal static class Program
         var frame = new WriteableBitmap(width, height, 96, 96, PixelFormats.Bgra32, null);
         frame.WritePixels(new Int32Rect(0, 0, width, height), pixels, width * 4, 0);
         frame.Freeze();
-        var regions = new[] { new TextRegion("目次", new Drawing.Rectangle(840, 80, 24, 80)) }
+        var regions = new[] { new TextRegion("目次", new Drawing.Rectangle(840, 80, 24, 80), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) }
             .Concat(Enumerable.Range(0, 8).Select(i => new TextRegion("その肆三輪山の大物主神",
-                new Drawing.Rectangle(800 - i * 28, 140, 24, 420))))
+                new Drawing.Rectangle(800 - i * 28, 140, 24, 420), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed)))
             .Concat(Enumerable.Range(0, 10).Select(i => new TextRegion("歴代天皇系図",
-                new Drawing.Rectangle(420 - i * 28, 140, 24, 420)))).ToArray();
+                new Drawing.Rectangle(420 - i * 28, 140, 24, 420), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed))).ToArray();
         var translations = regions.Select((_, i) => i == 0 ? "สารบัญ" : "เรื่องราวของภูเขาและทะเล").ToArray();
         translations[4] = "その添()";
         var overlay = new SubtitleOverlay();

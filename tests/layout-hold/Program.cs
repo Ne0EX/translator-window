@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Linq;
@@ -467,7 +468,7 @@ internal static class Program
                     progressiveCancellation.Token, hideOriginals: true);
             try
             {
-                await Until(() => progressiveStatuses.Any(status => status.StartsWith("Translating 5 text blocks", StringComparison.Ordinal)),
+                await Until(() => progressiveStatuses.Any(status => status.StartsWith("Translating complete source passages", StringComparison.Ordinal)),
                     progressiveRun);
                 Require(progressiveTranslator.Parallelism == 1 && LocalTranslator.RequestBatches.Count == 0,
                     "Translation must wait for warmup capability before choosing its first batch size.");
@@ -912,8 +913,8 @@ internal static class Program
                     !double.IsNaN(Canvas.GetLeft(visual)) && !double.IsNaN(Canvas.GetTop(visual))
                     && new System.Windows.Rect(Canvas.GetLeft(visual), Canvas.GetTop(visual),
                         visual.ActualWidth, visual.ActualHeight).IntersectsWith(unresolvedSource));
-                Console.WriteLine($"OBSERVED final {scenario}: requests=[{string.Join(",", requests)}]; captions=[{string.Join("|", captions)}]; unresolved source covered={sourceCovered}.");
-                string[] expectedRequests = control.Complete ? new[] { "7-0", "7-1", "3" } : control.Marker == 16 ? Array.Empty<string>() : new[] { "3" };
+                Console.WriteLine($"OBSERVED final {scenario}: requests=[{string.Join(",", requests)}]; captions=[{string.Join("|", captions)}]; unresolved source covered={sourceCovered}; outcomes=[{string.Join(",", overlay.Outcomes)}]; canonical=[{string.Join(",", overlay.CanonicalOutcomes)}].");
+                string[] expectedRequests = control.Complete ? new[] { "7-0\n7-1", "3" } : control.Marker == 16 ? Array.Empty<string>() : new[] { "3" };
                 string[] expectedCaptions = control.Complete ? new[] { "Read 0", "Read 1", "Recovered caption" } : control.Marker == 16 ? Array.Empty<string>() : new[] { "Recovered caption" };
                 if (!requests.SequenceEqual(expectedRequests) || !captions.SequenceEqual(expectedCaptions)
                     || !control.Complete && sourceCovered)
@@ -986,7 +987,7 @@ internal static class Program
             Console.WriteLine($"OBSERVED changed source: requests=[{string.Join(",", LocalTranslator.Requests.Skip(requested))}]; captions=[{string.Join("|", captions)}].");
             Require(captions.Contains("Read 2") && !captions.Contains("Read 0")
                 && captions.Contains("Recovered caption")
-                && LocalTranslator.Requests.Skip(requested).Where(text => text.StartsWith("7-", StringComparison.Ordinal)).SequenceEqual(new[] { "7-2", "7-1" }),
+                && LocalTranslator.Requests.Skip(requested).Where(text => text.StartsWith("7-", StringComparison.Ordinal)).SequenceEqual(new[] { "7-2\n7-1" }),
                 "Changed source at the same coordinates must replace the whole passage context and preserve the independent caption.");
         }
         finally
@@ -1053,16 +1054,16 @@ internal static class Program
             {
                 int completed = statuses.Count(status => status.Contains("3 translated blocks"));
                 int scans = SpatialOcr.RecognizeCalls;
-                int batches = LocalTranslator.ContextBatches.Count;
+                int batches = LocalTranslator.PassageBatches.Count;
                 ScreenCapture.ZoomScale = scale;
                 await Until(() => statuses.Count(status => status.Contains("3 translated blocks")) > completed, running);
                 var captions = ((Canvas)overlay.Content).Children.OfType<Border>()
                     .Where(border => border.Child is TextBlock).Select(border => ((TextBlock)border.Child).Text).ToArray();
                 Require(SpatialOcr.RecognizeCalls > scans && captions.Contains("Read 0") && captions.Contains("Read 1") && captions.Contains("Recovered caption"),
                     "Changed zoom pixels must be freshly observed before publishing the same confirmed passage.");
-                var contexts = LocalTranslator.ContextBatches.Skip(batches).SelectMany(batch => batch).Where(context => context.Length > 0).ToArray();
-                Console.WriteLine($"OBSERVED zoom {scale}: scans={SpatialOcr.RecognizeCalls-scans}; contexts=[{string.Join("|", contexts)}].");
-                Require(contexts.Length == 2 && contexts.All(context => context.Contains("[1] 7-0\n[2] 7-1", StringComparison.Ordinal)),
+                var passages = LocalTranslator.PassageBatches.Skip(batches).SelectMany(batch => batch).Where(text => text.Contains('\n')).Distinct().ToArray();
+                Console.WriteLine($"OBSERVED zoom {scale}: scans={SpatialOcr.RecognizeCalls-scans}; passages=[{string.Join("|", passages)}].");
+                Require(passages.SequenceEqual(new[] { "7-0\n7-1" }),
                     "Fresh zoom observations must preserve the annotated membership and reading order.");
             }
         }
@@ -1248,14 +1249,16 @@ namespace Translumo.Local
             Requests.AddRange(texts);
             RequestBatches.Add(texts.ToArray());
             ContextBatches.Add(contexts?.ToArray() ?? Array.Empty<string>());
-            var translations = texts.Select(text => text.StartsWith("7-", StringComparison.Ordinal) ? $"Read {text[2..]}"
+            var translations = texts.Select(text => text.Contains('\n') ? string.Join(" ", text.Split('\n').Select(Fake))
+                : Fake(text)).ToArray();
+            static string Fake(string text) => text.StartsWith("7-", StringComparison.Ordinal) ? $"Read {text[2..]}"
                 : text switch {
                     "1" => "First translated caption", "2" => new string('W', 5000),
                     "3" => "Recovered caption", "5" => "Colored caption",
                     "8-A" => "Known A", "8-B" => "Known B", "8-C" => "New C",
                     "9-A" => "Progress 1", "9-B" => "Progress 2", "9-C" => "Progress 3",
                     "9-D" => "Progress 4", "9-E" => "Progress 5", _ => ""
-                }).ToArray();
+                };
             if (texts.Any(text => text is "8-B" or "8-C") && RescanGate is { } rescanGate)
             {
                 RescanStarted?.TrySetResult();
@@ -1283,6 +1286,39 @@ namespace Translumo.Local
                 }
             }
             return translations;
+        }
+        public static List<string[]> PassageBatches { get; } = new();
+        internal async Task<ImmutableArray<CanonicalPassageResult>> TranslatePassagesAsync(IReadOnlyList<TextRegion> regions,
+            string source, string target, CancellationToken token,
+            Func<CanonicalPassageResult, Task>? progress = null, IReadOnlyList<CanonicalPassageResult>? retained = null)
+        {
+            var reusedResults = new List<CanonicalPassageResult>();
+            var bindings = new List<CanonicalPassageBinding>();
+            var bound = CanonicalPassages.Bind(regions, retained);
+            PassageBatches.Add(bound.Select(binding => binding.Source.SourceText).ToArray());
+            foreach (var binding in bound)
+            {
+                if (CanonicalPassages.Reuse(binding, retained, source, target) is not { } reused) { bindings.Add(binding); continue; }
+                reusedResults.Add(reused);
+                if (progress is not null) await progress(reused);
+            }
+            var results = new CanonicalPassageResult?[bindings.Count];
+            for (int offset = 0; offset < bindings.Count;)
+            {
+                int count = Math.Min(Math.Clamp(Parallelism, 1, 4), bindings.Count - offset), start = offset;
+                await TranslateProgressiveAsync(bindings.Skip(start).Take(count).Select(binding => binding.Source.SourceText).ToArray(), source, target,
+                async (index, text) => {
+                    if (string.IsNullOrWhiteSpace(text)) return;
+                    var binding = bindings[start + index];
+                    var value = new CanonicalPassageResult(new CanonicalTranslation(binding.Source, source, target,
+                        "layout-hold", "canonical-passage-v1", "none", "stop", text),
+                        binding.RegionIndices, binding.SourceOrders, binding.AssociationId);
+                    results[start + index] = value;
+                    if (progress is not null) await progress(value);
+                }, token);
+                offset += count;
+            }
+            return reusedResults.Concat(results.OfType<CanonicalPassageResult>()).ToImmutableArray();
         }
     }
     public sealed class SpatialOcr : IDisposable

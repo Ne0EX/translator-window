@@ -30,6 +30,10 @@ public sealed record CanonicalSourcePassage(ImmutableArray<string> Blocks, strin
                 throw new ArgumentException("Canonical passage requires unchanged, complete, bounded source blocks.");
         if (SourceText.Length > 4000) throw new ArgumentException("The complete source passage exceeds the explicit input character limit.");
     }
+    // ImmutableArray equality is by reference; identical source must compare equal for reuse and cache keys.
+    public bool Equals(CanonicalSourcePassage? other) => other is not null && Scope == other.Scope
+        && Blocks.AsSpan().SequenceEqual(other.Blocks.AsSpan());
+    public override int GetHashCode() => HashCode.Combine(Scope, SourceText);
 }
 
 // 'stop' is transport/completion evidence, not a semantic correctness verdict.
@@ -42,13 +46,30 @@ public sealed record CanonicalTranslation(CanonicalSourcePassage Source, string 
 // SourceOrders retain original block positions when verified scroll retains a subset.
 public sealed record CanonicalPassageResult(CanonicalTranslation Translation,
     ImmutableArray<int> RegionIndices, ImmutableArray<int> SourceOrders, string? AssociationId,
-    ImmutableArray<string> ProtectedTargetUnits = default, string? LayoutEvidenceIdentity = null);
+    ImmutableArray<string> ProtectedTargetUnits = default, string? LayoutEvidenceIdentity = null)
+{
+    public bool Equals(CanonicalPassageResult? other) => other is not null && Translation == other.Translation
+        && AssociationId == other.AssociationId && LayoutEvidenceIdentity == other.LayoutEvidenceIdentity
+        && RegionIndices.AsSpan().SequenceEqual(other.RegionIndices.AsSpan())
+        && SourceOrders.AsSpan().SequenceEqual(other.SourceOrders.AsSpan())
+        && ProtectedTargetUnits.IsDefault == other.ProtectedTargetUnits.IsDefault
+        && ProtectedTargetUnits.AsSpan().SequenceEqual(other.ProtectedTargetUnits.AsSpan());
+    public override int GetHashCode() => HashCode.Combine(Translation, AssociationId, RegionIndices.Length);
+}
 
 internal sealed record CanonicalPassageBinding(CanonicalSourcePassage Source,
     ImmutableArray<int> RegionIndices, ImmutableArray<int> SourceOrders, string? AssociationId);
 
 internal static class CanonicalPassages
 {
+    // Verified rescans re-bind a retained translation to its current view indices instead of asking the worker again.
+    internal static CanonicalPassageResult? Reuse(CanonicalPassageBinding binding, IReadOnlyList<CanonicalPassageResult>? retained,
+        string source, string target)
+        => retained?.Where(item => item.Translation.Source == binding.Source && item.AssociationId == binding.AssociationId
+                && item.Translation.SourceLanguage == source && item.Translation.TargetLanguage == target)
+            .Select(item => item with { RegionIndices = binding.RegionIndices, SourceOrders = binding.SourceOrders })
+            .FirstOrDefault();
+
     internal static ImmutableArray<CanonicalPassageBinding> Bind(IReadOnlyList<TextRegion> regions,
         IReadOnlyList<CanonicalPassageResult>? retained = null)
     {

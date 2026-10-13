@@ -55,7 +55,8 @@ internal static class ThaiPassageDistribution
             string following = canonical[position..].TrimStart();
             bool clause = new[] { "แต่", "เพราะ", "ดังนั้น", "แล้ว", "จึง", "เมื่อ", "ถ้า" }
                 .Any(start => following.StartsWith(start, StringComparison.Ordinal));
-            if (rank == 0 || clause) cuts.Add((position, rank == 0 ? 0 : 1));
+            // Thai separates phrases and clauses with spaces, so a space is a natural boundary like a clause start.
+            if (rank < 2 || clause) cuts.Add((position, rank == 0 ? 0 : 1));
         }
         var ranked = cuts.OrderBy(cut => cut.Rank).ThenBy(cut => cut.Position).ToArray();
         var results = new List<ImmutableArray<CanonicalTextSpan>>();
@@ -82,7 +83,9 @@ internal static class ThaiPassageDistribution
         }
         if (cuts.Count < blocks - 1) return Array.Empty<ImmutableArray<CanonicalTextSpan>>();
         Search(0);
-        return results.ToArray();
+        var rankAt = cuts.ToDictionary(cut => cut.Position, cut => cut.Rank);
+        return results.OrderBy(spans => spans.Skip(1).Sum(span => rankAt[span.Start]))
+            .ThenBy(spans => spans.Max(span => span.Length) - spans.Min(span => span.Length)).ToArray();
     }
 
     private static bool BoundUnit(string text, int at)

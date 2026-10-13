@@ -86,7 +86,7 @@ public sealed class LiveTranslationSession
                     frameChanged = traceFrameChanged, textChanged = traceTextChanged,
                     boundsChanged = traceBoundsChanged, scanDue = traceScanDue,
                     regionCount = current?.Regions.Count ?? 0,
-                    translatedCount = current?.Translations.Count(value => !string.IsNullOrWhiteSpace(value)) ?? 0,
+                    translatedCount = current?.TranslatedBlockCount ?? 0,
                     hasMotionTranslation = motionTranslation is not null,
                     pending = pending is not null, pendingCompleted = pending?.IsCompleted,
                     overlayVisible = _overlay.IsVisible, visualCount = ((Canvas)_overlay.Content).Children.Count,
@@ -286,7 +286,7 @@ public sealed class LiveTranslationSession
                                     _overlay.ConfirmRender();
                                     TraceFlicker("render-restored");
                                     TryWriteLiveEvidence(held, _version, "restored", token);
-                                    int translated = held.Translations.Count(value => !string.IsNullOrWhiteSpace(value));
+                                    int translated = held.TranslatedBlockCount;
                                     _status($"Captions restored after scrolling · {translated} translated blocks.");
                                 }
                                 catch (SubtitleLayoutException)
@@ -423,7 +423,7 @@ public sealed class LiveTranslationSession
                                         ? $" · {unresolved} unplaced, {incomplete} incomplete source covers" : "";
                                     int pendingCaptions = _overlay.Outcomes.Count(outcome => outcome.Placement == "pending");
                                     if (pendingCaptions > 0) layoutStatus += $" · {pendingCaptions} pending captions";
-                                    int translatedCount = result.Translations.Count(value => !string.IsNullOrWhiteSpace(value));
+                                    int translatedCount = result.TranslatedBlockCount;
                                     _status($"{translatedCount} translated blocks{headingStatus} · local model · capture {result.CaptureMs:N0} ms · {processing} · layout {layoutTimer.ElapsedMilliseconds:N0} ms{unreadable}{layoutStatus}");
                                 }
                                 catch (SubtitleLayoutException error) when (error.BackgroundRejected
@@ -772,6 +772,8 @@ public sealed class LiveTranslationSession
             {
                 if (!renderProvisionalMasks || frame is null || version != _version || token.IsCancellationRequested
                     || !provisionalCurrent(frame)) return;
+                // A rescan repaints provisionally only for passages the displayed result does not already hold.
+                if (reusableTranslation?.CanonicalPassages is { } displayed && canonicalPassages.All(displayed.Contains)) return;
                 int ready = canonicalPassages.SelectMany(passage => passage.RegionIndices).Distinct().Count();
                 if (ready == lastRenderedCount || !force && lastProvisionalRender != 0
                     && Stopwatch.GetElapsedTime(lastProvisionalRender) < TimeSpan.FromMilliseconds(100)) return;
@@ -912,8 +914,9 @@ public sealed class LiveTranslationSession
                     if (version != _version || token.IsCancellationRequested || _navigation?.IsActive == true) return;
                     try
                     {
-                        _overlay.Render(bounds, regions, regions.Select(_ => "").ToArray(),
-                            style, padding, frame, allowMissingTranslations: true, captionStyle: captionProfile, cancellationToken: token);
+                        bool overwrite = style == SubtitleStyle.Overwrite;
+                        _overlay.Render(bounds, regions, regions.Select(_ => overwrite ? "" : "…").ToArray(),
+                            style, padding, frame, allowMissingTranslations: overwrite, captionStyle: captionProfile, cancellationToken: token);
                         traceFlicker("render-provisional");
                     }
                     catch (SubtitleLayoutException) { /* Continue translating; the final caption may fit differently. */ }
@@ -1089,5 +1092,10 @@ public sealed class LiveTranslationSession
     private sealed record TranslatedFrame(int Version, Rectangle Bounds, IReadOnlyList<TextRegion> Regions,
         IReadOnlyList<string> Translations, long CaptureMs, long OcrMs, long TranslationMs, BitmapSource? Frame,
         int UnreadableCount, RegionFingerprint[] RegionFingerprints, OcrRegionProof[] OcrProofs,
-        byte[] FrameHash, long ScanStarted, IReadOnlyList<CanonicalPassageResult>? CanonicalPassages = null);
+        byte[] FrameHash, long ScanStarted, IReadOnlyList<CanonicalPassageResult>? CanonicalPassages = null)
+    {
+        internal int TranslatedBlockCount => Enumerable.Range(0, Translations.Count)
+            .Where(index => !string.IsNullOrWhiteSpace(Translations[index]))
+            .Union(CanonicalPassages?.SelectMany(passage => passage.RegionIndices) ?? Enumerable.Empty<int>()).Count();
+    }
 }
