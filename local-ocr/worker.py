@@ -20,6 +20,8 @@ ort.disable_telemetry_events()
 
 BLOCKS_SHA256 = "d92958fc0e73fbde5d26e4f8512b2298a7308cb70d2ba1303c4eec67d58aff03"
 MAPPING_NAME = re.compile(r"Local\\TranslumoOcr-[0-9a-f]{32}\Z")
+# Rectified recognition pixels per region; a larger warp falls back to the plain detector crop.
+RECOGNITION_TRANSFORM_PIXELS = 2_000_000
 
 
 def resolve_detector_model(model):
@@ -948,6 +950,9 @@ def request_progress(request):
 
 
 def recognition_parts(image, region, all_separators=False):
+    if np.prod(region.get("recognitionSize", 0)) > RECOGNITION_TRANSFORM_PIXELS:
+        region = {key: value for key, value in region.items()
+                  if key not in ("recognitionPerspective", "recognitionAffine")}
     if "recognitionPerspective" in region:
         return [(cv2.warpPerspective(image, np.array(region["recognitionPerspective"], np.float32),
                                     tuple(region["recognitionSize"]), borderValue=(255, 255, 255)), None)]
@@ -979,8 +984,15 @@ def recognition_parts(image, region, all_separators=False):
         stops = np.flatnonzero(clear & ~np.r_[clear[1:], False]) + 1
         spans = list(zip(starts, stops))
         minimum = max(12, width / 4)
+
+        def between_glyphs(start, stop):
+            # Thin strokes around a gap that fit one character cell are one glyph (二, 三), not a seam.
+            above = start - (np.flatnonzero(clear[:start])[-1] + 1 if clear[:start].any() else 0)
+            below = (stop + np.flatnonzero(clear[stop:])[0] if clear[stop:].any() else height) - stop
+            return max(above, below) >= width / 4 or above + (stop - start) + below > width
+
         gaps = [(stop - start, start, stop) for start, stop in spans
-                if stop - start >= minimum
+                if stop - start >= minimum and between_glyphs(start, stop)
                 and start >= width / 2 and height - stop >= width / 2]
         if not gaps:
             for (start, first_stop), (second_start, stop) in zip(spans, spans[1:]):
@@ -1002,7 +1014,7 @@ def recognition_parts(image, region, all_separators=False):
         if not gaps:
             # Keep established neck cuts; a narrower completely clear gap is a fallback.
             gaps = [(stop - start, start, stop) for start, stop in spans
-                    if stop - start >= max(12, width / 5)
+                    if stop - start >= max(12, width / 5) and between_glyphs(start, stop)
                     and start >= width / 2 and height - stop >= width / 2]
         if gaps:
             for _, start, stop in (sorted(gaps, key=lambda gap: gap[1]) if all_separators else [max(gaps)]):

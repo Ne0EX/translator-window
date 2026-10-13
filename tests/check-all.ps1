@@ -22,6 +22,7 @@ Step scroll-alignment { & $Dotnet run --project tests/scroll-alignment/ScrollAli
 Step bridge { & $Dotnet run --project local-model/check/BridgeCheck.csproj -c Release -- $Python }
 if (-not $SkipPython) {
     Step model-contract { & $Python -B local-model/check.py }
+    Step ocr-contract { & $Python -B local-ocr/check.py --device-self-check }
     Step evaluation { & $Python tests/replay/check-evaluation.py --self-check }
 }
 if ($results.Values | Where-Object { $_ -ne "pass" }) { exit 1 }
