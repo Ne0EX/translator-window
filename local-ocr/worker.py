@@ -1098,27 +1098,38 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None):
         if (x1-x0)*(y1-y0) > 2_000_000:
             result.append(region)
             continue
-        paper = np.uint8(image[y0:y1, x0:x1].min(axis=2) >= 232)
-        if _paper_clip is not None:
-            cx, cy, clipped = _paper_clip
-            support = np.zeros_like(paper)
-            left, top = max(x0, cx), max(y0, cy)
-            right, bottom = min(x1, cx+clipped.shape[1]), min(y1, cy+clipped.shape[0])
-            if right > left and bottom > top:
-                support[top-y0:bottom-y0, left-x0:right-x0] = clipped[top-cy:bottom-cy, left-cx:right-cx]
-            paper &= support
-        _, labels, stats, _ = cv2.connectedComponentsWithStats(paper)
-        selected = []
-        for bx, by, bw, bh in boxes:
-            counts = np.bincount(labels[by-y0:by-y0+bh, bx-x0:bx-x0+bw].ravel(), minlength=len(stats))
-            counts[0] = 0
-            selected.append(int(counts.argmax()) if counts.max() > bw*bh*.5 else 0)
-        label = selected[0]
+        while True:
+            paper = np.uint8(image[y0:y1, x0:x1].min(axis=2) >= 232)
+            if _paper_clip is not None:
+                cx, cy, clipped = _paper_clip
+                support = np.zeros_like(paper)
+                left, top = max(x0, cx), max(y0, cy)
+                right, bottom = min(x1, cx+clipped.shape[1]), min(y1, cy+clipped.shape[0])
+                if right > left and bottom > top:
+                    support[top-y0:bottom-y0, left-x0:right-x0] = clipped[top-cy:bottom-cy, left-cx:right-cx]
+                paper &= support
+            _, labels, stats, _ = cv2.connectedComponentsWithStats(paper)
+            selected = []
+            for bx, by, bw, bh in boxes:
+                counts = np.bincount(labels[by-y0:by-y0+bh, bx-x0:bx-x0+bw].ravel(), minlength=len(stats))
+                counts[0] = 0
+                selected.append(int(counts.argmax()) if counts.max() > bw*bh*.5 else 0)
+            label = selected[0]
+            if not label or len(set(selected)) != 1:
+                break
+            sx, sy, sw, sh, _ = stats[label]
+            open_support = sx == 0 or sy == 0 or sx+sw == x1-x0 or sy+sh == y1-y0
+            # A balloon larger than the first context window only looks open; observe more paper before
+            # treating it as an open container, within the same pixel budget.
+            grown = (max(0, x-pad*2), max(0, y-pad*2), min(image.shape[1], x+width+pad*2), min(image.shape[0], y+height+pad*2))
+            if (not open_support or _paper_clip is not None or grown == (x0, y0, x1, y1)
+                    or (grown[2]-grown[0])*(grown[3]-grown[1]) > 2_000_000):
+                break
+            pad *= 2
+            x0, y0, x1, y1 = grown
         if not label or len(set(selected)) != 1:
             result.append(region)
             continue
-        sx, sy, sw, sh, _ = stats[label]
-        open_support = sx == 0 or sy == 0 or sx+sw == x1-x0 or sy+sh == y1-y0
         clipped_view = x0+sx == 0 or y0+sy == 0 or x0+sx+sw == image.shape[1] or y0+sy+sh == image.shape[0]
         silhouette = np.uint8(labels == label)
         contours, _ = cv2.findContours(silhouette, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -1183,7 +1194,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None):
                             candidate_lines.append((a, b, positive_first))
             # Neutral paper touching the viewport proves no continuation. Only an
             # observed lettering-partition neck makes an open association unresolved.
-            if open_support and shortest_neck < float('inf'):
+            if open_support and shortest_clear < float('inf'):
                 region = dict(region, containerCompleteness='Incomplete' if clipped_view else 'Unknown',
                               membershipEvidence='Unknown', membershipConfidence='Unknown')
             # A wider tail cut cannot bypass lettering across the actual narrower neck.
@@ -1216,6 +1227,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None):
             continue
         widths = silhouette.sum(axis=1)
         cuts = set()
+        pinches = []
         for box in boxes[:-1]:
             center = box[1]+box[3]-y0
             lo, hi = max(y-y0+width//2, center-width), min(y+height-y0-width//2, center+width+1)
@@ -1228,15 +1240,19 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None):
             if np.any(image[cut, x+width//4:x+3*width//4].min(axis=1) < 220):
                 continue
             cuts.add(cut)
+            pinches.append(band.min() / band.max())
         necks = []
         for cut in sorted(cuts):
             if necks and cut-necks[-1] < max(12, width/4):
                 necks[-1] = (necks[-1]+cut)//2
             else:
                 necks.append(cut)
-        if open_support and necks:
+        # Open paper has ragged edges; only a real pinch, not a slight narrowing, suggests another lobe.
+        if open_support and necks and min(pinches) <= .6:
             region = dict(region, containerCompleteness='Incomplete' if clipped_view else 'Unknown',
                           membershipEvidence='Unknown', membershipConfidence='Unknown')
+        elif open_support:
+            necks = []
         edges = [y, *necks, y+height]
         boxes = [(x, start, width, stop-start) for start, stop in zip(edges, edges[1:])]
         lettering = []

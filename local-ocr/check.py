@@ -239,6 +239,27 @@ def check_joined_crops():
     print("PASS: a narrow clear joined-passage gap splits without altering pixels or splitting ordinary spacing/interior ink.")
 
 
+def check_open_balloon_independent():
+    from types import SimpleNamespace
+    import numpy as np
+    import worker
+
+    # An open shout balloon: its paper reaches the page edge and its outline is ragged, with no lettering partition.
+    image = np.full((600, 400, 3), 255, np.uint8)
+    image[:, :60] = 40
+    for row in range(0, 600, 24):
+        image[row:row+12, 60:60 + (row // 24) % 3 * 18] = 40
+    for top in range(140, 420, 40):
+        image[top:top+28, 200:228] = 0
+    region = dict(x=196, y=136, width=36, height=290)
+    calls = []
+    recognizer = SimpleNamespace(recognize=lambda crops: calls.append(len(crops)) or ['shout'] * len(crops))
+    block, = worker.process_image(image, 'ja', None, SimpleNamespace(detect=lambda _: [region.copy()]), lambda: recognizer)['regions']
+    assert block.get('passageId') is None, block
+    assert (block['membershipEvidence'], block['membershipConfidence']) == ('IndependentDetection', 'Confirmed'), block
+    print("PASS: a column on open, ragged paper without a lettering partition stays an independent confirmed bubble.")
+
+
 def check_long_column_glyph_gap():
     from types import SimpleNamespace
     import numpy as np
@@ -714,6 +735,7 @@ def main():
         check_chart_split()
         check_joined_crops()
         check_long_column_glyph_gap()
+        check_open_balloon_independent()
         check_visual_blocks()
         check_membership_matrix()
         check_paragraph_refinement()
