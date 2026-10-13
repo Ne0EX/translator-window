@@ -69,6 +69,7 @@ public sealed class LocalWindow : Window
         var refresh = new Button { Content = "Refresh", Padding = new Thickness(8, 3, 8, 3), Margin = new Thickness(8, 0, 0, 0) };
         refresh.Click += (_, _) => RefreshWindows();
         DockPanel.SetDock(refresh, Dock.Right); windowRow.Children.Add(refresh); windowRow.Children.Add(windows);
+        System.Windows.Automation.AutomationProperties.SetName(windows, "Application window");
         var windowLabel = AddField("Application window (keep visible)", windowRow);
         var screenLabel = AddField("Screen", screens);
         AddField("Source language", source); settings.Children.Add(comics);
