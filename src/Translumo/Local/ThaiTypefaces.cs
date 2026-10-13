@@ -32,7 +32,13 @@ internal static class ThaiTypefaces
         return glyphs is not null && text.EnumerateRunes().All(rune => rune.Value <= 0x20 || glyphs.ContainsKey(rune.Value));
     }
 
+    // Installed faces do not change while reading; renders ask for the same maps repeatedly.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(string, FontWeight), IDictionary<int, ushort>?> GlyphMaps = new();
+
     private static IDictionary<int, ushort>? Glyphs(string family, FontWeight weight)
+        => GlyphMaps.GetOrAdd((family, weight), key => LoadGlyphs(key.Item1, key.Item2));
+
+    private static IDictionary<int, ushort>? LoadGlyphs(string family, FontWeight weight)
     {
         try
         {
