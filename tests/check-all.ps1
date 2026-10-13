@@ -3,10 +3,15 @@ $ErrorActionPreference = "Continue"
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
 $results = [ordered]@{}
+# Per-worktree logs: parallel worktrees must not share or lock each other's files.
+$logs = Join-Path $env:TEMP ("check-all-" + (Split-Path $root -Leaf))
+New-Item -ItemType Directory -Force $logs | Out-Null
 function Step([string]$name, [scriptblock]$body) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
-    & $body *> "$env:TEMP\check-all-$name.log"
-    $results[$name] = if ($LASTEXITCODE -eq 0) { "pass" } else { "FAIL ($LASTEXITCODE) see $env:TEMP\check-all-$name.log" }
+    $log = Join-Path $logs "$name.log"
+    $global:LASTEXITCODE = -1
+    try { & $body *> $log } catch { "$_" | Out-File -Append $log }
+    $results[$name] = if ($LASTEXITCODE -eq 0) { "pass" } else { "FAIL ($LASTEXITCODE) see $log" }
     Write-Host ("{0,-22} {1} {2:n1}s" -f $name, $results[$name], $watch.Elapsed.TotalSeconds)
 }
 Step build { & $Dotnet build src/Translumo/Translumo.csproj -c Release --nologo }
