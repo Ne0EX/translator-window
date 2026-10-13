@@ -3,8 +3,8 @@
 Status: source/critical-meaning/visual review completed for the new original control
 set; full T01 and final live-reading acceptance remain open.
 
-Direct actual-pixel review verifies all six development passages and all thirty
-sealed main holdout passages across five newly created pages. Requested generation
+Direct actual-pixel review verifies all six passages on the new development page
+and all thirty sealed main holdout passages across five separate new pages. Requested generation
 strings were compared with the visible lettering before they became annotations.
 The thirty held passages were created and frozen before translation tuning;
 independent source review is the exposure allowed by their existing seal. No held
