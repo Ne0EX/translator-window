@@ -14,7 +14,7 @@ The input observer's 450 ms quiet gate leaves only 50 ms of the proposed 500 ms 
 
 ## Remaining task frontier
 
-T01 is in progress. Its frozen public evaluation manifest, negative quality controls, repeatable renderer measurement report, and lightweight CI callers are implemented. Independent corpus review and executable live/resource measurements remain acceptance requirements. A smaller existing holdout set has already been evaluated and cannot be relabeled as thirty untouched examples.
+T01 is in progress. Its evaluation manifest, negative quality controls, identified renderer/complete-processing reports, Windows resource collector and lightweight CI callers are implemented. The six-run complete-processing baseline has six measured phase completions and six failed quality verdicts, with five resource reports. Baseline measurement does not require existing model/placement assertions to pass. Live action/navigation, warm/cached and source-off/on timing, sustained/full resource attribution and feasible budgets remain open, alongside independent corpus/quality classification requirements. Later source-cover/mask/local-placement acceptance and T17 release evidence remain separate; the qualifier's combined pending array does not define T01 completion. Earlier evaluated holdouts cannot be relabeled as untouched.
 
 Production tasks T02–T16 retain the prerequisites in their specifications; no task is promoted solely because candidate code or a synthetic check exists. T17 still requires every hard dependency, T16 disposition, sustained resource checks, exact-candidate local/hosted/fresh-machine checks, direct caption observation, and ten distinct complete chapters.
 
@@ -33,6 +33,8 @@ Track pass/fail/unresolved results independently for detection, grouping, recogn
 - `implement/t01-corpus-visual`: source blocks, clipping, hierarchy and protected geometry with local-placement obligations.
 - `implement/t01-local-manga-viewer`: a source-only local image viewer for repeatable navigation without disturbing the reader's browser.
 - `implement/t01-original-corpus`: new original local test pages and independent annotation of reserved holdouts.
+- `implement/t01-processing-measurement`: opt-in complete-processing stage events, exact identity and retained failures.
+- `implement/t01-baseline-results`: sanitized six-run processing/resource results and remaining measurement gates.
 
 Completed features are integrated into `implement/reading-spec`; each remaining feature keeps a separate branch and worktree as requested.
 
@@ -54,4 +56,10 @@ A second untimed pilot reached Start after maximizing the app controls. It retai
 
 Repeated tests now move to local manga source windows as requested. Side captions are a complete associated last resort after safe readable local placement fails; they never satisfy required-local acceptance. One original development page and five newly generated reserved pages are saved locally under `.cache/implement-spec/local-manga/`. The latter contain thirty intended main passages and are sealed separately from the development viewer before any OCR/translation work or tuning. Pixel, meaning and visual review remain pending; requested image-generation text alone is not ground truth. The reader confirmed uncertainty about the earlier PDF's tuning exposure, so its reserved candidates remain nonqualifying.
 
-The integrated Windows resource collector passes its bounded native self-check. A five-second stopped-app apparatus pilot retained six declared endpoint-inclusive point samples. Available RAM ranged from 1,037,049,856 to 1,075,630,080 bytes, crossing below the proposed 1 GiB reserve even without OCR/translation workers. This is standby evidence, not co-resident peaks, latency or sustained paging attribution. Actual inference/resource baselines and budget feasibility remain open.
+The integrated Windows resource collector passes its bounded native self-check. A five-second stopped-app apparatus pilot retained six declared endpoint-inclusive point samples. Available RAM ranged from 1,037,049,856 to 1,075,630,080 bytes, crossing below the proposed 1 GiB reserve even without OCR/translation workers. This is standby evidence, not co-resident peaks, latency or sustained paging attribution. This apparatus pilot predates the processing collection below; sustained attribution and budget feasibility remain open.
+
+## T01 complete-processing collection — 2026-10-13
+
+The [sanitized baseline results](implementation-evidence/T01-processing-baseline-v1.md) record three original and three dense development runs on unchanged declared binaries with forced CUDA recognition/translation and CPU detection. All six completed measured processing phases; all six retained failed quality assertions. Median processing intervals were 10986.2588 ms (original) and 10515.2312 ms (dense), including recorded observer overhead and excluding diagnostic image export/final quality verification. These are fresh-process saved-image trials after asset hashing, not cold-storage, warm/cache or live-navigation evidence.
+
+Five late-attached resource windows retained 45 points; original-1 missed collection. Minimum available RAM was 380141568 bytes, below 1 GiB; minimum NVIDIA free framebuffer was 688914432 bytes, above 512 MiB only at sampled points. Startup/subsecond peaks and sustained attribution remain unmeasured. Whole-machine paging cannot establish process or pagefile-only attribution. The first two child exit codes are unknown; the last four are 1. T01 is not closed, and no quality, optimization or release acceptance is claimed.
