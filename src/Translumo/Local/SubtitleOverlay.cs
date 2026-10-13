@@ -790,12 +790,13 @@ public sealed class SubtitleOverlay : Window
             paper.Freeze();
             // First an opaque paper box that may grow only over clean paper; over artwork, as in a printed edition, only
             // the lettering is patched and the Thai is typeset over the art with a paper halo.
-            foreach (bool overArt in new[] { false, true })
+            foreach (int tier in new[] { 0, 1, 2 })
             for (double size = Math.Clamp(Math.Round(sourceScale), 12, 40); size >= 12; size--)
                 foreach (double factor in new[] { 1.0, 1.5, 2.0, 2.5, 3.0 })
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     workBudget.CheckPlacement();
+                    bool overArt = tier > 0;
                     Effect? halo = null;
                     if (overArt)
                     {
@@ -814,11 +815,16 @@ public sealed class SubtitleOverlay : Window
                     int h = Math.Max(source.Height, (int)Math.Ceiling((text.DesiredSize.Height + 8) / scaleY));
                     var bounds = new Drawing.Rectangle(source.Left + source.Width / 2 - w / 2, source.Top + source.Height / 2 - h / 2, w, h);
                     if (!captureBounds.Contains(bounds) || others.Any(other => other.IntersectsWith(bounds))) continue;
-                    if (!overArt && !source.Contains(bounds)
-                        && !MostlyPaper(bounds, source, paperColor)) continue;
+                    // Over art, first keep the Thai near its lettering; grow freely only when nothing else keeps it on the page.
+                    if (tier == 1 && !Drawing.Rectangle.Inflate(source, source.Width / 8, source.Height / 8).Contains(bounds)) continue;
+                    if (!overArt && (!PrintLike(source, paperColor) || !source.Contains(bounds)
+                        && !MostlyPaper(bounds, source, paperColor))) continue;
                     if (overArt)
                     {
-                        var patch = source;
+                        // Display lettering overhangs its detected box; cover the same scaled overhang allowed for glyphs.
+                        int overhang = Math.Max(4, Math.Min(source.Width, source.Height) / 12);
+                        var patch = Drawing.Rectangle.Inflate(source, overhang, overhang);
+                        if (others.Any(other => other.IntersectsWith(patch))) patch = source;
                         patch.Intersect(captureBounds);
                         stickerPatches[index] = (new Border { Tag = index, Background = paper }, patch);
                     }
@@ -826,6 +832,26 @@ public sealed class SubtitleOverlay : Window
                         Padding = new Thickness(4 * scaleX, 4 * scaleY, 4 * scaleX, 4 * scaleY), Child = text }, bounds, size, text.Text);
                 }
             return null;
+        }
+
+        // Printed lettering on paper is bimodal (paper or ink); hatching, gradients and tone inside the box are artwork.
+        bool PrintLike(Drawing.Rectangle box, Color paper)
+        {
+            if (backgroundPixels is null) return false;
+            int midtone = 0, total = 0;
+            for (int y = box.Top; y < box.Bottom; y += 2)
+                for (int x = box.Left; x < box.Right; x += 2)
+                {
+                    int lx = x - captureBounds.X, ly = y - captureBounds.Y;
+                    if (lx < 0 || ly < 0 || lx >= captureBounds.Width || ly >= captureBounds.Height) continue;
+                    int at = (ly * captureBounds.Width + lx) * 4;
+                    int distance = Math.Max(Math.Abs(backgroundPixels[at] - paper.B), Math.Max(Math.Abs(backgroundPixels[at + 1] - paper.G),
+                        Math.Abs(backgroundPixels[at + 2] - paper.R)));
+                    total++;
+                    if (distance >= 24 && distance < 140) midtone++;
+                }
+            workBudget.SampleBackgroundRow(total);
+            return total > 0 && midtone <= total / 10;
         }
 
         bool MostlyPaper(Drawing.Rectangle bounds, Drawing.Rectangle source, Color paper)
