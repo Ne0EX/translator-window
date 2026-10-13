@@ -39,6 +39,10 @@ jobs:
     - name: Check deterministic caption replay
       run: dotnet run --project tests/replay/ReplayCheck.csproj --configuration Release
 
+    - name: Check bounded resource evidence collection
+      timeout-minutes: 1
+      run: .\tests\replay\measure-resources.ps1 -SelfCheck
+
     - name: Check renderer measurement reporting
       run: dotnet run --project tests/replay/ReplayCheck.csproj --configuration Release --no-build -- --performance-self-check
 
