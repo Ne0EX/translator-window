@@ -9,6 +9,8 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../src/Translumo/Local/CaptionStyle.cs" />
+    <Compile Include="../../src/Translumo/Local/ThaiTypefaces.cs" />
+    <Compile Include="../../src/Translumo/Local/InlineEmphasis.cs" />
     <Compile Include="../../src/Translumo/Local/SourceStyleEvidence.cs" />
     <Compile Include="../../src/Translumo/Local/LocalWindowSettings.cs" />
     <Compile Include="../../src/Translumo/Local/SourceCover.cs" />

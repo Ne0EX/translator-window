@@ -15,7 +15,7 @@ using Brush = System.Windows.Media.Brush;
 using Brushes = System.Windows.Media.Brushes;
 using Pen = System.Windows.Media.Pen;
 
-internal static class Program
+internal static partial class Program
 {
     private const int Width = 80;
     private const int Height = 48;
@@ -41,6 +41,9 @@ internal static class Program
             CheckBoundedCover();
             CheckCancellation();
             CheckCaptionStyles();
+            CheckThaiCharacterAndHierarchy();
+            CheckGradientAndHaloEvidence();
+            CheckInlineEmphasisContract();
         CheckSourceStyleEvidence();
             Console.WriteLine("PASS: qualified source covers and accessible caption styles.");
             if (args.Length == 2 && args[0] == "--src01") CheckSrc01(args[1]);

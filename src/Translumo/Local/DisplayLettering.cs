@@ -199,16 +199,24 @@ internal sealed record DisplayLettering(SourceCoverPlan Cover, Color Ink, Color 
         }
     }
 
+    internal static SourceStyleEvidence Evidence(DisplayLettering display)
+        => new(display.Ink, display.Outline, ForegroundGradient: (display.Ink, display.Highlight));
+
     internal TextBlock CreateText(string value, CaptionStyleProfile style, double size)
     {
-        var fill = new LinearGradientBrush(Ink, Highlight, 90);
+        Brush fill = style.Gradient is { } pair && !style.ForegroundExplicit
+            ? new LinearGradientBrush(pair.Top, pair.Bottom, 90) : new SolidColorBrush(style.Foreground);
         fill.Freeze();
+        double stroke = style.Effect == CaptionEffect.Outline ? Math.Max(1.2, size * (style.EffectRatio > 0 ? Math.Min(style.EffectRatio, .12) : 0.07)) : 0;
+        double blur = Math.Max(3, size * 0.18);
+        // Stroke half-width and glow both lie outside the glyph advance; reserve them so fitting sees the painted extent.
+        double pad = style.Effect == CaptionEffect.None ? 0 : Math.Ceiling(Math.Max(stroke / 2, blur / 2));
         return new DisplayText {
             Tag = Cover,
             Text = value, FontFamily = new FontFamily(style.Typeface), FontWeight = style.Weight,
-            FontSize = size, Foreground = style.Role == CaptionRole.Auto && !style.ForegroundExplicit ? fill : new SolidColorBrush(style.Foreground),
-            Stroke = new SolidColorBrush(style.EffectColor), StrokeWidth = style.Effect == CaptionEffect.Outline ? Math.Max(1.2, size * 0.07) : 0,
-            Effect = style.Effect == CaptionEffect.None ? null : new DropShadowEffect { Color = style.EffectColor, BlurRadius = Math.Max(3, size * 0.18),
+            FontSize = size, Foreground = fill, Padding = new Thickness(pad),
+            Stroke = new SolidColorBrush(style.EffectColor), StrokeWidth = stroke,
+            Effect = style.Effect == CaptionEffect.None ? null : new DropShadowEffect { Color = style.EffectColor, BlurRadius = blur,
                 ShadowDepth = style.Effect == CaptionEffect.Shadow ? 2 : 0, Opacity = 0.95 },
             TextWrapping = TextWrapping.NoWrap, TextAlignment = TextAlignment.Center,
             Language = System.Windows.Markup.XmlLanguage.GetLanguage("th-TH")
@@ -228,9 +236,9 @@ internal sealed record DisplayLettering(SourceCoverPlan Cover, Color Ink, Color 
             var text = new FormattedText(Text, CultureInfo.GetCultureInfo("th-TH"), FlowDirection.LeftToRight,
                 new Typeface(FontFamily, FontStyle, FontWeight, FontStretch), FontSize, Foreground,
                 VisualTreeHelper.GetDpi(this).PixelsPerDip) {
-                TextAlignment = TextAlignment.Center, MaxTextWidth = Math.Max(1, ActualWidth)
+                TextAlignment = TextAlignment.Center, MaxTextWidth = Math.Max(1, ActualWidth - Padding.Left - Padding.Right)
             };
-            var geometry = text.BuildGeometry(new Point(0, 0));
+            var geometry = text.BuildGeometry(new Point(Padding.Left, Padding.Top));
             var drawing = new GeometryDrawing(null, new Pen(Stroke, StrokeWidth) { LineJoin = PenLineJoin.Round }, geometry);
             drawing.Freeze();
             var brush = new DrawingBrush(drawing) {
