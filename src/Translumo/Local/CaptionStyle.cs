@@ -24,7 +24,15 @@ public sealed record CaptionStyleProfile(
     FontWeight Weight,
     Color Foreground,
     CaptionEffect Effect,
-    Color EffectColor);
+    Color EffectColor,
+    CaptionStyleOptions? Choices = null,
+    bool SourceForegroundQualified = false)
+{
+    public bool ForegroundExplicit => Choices is null || CaptionStyles.TryParseColor(Choices.Foreground, out _);
+    public bool WeightExplicit => Choices is null || Choices.Weight is not null;
+    public bool EffectExplicit => Choices is null || Choices.Effect is not null;
+    public bool TypefaceExplicit => Choices is null || !string.IsNullOrWhiteSpace(Choices.Typeface);
+}
 
 public static class CaptionStyles
 {
@@ -54,6 +62,7 @@ public static class CaptionStyles
         var effect = options.Effect ?? preset.Effect;
         return preset with
         {
+            Choices = options,
             Typeface = typeface,
             Weight = options.Weight switch
             {
@@ -77,26 +86,34 @@ public static class CaptionStyles
         ArgumentNullException.ThrowIfNull(region);
         if (selected.Role != CaptionRole.Auto) return selected;
 
-        var bounds = region.Bounds;
-        var role = bounds.Width >= 240 && bounds.Width >= bounds.Height * 5
-            ? CaptionRole.Emphasis : narration ? CaptionRole.Narration : CaptionRole.Dialogue;
-        var preset = Resolve(new CaptionStyleOptions(role, selected.Typeface), new[] { selected.Typeface });
-        bool customWeight = selected.Weight != FontWeights.Normal;
-        bool customForeground = selected.Foreground != Colors.Black;
-        bool customEffect = selected.Effect != CaptionEffect.Outline;
-        var resolved = preset with {
-            Weight = customWeight ? selected.Weight : preset.Weight,
-            Foreground = customForeground ? selected.Foreground : preset.Foreground,
-            Effect = customEffect ? selected.Effect : preset.Effect
-        };
-        return resolved with { EffectColor = Contrast(resolved.Foreground) };
+        // Geometry, paper brightness and translated words do not establish a source role.
+        return selected;
+    }
+
+    internal static CaptionStyleProfile FromSource(CaptionStyleProfile selected, SourceStyleEvidence? evidence)
+    {
+        if (selected.Role != CaptionRole.Auto || evidence is null) return selected;
+        var foreground = !selected.ForegroundExplicit && evidence.Foreground is { } ink ? ink : selected.Foreground;
+        var effect = !selected.EffectExplicit && evidence.Outline is not null ? CaptionEffect.Outline : selected.Effect;
+        return selected with { Foreground = foreground, Effect = effect,
+            SourceForegroundQualified = !selected.ForegroundExplicit && evidence.Foreground is not null,
+            EffectColor = !selected.EffectExplicit && evidence.Outline is { } outline ? outline : Contrast(foreground) };
+    }
+
+    internal static CaptionStyleProfile OnBackground(CaptionStyleProfile selected, Color? background)
+    {
+        // An explicit black/no-effect choice remains black; use an opaque readable backing at placement.
+        if (!selected.ForegroundExplicit && (!selected.SourceForegroundQualified || selected.Effect == CaptionEffect.None)
+            && background is { A: 255 } fill)
+            return selected with { Foreground = Contrast(fill), EffectColor = Contrast(Contrast(fill)) };
+        return selected;
     }
 
     private static Color Contrast(Color foreground)
         => 0.299 * foreground.R + 0.587 * foreground.G + 0.114 * foreground.B < 145
             ? Colors.White : Colors.Black;
 
-    private static bool TryParseColor(string? value, out Color color)
+    internal static bool TryParseColor(string? value, out Color color)
     {
         color = default;
         if (string.IsNullOrWhiteSpace(value)) return false;

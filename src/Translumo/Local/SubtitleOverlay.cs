@@ -83,6 +83,7 @@ public sealed class SubtitleOverlay : Window
         (SourceCoverPlan? Plan, SourceCoverPlan? Footprint)> sourcePlanCache = new();
     private readonly Dictionary<Drawing.Rectangle, DisplayLettering?> displayCache = new();
     private readonly Dictionary<Drawing.Rectangle, double?> letterHeightCache = new();
+    private readonly SourceStyleCache sourceStyles = new();
     private Drawing.Rectangle plainMarginCapture;
     private Drawing.Rectangle[]? plainMarginMasks;
     private Drawing.Rectangle[]? plainMargins;
@@ -159,6 +160,7 @@ public sealed class SubtitleOverlay : Window
         layoutFrame = maskFrame = null;
         displayCache.Clear();
         letterHeightCache.Clear();
+        sourceStyles.Clear();
         layoutPixels = null;
         captionFrame = null;
         captionSources = null;
@@ -440,7 +442,7 @@ public sealed class SubtitleOverlay : Window
         if (masks.Sum(mask => (long)mask.Width * mask.Height) > MaxCoverPixels)
             throw new SubtitleLayoutException();
         byte[]? backgroundPixels = null;
-        if (frame is not null && style == SubtitleStyle.Overwrite)
+        if (frame is not null)
         {
             if (frame.IsFrozen && layoutPixels is not null)
                 backgroundPixels = layoutPixels;
@@ -452,6 +454,10 @@ public sealed class SubtitleOverlay : Window
                 if (frame.IsFrozen) layoutPixels = backgroundPixels;
             }
         }
+        sourceStyles.BeginFrame(frame?.IsFrozen == true ? frame : null);
+        var regionStyles = regions.Select(region => CaptionStyles.FromSource(captionStyle,
+            backgroundPixels is null ? null : sourceStyles.Get(backgroundPixels, captureBounds.Width,
+                captureBounds.Height, region.Bounds, cancellationToken))).ToArray();
         var placed = new List<Drawing.Rectangle>();
         var visuals = new List<(Border Border, Drawing.Rectangle Bounds)>();
         var marginIndices = new List<int>();
@@ -587,7 +593,7 @@ public sealed class SubtitleOverlay : Window
         if (canonicalByRegion.Count == 0 && deferredAuto.Count == 0 && japaneseToThai && style == SubtitleStyle.Overwrite && frame is not null
             && translations.All(translation => !string.IsNullOrWhiteSpace(translation))
             && backgroundPixels is not null && TryRenderVerticalIndex(captureBounds, regions, translations,
-                sources, backgroundPixels, desktop, scaleX, scaleY, visuals, captionStyle, cancellationToken))
+                sources, backgroundPixels, desktop, scaleX, scaleY, visuals, regionStyles, cancellationToken))
         {
             rollbackOutcomes ??= Outcomes;
             Outcomes = regions.Select(_ => new CaptionOutcome("specialized-index", "local")).ToArray();
@@ -723,9 +729,7 @@ public sealed class SubtitleOverlay : Window
                 && cached.Badge is null && permitted.Contains(cached.Bounds)
                 && !blockers.Any(other => other.IntersectsWith(cached.Bounds)))
                 return new(cached.Caption, cached.Bounds, size, cached.DisplayText);
-            var appearance = CaptionAppearance(captionStyle with { Role = CaptionRole.Dialogue }, sourceCover?.Background,
-                captionStyle.Foreground == Colors.Black && sourceCover is { } cover
-                    ? SourceInk(source, captureBounds, backgroundPixels!, cover.Background) : null);
+            var appearance = CaptionAppearance(regionStyles[index], sourceCover?.Background);
             bool thai = value.Any(character => character is >= '\u0e00' and <= '\u0e7f');
             var words = thai ? ThaiWords(value, canonicalByRegion.TryGetValue(index, out var owner)
                 && !owner.ProtectedTargetUnits.IsDefault ? owner.ProtectedTargetUnits : null) : null;
@@ -739,7 +743,7 @@ public sealed class SubtitleOverlay : Window
                 var text = Text();
                 if (FitBubbleLines(text, words, area, captureBounds, plan, neighbors, blockers, scaleX, scaleY,
                         widths, workBudget, cancellationToken, out var bounds))
-                    return new(new Border { Tag = index, Background = Brushes.Transparent, Child = text }, bounds, size, text.Text);
+                    return new(new Border { Tag = index, Background = CaptionBacking(regionStyles[index], Brushes.Transparent), Child = text }, bounds, size, text.Text);
             }
             double maxWidth = container ? area.Width * scaleX : Math.Min(320, Math.Max(80, source.Width * scaleX * 2.5));
             PlannedCaption? best = null;
@@ -784,7 +788,7 @@ public sealed class SubtitleOverlay : Window
                     - (double)source.Width / source.Height) * 100;
                 if (score >= bestScore) continue;
                 bestScore = score;
-                best = new(new Border { Tag = index, Background = background,
+                best = new(new Border { Tag = index, Background = CaptionBacking(regionStyles[index], background),
                     Padding = new Thickness(inset, insetY, inset, insetY), Child = text }, position.Value, size, text.Text);
             }
             return best;
@@ -822,12 +826,7 @@ public sealed class SubtitleOverlay : Window
                     && background == Colors.White && other.Bounds.IntersectsWith(placementArea))
                     .Select(candidate => candidate!.Value.Plan!).ToArray()
                 : Array.Empty<SourceCoverPlan>();
-            var appearance = CaptionAppearance(CaptionStyles.ForRegion(captionStyle, regions[i],
-                    narration: sourceCovers[i]?.Plan is { Classification: SourceCoverClass.Gradient }),
-                sourceCovers[i]?.Background,
-                captionStyle.Role == CaptionRole.Auto && captionStyle.Foreground == Colors.Black
-                    && backgroundPixels is not null && sourceCovers[i] is { } qualified
-                    ? SourceInk(source, captureBounds, backgroundPixels, qualified.Background) : null);
+            var appearance = CaptionAppearance(regionStyles[i], sourceCovers[i]?.Background);
             string translation = canonicalValues.TryGetValue(i, out var canonicalValue) ? canonicalValue
                 : japaneseToThai && style == SubtitleStyle.Overwrite ? SafeThaiTranslation(translations[i]) : translations[i];
             if (deferredAuto.Contains(i)) continue;
@@ -854,10 +853,7 @@ public sealed class SubtitleOverlay : Window
                     placed.Add(headingCache.Bounds); visuals.Add((headingCache.Caption, headingCache.Bounds));
                     continue;
                 }
-                var headingStyle = captionStyle with {
-                    Weight = captionStyle.Weight == FontWeights.Normal ? FontWeights.SemiBold : captionStyle.Weight,
-                    Role = captionStyle.Foreground == Colors.Black ? CaptionRole.Auto : CaptionRole.Emphasis
-                };
+                var headingStyle = CaptionStyles.FromSource(regionStyles[i], new SourceStyleEvidence(display.Ink, display.Outline));
                 for (double size = Math.Min(72, Math.Floor(source.Height * scaleY * 0.72)); size >= 12; size--)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -918,7 +914,7 @@ public sealed class SubtitleOverlay : Window
                             LineStackingStrategy = ((TextBlock)previous.Caption.Child).LineStackingStrategy,
                             TextTrimming = TextTrimming.None
                         };
-                        var cachedCaption = new Border { Tag = i, Background = cachedBackground,
+                        var cachedCaption = new Border { Tag = i, Background = CaptionBacking(regionStyles[i], cachedBackground),
                             Padding = previous.Caption!.Padding,
                             Child = cachedText };
                         placed.Add(previous.Bounds);
@@ -968,7 +964,7 @@ public sealed class SubtitleOverlay : Window
                     if (FitBubbleLines(bubbleText, words, placementArea, captureBounds, bubblePlan, neighborCovers, blockers,
                             scaleX, scaleY, lineWidths, workBudget, cancellationToken, out var bubbleBounds))
                     {
-                        caption = new Border { Tag = i, Background = Brushes.Transparent, Child = bubbleText };
+                        caption = new Border { Tag = i, Background = CaptionBacking(regionStyles[i], Brushes.Transparent), Child = bubbleText };
                         position = bubbleBounds;
                         selectedFontSize = fontSize;
                         displayText = bubbleText.Text;
@@ -1062,7 +1058,7 @@ public sealed class SubtitleOverlay : Window
                     bestScore = score;
                     caption = new Border {
                         Tag = i,
-                        Background = candidateBackground ?? Brushes.White,
+                        Background = CaptionBacking(regionStyles[i], candidateBackground ?? Brushes.White),
                         Padding = new Thickness(insetX, insetY, insetX, insetY),
                         Child = text
                     };
@@ -1098,7 +1094,7 @@ public sealed class SubtitleOverlay : Window
             }
             var marginValues = translations.Select((value, index) => canonicalValues.GetValueOrDefault(index, value)).ToArray();
             if (TryRenderThaiMargin(captureBounds, masks, sources, marginValues, marginIndices,
-                    backgroundPixels!, frame, desktop, scaleX, scaleY, visuals, captionStyle, regions,
+                    backgroundPixels!, frame, desktop, scaleX, scaleY, visuals, regionStyles, regions,
                     workBudget, cancellationToken, canonicalFallbacks, canonicalByRegion))
             {
                 UpdateOutcomes();
@@ -1153,7 +1149,7 @@ public sealed class SubtitleOverlay : Window
     private bool TryRenderVerticalIndex(Drawing.Rectangle capture, IReadOnlyList<TextRegion> regions,
         IReadOnlyList<string> translations, Drawing.Rectangle[] sources, byte[] pixels, Drawing.Rectangle desktop,
         double scaleX, double scaleY, List<(Border Border, Drawing.Rectangle Bounds)> visuals,
-        CaptionStyleProfile captionStyle, CancellationToken cancellationToken)
+        IReadOnlyList<CaptionStyleProfile> regionStyles, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (regions.Count < 12 || regions.Count(region => region.Bounds.Width <= capture.Width / 35
@@ -1200,10 +1196,7 @@ public sealed class SubtitleOverlay : Window
             int i = position < 0 ? title : order[position];
             if (i < 0 || string.IsNullOrWhiteSpace(translations[i])) continue;
             string value = title == i ? "สารบัญ" : SafeThaiTranslation(translations[i]);
-            var appearance = CaptionAppearance(title == i && captionStyle.Role == CaptionRole.Auto
-                ? CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Emphasis, captionStyle.Typeface),
-                    new[] { captionStyle.Typeface })
-                : CaptionStyles.ForRegion(captionStyle, regions[i]));
+            var appearance = CaptionAppearance(regionStyles[i]);
             var box = position < 0
                 ? new Drawing.Rectangle(panel.Left + 20, panel.Top + 10, panel.Width - 40, 58)
                 : new Drawing.Rectangle(panel.Left + (position < split ? panel.Width / 2 + 8 : 20),
@@ -1223,7 +1216,7 @@ public sealed class SubtitleOverlay : Window
                 if (candidate.DesiredSize.Height <= (box.Height - 4) * scaleY) { text = candidate; break; }
             }
             if (text is null) return false;
-            captions.Add((new Border { Tag = i, Background = Brushes.White,
+            captions.Add((new Border { Tag = i, Background = CaptionBacking(regionStyles[i], Brushes.White),
                 Padding = new Thickness(8 * scaleX, 2 * scaleY, 8 * scaleX, 2 * scaleY), Child = text }, box));
         }
 
@@ -1253,7 +1246,7 @@ public sealed class SubtitleOverlay : Window
         Drawing.Rectangle[] sources, IReadOnlyList<string> translations, IReadOnlyList<int> overflow, byte[] pixels,
         BitmapSource? frame, Drawing.Rectangle desktop, double scaleX, double scaleY,
         List<(Border Border, Drawing.Rectangle Bounds)> visuals,
-        CaptionStyleProfile captionStyle, IReadOnlyList<TextRegion> regions,
+        IReadOnlyList<CaptionStyleProfile> regionStyles, IReadOnlyList<TextRegion> regions,
         RenderWorkBudget workBudget, CancellationToken cancellationToken,
         IReadOnlyDictionary<int, int[]>? canonicalGroups = null,
         IReadOnlyDictionary<int, CanonicalPassageResult>? canonicalOwners = null)
@@ -1291,7 +1284,7 @@ public sealed class SubtitleOverlay : Window
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 int i = readingOrder[orderIndex];
-                var appearance = CaptionAppearance(CaptionStyles.ForRegion(captionStyle, regions[i]));
+                var appearance = CaptionAppearance(regionStyles[i]);
                 var margin = margins[column];
                 string value = canonicalOwners?.ContainsKey(i) == true ? translations[i] : SafeThaiTranslation(translations[i]);
                 if (value.Length > MaxCaptionLength) return false;
@@ -1299,7 +1292,7 @@ public sealed class SubtitleOverlay : Window
                 var text = new TextBlock {
                     Text = translation, FontFamily = appearance.Font, FontWeight = appearance.Weight,
                     FontSize = fontSize, Language = XmlLanguage.GetLanguage("th-TH"),
-                    Foreground = Brushes.Black,
+                    Foreground = appearance.Foreground, Effect = appearance.Effect,
                     TextWrapping = TextWrapping.Wrap, TextAlignment = TextAlignment.Left
                 };
                 double insetX = 6 * scaleX, insetY = scaleY;
@@ -1325,7 +1318,7 @@ public sealed class SubtitleOverlay : Window
                 var bounds = new Drawing.Rectangle(margin.Left, tops[column], margin.Width, height);
                 if (visuals.Any(visual => visual.Border.Child is TextBlock
                     && visual.Bounds.IntersectsWith(bounds))) { fits = false; break; }
-                placed.Add((new Border { Tag = i, Background = Brushes.White,
+                placed.Add((new Border { Tag = i, Background = CaptionBacking(regionStyles[i], Brushes.White),
                     Padding = new Thickness(insetX, insetY, insetX, insetY), Child = text }, bounds));
                 tops[column] += height + 1;
             }
@@ -1398,16 +1391,18 @@ public sealed class SubtitleOverlay : Window
             Child = text, IsHitTestVisible = false };
     }
 
-    private static (FontFamily Font, FontWeight Weight, Brush Foreground, Effect? Effect)
-        CaptionAppearance(CaptionStyleProfile style, Color? background = null, Color? sourceInk = null)
+    private static Brush? CaptionBacking(CaptionStyleProfile style, Brush? acceptedBackground)
     {
-        if (sourceInk is { } ink)
-            style = style with { Foreground = ink,
-                EffectColor = ((SolidColorBrush)ForegroundBrush(new SolidColorBrush(ink))).Color };
-        if ((sourceInk is null || style.Effect == CaptionEffect.None)
-            && style.Foreground == Colors.Black && background is { A: 255 } fill
-            && ReferenceEquals(ForegroundBrush(new SolidColorBrush(fill)), Brushes.White))
-            style = style with { Foreground = Colors.White, EffectColor = Colors.Black };
+        if (style.Effect != CaptionEffect.None || !style.ForegroundExplicit) return acceptedBackground;
+        // Existing placement/cover checks already accepted this caption rectangle.
+        return 0.299 * style.Foreground.R + 0.587 * style.Foreground.G + 0.114 * style.Foreground.B < 145
+            ? Brushes.White : Brushes.Black;
+    }
+
+    private static (FontFamily Font, FontWeight Weight, Brush Foreground, Effect? Effect)
+        CaptionAppearance(CaptionStyleProfile style, Color? background = null)
+    {
+        style = CaptionStyles.OnBackground(style, background);
         var foreground = new SolidColorBrush(style.Foreground);
         foreground.Freeze();
         Effect? effect = style.Effect switch
@@ -1422,31 +1417,6 @@ public sealed class SubtitleOverlay : Window
         };
         effect?.Freeze();
         return (new FontFamily(style.Typeface), style.Weight, foreground, effect);
-    }
-
-    private static Color? SourceInk(Drawing.Rectangle source, Drawing.Rectangle capture, byte[] pixels, Color background)
-    {
-        if (background.A != 255) return null;
-        // ponytail: one dominant ink on a qualified fill; multicolor lettering and exact font shapes need richer style detection.
-        Span<int> counts = stackalloc int[512];
-        Span<int> red = stackalloc int[512], green = stackalloc int[512], blue = stackalloc int[512];
-        counts.Clear(); red.Clear(); green.Clear(); blue.Clear();
-        int best = 0, samples = 0;
-        int step = Math.Max(1, (int)Math.Ceiling(Math.Sqrt((double)source.Width * source.Height / 4096)));
-        for (int y = source.Top; y < source.Bottom; y += step)
-        for (int x = source.Left; x < source.Right; x += step)
-        {
-            int offset = ((y - capture.Y) * capture.Width + x - capture.X) * 4;
-            int b = pixels[offset], g = pixels[offset + 1], r = pixels[offset + 2];
-            if (Math.Max(Math.Abs(r - background.R), Math.Max(Math.Abs(g - background.G),
-                Math.Abs(b - background.B))) < 64) continue;
-            int bin = (r >> 5) * 64 + (g >> 5) * 8 + (b >> 5);
-            counts[bin]++; red[bin] += r; green[bin] += g; blue[bin] += b; samples++;
-            if (counts[bin] > counts[best]) best = bin;
-        }
-        return counts[best] >= 4 && counts[best] >= samples * 0.55
-            ? Color.FromRgb((byte)(red[best] / counts[best]), (byte)(green[best] / counts[best]),
-                (byte)(blue[best] / counts[best])) : null;
     }
 
     private static string SafeThaiTranslation(string value)
