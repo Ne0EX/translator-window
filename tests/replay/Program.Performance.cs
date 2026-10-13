@@ -7,6 +7,8 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Threading;
+using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using Translumo.Local;
 
@@ -133,6 +135,8 @@ internal static partial class Program
                 initialMilliseconds = item.FirstRenderMilliseconds,
                 repeatedMilliseconds = item.RepeatedMilliseconds,
                 repeatedSummary = Summarize(item.RepeatedMilliseconds),
+                frameComparisons = item.FrameComparisons,
+                frameComparisonSummary = Summarize(item.FrameComparisons.Where(sample => sample.Equal is not null).Select(sample => sample.DurationMilliseconds).ToArray()),
                 complete = item.FirstRenderMilliseconds is not null && item.RepeatedMilliseconds.Count == RepeatedSampleCount && item.After is not null,
                 processBefore = item.Before,
                 processAfter = item.After,
@@ -149,6 +153,7 @@ internal static partial class Program
                 "Allocation and GC deltas span the measurement block including cloning and sampling, not only timed render intervals.",
                 "No OCR/translation-process, whole-machine memory, GPU, paging, retained-buffer or source-app-off/on measurement.",
                 "Configured style may resolve per region; detailed rendered font size/weight/geometry remain in the separate diagnostics reports.",
+                "Comparator samples cover rent, BGRA conversion/copy, exact equality and pool return; callback/report storage is outside their timer. Logical copied bytes differ from actual rented capacity. Owned scratch peak counts only the single leased comparison array, excluding retained layout pixels, native bitmap storage and unknown ArrayPool/process retention.",
                 "No feasible live timing/resource budget or ten-chapter reading acceptance is established by this report."
             }
         };
@@ -158,8 +163,40 @@ internal static partial class Program
         Console.WriteLine($"PERFORMANCE report: {destination}");
     }
 
+    private static void VerifyFrameComparisonReporting()
+    {
+        const int width = 2048, height = 35; // Candidate strip work must include a short final chunk.
+        var pixels = Enumerable.Repeat((byte)255, width * height * 4).ToArray();
+        BitmapSource Frame(byte[] source)
+        {
+            var frame = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, source, width * 4);
+            frame.Freeze(); return frame;
+        }
+        var samples = new List<SubtitleOverlay.FrameComparisonMeasurement>();
+        Require(SubtitleOverlay.FrozenFramePixelsEqual(Frame(pixels), pixels, CancellationToken.None, samples.Add),
+            "Exact frozen source equality must retain the full source proof.");
+        var changed = (byte[])pixels.Clone(); changed[^4] = 254;
+        Require(!SubtitleOverlay.FrozenFramePixelsEqual(Frame(changed), pixels, CancellationToken.None, samples.Add),
+            "A changed final source pixel must invalidate equality, including the final partial chunk.");
+        var alphaChanged = (byte[])pixels.Clone(); alphaChanged[^1] = 254;
+        Require(!SubtitleOverlay.FrozenFramePixelsEqual(Frame(alphaChanged), pixels, CancellationToken.None, samples.Add),
+            "A changed final alpha pixel must also invalidate exact source equality.");
+        using var canceled = new CancellationTokenSource(); canceled.Cancel();
+        bool rejected = false;
+        try { SubtitleOverlay.FrozenFramePixelsEqual(Frame(pixels), pixels, canceled.Token, samples.Add); }
+        catch (OperationCanceledException) { rejected = true; }
+        Require(rejected && samples.Count == 4 && samples[0].DurationTicks > 0
+            && samples[0].LogicalCopiedBytes == pixels.Length && samples[1].Equal == false && samples[2].Equal == false
+            && samples[0].OwnedScratchPeakBytes < pixels.Length
+            && samples.All(sample => sample.OwnedScratchPeakBytes == sample.RentedCapacityBytes && sample.RentedCapacityBytes > 0)
+            && samples[3].Canceled && samples[3].Equal is null && samples[3].LogicalCopiedBytes == 0,
+            "Comparator samples must preserve raw duration, copied bytes, actual scratch capacity and canceled proof failure.");
+        Console.WriteLine("PASS frame comparison: exact equality, changed final color/alpha pixels, partial strip, cancellation and bounded owned scratch; no models/window.");
+    }
+
     private static void VerifyPerformanceReporting()
     {
+        VerifyFrameComparisonReporting();
         VerifyProcessingMeasurement();
         VerifyProcessingSequence();
         Require(Summarize(Array.Empty<double>()) is null, "Empty samples must not fabricate a baseline.");
@@ -181,6 +218,7 @@ internal static partial class Program
                 FirstRenderMilliseconds = 7
             };
             partial.RepeatedMilliseconds.Add(8);
+            partial.FrameComparisons.Add(new SubtitleOverlay.FrameComparisonMeasurement(1, 1, 0, 16, 16, null, true));
             _performanceMeasurements.Add(partial);
             WritePerformanceReport(path, "intentional assertion failure");
             using var failed = JsonDocument.Parse(File.ReadAllText(path));
@@ -192,7 +230,9 @@ internal static partial class Program
                 && root.GetProperty("failure").GetString() == "intentional assertion failure"
                 && retained.GetProperty("context").GetProperty("id").GetString() == "failed-case"
                 && retained.GetProperty("repeatedMilliseconds")[0].GetDouble() == 8
-                && !retained.GetProperty("complete").GetBoolean(),
+                && !retained.GetProperty("complete").GetBoolean()
+                && retained.GetProperty("frameComparisons")[0].GetProperty("canceled").GetBoolean()
+                && retained.GetProperty("frameComparisons")[0].GetProperty("equal").ValueKind == JsonValueKind.Null,
                 "Failed runs must retain their identity and partial ordered samples without claiming completion.");
         }
         finally
@@ -213,6 +253,7 @@ internal static partial class Program
         public double? FirstRenderMilliseconds { get; set; }
         public string[]? EffectiveFonts { get; set; }
         public List<double> RepeatedMilliseconds { get; } = new();
+        public List<SubtitleOverlay.FrameComparisonMeasurement> FrameComparisons { get; } = new();
     }
 
     private sealed record ResourceSample(DateTimeOffset SampledUtc, long WorkingSetBytes,

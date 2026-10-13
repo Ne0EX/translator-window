@@ -294,6 +294,53 @@ public sealed class SubtitleOverlay : Window
         if (canvas.Children.Count == 0) Hide(); else Show();
     }
 
+    internal sealed record FrameComparisonMeasurement(long DurationTicks, double DurationMilliseconds,
+        long? LogicalCopiedBytes, int RentedCapacityBytes, int OwnedScratchPeakBytes, bool? Equal, bool Canceled);
+    internal Action<FrameComparisonMeasurement>? FrameComparisonMeasured { get; set; }
+
+    internal static bool FrozenFramePixelsEqual(BitmapSource frame, byte[] expected, CancellationToken token,
+        Action<FrameComparisonMeasurement>? measured = null)
+    {
+        long started = measured is null ? 0 : System.Diagnostics.Stopwatch.GetTimestamp();
+        int stride = checked(frame.PixelWidth * 4);
+        int rowsPerStrip = Math.Min(frame.PixelHeight, Math.Max(1, 262_144 / stride));
+        var comparison = ArrayPool<byte>.Shared.Rent(checked(stride * rowsPerStrip));
+        long? copied = 0;
+        bool? equal = null;
+        bool canceled = false;
+        try
+        {
+            token.ThrowIfCancellationRequested();
+            var converted = new FormatConvertedBitmap(frame, PixelFormats.Bgra32, null, 0);
+            for (int y = 0; y < frame.PixelHeight; y += rowsPerStrip)
+            {
+                token.ThrowIfCancellationRequested();
+                int rows = Math.Min(rowsPerStrip, frame.PixelHeight - y), length = checked(stride * rows);
+                long completed = copied.GetValueOrDefault();
+                copied = null; // A throwing CopyPixels call has no exposed partial-copy count.
+                converted.CopyPixels(new Int32Rect(0, y, frame.PixelWidth, rows), comparison, stride, 0);
+                copied = completed + length;
+                bool matches = expected.AsSpan(checked(y * stride), length).SequenceEqual(comparison.AsSpan(0, length));
+                token.ThrowIfCancellationRequested();
+                if (!matches) { equal = false; return false; }
+            }
+            token.ThrowIfCancellationRequested(); // Do not commit equality after the final strip was canceled.
+            equal = true;
+            return true;
+        }
+        catch (OperationCanceledException) { canceled = true; throw; }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(comparison);
+            if (measured is not null)
+            {
+                long ticks = System.Diagnostics.Stopwatch.GetTimestamp() - started;
+                measured(new FrameComparisonMeasurement(ticks, ticks * 1000d / System.Diagnostics.Stopwatch.Frequency,
+                    copied, comparison.Length, comparison.Length, equal, canceled));
+            }
+        }
+    }
+
     public void Render(Drawing.Rectangle captureBounds, IReadOnlyList<TextRegion> regions,
         IReadOnlyList<string> translations, SubtitleStyle style, int padding = 6, BitmapSource? frame = null,
         bool japaneseToThai = false, bool allowMissingTranslations = false,
@@ -384,20 +431,12 @@ public sealed class SubtitleOverlay : Window
             && !ReferenceEquals(layoutFrame, frame) && frame.PixelWidth == layoutFrame.PixelWidth
             && frame.PixelHeight == layoutFrame.PixelHeight)
         {
-            var comparison = ArrayPool<byte>.Shared.Rent(layoutPixels.Length);
-            try
+            if (FrozenFramePixelsEqual(frame, layoutPixels, cancellationToken, FrameComparisonMeasured))
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                var converted = new FormatConvertedBitmap(frame, PixelFormats.Bgra32, null, 0);
-                converted.CopyPixels(comparison, frame.PixelWidth * 4, 0);
-                if (layoutPixels.AsSpan().SequenceEqual(comparison.AsSpan(0, layoutPixels.Length)))
-                {
-                    if (ReferenceEquals(maskFrame, layoutFrame)) maskFrame = frame;
-                    if (ReferenceEquals(captionFrame, layoutFrame)) captionFrame = frame;
-                    layoutFrame = frame;
-                }
+                if (ReferenceEquals(maskFrame, layoutFrame)) maskFrame = frame;
+                if (ReferenceEquals(captionFrame, layoutFrame)) captionFrame = frame;
+                layoutFrame = frame;
             }
-            finally { ArrayPool<byte>.Shared.Return(comparison); }
         }
         if (frame is null || !ReferenceEquals(layoutFrame, frame))
         {

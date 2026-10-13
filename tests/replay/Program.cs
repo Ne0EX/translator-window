@@ -1938,6 +1938,7 @@ internal static partial class Program
             }
             VerifyPendingSource();
             var measurement = performance ? BeginPerformanceMeasurement(fixture, frame, captionStyle, pendingRegionIndex) : null;
+            if (measurement is not null) overlay.FrameComparisonMeasured = measurement.FrameComparisons.Add;
             var firstRender = Stopwatch.StartNew();
             try
             {
@@ -1973,6 +1974,7 @@ internal static partial class Program
                     measurement?.RepeatedMilliseconds.Add(elapsed[iteration]);
                     frame = nextFrame;
                 }
+                overlay.FrameComparisonMeasured = null;
                 RecordPerformanceMeasurement(measurement);
                 Array.Sort(elapsed);
                 Console.WriteLine($"TIMING {fixture.Id}: repeated captured view n={elapsed.Length}; median={elapsed[RepeatedSampleCount / 2]:F2} ms; p95={Percentile(elapsed, 0.95):F2} ms; worst={elapsed[^1]:F2} ms.");
