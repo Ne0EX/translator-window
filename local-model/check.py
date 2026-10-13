@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import types
+import hashlib
 from unittest import mock
 import urllib.parse
 
@@ -96,6 +97,8 @@ def check_native_client():
                 return Response({'model_path': str(self.model), 'total_slots': 4})
             if path == '/tokenize':
                 return Response({'tokens': [1, 7, 9]})
+            if path == '/apply-template':
+                return Response({'prompt': 'BOS:user:' + body['messages'][0]['content'] + ':assistant:'})
             raise AssertionError(path)
 
     class Process:
@@ -129,6 +132,11 @@ def check_native_client():
             server.opener = Opener(model)
             server.start()
             assert server.tokenize('父→子🙂') == [1, 7, 9]
+            assert server.chat_prompt_tokens('whole passage') == [1, 7, 9]
+            template_request = next(item for item in server.opener.requests if item[0] == '/apply-template')
+            assert template_request[2] == {'messages': [{'role': 'user', 'content': 'whole passage'}], 'add_generation_prompt': True}
+            complete_tokens = [item for item in server.opener.requests if item[0] == '/tokenize'][-1]
+            assert complete_tokens[2] == {'content': 'BOS:user:whole passage:assistant:', 'add_special': True, 'parse_special': True}
             command_line = popen.call_args.args[0]
             for flag in ('--offline', '--no-webui', '--no-agent', '--no-slots',
                          '--cont-batching', '--no-cache-prompt'):
@@ -400,6 +408,7 @@ def main():
 
     check_native_client()
     check_translator_protocol()
+    check_canonical_protocol()
     print('PASS: invalid input stays in sync; native runtime is authenticated and loopback-only; '
           'bounded batches, indexed progress, duplicate/cache mapping, fallback, truncation, close and EOF pass.')
     if not args.model:
@@ -520,6 +529,96 @@ def check_manga_output_language():
     assert len(captured) == 1 and '\\u3040-\\u30ff' in captured[0]
     print('PASS: Japanese manga to Thai constrains both native and legacy generation before caching; normal text stays unchanged.')
 
+
+
+def check_canonical_protocol():
+    class CanonicalEngine(Engine):
+        metadata = {'tokenizer.chat_template': "{{ bos_token }}{% for message in messages %}{{ message['role'] }}:{{ message['content'] }}{% endfor %}assistant:"}
+        _model = types.SimpleNamespace(token_get_text=lambda token: {1: 'BOS', 2: 'EOS'}[token])
+        prompt_size = 32
+        reason = 'stop'
+        def token_bos(self): return 1
+        def token_eos(self): return 2
+        def tokenize(self, text, **options):
+            if text.startswith(b'BOS'):
+                assert options == {'add_bos': False, 'special': True}
+                self.checked_prompt = text
+                return list(range(self.prompt_size))
+            return [1, 2]
+        def create_completion(self, **options):
+            assert options['prompt'] == list(range(self.prompt_size)), 'Different prompt dispatched from checked template'
+            self.completions.append(options)
+            return {'choices': [{'finish_reason': self.reason, 'text': 'ข้อความครบทั้งหมด'}]}
+    class CanonicalNative:
+        def __init__(self): self.calls = []
+        def tokenize(self, text): return [1, 2]
+        def chat_prompt_tokens(self, text): return list(range(40))
+        def complete_many(self, jobs, grammar=None, strict_completion=False):
+            assert strict_completion
+            self.calls.extend(jobs)
+            for key, prompt, _ in reversed(jobs): yield key, 'ครบ:' + key[-1]
+        def close(self): pass
+    with tempfile.TemporaryDirectory() as directory:
+        model = Path(directory)
+        (model / 'model.gguf').write_bytes(b'fake model: never loaded')
+        native_path = model / 'fake-native.exe'
+        native_path.write_bytes(b'fake executable: never launched')
+        blocks = [[' first unchanged ', 'second'], ['third', 'fourth', 'fifth'], ['neighbor']]
+        request = {'texts': ['\n'.join(passage) for passage in blocks], 'blocks': blocks,
+                   'scopes': ['joined:2', 'joined:3', 'independent'], 'source': 'en', 'target': 'th',
+                   'canonical': True, 'cache': False, 'progress': True}
+        native = CanonicalNative()
+        probe = Translator(model, 'auto', native_path)
+        probe.engine, probe.using_native, probe.using_cuda = native, True, True
+        events = []
+        values = probe.translate(request, lambda index, text, proof: events.append((index, text, proof)))
+        assert [index for index, _, _ in events] == [2, 1, 0]
+        assert len(native.calls) == 3 and not probe.cache
+        for index, ((key, prompt, output_limit), proof) in enumerate(zip(native.calls, probe.reply_metadata)):
+            assert prompt.endswith(request['texts'][index]) and key[-1] == request['texts'][index]
+            assert 'neighbor' not in prompt if index < 2 else True
+            expected = ''.join(f'{len(text.encode("utf-8"))}:{text}' for text in [request['scopes'][index], *blocks[index]])
+            assert proof['sourceRevision'] == hashlib.sha256(expected.encode('utf-8')).hexdigest().upper()
+            assert proof['finishReason'] == 'stop' and proof['promptTokens'] + output_limit <= 2048
+            assert len(proof['configurationIdentity']) == 64
+        original_identity = probe.reply_metadata[0]['configurationIdentity']
+        probe.translate(request)
+        assert len(native.calls) == 6, 'Worker canonical cache must be disabled; host owns cancellation-safe reuse'
+        output = io.StringIO()
+        serve(probe, io.StringIO(json.dumps(request) + '\n'), output)
+        frames = [json.loads(line) for line in output.getvalue().splitlines()]
+        assert len(frames) == 4 and all('canonical' in frame for frame in frames)
+        assert frames[-1]['activeConfigurationIdentity'] == original_identity
+
+        engine = CanonicalEngine()
+        probe = Translator(model, 'cpu', native_path)
+        probe.engine = engine
+        result = probe.translate(request)
+        assert result == ['ข้อความครบทั้งหมด'] * 3 and len(engine.completions) == 3
+        assert probe.reply_metadata[0]['configurationIdentity'] != original_identity
+        assert not probe.cache
+        engine.prompt_size = 1920
+        probe.translate({**request, 'texts': ['boundary'], 'blocks': [['boundary']], 'scopes': ['independent']})
+        calls = len(engine.completions)
+        engine.prompt_size = 1921
+        try:
+            probe.translate(request)
+            raise AssertionError('Complete-template/output overflow dispatched')
+        except ValueError as error: assert 'complete prompt' in str(error)
+        assert len(engine.completions) == calls
+        engine.prompt_size, engine.reason = 32, 'length'
+        try:
+            probe.translate(request)
+            raise AssertionError('Limit stop became a canonical result')
+        except ValueError as error: assert 'output limit' in str(error)
+        assert not probe.cache and all(proof is None for proof in probe.reply_metadata)
+        for invalid in ({'contexts': ['unrelated'] * 3}, {'cache': True}, {'blocks': [['changed'], *blocks[1:]]}):
+            try:
+                probe.translate({**request, **invalid})
+                raise AssertionError('Canonical source contract accepted rewritten/contextual input')
+            except ValueError: pass
+        probe.close()
+    print('PASS: canonical native/compatibility ordered passages, unrelated-neighbor exclusion, full template capacity, stop/config/source proof, uncached worker and limit rejection.')
 
 if __name__ == '__main__':
     main()

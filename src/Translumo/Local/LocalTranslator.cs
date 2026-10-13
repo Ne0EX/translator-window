@@ -22,6 +22,7 @@ public sealed partial class LocalTranslator : IDisposable
     private Task<string>? _standardError;
     private Task<TranslationReply>? _pendingResponse;
     private int _parallelism = 1;
+    private string? _workerLaunchIdentity;
     private bool _disposed;
 
     public LocalTranslator(string pythonPath, string workerPath, string modelPath)
@@ -84,6 +85,13 @@ public sealed partial class LocalTranslator : IDisposable
             _pendingResponse = responseTask;
             var response = await responseTask.WaitAsync(token).ConfigureAwait(false);
             if (ReferenceEquals(_pendingResponse, responseTask)) _pendingResponse = null;
+            if (canonical is not null)
+            {
+                if (response.CanonicalProofs is null || response.CanonicalProofs.Length != canonical.Count
+                    || !Digest(response.ActiveConfigurationIdentity)) throw InvalidResponse();
+                for (int index = 0; index < canonical.Count; index++)
+                    _ = CanonicalValue(canonical[index], source, target, response.Translations[index], response.CanonicalProofs[index]);
+            }
             responseComplete = true;
             token.ThrowIfCancellationRequested();
             if (response.CallbackError is not null)
@@ -183,7 +191,7 @@ public sealed partial class LocalTranslator : IDisposable
             }
             if (callbackError is null && !callerToken.IsCancellationRequested)
             {
-                try { await progress(responseIndex, translation).ConfigureAwait(false); }
+                try { await progress!(responseIndex, translation).ConfigureAwait(false); }
                 catch (Exception errorFromCallback) { callbackError = errorFromCallback; }
             }
         }
@@ -223,6 +231,7 @@ public sealed partial class LocalTranslator : IDisposable
             info.Environment["TRANSFORMERS_OFFLINE"] = "1";
             info.Environment["HF_HUB_DISABLE_TELEMETRY"] = "1";
             _process = Process.Start(info) ?? throw new InvalidOperationException("Could not start the local translation worker.");
+            _workerLaunchIdentity = RuntimeLaunchIdentity();
             _standardError = _process.StandardError.ReadToEndAsync();
             return _process;
         }
@@ -236,8 +245,13 @@ public sealed partial class LocalTranslator : IDisposable
 
     private void StopWorker()
     {
+        InvalidateCanonicalCache();
         lock (_processLock)
         {
+            if (_pendingResponse is { } abandoned)
+                _ = abandoned.ContinueWith(task => { _ = task.Exception; }, CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+
             if (_process == null)
             {
                 _pendingResponse = null;
@@ -246,6 +260,7 @@ public sealed partial class LocalTranslator : IDisposable
             Kill(_process);
             _process.Dispose();
             _process = null;
+            _workerLaunchIdentity = null;
             _pendingResponse = null;
             Volatile.Write(ref _parallelism, 1);
         }

@@ -147,7 +147,7 @@ class NativeServer:
             rendered = applied.get('prompt') if isinstance(applied, dict) else None
             if not isinstance(rendered, str):
                 raise NativeServerError('Native runtime did not expose its complete chat prompt.')
-            response = self._request('/tokenize', {'content': rendered, 'add_special': False, 'parse_special': True})
+            response = self._request('/tokenize', {'content': rendered, 'add_special': True, 'parse_special': True})
             tokens = response.get('tokens') if isinstance(response, dict) else None
             if not isinstance(tokens, list) or any(not isinstance(token, int) for token in tokens):
                 raise NativeServerError('Native runtime returned invalid complete-prompt tokens.')

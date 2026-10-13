@@ -12,13 +12,39 @@ string worker = Path.Combine(Path.GetTempPath(), "translator-check-" + Guid.NewG
 try
 {
     File.WriteAllText(worker, """
-import json, os, sys, time
+import json, os, sys, time, hashlib
 sys.stdin.reconfigure(encoding="utf-8")
 sys.stdout.reconfigure(encoding="utf-8")
 for line in sys.stdin:
     request = json.loads(line)
     texts = request["texts"]
     translations = [f'{text}|{os.getpid()}' for text in texts]
+    if request.get('canonical'):
+        with open(__file__ + '.calls', 'a', encoding='utf-8') as log:
+            log.write(json.dumps(request) + '\n')
+        proofs = []
+        for blocks, scope in zip(request['blocks'], request['scopes']):
+            value = ''.join(f'{len(text.encode("utf-8"))}:{text}' for text in [scope, *blocks])
+            proofs.append({'sourceRevision': hashlib.sha256(value.encode('utf-8')).hexdigest().upper(),
+                'configurationIdentity': 'A' * 64, 'promptRevision': 'canonical-passage-v1',
+                'glossaryIdentity': 'none', 'finishReason': 'stop',
+                'mangaMode': request['source'].endswith(('-comic', '-vert')),
+                'promptTokens': 40, 'outputTokenLimit': 128, 'contextTokenLimit': 2048})
+        if texts == ['canon-error']:
+            print(json.dumps({'error': 'forced canonical failure'}), flush=True)
+            continue
+        if texts == ['canon-limit']: proofs[0]['finishReason'] = 'length'
+        if texts == ['canon-bad-proof']: proofs[0]['sourceRevision'] = 'B' * 64
+        for index in reversed(range(len(texts))):
+            item = {'index': index, 'translation': translations[index], 'canonical': proofs[index]}
+            print(json.dumps(item), flush=True)
+            if texts == ['canon-duplicate']: print(json.dumps(item), flush=True)
+        if texts == ['canon-slow']: time.sleep(0.4)
+        if texts == ['canon-mismatch']: translations[0] = 'wrong final'
+        print(json.dumps({'translations': translations, 'canonical': proofs,
+            'activeConfigurationIdentity': 'A' * 64, 'parallelism': 4}), flush=True)
+        if texts == ['canon-exit']: break
+        continue
     progress = request.get("progress", False)
     if texts == ["progress-a", "progress-b", "progress-c"] and progress:
         print(json.dumps({"index": 2, "translation": translations[2]}), flush=True)
@@ -129,9 +155,10 @@ for line in sys.stdin:
     using var workerProcess = Process.GetProcessById(finalPid);
     translator.Dispose();
     if (!workerProcess.WaitForExit(5000)) throw new Exception("Dispose did not stop the translation worker.");
+    await CanonicalChecks.Run(args[0], worker);
     Console.WriteLine("PASS: progressive ordering, final validation, cancel/drain reuse, callback drain, protocol restart, and disposal.");
 }
-finally { File.Delete(worker); }
+finally { File.Delete(worker); File.Delete(worker + ".calls"); }
 
 static async Task ExpectInvalid(Func<Task<string[]>> action, string behavior)
 {

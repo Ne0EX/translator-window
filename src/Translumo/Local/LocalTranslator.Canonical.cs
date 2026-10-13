@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Linq;
+using System.IO;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -61,6 +62,25 @@ public sealed partial class LocalTranslator
             device = Environment.GetEnvironmentVariable("LOCAL_TRANSLATOR_DEVICE") ?? "auto",
             promptRevision = CanonicalPromptRevision, glossaryIdentity = "none" });
 
+    private string RuntimeLaunchIdentity()
+    {
+        var paths = new List<string> { _pythonPath, _workerPath, Path.Combine(Path.GetDirectoryName(_workerPath)!, "native_server.py"),
+            Path.GetFullPath(Path.Combine(Path.GetDirectoryName(_workerPath)!, "../.tools/llama-server/llama-server.exe")) };
+        if (Directory.Exists(_modelPath)) paths.AddRange(Directory.GetFiles(_modelPath, "*.gguf").Order(StringComparer.Ordinal));
+        string compatibility = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(_pythonPath)!, "../Lib/site-packages/llama_cpp"));
+        if (Directory.Exists(compatibility)) paths.AddRange(Directory.GetFiles(compatibility, "*", SearchOption.AllDirectories)
+            .Where(path => path.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".py", StringComparison.OrdinalIgnoreCase)).Order(StringComparer.Ordinal));
+        return JsonSerializer.Serialize(new { device = Environment.GetEnvironmentVariable("LOCAL_TRANSLATOR_DEVICE") ?? "auto",
+            files = paths.Select(path => new FileInfo(path)).Select(file => new { file.FullName,
+                length = file.Exists ? file.Length : -1, modified = file.Exists ? file.LastWriteTimeUtc.Ticks : 0 }).ToArray() });
+    }
+
+    private void CheckCanonicalRuntime()
+    {
+        lock (_processLock)
+            if (_process is null || _process.HasExited || _workerLaunchIdentity != RuntimeLaunchIdentity()) StopWorker();
+    }
+
     public async Task<CanonicalTranslation> TranslateCanonicalAsync(CanonicalSourcePassage passage,
         string source, string target, CancellationToken token)
         => (await TranslateCanonicalBatchAsync(new[] { passage }, source, target, token).ConfigureAwait(false))[0];
@@ -70,15 +90,21 @@ public sealed partial class LocalTranslator
         Func<CanonicalPassageResult, Task>? progress = null, IReadOnlyList<CanonicalPassageResult>? retained = null)
     {
         var bindings = CanonicalPassages.Bind(regions, retained);
-        var values = await TranslateCanonicalBatchAsync(bindings.Select(binding => binding.Source).ToArray(), source, target, token).ConfigureAwait(false);
         var result = ImmutableArray.CreateBuilder<CanonicalPassageResult>(bindings.Length);
-        for (int index = 0; index < bindings.Length; index++)
+        for (int offset = 0; offset < bindings.Length;)
         {
-            token.ThrowIfCancellationRequested();
-            var binding = bindings[index];
-            var value = new CanonicalPassageResult(values[index], binding.RegionIndices, binding.SourceOrders, binding.AssociationId);
-            result.Add(value);
-            if (progress is not null) await progress(value).ConfigureAwait(false);
+            int count = Math.Min(Math.Clamp(Parallelism, 1, 4), bindings.Length - offset);
+            var batch = bindings.Skip(offset).Take(count).ToArray();
+            var values = await TranslateCanonicalBatchAsync(batch.Select(binding => binding.Source).ToArray(), source, target, token).ConfigureAwait(false);
+            for (int index = 0; index < count; index++)
+            {
+                token.ThrowIfCancellationRequested();
+                var binding = batch[index];
+                var value = new CanonicalPassageResult(values[index], binding.RegionIndices, binding.SourceOrders, binding.AssociationId);
+                result.Add(value);
+                if (progress is not null) await progress(value).ConfigureAwait(false);
+            }
+            offset += count;
         }
         return result.ToImmutable();
     }
@@ -89,8 +115,20 @@ public sealed partial class LocalTranslator
         ArgumentNullException.ThrowIfNull(passages);
         ArgumentException.ThrowIfNullOrWhiteSpace(source); ArgumentException.ThrowIfNullOrWhiteSpace(target);
         token.ThrowIfCancellationRequested(); ObjectDisposedException.ThrowIf(_disposed, this);
+        CheckCanonicalRuntime();
         if (passages.Count > 64) throw new ArgumentException("At most 64 complete passage jobs may be submitted together.");
         foreach (var passage in passages) { ArgumentNullException.ThrowIfNull(passage); passage.Validate(); }
+        while (true)
+        {
+            Task[] retiring;
+            lock (_canonicalLock) retiring = passages.Select(passage => CanonicalKey(passage, source, target))
+                .Where(key => _canonicalPending.TryGetValue(key, out var item) && item.Batch!.Cancellation.IsCancellationRequested)
+                .Select(key => (Task)_canonicalPending[key].Completion.Task).Distinct().ToArray();
+            if (retiring.Length == 0) break;
+            try { await Task.WhenAll(retiring).WaitAsync(token).ConfigureAwait(false); }
+            catch when (!token.IsCancellationRequested) { }
+            token.ThrowIfCancellationRequested();
+        }
         var batch = new CanonicalBatch();
         var work = new List<CanonicalWork>(passages.Count);
         lock (_canonicalLock)
@@ -168,7 +206,7 @@ public sealed partial class LocalTranslator
         }
         catch (Exception error)
         {
-            StopWorker();
+            InvalidateCanonicalCache();
             lock (_canonicalLock)
             {
                 batch.Complete = true;
