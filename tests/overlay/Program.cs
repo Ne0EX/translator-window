@@ -1029,8 +1029,10 @@ internal static class Program
                     SubtitleStyle.Overwrite, 6, noMarginFrame, japaneseToThai: true);
             }
             catch (SubtitleLayoutException) { noMarginFailed = true; }
-            Require(noMarginFailed && ((Canvas)overlay.Content).Children.Count == 0,
-                "A page without a readable local or margin fit must leave its source visible.");
+            var onPage = ((Canvas)overlay.Content).Children.OfType<Border>().ToArray();
+            Require(!noMarginFailed && !onPage.Any(border => border.Uid == "association-badge")
+                && onPage.Count(border => border.Child is TextBlock { FontSize: >= 12 }) == 1,
+                "Readable text without a margin must be typeset on the page over its source, never as side text.");
 
             var roomyRegions = new[] { new TextRegion("short", new Drawing.Rectangle(350, 450, 160, 50), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) };
             var roomyTranslations = new[] { "\u0e2a\u0e27\u0e31\u0e2a\u0e14\u0e35" };

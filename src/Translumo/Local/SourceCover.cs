@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Linq;
 using System.Threading;
 
 namespace Translumo.Local;
@@ -29,10 +30,13 @@ public sealed class SourceCoverPlan
     public Rectangle PermittedArea { get; }
     public Rectangle FootprintBounds { get; }
     public int CoveredPixelCount { get; }
+    // Open-paper plans keep the original paper pixels; their sampled paper color decides white-paper calibration.
+    internal bool WhitePaper { get; init; }
 
     internal bool IsPlainWhite(CancellationToken token)
     {
         if (Classification != SourceCoverClass.Plain) return false;
+        if (WhitePaper) return true;
         // Sizing calibration tolerates one level of white-paper sampling noise; cover pixels remain unchanged.
         for (int i = 0; i < mask.Length; i++)
         {
@@ -766,7 +770,122 @@ public static class SourceCover
     public static SourceCoverPlan? TryCreate(byte[] sourceBgra32, int width, int height, int stride,
         Rectangle textRegion, Rectangle permittedArea, CancellationToken cancellationToken = default)
         => TryCreateSampled(sourceBgra32, width, height, stride, textRegion, permittedArea, cancellationToken)
-            ?? TryCreateOutlinedDark(sourceBgra32, width, height, stride, textRegion, permittedArea, cancellationToken);
+            ?? TryCreateOutlinedDark(sourceBgra32, width, height, stride, textRegion, permittedArea, cancellationToken)
+            ?? TryCreatePlainPaper(sourceBgra32, width, height, stride, textRegion, cancellationToken);
+
+    // Lettering printed on open, uniform paper (no balloon) with furigana or dots beside the detected box.
+    // Edge sampling fails there because the ruby sits in the sample strips; judge the paper from a wider ring instead.
+    private static SourceCoverPlan? TryCreatePlainPaper(byte[] pixels, int width, int height, int stride,
+        Rectangle text, CancellationToken token)
+    {
+        int margin = Math.Max(16, Math.Min(text.Width, text.Height) / 4);
+        var area = Rectangle.Intersect(Rectangle.Inflate(text, margin, margin), new Rectangle(0, 0, width, height));
+        if (text.Width < 8 || text.Height < 8 || !area.Contains(text) || !IsWithinBudget(area)) return null;
+        int Channel(int x, int y, int c) => pixels[y * stride + x * 4 + c];
+        var ring = new List<(byte B, byte G, byte R)>();
+        for (int y = area.Top; y < area.Bottom; y += 2)
+            for (int x = area.Left; x < area.Right; x += 2)
+                if (!text.Contains(x, y)) ring.Add(((byte)Channel(x, y, 0), (byte)Channel(x, y, 1), (byte)Channel(x, y, 2)));
+        if (ring.Count < 64) return null;
+        byte Median(Func<(byte B, byte G, byte R), byte> pick) { var values = ring.Select(pick).ToArray(); Array.Sort(values); return values[values.Length / 2]; }
+        var paper = new Pixel(Median(p => p.B), Median(p => p.G), Median(p => p.R));
+        if (Math.Min(paper.B, Math.Min(paper.G, paper.R)) < 200
+            || Math.Max(paper.B, Math.Max(paper.G, paper.R)) - Math.Min(paper.B, Math.Min(paper.G, paper.R)) > 16) return null;
+        int Distance(int x, int y) => Math.Max(Math.Abs(Channel(x, y, 0) - paper.B),
+            Math.Max(Math.Abs(Channel(x, y, 1) - paper.G), Math.Abs(Channel(x, y, 2) - paper.R)));
+        if (ring.Count(p => Math.Max(Math.Abs(p.B - paper.B), Math.Max(Math.Abs(p.G - paper.G), Math.Abs(p.R - paper.R))) < 24)
+            < ring.Count * 0.85) return null;
+        // Clean paper beside free lettering is its caption space, like a balloon interior; it is repainted in the same color.
+        var ringArea = area;
+        area = Rectangle.Intersect(Rectangle.Inflate(text, Math.Max(margin, text.Width / 2), margin), new Rectangle(0, 0, width, height));
+        if (!IsWithinBudget(area)) area = ringArea;
+
+        int length = checked(area.Width * area.Height);
+        var ink = new bool[length];
+        for (int y = area.Top; y < area.Bottom; y++)
+        {
+            token.ThrowIfCancellationRequested();
+            for (int x = area.Left; x < area.Right; x++) ink[(y - area.Top) * area.Width + x - area.Left] = Distance(x, y) >= 40;
+        }
+        var mask = new bool[length];
+        var seen = new bool[length];
+        var queue = new int[length];
+        int small = Math.Max(6, Math.Min(text.Width, text.Height) / 3), inkInText = 0, rubyComponents = 0;
+        for (int start = 0; start < length; start++)
+        {
+            if (!ink[start] || seen[start]) continue;
+            token.ThrowIfCancellationRequested();
+            int head = 0, tail = 1, minX = int.MaxValue, minY = int.MaxValue, maxX = -1, maxY = -1;
+            queue[0] = start; seen[start] = true;
+            bool edge = false, touchesText = false;
+            while (head < tail)
+            {
+                int index = queue[head++], x = index % area.Width, y = index / area.Width;
+                minX = Math.Min(minX, x); maxX = Math.Max(maxX, x); minY = Math.Min(minY, y); maxY = Math.Max(maxY, y);
+                edge |= x == 0 || y == 0 || x == area.Width - 1 || y == area.Height - 1;
+                touchesText |= text.Contains(x + area.Left, y + area.Top);
+                for (int dy = -1; dy <= 1; dy++)
+                    for (int dx = -1; dx <= 1; dx++)
+                    {
+                        int nx = x + dx, ny = y + dy;
+                        if (nx < 0 || ny < 0 || nx >= area.Width || ny >= area.Height) continue;
+                        int next = ny * area.Width + nx;
+                        if (!ink[next] || seen[next]) continue;
+                        seen[next] = true; queue[tail++] = next;
+                    }
+            }
+            // Ink from the lettering that runs out of the context is artwork crossing the text: keep the source.
+            if (touchesText && edge) return null;
+            // Glyphs barely overhang their detected box; a stroke reaching well past it is art drawn through the text.
+            int overhang = Math.Max(6, Math.Min(text.Width, text.Height) / 12);
+            if (touchesText && !Rectangle.Inflate(text, overhang, overhang).Contains(
+                    new Rectangle(area.Left + minX, area.Top + minY, maxX - minX + 1, maxY - minY + 1))) return null;
+            bool ruby = !edge && Math.Max(maxX - minX, maxY - minY) + 1 <= small
+                && ringArea.Contains(new Rectangle(area.Left + minX, area.Top + minY, maxX - minX + 1, maxY - minY + 1));
+            if (!touchesText && !ruby) continue;
+            if (!touchesText) rubyComponents++;
+            for (int i = 0; i < tail; i++) mask[queue[i]] = true;
+            if (touchesText) inkInText += tail;
+        }
+        if (inkInText < 16 || inkInText > text.Width * text.Height * .55) return null;
+        // Furigana is a few marks beside the columns; a dense field of small marks is screentone, not paper.
+        long ringPixels = (long)ringArea.Width * ringArea.Height - (long)text.Width * text.Height;
+        if (rubyComponents > Math.Max(8, ringPixels / 400)) return null;
+        var lettering = (bool[])mask.Clone();
+        for (int y = 0; y < area.Height; y++)
+            for (int x = 0; x < area.Width; x++)
+            {
+                if (!mask[y * area.Width + x]) continue;
+                for (int dy = -2; dy <= 2; dy++)
+                    for (int dx = -2; dx <= 2; dx++)
+                    {
+                        int nx = x + dx, ny = y + dy;
+                        if (nx >= 0 && ny >= 0 && nx < area.Width && ny < area.Height) lettering[ny * area.Width + nx] = true;
+                    }
+            }
+        var expanded = (bool[])lettering.Clone();
+        for (int y = area.Top; y < area.Bottom; y++)
+            for (int x = area.Left; x < area.Right; x++)
+                if (Distance(x, y) < 24) expanded[(y - area.Top) * area.Width + x - area.Left] = true;
+        int covered = 0, fx0 = area.Width, fy0 = area.Height, fx1 = -1, fy1 = -1;
+        var rebuilt = new byte[checked(length * 4)];
+        for (int i = 0; i < length; i++)
+        {
+            // Only lettering is repainted; surrounding paper keeps its own pixels so faint tone shows no patch edge.
+            int x0 = i % area.Width + area.Left, y0 = i / area.Width + area.Top;
+            rebuilt[i * 4] = lettering[i] ? paper.B : (byte)Channel(x0, y0, 0);
+            rebuilt[i * 4 + 1] = lettering[i] ? paper.G : (byte)Channel(x0, y0, 1);
+            rebuilt[i * 4 + 2] = lettering[i] ? paper.R : (byte)Channel(x0, y0, 2);
+            rebuilt[i * 4 + 3] = 255;
+            if (!expanded[i]) continue;
+            covered++;
+            int x = i % area.Width, y = i / area.Width;
+            fx0 = Math.Min(fx0, x); fy0 = Math.Min(fy0, y); fx1 = Math.Max(fx1, x); fy1 = Math.Max(fy1, y);
+        }
+        return new SourceCoverPlan(SourceCoverClass.Plain, new Rectangle(0, 0, width, height), area,
+            Rectangle.FromLTRB(area.Left + fx0, area.Top + fy0, area.Left + fx1 + 1, area.Top + fy1 + 1), expanded, rebuilt, covered)
+            { WhitePaper = Math.Min(paper.B, Math.Min(paper.G, paper.R)) >= 240 };
+    }
 
     private static SourceCoverPlan? TryCreateOutlinedDark(byte[] pixels, int width, int height, int stride,
         Rectangle text, Rectangle area, CancellationToken token)

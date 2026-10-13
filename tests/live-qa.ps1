@@ -1,6 +1,7 @@
 # Drives the real app over the local source viewer and keeps the app's own accepted caption-layer exports.
-# Usage: live-qa.ps1 -Pages <folder of page-*.png> -Out <evidence dir> [-Steps "wait:20,pgdn,wait:8,right,wait:20"] [-Stationary 60]
-param([Parameter(Mandatory)][string]$Pages, [Parameter(Mandatory)][string]$Out,
+# Usage: live-qa.ps1 (-Pages <folder of page-*.png> | -Window <title substring>) -Out <evidence dir> [-Steps "..."] [-Stationary 60]
+# -Window attaches to an already open source application (for example a browser) instead of the local viewer.
+param([string]$Pages, [Parameter(Mandatory)][string]$Out, [string]$Window,
       [string]$Steps = "wait:25,pgdn,wait:12,pgup,wait:12,right,wait:25", [int]$Stationary = 0)
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
@@ -66,13 +67,21 @@ function Note([string]$line) { $stamp = (Get-Date).ToString("HH:mm:ss.fff"); $lo
 
 $viewerProcess = $null; $appProcess = $null; $hidden = @()
 try {
-    $viewerProcess = Start-Process -FilePath (Join-Path $root "artifacts\source-viewer\MangaCheck.exe") -PassThru -WindowStyle Normal `
-        -ArgumentList @("--source-viewer", "--root", "`"$root`"", "--pages", "`"$Pages`"")
-    $viewer = Find-Window "Local manga source viewer" $viewerProcess.Id
+    if ($Window) {
+        $viewer = $A::RootElement.FindAll($Tree::Children, [System.Windows.Automation.Condition]::TrueCondition) |
+            Where-Object { "$($_.Current.Name)".Contains($Window) } | Select-Object -First 1
+        if (-not $viewer) { throw "No open window titled '*$Window*'." }
+        $viewerTitle = $viewer.Current.Name
+    } else {
+        $viewerProcess = Start-Process -FilePath (Join-Path $root "artifacts\source-viewer\MangaCheck.exe") -PassThru -WindowStyle Normal `
+            -ArgumentList @("--source-viewer", "--root", "`"$root`"", "--pages", "`"$Pages`"")
+        $viewer = Find-Window "Local manga source viewer" $viewerProcess.Id
+        $viewerTitle = "Local manga source viewer"
+    }
     $viewerHandle = [IntPtr]$viewer.Current.NativeWindowHandle
     # The app lists only visible windows; hide other viewers so the title match cannot pick a stale one.
     $hidden = @($A::RootElement.FindAll($Tree::Children, [System.Windows.Automation.Condition]::TrueCondition) |
-        Where-Object { "$($_.Current.Name)".StartsWith("Local manga source viewer") -and $_.Current.ProcessId -ne $viewerProcess.Id } |
+        Where-Object { -not $Window -and "$($_.Current.Name)".StartsWith("Local manga source viewer") -and $_.Current.ProcessId -ne $viewerProcess.Id } |
         ForEach-Object { [IntPtr]$_.Current.NativeWindowHandle })
     foreach ($handle in $hidden) { [LiveQaNative]::ShowWindow($handle, 6) | Out-Null }
     $appProcess = Start-Process -FilePath (Join-Path $root "src\Translumo\bin\Release\net8.0-windows10.0.19041.0\win-x64\Translumo.exe") -PassThru
@@ -81,7 +90,7 @@ try {
     Start-Sleep -Milliseconds 500
     (Named $app "Refresh").GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
     Start-Sleep -Milliseconds 500
-    Select-Item (Combo $app "Application window") { param($n) $n -like "*Local manga source viewer*" }
+    Select-Item (Combo $app "Application window") { param($n) $n -eq $viewerTitle -or (-not $Window -and $n -like "*Local manga source viewer*") }
     Select-Item (Combo $app "Subtitle style") { param($n) $n -like "*overwrite*" }
     New-Item -ItemType File -Force (Join-Path $evidence "request"), (Join-Path $evidence "trace-request") | Out-Null
     (Named $app "Start translation").GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()

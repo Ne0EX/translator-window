@@ -46,6 +46,41 @@ internal static partial class Program
                 VerifyCanonicalDistribution(Value(args, "--diagnostics"));
                 return 0;
             }
+            if (Value(args, "--cover-probe") is { } probeImage)
+            {
+                // Diagnostic: which cover planner accepts one region of a saved view, at several mask paddings.
+                var view = new BitmapImage(new Uri(Path.GetFullPath(probeImage)));
+                var bgra = new FormatConvertedBitmap(view, PixelFormats.Bgra32, null, 0);
+                var probePixels = Pixels(bgra);
+                var r = Value(args, "--region")!.Split(',').Select(int.Parse).ToArray();
+                var text = new Drawing.Rectangle(r[0], r[1], r[2], r[3]);
+                foreach (int grow in new[] { 0, 3, 6, 10 })
+                foreach (int pad in new[] { 6, 4 })
+                {
+                    Console.Write($"grow {grow} ");
+                    text = Drawing.Rectangle.Inflate(new Drawing.Rectangle(r[0], r[1], r[2], r[3]), grow, grow);
+                    var mask = Drawing.Rectangle.Inflate(text, pad, pad);
+                    mask.Intersect(new Drawing.Rectangle(0, 0, bgra.PixelWidth, bgra.PixelHeight));
+                    var footprint = SourceCover.TryCreate(probePixels, bgra.PixelWidth, bgra.PixelHeight, bgra.PixelWidth * 4, text, mask);
+                    var search = Drawing.Rectangle.Inflate(text, 96, Math.Max(96, text.Height));
+                    search.Intersect(new Drawing.Rectangle(0, 0, bgra.PixelWidth, bgra.PixelHeight));
+                    var bubble = SourceCover.TryCreateBubble(probePixels, bgra.PixelWidth, bgra.PixelHeight, text, search, footprint,
+                        new[] { text }, _ => true, default);
+                    if (footprint is not null && grow == 0 && pad == 6)
+                    {
+                        var a = footprint.PermittedArea;
+                        for (int y = a.Top; y < a.Bottom; y += Math.Max(1, a.Height / 12))
+                        {
+                            int run = 0, best = 0;
+                            for (int x = a.Left; x < a.Right; x++) { run = footprint.Covers(x, y) ? run + 1 : 0; best = Math.Max(best, run); }
+                            Console.WriteLine($"  row {y}: longest covered run {best}/{a.Width}");
+                        }
+                        Console.WriteLine($"  letter height {SourceCover.EstimateLetterHeight(probePixels, bgra.PixelWidth, bgra.PixelHeight, text, default)} plainWhite {footprint.IsPlainWhite(default)}");
+                    }
+                    Console.WriteLine($"pad {pad}: footprint={(footprint is null ? "null" : footprint.Classification + " complete=" + footprint.FootprintBounds)} bubble={(bubble is null ? "null" : bubble.Classification.ToString())}");
+                }
+                return 0;
+            }
             _inspectPaintedBounds = args.Contains("--painted-bounds");
             if (args.Contains("--placement-footprint-check"))
             {
@@ -660,6 +695,12 @@ internal static partial class Program
                     "Auto completion through the existing renderer must match a fresh complete layout.");
                 Verify(arrivingScale, arrivingResult);
                 if (sourceScaleOnly) continue;
+                var primary = Forms.Screen.PrimaryScreen?.Bounds ?? Drawing.Rectangle.Empty;
+                if (primary.Width < 3840 || primary.Height < 2160)
+                {
+                    Console.WriteLine($"SKIP large and 4K capture controls: need a 3840x2160 primary display, this one is {primary.Width}x{primary.Height}.");
+                    continue;
+                }
                 var largeBubble = fixture with { Id = "large-capture-closed-bubble", Background = "private",
                     Width = 1800, Height = 1200, Dpi = 144,
                     Regions = new[] { fixture.Regions[0] with { Bounds = new Box(875, 355, 150, 622),
@@ -1433,8 +1474,11 @@ internal static partial class Program
                     allowLayoutRejection: true);
                 Require(Pixels(connectedArtworkResult.Rendered)[(160 * fixture.Width + 252) * 4] == 18,
                     "Artwork connected through lettering must remain visible outside the text region.");
-                Require(Pixels(connectedArtworkResult.Rendered)[(215 * fixture.Width + 280) * 4] == 18,
-                    "A rejected source cover must not authorize caption paint over artwork inside the text region.");
+                // Readable text is typeset on the page: only the lettering box itself may be patched, never art outside it.
+                var artCaption = connectedArtworkResult.Items.Where(item => item.Kind is "caption" or "cover").ToArray();
+                Require(artCaption.All(item => Drawing.Rectangle.Inflate(fixture.Regions[0].Bounds.Drawing, 2, 2).Contains(item.Bounds.Drawing)
+                        || item.Background == "#00FFFFFF"),
+                    "A rejected source cover may patch only the lettering box; anything wider must be a transparent halo caption.");
                 foreach (bool narrowGlyph in new[] { false, true })
                 {
                     var glyphPixels = Pixels(frame);
@@ -1990,7 +2034,7 @@ internal static partial class Program
             }
             var canvas = (Canvas)overlay.Content;
             var desktop = Forms.SystemInformation.VirtualScreen;
-            var transform = HwndSource.FromHwnd(new WindowInteropHelper(overlay).Handle)?.CompositionTarget?.TransformFromDevice
+            var transform = HwndSource.FromHwnd(new WindowInteropHelper(overlay).EnsureHandle())?.CompositionTarget?.TransformFromDevice
                 ?? throw new InvalidOperationException("Subtitle overlay has no display transform.");
             var visuals = canvas.Children.OfType<Border>().ToArray();
             if (overrideStyle?.Effect == CaptionEffect.None)
@@ -2073,8 +2117,11 @@ internal static partial class Program
                 overlay.Render(capture, regions, translations, SubtitleStyle.Overwrite, 6, obstructed,
                     japaneseToThai, captionStyle: captionStyle, canonicalPassages: canonical);
                 overlay.UpdateLayout();
-                Require(canvas.Children.OfType<Border>().Any(border => border.Uid == "association-badge"),
-                    "Text over artwork must first use a readable margin in the changed-view check.");
+                var overArt = canvas.Children.OfType<Border>().ToArray();
+                Require(!overArt.Any(border => border.Uid == "association-badge")
+                    && Enumerable.Range(0, regions.Length).All(index => overArt.Any(border => Equals(border.Tag, index)
+                        && border.Child is TextBlock { FontSize: >= 12 })),
+                    "Readable text over artwork must be typeset on the page over its source, never as side text.");
                 overlay.Render(capture, regions, translations, SubtitleStyle.Overwrite, 6, frame,
                     japaneseToThai, captionStyle: captionStyle, canonicalPassages: canonical);
                 overlay.UpdateLayout();

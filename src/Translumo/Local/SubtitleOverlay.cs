@@ -536,6 +536,7 @@ public sealed class SubtitleOverlay : Window
             deferredAuto.UnionWith(unavailableAuto);
         }
         var passageFollowers = new HashSet<int>();
+        var stickerPatches = new Dictionary<int, (Border Border, Drawing.Rectangle Bounds)>();
         foreach (var passage in canonicalByRegion.Values.Distinct())
         {
             if (passage.RegionIndices.Any(index => !translationReady[index]))
@@ -692,8 +693,10 @@ public sealed class SubtitleOverlay : Window
                     foreach (int index in indices) deferredAuto.Add(index);
                     continue;
                 }
-                double groupSize = indices.All(enlarged.ContainsKey)
-                    ? SubtitleLayout.BodySize(indices.Select(index => enlarged[index])) : baseline;
+                // A passage's own measured lettering sets its size; small unrelated text (site UI, asides) must not shrink it.
+                double groupSize = indices.All(letterHeights.ContainsKey)
+                    ? Math.Max(baseline, SubtitleLayout.BodySize(indices.Select(index => letterHeights[index])))
+                    : indices.All(enlarged.ContainsKey) ? SubtitleLayout.BodySize(indices.Select(index => enlarged[index])) : baseline;
                 var trial = new List<Drawing.Rectangle>();
                 if (canonicalByRegion.TryGetValue(indices[0], out var canonical))
                 {
@@ -768,6 +771,83 @@ public sealed class SubtitleOverlay : Window
                     autoPlans[indices[block]] = plan?[block];
                 if (plan is not null) reserved.AddRange(plan.Select(caption => caption.Bounds));
             }
+        }
+
+        // Readable source keeps its translation on the page: an opaque paper-colored caption over the whole source
+        // lettering, at the source's scale, before any side-text fallback. Other text and captions stay untouched.
+        PlannedCaption? Sticker(int index, string value)
+        {
+            var source = sources[index];
+            if (string.IsNullOrWhiteSpace(value) || value.Length > MaxCaptionLength || source.Width <= 0 || source.Height <= 0) return null;
+            var appearance = CaptionAppearance(regionStyles[index], sourceCovers[index]?.Background);
+            bool thai = value.Any(character => character is >= '฀' and <= '๿');
+            var words = thai ? ThaiWords(value) : value.Split(' ').Select((word, at) => at == 0 ? word : " " + word).ToArray();
+            var others = sources.Where((_, other) => other != index).Concat(placed).ToArray();
+            double sourceScale = letterHeights.TryGetValue(index, out var measured) ? measured
+                : Math.Min(source.Width, source.Height) * scaleY * 0.8;
+            var paperColor = sourceCovers[index]?.Background is { A: > 0 } background ? background : Colors.White;
+            var paper = new SolidColorBrush(paperColor);
+            paper.Freeze();
+            // First an opaque paper box that may grow only over clean paper; over artwork, as in a printed edition, only
+            // the lettering is patched and the Thai is typeset over the art with a paper halo.
+            foreach (bool overArt in new[] { false, true })
+            for (double size = Math.Clamp(Math.Round(sourceScale), 12, 40); size >= 12; size--)
+                foreach (double factor in new[] { 1.0, 1.5, 2.0, 2.5, 3.0 })
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    workBudget.CheckPlacement();
+                    Effect? halo = null;
+                    if (overArt)
+                    {
+                        halo = new DropShadowEffect { Color = paperColor, BlurRadius = 6, ShadowDepth = 0, Opacity = 1 };
+                        halo.Freeze();
+                    }
+                    var text = new TextBlock { Text = value, FontFamily = appearance.Font, FontWeight = appearance.Weight,
+                        FontSize = size, Language = XmlLanguage.GetLanguage(thai ? "th-TH" : "en-US"),
+                        Foreground = appearance.Foreground, Effect = halo ?? appearance.Effect, Padding = appearance.Padding,
+                        TextWrapping = TextWrapping.NoWrap, TextAlignment = TextAlignment.Center,
+                        VerticalAlignment = VerticalAlignment.Center };
+                    double widthDip = Math.Max(source.Width * scaleX, Math.Max(source.Width, source.Height) * scaleX * factor / 3);
+                    if (!WrapWords(text, words, widthDip, null, cancellationToken)) continue;
+                    text.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                    int w = Math.Max(source.Width, (int)Math.Ceiling((text.DesiredSize.Width + 8) / scaleX));
+                    int h = Math.Max(source.Height, (int)Math.Ceiling((text.DesiredSize.Height + 8) / scaleY));
+                    var bounds = new Drawing.Rectangle(source.Left + source.Width / 2 - w / 2, source.Top + source.Height / 2 - h / 2, w, h);
+                    if (!captureBounds.Contains(bounds) || others.Any(other => other.IntersectsWith(bounds))) continue;
+                    if (!overArt && !source.Contains(bounds)
+                        && !MostlyPaper(bounds, source, paperColor)) continue;
+                    if (overArt)
+                    {
+                        var patch = source;
+                        patch.Intersect(captureBounds);
+                        stickerPatches[index] = (new Border { Tag = index, Background = paper }, patch);
+                    }
+                    return new(new Border { Tag = index, Background = overArt ? Brushes.Transparent : paper,
+                        Padding = new Thickness(4 * scaleX, 4 * scaleY, 4 * scaleX, 4 * scaleY), Child = text }, bounds, size, text.Text);
+                }
+            return null;
+        }
+
+        bool MostlyPaper(Drawing.Rectangle bounds, Drawing.Rectangle source, Color paper)
+        {
+            if (backgroundPixels is null) return false;
+            int near = 0, total = 0, ink = 0;
+            for (int y = bounds.Top; y < bounds.Bottom; y += 2)
+                for (int x = bounds.Left; x < bounds.Right; x += 2)
+                {
+                    if (source.Contains(x, y)) continue;
+                    int lx = x - captureBounds.X, ly = y - captureBounds.Y;
+                    if (lx < 0 || ly < 0 || lx >= captureBounds.Width || ly >= captureBounds.Height) continue;
+                    int at = (ly * captureBounds.Width + lx) * 4;
+                    total++;
+                    int distance = Math.Max(Math.Abs(backgroundPixels[at] - paper.B), Math.Max(Math.Abs(backgroundPixels[at + 1] - paper.G),
+                        Math.Abs(backgroundPixels[at + 2] - paper.R)));
+                    if (distance < 24) near++;
+                    else if (distance >= 40) ink++;
+                }
+            workBudget.SampleBackgroundRow(total);
+            // Clean paper: light noise is fine, but any real stroke (art line, screentone) under the box is not.
+            return total > 0 && near >= total * 0.97 && ink <= total / 200;
         }
 
         PlannedCaption? FitAutoBlock(int index, double size, Drawing.Rectangle[] reserved, string? canonicalValue = null)
@@ -898,9 +978,11 @@ public sealed class SubtitleOverlay : Window
             if (deferredAuto.Contains(i)) continue;
             if (autoPlans.TryGetValue(i, out var planned))
             {
+                planned ??= canonicalByRegion.ContainsKey(i) ? null : Sticker(i, translation);
                 if (planned is null) marginIndices.Add(i);
                 else
                 {
+                    if (stickerPatches.TryGetValue(i, out var autoPatch)) visuals.Add(autoPatch);
                     placed.Add(planned.Bounds);
                     visuals.Add((planned.Caption, planned.Bounds));
                     if (cacheCaptions) captionCache[i] = new CachedCaption(translation, regions[i].Text, source,
@@ -1001,6 +1083,7 @@ public sealed class SubtitleOverlay : Window
                     && candidate.Width > 0 && candidate.Height > 0)
                 .Concat(placed).ToArray();
             Border? caption = null;
+            bool stickered = false;
             Drawing.Rectangle? position = null;
             double selectedFontSize = 0;
             string displayText = translation;
@@ -1134,6 +1217,12 @@ public sealed class SubtitleOverlay : Window
                 }
                 if (caption is not null) break;
             }
+            if ((caption is null || position is null) && style == SubtitleStyle.Overwrite
+                && !canonicalByRegion.ContainsKey(i) && Sticker(i, translation) is { } sticker)
+            {
+                caption = sticker.Caption; position = sticker.Bounds; selectedFontSize = sticker.FontSize; displayText = sticker.Text;
+                stickered = true;
+            }
             if (caption is null || position is null)
             {
                 if ((thai || japaneseToThai) && style == SubtitleStyle.Overwrite && frame is not null)
@@ -1145,10 +1234,13 @@ public sealed class SubtitleOverlay : Window
                 }
                 throw new SubtitleLayoutException(backgroundRejected);
             }
+            if (stickered && stickerPatches.TryGetValue(i, out var patch)) visuals.Add(patch);
             placed.Add(position.Value);
             visuals.Add((caption, position.Value));
-            if (cacheCaptions) captionCache[i] = new CachedCaption(translation, regions[i].Text, source,
+            // A sticker is this frame's fallback; a changed frame must refit rather than reuse its geometry.
+            if (cacheCaptions && !stickered) captionCache[i] = new CachedCaption(translation, regions[i].Text, source,
                 caption, position.Value, null, Drawing.Rectangle.Empty, selectedFontSize, displayText, neighborCovers);
+            else captionCache.Remove(i);
         }
 
         if (marginIndices.Count > 0)
