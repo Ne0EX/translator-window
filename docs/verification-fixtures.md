@@ -70,6 +70,16 @@ proposition scope only. T01 does not require a human or native reviewer by name.
 Canonical Thai judgments, complete visible-text coverage, exact visual safety,
 and untouched tuning provenance remain open.
 
+A separate frozen private target-meaning draft covers all 100 source IDs before
+observing application recognition or translation outputs. It provides 99 full
+Thai reference drafts and one explicitly ambiguous partial reference. Thirty-one
+entries carry 33 meaning ambiguity notes. The draft records 153 required source
+proposition constraints, actors and recipients, negation scopes, numbers and
+thresholds, identity/relationship requirements, acceptable paraphrases, and 203
+critical failure descriptions. Source and target artifacts have separate hashes
+and integrity checks. The Thai references are awaiting independent review; they
+are not yet counted as accepted canonical targets or cleared untouched holdouts.
+
 Thirty passages remain reserved before new tuning as holdout candidates. No
 recorded tuning exposure was found for the first six pages in the inspected
 repository evidence, but undocumented history remains unknown: the candidates
