@@ -1786,25 +1786,22 @@ internal static partial class Program
         using var ownedTranslator = sharedTranslator is null ? CreateProcessingTranslator(root) : null;
         var translator = sharedTranslator ?? ownedTranslator!;
         string[] translations;
+        System.Collections.Immutable.ImmutableArray<CanonicalPassageResult> canonical;
         _processingMeasurement?.Begin("translation-call");
         try
         {
-            var ready = TextRegion.TranslationReady(regions);
-            int[] indices = Enumerable.Range(0, regions.Count).Where(index => ready[index]).ToArray();
-            var texts = indices.Select(index => regions[index].Text).ToArray();
-            var contexts = TextRegion.Contexts(regions);
-            var selectedContexts = indices.Select(index => contexts[index]).ToArray();
-            _processingMeasurement?.TranslationRequest(texts, selectedContexts, input.SourceLanguage, input.TargetLanguage);
-            string[] values = _processingMeasurement is null
-                ? translator.TranslateAsync(texts, input.SourceLanguage, input.TargetLanguage, cancellation.Token, selectedContexts).GetAwaiter().GetResult()
-                : translator.TranslateProgressiveAsync(texts, input.SourceLanguage, input.TargetLanguage, (index, text) => {
-                    _processingMeasurement.Record("translation-region-ready", new { index = indices[index], characterCount = text.Length });
-                    if (!_processingMeasurement.TranslationOwnersObserved) { _processingMeasurement.TranslationOwnersObserved = true; _processingMeasurement.Inventory("first-translation-ready"); }
-                    return System.Threading.Tasks.Task.CompletedTask;
-                }, cancellation.Token, selectedContexts).GetAwaiter().GetResult();
+            var bindings = CanonicalPassages.Bind(regions);
+            _processingMeasurement?.TranslationRequest(bindings.Select(binding => binding.Source.SourceText).ToArray(),
+                bindings.Select(binding => binding.Source.Scope).ToArray(), input.SourceLanguage, input.TargetLanguage);
+            canonical = translator.TranslatePassagesAsync(regions, input.SourceLanguage, input.TargetLanguage, cancellation.Token, passage => {
+                _processingMeasurement?.Record("translation-region-ready", new { index = passage.RegionIndices[0], characterCount = passage.Translation.Text.Length });
+                if (_processingMeasurement is { TranslationOwnersObserved: false }) { _processingMeasurement.TranslationOwnersObserved = true; _processingMeasurement.Inventory("first-translation-ready"); }
+                return System.Threading.Tasks.Task.CompletedTask;
+            }).GetAwaiter().GetResult();
             translations = new string[regions.Count];
             Array.Fill(translations, "");
-            for (int i = 0; i < indices.Length; i++) translations[indices[i]] = values[i];
+            foreach (var passage in canonical.Where(passage => passage.Translation.Source.Blocks.Length == 1))
+                translations[passage.RegionIndices[0]] = passage.Translation.Text;
         }
         catch (Exception error)
         {
@@ -1828,7 +1825,7 @@ internal static partial class Program
             }).ToArray(), false, false, detected ?? Array.Empty<Box>(), AutoStyle: input.AutoStyle);
         ReplayResult result;
         _processingMeasurement?.Begin("replay-call");
-        try { result = Replay(fixture, frame); _processingMeasurement?.End("replay-call", true); }
+        try { result = Replay(fixture, frame, canonical: canonical); _processingMeasurement?.End("replay-call", true); }
         catch (SubtitleLayoutException error)
         {
             _processingMeasurement?.End("replay-call", false);
@@ -1878,7 +1875,7 @@ internal static partial class Program
 
     private static ReplayResult Replay(ReplayCase fixture, BitmapSource frame, bool performance = false,
         bool allowMissing = false, bool allowLayoutRejection = false, int? pendingRegionIndex = null,
-        CaptionStyleProfile? overrideStyle = null)
+        CaptionStyleProfile? overrideStyle = null, IReadOnlyList<CanonicalPassageResult>? canonical = null)
     {
         var screen = Forms.Screen.PrimaryScreen?.Bounds ?? throw new InvalidOperationException("No primary display is available.");
         Require(fixture.Width <= screen.Width && fixture.Height <= screen.Height,
@@ -1944,7 +1941,7 @@ internal static partial class Program
             {
                 overlay.Render(capture, regions, fixture.Regions.Select(region => region.Translation).ToArray(),
                     SubtitleStyle.Overwrite, 6, frame, japaneseToThai, allowMissingTranslations: allowMissing,
-                    captionStyle: captionStyle);
+                    captionStyle: captionStyle, canonicalPassages: canonical);
             }
             catch (SubtitleLayoutException) when (allowLayoutRejection)
             {
@@ -1967,7 +1964,7 @@ internal static partial class Program
                     nextFrame.Freeze();
                     var watch = Stopwatch.StartNew();
                     overlay.Render(capture, regions, translations, SubtitleStyle.Overwrite, 6, nextFrame,
-                        japaneseToThai, captionStyle: captionStyle);
+                        japaneseToThai, captionStyle: captionStyle, canonicalPassages: canonical);
                     overlay.UpdateLayout();
                     watch.Stop();
                     elapsed[iteration] = watch.Elapsed.TotalMilliseconds;
@@ -2018,7 +2015,7 @@ internal static partial class Program
                         $"{fixture.Id}/{id}: heading needs a sampled fill, solid glyph stroke and glow.");
                 }
                 overlay.Render(capture, regions, fixture.Regions.Select(region => region.Translation).ToArray(),
-                    SubtitleStyle.Overwrite, 6, frame, japaneseToThai, captionStyle: captionStyle);
+                    SubtitleStyle.Overwrite, 6, frame, japaneseToThai, captionStyle: captionStyle, canonicalPassages: canonical);
                 overlay.UpdateLayout();
                 Require(visuals.Where(border => border.Child is TextBlock).All(border => canvas.Children.Contains(border)),
                     $"{fixture.Id}: unchanged headings must reuse their visuals.");
@@ -2046,7 +2043,7 @@ internal static partial class Program
             if (pendingRegionIndex is not null)
             {
                 overlay.Render(capture, regions, fixture.Regions.Select(region => region.Translation).ToArray(),
-                    SubtitleStyle.Overwrite, 6, frame, japaneseToThai, captionStyle: captionStyle);
+                    SubtitleStyle.Overwrite, 6, frame, japaneseToThai, captionStyle: captionStyle, canonicalPassages: canonical);
                 overlay.UpdateLayout();
                 var repeatedVisuals = canvas.Children.OfType<Border>().ToArray();
                 var repeatedItems = repeatedVisuals.Select(border => SceneItem.From(border, fixture, capture,
@@ -2064,12 +2061,12 @@ internal static partial class Program
                 var obstructed = BuildFrame(fixture with { Background = "dense-margins" });
                 var translations = fixture.Regions.Select(region => region.Translation).ToArray();
                 overlay.Render(capture, regions, translations, SubtitleStyle.Overwrite, 6, obstructed,
-                    japaneseToThai, captionStyle: captionStyle);
+                    japaneseToThai, captionStyle: captionStyle, canonicalPassages: canonical);
                 overlay.UpdateLayout();
                 Require(canvas.Children.OfType<Border>().Any(border => border.Uid == "association-badge"),
                     "Text over artwork must first use a readable margin in the changed-view check.");
                 overlay.Render(capture, regions, translations, SubtitleStyle.Overwrite, 6, frame,
-                    japaneseToThai, captionStyle: captionStyle);
+                    japaneseToThai, captionStyle: captionStyle, canonicalPassages: canonical);
                 overlay.UpdateLayout();
                 var restored = canvas.Children.OfType<Border>()
                     .Select(border => SceneItem.From(border, fixture, capture, desktop, transform)).ToArray();
@@ -2092,7 +2089,7 @@ internal static partial class Program
                 if (fixture.Background == "display-band")
                 {
                     overlay.Render(capture, regions, fixture.Regions.Select(region => region.Translation).ToArray(),
-                        SubtitleStyle.Overwrite, 6, frame, japaneseToThai, captionStyle: captionStyle);
+                        SubtitleStyle.Overwrite, 6, frame, japaneseToThai, captionStyle: captionStyle, canonicalPassages: canonical);
                     var changedPixels = Pixels(frame);
                     foreach (var region in fixture.Regions)
                         Paint(changedPixels, fixture.Width, fixture.Height, region.Bounds.Drawing,
@@ -2101,7 +2098,7 @@ internal static partial class Program
                         PixelFormats.Bgra32, null, changedPixels, fixture.Width * 4);
                     changed.Freeze();
                     overlay.Render(capture, regions, fixture.Regions.Select(region => region.Translation).ToArray(),
-                        SubtitleStyle.Overwrite, 6, changed, japaneseToThai, captionStyle: captionStyle);
+                        SubtitleStyle.Overwrite, 6, changed, japaneseToThai, captionStyle: captionStyle, canonicalPassages: canonical);
                     overlay.UpdateLayout();
                     Require(canvas.Children.OfType<Border>().Select(border => border.Child).OfType<TextBlock>()
                         .All(text => text.Foreground is not LinearGradientBrush),
