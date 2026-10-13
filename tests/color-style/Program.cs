@@ -11,6 +11,9 @@ using System.Windows.Media;
 using Translumo.Local;
 using DrawingColor = System.Drawing.Color;
 using MediaColor = System.Windows.Media.Color;
+using Brush = System.Windows.Media.Brush;
+using Brushes = System.Windows.Media.Brushes;
+using Pen = System.Windows.Media.Pen;
 
 internal static class Program
 {
@@ -38,6 +41,7 @@ internal static class Program
             CheckBoundedCover();
             CheckCancellation();
             CheckCaptionStyles();
+        CheckSourceStyleEvidence();
             Console.WriteLine("PASS: qualified source covers and accessible caption styles.");
             if (args.Length == 2 && args[0] == "--src01") CheckSrc01(args[1]);
         }
@@ -291,17 +295,17 @@ internal static class Program
             new TextRegion("wide heading", new Rectangle(10, 10, 360, 48)));
         var body = CaptionStyles.ForRegion(automatic,
             new TextRegion("dialogue", new Rectangle(10, 80, 160, 54)));
-        Require(headline.Role == CaptionRole.Emphasis && headline.Weight == FontWeights.Bold
-            && body.Role == CaptionRole.Dialogue && body.Weight == FontWeights.Normal,
-            "Automatic styling must keep body text readable and give only an obvious wide heading emphasis.");
+        Require(headline.Role == CaptionRole.Auto && headline.Weight == FontWeights.Normal
+            && body.Role == CaptionRole.Auto && body.Weight == FontWeights.Normal,
+            "Source geometry alone must not infer role or weight.");
         Require(CaptionStyles.ForRegion(dialogue,
                 new TextRegion("explicit override", new Rectangle(10, 10, 360, 48))).Role == CaptionRole.Dialogue,
             "An explicit caption role must override automatic source cues.");
         var darkNarration = CaptionStyles.ForRegion(automatic,
             new TextRegion("narration", new Rectangle(10, 10, 120, 220)), narration: true);
-        Require(darkNarration.Role == CaptionRole.Narration && darkNarration.Weight == FontWeights.SemiBold
+        Require(darkNarration.Role == CaptionRole.Auto && darkNarration.Weight == FontWeights.Normal
             && darkNarration.Foreground == Colors.Black && darkNarration.Effect == CaptionEffect.Outline,
-            "Qualified gradient narration must retain an outlined, stronger body style in Auto.");
+            "A gradient alone must not infer narration or stronger weight.");
         Require(CaptionStyles.ForRegion(dialogue,
             new TextRegion("explicit", new Rectangle(10, 10, 120, 220)), narration: true) == dialogue,
             "Automatic narration cues must preserve an explicit caption preset.");
@@ -318,6 +322,136 @@ internal static class Program
             && compatible.CaptionWeight == "Normal" && compatible.CaptionForeground == "#FF000000"
             && compatible.CaptionEffect == "Outline" && compatible.Overwrite,
             "A missing caption-style setting must retain the dialogue default for existing installations.");
+    }
+
+    private static void CheckSourceStyleEvidence()
+    {
+        const int width = 160, height = 80;
+        byte[] Make(byte core, byte halo, byte paper = 100, int outlineWidth = 1)
+        {
+            var pixels = new byte[width * height * 4];
+            void Paint(Rectangle area, byte color)
+            {
+                for (int y = area.Top; y < area.Bottom; y++) for (int x = area.Left; x < area.Right; x++)
+                {
+                    int i = (y * width + x) * 4;
+                    pixels[i] = pixels[i + 1] = pixels[i + 2] = color; pixels[i + 3] = 255;
+                }
+            }
+            Paint(new Rectangle(0, 0, width, height), paper);
+            for (int glyph = 0; glyph < 3; glyph++)
+            {
+                int x = 20 + glyph * 42;
+                var strokes = new[] { new Rectangle(x, 20, 8, 32), new Rectangle(x + 16, 20, 8, 32), new Rectangle(x + 8, 32, 8, 8) };
+                foreach (var stroke in strokes) Paint(Rectangle.Inflate(stroke, outlineWidth, outlineWidth), halo);
+                foreach (var stroke in strokes) Paint(stroke, core);
+            }
+            return pixels;
+        }
+        var light = SourceStyleCache.Analyze(Make(255, 0), width, height);
+        var dark = SourceStyleCache.Analyze(Make(0, 255), width, height);
+        Require(light.Foreground == Colors.White && light.Outline == Colors.Black
+            && dark.Foreground == Colors.Black && dark.Outline == Colors.White,
+            "Glyph cores must establish both ink polarities independently of halo area and paper.");
+        var paperMatchedCore = SourceStyleCache.Analyze(Make(255, 0, paper: 255), width, height);
+        Require(paperMatchedCore.ForegroundConfidence == SourceStyleConfidence.Unknown,
+            "White cores matching white paper remain explicitly unknown; paper counters cannot establish ink.");
+        var uncertain = SourceStyleCache.Analyze(Make(255, 0, outlineWidth: 5), width, height);
+        Require((uncertain.Foreground is null || uncertain.Foreground == Colors.White) && uncertain.ScaleConfidence == SourceStyleConfidence.Qualified,
+            "Thick halos must retain independent scale and qualify white or remain unknown, never establish black ink.");
+        var mixedPixels = Make(255, 0);
+        for (int y = 18; y < 54; y++) for (int x = 60; x < 88; x++)
+        { int at = (y * width + x) * 4; if (mixedPixels[at] != 100)
+            mixedPixels[at] = mixedPixels[at + 1] = mixedPixels[at + 2] = (byte)(255 - mixedPixels[at]); }
+        var mixed = SourceStyleCache.Analyze(mixedPixels, width, height);
+        Require(mixed.Foreground is null && mixed.ScaleConfidence == SourceStyleConfidence.Qualified,
+            "Conflicting glyph inks retain qualified scale but never borrow its confidence for foreground.");
+        Require(light.TypefaceConfidence == SourceStyleConfidence.Unknown && light.WeightConfidence == SourceStyleConfidence.Unknown,
+            "Color confidence cannot identify a font or weight category.");
+        byte[] RenderGlyphs(string value, Brush core, Brush halo, double outlineWidth = 2, bool outsideOutline = false)
+        {
+            var visual = new DrawingVisual();
+            using (var drawing = visual.RenderOpen())
+            {
+                drawing.DrawRectangle(new SolidColorBrush(MediaColor.FromRgb(100, 100, 100)), null, new Rect(0, 0, width, height));
+                var text = new FormattedText(value, System.Globalization.CultureInfo.InvariantCulture, FlowDirection.LeftToRight,
+                    new Typeface("Tahoma"), 36, core, 1);
+                var geometry = text.BuildGeometry(new System.Windows.Point(12, 12));
+                if (outsideOutline)
+                { drawing.DrawGeometry(null, new Pen(halo, outlineWidth), geometry); drawing.DrawGeometry(core, null, geometry); }
+                else drawing.DrawGeometry(core, new Pen(halo, outlineWidth), geometry);
+            }
+            var bitmap = new System.Windows.Media.Imaging.RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
+            bitmap.Render(visual);
+            var pixels = new byte[width * height * 4]; bitmap.CopyPixels(pixels, width * 4, 0); return pixels;
+        }
+        foreach (bool white in new[] { true, false })
+        {
+            var rendered = SourceStyleCache.Analyze(RenderGlyphs("H H H", white ? Brushes.White : Brushes.Black,
+                white ? Brushes.Black : Brushes.White), width, height);
+            Console.WriteLine($"WPF glyph control white={white}: ink={rendered.Foreground}, outline={rendered.Outline}, scale={rendered.LetterHeight}");
+            Require(rendered.Foreground is { } sampled && (white ? sampled.R >= 230 && sampled.G >= 230 && sampled.B >= 230
+                : sampled.R <= 24 && sampled.G <= 24 && sampled.B <= 24),
+                "Actual WPF glyph contours must preserve dark-core/light-halo and light-core/dark-halo ink.");
+        }
+        var counters = SourceStyleCache.Analyze(RenderGlyphs("O O O", Brushes.White, Brushes.Black), width, height);
+        Require(counters.Foreground is null || counters.Foreground is { R: >= 230, G: >= 230, B: >= 230 },
+            "Dark counters in white glyphs must qualify white or remain explicitly ambiguous, never establish black ink.");
+        var thick = SourceStyleCache.Analyze(RenderGlyphs("H H H", Brushes.White, Brushes.Black, 8, outsideOutline: true), width, height);
+        Require(thick.Foreground is null || thick.Foreground is { R: >= 230, G: >= 230, B: >= 230 },
+            "A thick dark outline cannot establish black glyph cores.");
+        var tinted = Make(0, 255);
+        for (int i = 0; i < tinted.Length; i += 4)
+            if (tinted[i] == 100) { tinted[i] = 210; tinted[i + 1] = 220; tinted[i + 2] = 230; }
+        Require(SourceStyleCache.Analyze(tinted, width, height).Foreground == Colors.Black,
+            "Uniform tinted paper is separated from glyph cores.");
+        var gradient = Make(255, 0);
+        for (int y = 0; y < height; y++) for (int x = 0; x < width; x++)
+        {
+            int at = (y * width + x) * 4;
+            if (gradient[at] == 100) gradient[at] = gradient[at + 1] = gradient[at + 2] = (byte)(70 + x / 2);
+        }
+        Require(SourceStyleCache.Analyze(gradient, width, height).Foreground is null,
+            "Unqualified gradient/noise paper must not supply dominant ink.");
+        var artwork = Make(255, 0); for (int y = 0; y < height; y++)
+        { int at = (y * width + 10) * 4; artwork[at] = artwork[at + 1] = artwork[at + 2] = 0; }
+        Require(SourceStyleCache.Analyze(artwork, width, height).Foreground is null,
+            "Artwork crossing the crop border cannot become glyph evidence.");
+        var locked = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto, "Tahoma", CaptionWeight.Normal,
+            "#FF000000", CaptionEffect.None), new[] { "Tahoma" });
+        Require(CaptionStyles.FromSource(locked, light) == locked && locked.ForegroundExplicit && locked.WeightExplicit
+            && locked.TypefaceExplicit && locked.EffectExplicit, "Normal/black/None/font remain explicit in Auto.");
+        var auto = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto), new[] { "Tahoma" });
+        Require(auto != locked && CaptionStyles.FromSource(auto, light).Foreground == Colors.White,
+            "Equal-looking treatment and explicit intent must have distinct cache identities.");
+        var saved = new LocalWindowSettings("ja", "th", "", "", true, 6, CaptionRole: "Auto",
+            CaptionTypeface: "Tahoma", CaptionWeight: "Normal", CaptionForeground: "#FF000000", CaptionEffect: "None", CaptionStyleVersion: 1);
+        var roundTrip = JsonSerializer.Deserialize<LocalWindowSettings>(JsonSerializer.Serialize(saved))!.CaptionChoices();
+        Require(roundTrip == locked.Choices, "Save/load must preserve each explicit property.");
+        var oldAuto = saved with { CaptionStyleVersion = 0, CaptionEffect = "Outline" };
+        Require(oldAuto.CaptionChoices() is { Weight: null, Foreground: null, Effect: null, Typeface: "Tahoma" },
+            "Legacy Auto uses compatibility interpretation, without recovering unrecorded intent.");
+        var pixels = Make(255, 0); var cache = new SourceStyleCache(); var bounds = new Rectangle(14, 14, 128, 44);
+        object frame = new(); cache.BeginFrame(frame);
+        var analysisTimer = Stopwatch.StartNew();
+        var first = cache.Get(pixels, width, height, bounds, default);
+        analysisTimer.Stop();
+        var timer = Stopwatch.StartNew();
+        for (int i = 0; i < 100; i++) Require(ReferenceEquals(first, cache.Get(pixels, width, height, bounds, default)),
+            "Readiness callbacks must reuse immutable evidence.");
+        timer.Stop();
+        Require(cache.AnalysisCount == 1, "Callbacks must not reanalyze a fixed source revision.");
+        cache.BeginFrame(new object()); cache.Get(pixels, width, height, bounds, default);
+        Require(cache.AnalysisCount == 1, "Pixel-identical source revisions reuse complete crop proof.");
+        pixels[(20 * width + 20) * 4] = 20;
+        cache.BeginFrame(new object()); cache.Get(pixels, width, height, bounds, default);
+        Require(cache.AnalysisCount == 2 && cache.EstimatedProofPayloadBytes <= SourceStyleCache.MaxEntries * 192,
+            "Changed source bytes invalidate proof and proof payload count is bounded; this is not a managed-heap measurement.");
+        using var cancellation = new System.Threading.CancellationTokenSource(); cancellation.Cancel();
+        bool canceled = false; try { cache.Get(pixels, width, height, bounds, cancellation.Token); }
+        catch (OperationCanceledException) { canceled = true; }
+        Require(canceled, "Cancellation must precede cached evidence publication.");
+        Console.WriteLine($"PASS source-style evidence: polarity/halo/ambiguity/override/migration/cache controls; first analysis={analysisTimer.Elapsed.TotalMilliseconds:F3}ms; callbacks100={timer.Elapsed.TotalMilliseconds:F3}ms; analyzedPixels={cache.AnalyzedPixels}; estimated proof payload={cache.EstimatedProofPayloadBytes} bytes (managed overhead excluded).");
     }
 
     private static void CheckSrc01(string path)

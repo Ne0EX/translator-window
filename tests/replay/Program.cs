@@ -56,7 +56,21 @@ internal static partial class Program
                 StartPerformanceReport(args, Value(args, "--fixtures")
                     ?? Path.Combine(AppContext.BaseDirectory, "fixtures", "cases.json"));
             }
-            if (args.Contains("--index-publication-only"))
+            if (args.Contains("--source-style-only"))
+            {
+                var suite = Read<ReplaySuite>(Path.Combine(AppContext.BaseDirectory, "fixtures", "cases.json"));
+                VerifySourceInkPreservation(suite.Cases.First(fixture => fixture.Background == "colored-ink"), Value(args, "--diagnostics"));
+                VerifyIndexPublication(Value(args, "--diagnostics"));
+                var colored = suite.Cases.First(fixture => fixture.Background == "colored-ink");
+                Verify(colored, Replay(colored, BuildFrame(colored)));
+                var margin = suite.Cases.First(fixture => fixture.Id == "dense-readable-margin");
+                var lockedMargin = Replay(margin, BuildFrame(margin), overrideStyle: CaptionStyles.ResolveInstalled(
+                    new CaptionStyleOptions(CaptionRole.Auto, "Tahoma", CaptionWeight.Normal, "#FF000000", CaptionEffect.None)));
+                Verify(margin, lockedMargin);
+                Require(lockedMargin.Items.Count(item => item.Kind == "caption" && item.FallbackReason == "readable-margin") == margin.Regions.Length,
+                    "Locked margin control must actually exercise the associated fallback path.");
+            }
+            else if (args.Contains("--index-publication-only"))
                 VerifyIndexPublication(Value(args, "--diagnostics"));
             else if (Value(args, "--processing") is { } manifest)
             {
@@ -164,6 +178,13 @@ internal static partial class Program
             Require(final.Outcomes.All(outcome => outcome.Cover == "specialized-index")
                 && final.RenderHash == fresh.RenderHash,
                 "Completed progressive index placement must match a fresh final render exactly.");
+            captionStyle = CaptionStyles.ResolveInstalled(new CaptionStyleOptions(CaptionRole.Auto, "Tahoma",
+                CaptionWeight.Normal, "#FF000000", CaptionEffect.None));
+            var locked = Publish(allowMissing: true);
+            var lockedFinal = Publish(allowMissing: false);
+            Require(locked.Items.Where(item => item.Kind == "caption").All(item => item.FontWeight == "Normal" && item.Foreground == "#FF000000")
+                && locked.RenderHash == lockedFinal.RenderHash,
+                "Specialized fallback must preserve explicit Normal/black/None across progressive/final publication.");
             Console.WriteLine("PASS index-publication: pending ink remains protected; ready progress, final, and fresh captions match exactly.");
         }
         finally { overlay.Close(); }
@@ -235,6 +256,10 @@ internal static partial class Program
             Require(custom.Items.Single(item => item.Kind == "caption") is { FontWeight: "Bold", Foreground: "#FFFF7F50" },
                 "Measured source ink must preserve an explicit Bold/Coral caption override.");
             CheckPixels(custom);
+            var locked = Replay(sample, frame, overrideStyle: CaptionStyles.ResolveInstalled(
+                new CaptionStyleOptions(CaptionRole.Auto, "Tahoma", CaptionWeight.Normal, "#FF000000", CaptionEffect.None)));
+            Require(locked.Items.Single(item => item.Kind == "caption") is { FontWeight: "Normal", Foreground: "#FF000000" },
+                "Explicit Normal/black/None must survive source polarity in the ordinary renderer.");
             Require(caption.Foreground == (polarity == 0 ? "#FF000000" : "#FFFFFFFF"),
                 $"Qualified source ink polarity {polarity}: expected {(polarity == 0 ? "black" : "white")} caption, got {caption.Foreground}.");
             if (polarity == 0)
@@ -262,6 +287,7 @@ internal static partial class Program
                     $"No-effect Auto captions must retain legacy white contrast on gray paper, got {plainCaption.Foreground}.");
             }
         }
+        Console.WriteLine("PASS source-style renderer: both ink polarities, mixed-polarity fallback, explicit Normal/black/None and protected pixels.");
     }
 
     private static void RunFixed(string fixturePath, string? diagnostics, bool performance, bool sourceScaleOnly)
@@ -1908,6 +1934,16 @@ internal static partial class Program
                 Require(visuals.Select(border => border.Child).OfType<TextBlock>().All(text => text.Effect is null),
                     "An explicit no-effect caption style must not introduce an outline or shadow.");
             var items = visuals.Select(border => SceneItem.From(border, fixture, capture, desktop, transform)).ToArray();
+            if (overrideStyle is not null)
+                foreach (var item in items.Where(item => item.Kind == "caption"))
+                {
+                    Require(!overrideStyle.TypefaceExplicit || item.Typeface == overrideStyle.Typeface,
+                        "Every renderer path must preserve the resolved explicit family.");
+                    Require(!overrideStyle.WeightExplicit || item.FontWeight == overrideStyle.Weight.ToString(),
+                        "Every renderer path must preserve explicit weight, including Normal.");
+                    Require(!overrideStyle.ForegroundExplicit || item.Foreground == overrideStyle.Foreground.ToString(),
+                        "Every renderer path must preserve explicit foreground, including black.");
+                }
             if (measurement is not null) measurement.EffectiveFonts = items.Where(item => item.Kind == "caption")
                 .Select(item => item.Typeface).Distinct().ToArray();
             var outcomes = overlay.Outcomes.ToArray();
@@ -2062,7 +2098,9 @@ internal static partial class Program
             if (fixture.Background == "dark")
                 Require(caption.Foreground == "#FFFFFFFF", "Dark source fill needs a contrasting light caption.");
             if (fixture.Background == "colored-ink")
-                Require(caption.Foreground == "#FFC82040", "Automatic caption style must retain the dominant red source ink.");
+                Require(ColorConverter.ConvertFromString(caption.Foreground) is Color ink
+                    && Math.Abs(ink.R - 200) <= 2 && Math.Abs(ink.G - 32) <= 2 && Math.Abs(ink.B - 64) <= 2,
+                    "Automatic caption style must retain the actual red glyph core within two anti-alias sampling levels: " + caption.Foreground);
             var container = fixture.TextContainers.SingleOrDefault(value => value.RegionId == region.Id);
             if (container?.RequireCaptionInside == true)
             {
@@ -2185,6 +2223,7 @@ internal static partial class Program
             if (fixture.Background == "display-band" && region.Id == "headline")
                 Paint(pixels, fixture.Width, fixture.Height, box,
                     (_, _) => ((byte)250, (byte)40, (byte)85));
+            if (fixture.Background == "colored-ink") continue;
             for (int x = box.Left + 4; x < box.Right - 3; x += 8)
                 Paint(pixels, fixture.Width, fixture.Height,
                     new Drawing.Rectangle(x, box.Top + 5, 3, Math.Max(1, box.Height - 10)), (_, _) =>
@@ -2199,6 +2238,25 @@ internal static partial class Program
         var frame = BitmapSource.Create(fixture.Width, fixture.Height, fixture.Dpi, fixture.Dpi,
             PixelFormats.Bgra32, null, pixels, fixture.Width * 4);
         frame.Freeze();
+        if (fixture.Background == "colored-ink")
+        {
+            // Actual source glyph contours provide the color-positive control. Repeated
+            // long 3px bars are not generic glyph evidence and must not relax production qualification.
+            var visual = new DrawingVisual();
+            using (var drawing = visual.RenderOpen())
+            {
+                drawing.DrawImage(frame, new Rect(0, 0, fixture.Width, fixture.Height));
+                foreach (var region in fixture.Regions)
+                {
+                    var ink = new SolidColorBrush(Color.FromRgb(200, 32, 64));
+                    var text = new FormattedText("H H H", System.Globalization.CultureInfo.InvariantCulture, FlowDirection.LeftToRight,
+                        new Typeface("Tahoma"), 20, ink, 1);
+                    drawing.DrawGeometry(ink, null, text.BuildGeometry(new Point(region.Bounds.X + 4, region.Bounds.Y + 20)));
+                }
+            }
+            var glyphFrame = new RenderTargetBitmap(fixture.Width, fixture.Height, 96, 96, PixelFormats.Pbgra32);
+            glyphFrame.Render(visual); glyphFrame.Freeze(); return glyphFrame;
+        }
         return frame;
     }
 

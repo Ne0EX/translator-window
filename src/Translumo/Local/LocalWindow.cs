@@ -19,10 +19,10 @@ public sealed class LocalWindow : Window
     private readonly ComboBox mode = new() { ItemsSource = new[] { "Selected area", "Window", "Screen" }, SelectedIndex = 0 };
     private readonly ComboBox style = new() { ItemsSource = new[] { "Subtitle overlay — beside text", "Subtitle overwrite — cover text" }, SelectedIndex = 1 };
     private readonly ComboBox captionRole = new() { ItemsSource = Enum.GetValues<CaptionRole>(), SelectedItem = CaptionRole.Auto };
-    private readonly ComboBox captionTypeface = new() { ItemsSource = ThaiTypefaces, SelectedIndex = 0 };
-    private readonly ComboBox captionWeight = new() { ItemsSource = Enum.GetValues<CaptionWeight>(), SelectedItem = CaptionWeight.Normal };
-    private readonly TextBox captionForeground = new() { Text = "#FF000000" };
-    private readonly ComboBox captionEffect = new() { ItemsSource = Enum.GetValues<CaptionEffect>(), SelectedItem = CaptionEffect.Outline };
+    private readonly ComboBox captionTypeface = new() { ItemsSource = new[] { "Auto" }.Concat(ThaiTypefaces), SelectedIndex = 0 };
+    private readonly ComboBox captionWeight = new() { ItemsSource = new[] { "Auto" }.Concat(Enum.GetNames<CaptionWeight>()), SelectedItem = "Auto" };
+    private readonly TextBox captionForeground = new() { Text = "Auto" };
+    private readonly ComboBox captionEffect = new() { ItemsSource = new[] { "Auto" }.Concat(Enum.GetNames<CaptionEffect>()), SelectedItem = "Auto" };
     private readonly ComboBox source = new() { ItemsSource = Languages, DisplayMemberPath = "Name", SelectedValuePath = "Code", SelectedValue = "ja" };
     private readonly ComboBox target = new() { ItemsSource = Languages, DisplayMemberPath = "Name", SelectedValuePath = "Code", SelectedValue = "th" };
     private readonly ComboBox windows = new() { DisplayMemberPath = "Title", MinWidth = 240 };
@@ -77,7 +77,7 @@ public sealed class LocalWindow : Window
         AddField("Caption preset", captionRole);
         AddField("Thai typeface", captionTypeface);
         AddField("Caption weight", captionWeight);
-        AddField("Foreground color (#RRGGBB or #AARRGGBB)", captionForeground);
+        AddField("Foreground (Auto, #RRGGBB or #AARRGGBB)", captionForeground);
         AddField("Outline / shadow", captionEffect);
         AddField("Cover padding (0–30 pixels)", padding);
         var modelSettings = new StackPanel();
@@ -87,7 +87,6 @@ public sealed class LocalWindow : Window
         python.Text = Path.Combine(root, ".venv", "Scripts", "python.exe");
         model.Text = Path.Combine(root, "models", "hy-mt2");
         LoadSettings();
-        captionRole.SelectionChanged += (_, _) => ApplyCaptionPreset();
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 12, 0, 16) };
         buttons.Children.Add(start); buttons.Children.Add(stop); panel.Children.Add(buttons); panel.Children.Add(status);
         panel.Children.Add(new TextBlock { Text = "Keep reading and scrolling while translated captions appear.", TextWrapping = TextWrapping.Wrap, Foreground = Brushes.DimGray, Margin = new Thickness(0, 10, 0, 0) });
@@ -226,10 +225,10 @@ public sealed class LocalWindow : Window
 
     internal CaptionStyleOptions SelectedCaptionStyle => new(
         captionRole.SelectedItem is CaptionRole role ? role : CaptionRole.Dialogue,
-        captionTypeface.SelectedItem as string,
-        captionWeight.SelectedItem is CaptionWeight weight ? weight : null,
-        captionForeground.Text,
-        captionEffect.SelectedItem is CaptionEffect effect ? effect : null);
+        captionTypeface.SelectedItem is string family && family != "Auto" ? family : null,
+        Enum.TryParse<CaptionWeight>(captionWeight.SelectedItem as string, out var weight) ? weight : null,
+        captionForeground.Text == "Auto" ? null : captionForeground.Text,
+        Enum.TryParse<CaptionEffect>(captionEffect.SelectedItem as string, out var effect) ? effect : null);
 
     private void LoadSettings()
     {
@@ -244,12 +243,14 @@ public sealed class LocalWindow : Window
             if (!string.IsNullOrWhiteSpace(saved.Model)) model.Text = saved.Model;
             style.SelectedIndex = saved.Overwrite ? 1 : 0; comics.IsChecked = saved.Comics;
             padding.Value = Math.Clamp(saved.Padding, 0, 30);
-            if (Enum.TryParse(saved.CaptionRole, true, out CaptionRole role)) captionRole.SelectedItem = role;
-            if (ThaiTypefaces.Contains(saved.CaptionTypeface, StringComparer.OrdinalIgnoreCase))
-                captionTypeface.SelectedItem = ThaiTypefaces.First(name => name.Equals(saved.CaptionTypeface, StringComparison.OrdinalIgnoreCase));
-            if (Enum.TryParse(saved.CaptionWeight, true, out CaptionWeight weight)) captionWeight.SelectedItem = weight;
-            if (!string.IsNullOrWhiteSpace(saved.CaptionForeground)) captionForeground.Text = saved.CaptionForeground;
-            if (Enum.TryParse(saved.CaptionEffect, true, out CaptionEffect effect)) captionEffect.SelectedItem = effect;
+            var caption = saved.CaptionChoices();
+            captionRole.SelectedItem = caption.Role;
+            if (caption.Typeface is { } family)
+                captionTypeface.ItemsSource = new[] { "Auto" }.Concat(ThaiTypefaces).Append(family).Distinct(StringComparer.OrdinalIgnoreCase);
+            captionTypeface.SelectedItem = caption.Typeface ?? "Auto";
+            captionWeight.SelectedItem = caption.Weight?.ToString() ?? "Auto";
+            captionForeground.Text = caption.Foreground ?? "Auto";
+            captionEffect.SelectedItem = caption.Effect?.ToString() ?? "Auto";
         }
         catch (Exception error) when (error is IOException or JsonException or UnauthorizedAccessException)
         { status.Text = "Saved settings could not be read. Using defaults."; }
@@ -263,9 +264,9 @@ public sealed class LocalWindow : Window
             var caption = SelectedCaptionStyle;
             var text = JsonSerializer.Serialize(new LocalWindowSettings((string)source.SelectedValue, (string)target.SelectedValue,
                 python.Text, model.Text, style.SelectedIndex == 1, (int)padding.Value, comics.IsChecked == true,
-                caption.Role.ToString(), caption.Typeface ?? "Leelawadee UI",
-                (caption.Weight ?? CaptionWeight.Normal).ToString(), captionForeground.Text,
-                (caption.Effect ?? CaptionEffect.Outline).ToString()));
+                caption.Role.ToString(), caption.Typeface ?? "Auto",
+                caption.Weight?.ToString() ?? "Auto", caption.Foreground ?? "Auto",
+                caption.Effect?.ToString() ?? "Auto", 1));
             File.WriteAllText(SettingsPath + ".tmp", text);
             File.Move(SettingsPath + ".tmp", SettingsPath, true);
         }
@@ -274,17 +275,6 @@ public sealed class LocalWindow : Window
     }
 
     private sealed record LanguageChoice(string Code, string Name);
-
-    private void ApplyCaptionPreset()
-    {
-        var profile = CaptionStyles.Resolve(new CaptionStyleOptions(
-            captionRole.SelectedItem is CaptionRole role ? role : CaptionRole.Dialogue), ThaiTypefaces);
-        captionTypeface.SelectedItem = profile.Typeface;
-        captionWeight.SelectedItem = profile.Weight == FontWeights.Bold ? CaptionWeight.Bold
-            : profile.Weight == FontWeights.SemiBold ? CaptionWeight.SemiBold : CaptionWeight.Normal;
-        captionForeground.Text = profile.Foreground.ToString();
-        captionEffect.SelectedItem = profile.Effect;
-    }
 
     private static string[] AvailableThaiTypefaces()
     {

@@ -206,9 +206,9 @@ internal sealed record DisplayLettering(SourceCoverPlan Cover, Color Ink, Color 
         return new DisplayText {
             Tag = Cover,
             Text = value, FontFamily = new FontFamily(style.Typeface), FontWeight = style.Weight,
-            FontSize = size, Foreground = style.Role == CaptionRole.Auto ? fill : new SolidColorBrush(style.Foreground),
-            Stroke = new SolidColorBrush(Outline), StrokeWidth = style.Effect == CaptionEffect.Outline ? Math.Max(1.2, size * 0.07) : 0,
-            Effect = style.Effect == CaptionEffect.None ? null : new DropShadowEffect { Color = Outline, BlurRadius = Math.Max(3, size * 0.18),
+            FontSize = size, Foreground = style.Role == CaptionRole.Auto && !style.ForegroundExplicit ? fill : new SolidColorBrush(style.Foreground),
+            Stroke = new SolidColorBrush(style.EffectColor), StrokeWidth = style.Effect == CaptionEffect.Outline ? Math.Max(1.2, size * 0.07) : 0,
+            Effect = style.Effect == CaptionEffect.None ? null : new DropShadowEffect { Color = style.EffectColor, BlurRadius = Math.Max(3, size * 0.18),
                 ShadowDepth = style.Effect == CaptionEffect.Shadow ? 2 : 0, Opacity = 0.95 },
             TextWrapping = TextWrapping.NoWrap, TextAlignment = TextAlignment.Center,
             Language = System.Windows.Markup.XmlLanguage.GetLanguage("th-TH")
