@@ -417,7 +417,7 @@ public sealed class LiveTranslationSession
                                         ? $"processing {result.OcrMs + result.TranslationMs:N0} ms"
                                         : $"OCR {result.OcrMs:N0} ms · translation {result.TranslationMs:N0} ms";
                                     var headingStatus = captionProfile.Role == CaptionRole.Auto ? $", {_overlay.StyledHeadingCount} styled headings" : "";
-                                    int unresolved = _overlay.Outcomes.Count(outcome => outcome.Placement == "unresolved");
+                                    int unresolved = _overlay.Outcomes.Count(outcome => outcome.Placement is "unresolved" or "layout-failed");
                                     int incomplete = _overlay.Outcomes.Count(outcome => outcome.Cover is "unresolved" or "incomplete-footprint");
                                     string layoutStatus = unresolved > 0 || incomplete > 0
                                         ? $" · {unresolved} unplaced, {incomplete} incomplete source covers" : "";

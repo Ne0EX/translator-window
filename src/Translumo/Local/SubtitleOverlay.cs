@@ -100,7 +100,8 @@ public sealed class SubtitleOverlay : Window
     private readonly Dictionary<(CanonicalTranslation Translation, CaptionStyleProfile Style, double ScaleX, double ScaleY, string? Association, string Evidence), CanonicalDistribution> canonicalDistributions = new();
     internal IReadOnlyList<CanonicalPlacementOutcome> CanonicalOutcomes { get; private set; } = Array.Empty<CanonicalPlacementOutcome>();
     internal sealed record CanonicalPlacementOutcome(string SourceRevision, string CanonicalText, int[] RegionIndices,
-        int[] SourceOrders, CanonicalTextSpan[] Spans, int MeasuredDistributions, string Placement, string? Reason);
+        int[] SourceOrders, CanonicalTextSpan[] Spans, int MeasuredDistributions, string Placement, string? Reason,
+        string? AssociationId = null);
     private readonly Dictionary<int, CachedCaption> captionCache = new();
     private nint handle;
     public nint ControlsHandle { get; set; }
@@ -370,7 +371,8 @@ public sealed class SubtitleOverlay : Window
         var canonicalValues = new Dictionary<int, string>();
         var canonicalFallbacks = new Dictionary<int, int[]>();
         var canonicalOutcomes = new List<CanonicalPlacementOutcome>();
-        CanonicalOutcomes = Array.Empty<CanonicalPlacementOutcome>();
+        // An over-budget passage is withheld whole: its source stays visible and other passages still publish.
+        var withheld = new HashSet<int>();
         foreach (var passage in canonicalPassages ?? Array.Empty<CanonicalPassageResult>())
         {
             passage.Translation.Source.Validate();
@@ -403,7 +405,13 @@ public sealed class SubtitleOverlay : Window
                     string.IsNullOrWhiteSpace(unit) || unit.Length > 256 || !passage.Translation.Text.Contains(unit, StringComparison.Ordinal))))
                 throw new ArgumentException("Protected target units require bounded recorded layout evidence and exact canonical text.");
             if (passage.Translation.Text.Length > MaxCaptionLength)
-                throw new SubtitleLayoutException();
+            {
+                foreach (int index in passage.RegionIndices) canonicalByRegion.Remove(index);
+                withheld.UnionWith(passage.RegionIndices);
+                canonicalOutcomes.Add(new(passage.Translation.Source.SourceRevision, "", passage.RegionIndices.ToArray(),
+                    passage.SourceOrders.ToArray(), Array.Empty<CanonicalTextSpan>(), 0, "layout-failed", "caption-over-budget",
+                    passage.AssociationId));
+            }
         }
 
         // A one-block passage has nothing to distribute; it keeps the established per-block cover, heading and index paths.
@@ -411,6 +419,7 @@ public sealed class SubtitleOverlay : Window
             .ToDictionary(item => item.Key, item => ThaiPassageDistribution.LayoutText(item.Value.Translation.Text));
         foreach (int index in singleCanonical.Keys) canonicalByRegion.Remove(index);
         var translationReady = TextRegion.TranslationReady(regions);
+        foreach (int index in withheld) translationReady[index] = false;
         // Ineligible source is never covered, even when a caller supplies a translation.
         translations = translations.Select((value, index) => !translationReady[index] || canonicalByRegion.ContainsKey(index) ? ""
             : singleCanonical.GetValueOrDefault(index, value)).ToArray();
@@ -745,7 +754,8 @@ public sealed class SubtitleOverlay : Window
                         accepted?.Spans.ToArray() ?? Array.Empty<CanonicalTextSpan>(), measured,
                         canonicalPlan is null ? "local-placement-failure" : "local",
                         canonicalPlan is null ? previous is null && indices.Length < canonical.Translation.Source.Blocks.Length
-                            ? "no-accepted-distribution-for-verified-subset" : "no-safe-readable-distribution" : null));
+                            ? "no-accepted-distribution-for-verified-subset" : "no-safe-readable-distribution" : null,
+                        canonical.AssociationId));
                     continue;
                 }
                 var plan = SubtitleLayout.PlanGroup(indices, groupSize, (index, size) => {
@@ -1163,6 +1173,30 @@ public sealed class SubtitleOverlay : Window
                 || canonicalFallbacks.Values.Any(group => group.Contains(index))));
         }
 
+        // A plain container cover replaces only its lettering and caption area; surrounding paper stays source pixels.
+        if (backgroundPixels is not null)
+            for (int v = 0; v < visuals.Count; v++)
+            {
+                var (border, bounds) = visuals[v];
+                if (border.Child is not null || border.Tag is not int index
+                    || sourceCovers[index] is not { Plan: { Classification: SourceCoverClass.Plain } plan,
+                        Patch: ImageBrush { ImageSource: BitmapSource texture } patch }
+                    || !ReferenceEquals(border.Background, patch)) continue;
+                var needed = plan.ChangedBounds(backgroundPixels, captureBounds.Width, workBudget.SampleBackgroundRow, cancellationToken);
+                needed.Offset(captureBounds.Location);
+                foreach (var caption in visuals)
+                    if (caption.Border.Child is TextBlock && caption.Bounds.IntersectsWith(bounds))
+                        needed = needed.IsEmpty ? caption.Bounds : Drawing.Rectangle.Union(needed, caption.Bounds);
+                if (needed.IsEmpty) continue;
+                needed.Inflate(4, 4);
+                var cropped = Drawing.Rectangle.Intersect(bounds, needed);
+                if (cropped == bounds || cropped.IsEmpty) continue;
+                var brush = new ImageBrush(texture) { Stretch = Stretch.Fill, ViewboxUnits = BrushMappingMode.Absolute,
+                    Viewbox = new Rect(cropped.X - bounds.X, cropped.Y - bounds.Y, cropped.Width, cropped.Height) };
+                brush.Freeze();
+                visuals[v] = (new Border { Background = brush, Tag = index }, cropped);
+            }
+
         cancellationToken.ThrowIfCancellationRequested();
         UpdateOutcomes();
         // Commit the accepted passages together.
@@ -1182,6 +1216,7 @@ public sealed class SubtitleOverlay : Window
             CanonicalOutcomes = canonicalOutcomes;
             rollbackOutcomes ??= Outcomes;
             Outcomes = Enumerable.Range(0, regions.Count).Select(index => {
+                if (withheld.Contains(index)) return new CaptionOutcome("visible-source", "layout-failed");
                 if (!translationReady[index]) return new CaptionOutcome("visible-source", allowMissingTranslations ? "pending" : "unresolved");
                 // The leader carries the complete passage; this member is an explicit local-placement failure.
                 if (passageFollowers.Contains(index)) return new CaptionOutcome("visible-source", "passage-fallback");
@@ -1972,13 +2007,30 @@ public sealed class SubtitleOverlay : Window
                         centers[line] = Math.Clamp((sharedLeft + sharedRight) / 2,
                             centers[line] - slack, centers[line] + slack);
                     }
+                // Allocate only the occupied line extents; an empty contour strip is not caption area.
+                double occupiedLeft = double.PositiveInfinity, occupiedRight = double.NegativeInfinity;
+                for (int line = 0; line < lines.Length; line++)
+                {
+                    if (lines[line].Length == 0) continue;
+                    var ink = new FormattedText(lines[line], text.Language.GetEquivalentCulture(), text.FlowDirection,
+                        typeface, text.FontSize, text.Foreground, VisualTreeHelper.GetDpi(text).PixelsPerDip);
+                    double lineLeft = centers[line] - ink.WidthIncludingTrailingWhitespace / (2 * scaleX);
+                    // Thai marks can paint outside the advance width.
+                    occupiedLeft = Math.Min(occupiedLeft, lineLeft + Math.Min(0, ink.OverhangLeading) / scaleX);
+                    occupiedRight = Math.Max(occupiedRight, lineLeft
+                        + Math.Max(ink.WidthIncludingTrailingWhitespace, ink.Width - ink.OverhangTrailing) / scaleX);
+                }
+                int boxLeft = Math.Max(0, (int)Math.Floor(occupiedLeft) - 2);
+                int boxRight = Math.Min(bubble.Width, (int)Math.Ceiling(occupiedRight) + 2);
+                double boxCenter = (boxLeft + boxRight) / 2d;
                 var effects = new TextEffectCollection();
                 for (int line = 0, start = 0; line < lines.Length; start += lines[line++].Length + 1)
-                    if (lines[line].Length > 0 && centers[line] != bubble.Width / 2d)
+                    if (lines[line].Length > 0 && centers[line] != boxCenter)
                         effects.Add(new TextEffect { PositionStart = start, PositionCount = lines[line].Length,
-                            Transform = new TranslateTransform((centers[line] - bubble.Width / 2d) * scaleX, 0) });
+                            Transform = new TranslateTransform((centers[line] - boxCenter) * scaleX, 0) });
                 effects.Freeze();
                 text.TextEffects = effects;
+                candidateBounds = new Drawing.Rectangle(bubble.Left + boxLeft, top, boxRight - boxLeft, candidateBounds.Height);
                 bounds = candidateBounds;
                 if (neighbors.Length > 0 && sharedLeft > sharedRight)
                 {

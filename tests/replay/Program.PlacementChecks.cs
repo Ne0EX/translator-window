@@ -1,4 +1,6 @@
 using System;
+using System.Linq;
+using Translumo.Local;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -88,5 +90,36 @@ internal static partial class Program
         Require(rendered.AsSpan().SequenceEqual(attached),
             "A positioned caption must preserve its local pixels when the saved renderer maps it into capture coordinates.");
         Console.WriteLine("PASS placement footprint: translated Thai marks beyond the allocated slot remain visible to the pixel oracle.");
+    }
+
+    private static void VerifyPlacementNegatives()
+    {
+        var shared = new ReplayCase("shared-paper-independent-text", "placement-negative", 600, 420, 96, 1, "ja", "th", "paper",
+            new[] {
+                new RegionFixture("left", new Box(150, 120, 40, 120), "行く", "ไป", MembershipEvidence: PassageMembershipEvidence.IndependentDetection),
+                new RegionFixture("right", new Box(250, 120, 40, 120), "来る", "มา", MembershipEvidence: PassageMembershipEvidence.IndependentDetection),
+                new RegionFixture("crop-edge", new Box(0, 150, 40, 100), "端", "ขอบ", MembershipEvidence: PassageMembershipEvidence.IndependentDetection)
+            }, Array.Empty<ContainerFixture>(),
+            new[] { new ProtectedFixture("artwork-notch", new Box(205, 150, 30, 50)), new ProtectedFixture("panel-border", new Box(0, 380, 600, 12)) },
+            new[] { new PassageFixture("left", "行く", "left", "caption-complete"), new PassageFixture("right", "来る", "right", "caption-complete"),
+                new PassageFixture("crop-edge", "端", "crop-edge", "caption-complete") }, AutoStyle: true);
+        foreach (var fixture in new[] { shared, shared with { Id = "shared-paper-dialogue", AutoStyle = false } })
+        {
+            var result = Replay(fixture, BuildFrame(fixture));
+            Verify(fixture, result);
+            foreach (var region in fixture.Regions)
+            {
+                var others = fixture.Regions.Where(other => other.Id != region.Id).Select(other => other.Bounds.Drawing).ToArray();
+                var captions = result.Items.Where(item => item.Kind == "caption" && item.RegionId == region.Id).ToArray();
+                Require(captions.Length == 1 && captions[0].Text is { } text && CaptionText(text) == region.Translation,
+                    $"{fixture.Id}/{region.Id}: shared paper must keep one independently associated caption, not a joined passage.");
+                Require(captions[0].FallbackReason is not null || captions[0].Bounds.Drawing.IntersectsWith(region.Bounds.Drawing),
+                    $"{fixture.Id}/{region.Id}: a local caption must sit on its own source.");
+                Require(result.Items.Where(item => item.RegionId == region.Id && item.Kind is "caption" or "cover")
+                        .All(item => !others.Any(other => other.IntersectsWith(item.Bounds.Drawing))),
+                    $"{fixture.Id}/{region.Id}: a caption or cover crossed unrelated lettering.");
+            }
+            Console.WriteLine($"PASS placement negative {fixture.Id}: outcomes=[{string.Join(",", result.Outcomes)}].");
+        }
     }
 }
