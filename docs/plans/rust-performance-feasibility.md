@@ -140,3 +140,48 @@ no material whole-session regression. A conversion-only prototype may meet
 neither gate. Agree on noise margins and sample counts before running. If native
 inference, paging, or navigation gates dominate, stop the language experiment
 and address that measured cause instead.
+
+## T16 disposition: no Rust port (2026-10-13)
+
+Decision: keep the C# conversion; no Rust component is adopted. The scratch
+prototype is not committed.
+
+**Is the path active?** Yes, whenever native capture succeeds. `DesktopDuplicationCapture`
+requests only `R16G16B16A16_FLOAT` from `DuplicateOutput1`, so every native frame
+runs the scRGB lookup conversion. GDI is the fallback only for failures, spanning
+rectangles or rotation. This host has a single 3840×2160 output (`\.\DISPLAY3`,
+queried DPI-aware). The 4K FP16 path previously qualified pixel exact on it
+(DEC-008). No live capture was run for this decision.
+
+**Measured cost** (synthetic 4K FP16 frame; the 4K window includes `new Bitmap`,
+`LockBits` and `UnlockBits`; Release; n=31 per variant, 3 warmups, rotated order;
+nearest-rank percentiles; two independent processes):
+
+| Variant | p50 (ms) | p95 (ms) | worst (ms) | managed alloc/frame |
+| --- | ---: | ---: | ---: | ---: |
+| Original C# (row copies + LUT) | 30.5 / 36.6 | 37.1 / 56.1 | 41.6 / 57.6 | 46,216 B |
+| Optimized C# (direct pointer + LUT, commit 0656868) | 15.2 / 18.0 | 17.5 / 26.5 | 18.0 / 30.3 | 88 B |
+| Rust `cdylib`, same algorithm, P/Invoke, whole frame per call | 13.3 / 17.8 | 16.8 / 23.8 | 18.8 / 32.9 | 88 B |
+| Floor: C# with no LUT (bandwidth + allocation) | 11.3 / 15.1 | 13.1 / 24.6 | 18.2 / 27.2 | 88 B |
+
+The SHA-256 frame hash, which runs in the same capture task, adds 18.8–19.4 ms
+p50. With it, CPU frame preparation is about 49 ms before and about 34 ms after the
+C# change. Conversion stays above the 10% eligibility line, at roughly 45% of the
+remaining CPU stage. Rust beat optimized C# by 0.2–1.9 ms p50, which is under 6%
+of that stage and inside the run-to-run spread. The gate was a 20% stage gain.
+Rust's best-case call also skipped the per-32-row cancellation checks the
+production loop keeps. The optimized C# loop is within about 3–4 ms of the
+no-lookup bandwidth floor, so no implementation can save much more. Working
+buffers are identical, so Rust saves no memory either; the one-full-4K-buffer
+gate is not met.
+
+Parity: the C# kernel matches the original loop and a per-pixel LUT reference
+byte for byte. The check covers every half value in each channel, padded source
+rows, odd width, signed destination stride, forced opaque alpha, cancellation
+and malformed layouts (`ReplayCheck --performance-self-check`). The Rust output
+hashed identically to C# on the 4K timing frame.
+
+Limits: these are kernel and frame-preparation microbenchmarks on synthetic
+input. GPU acquire/copy, `Map` latency, OCR/translation co-residency and
+reader-visible stutter are not measured here. The toolchains were .NET 8 x64
+RyuJIT and rustc 1.97.1 with LTO and `panic=abort`.

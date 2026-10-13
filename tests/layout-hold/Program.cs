@@ -691,6 +691,66 @@ internal static class Program
             ScreenCapture.ScrollOffset = 0;
         }
 
+        var scanOverlay = new SubtitleOverlay();
+        var scanStatuses = new List<string>();
+        var scanCaptures = new System.Collections.Concurrent.ConcurrentQueue<Bitmap>();
+        using var scanCancellation = new CancellationTokenSource();
+        ScreenCapture.Marker = 1;
+        ScreenCapture.CaptureObserver = scanCaptures.Enqueue;
+        SpatialOcr.LastBitmap = null;
+        var scanRun = new LiveTranslationSession(new LocalTranslator(), scanOverlay, scanStatuses.Add)
+            .RunAsync(() => new Rectangle(80, 60, 600, 300), "ja", "th",
+                SubtitleStyle.Overwrite, 6, scanCancellation.Token, hideOriginals: true);
+        try
+        {
+            await Until(() => scanStatuses.Any(status => status.Contains("translated blocks", StringComparison.Ordinal)), scanRun);
+            var scanned = SpatialOcr.LastBitmap;
+            Require(scanned is not null && scanCaptures.Any(capture => ReferenceEquals(capture, scanned)) && BitmapReadable(scanned),
+                "An unchanged capture must be scanned without a copy and stay owned as the rescan comparison frame.");
+            scanCancellation.Cancel();
+            try { await scanRun; } catch (OperationCanceledException) { }
+            Require(!BitmapReadable(scanned), "Stopping the session must dispose the retained scan frame.");
+        }
+        finally
+        {
+            ScreenCapture.CaptureObserver = null;
+            scanCancellation.Cancel();
+            try { await scanRun; } catch (OperationCanceledException) { }
+            scanOverlay.Close();
+        }
+        var borrowedOverlay = new SubtitleOverlay();
+        var borrowedStatuses = new List<string>();
+        using var borrowedCancellation = new CancellationTokenSource();
+        bool targetAvailable = true;
+        ScreenCapture.Marker = 9;
+        SpatialOcr.LastBitmap = null;
+        SpatialOcr.FirstProgressiveChunk = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        SpatialOcr.NextProgressiveChunk = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var borrowedRun = new LiveTranslationSession(new LocalTranslator(), borrowedOverlay, borrowedStatuses.Add)
+            .RunAsync(() => targetAvailable ? new Rectangle(80, 60, 640, 480) : null, "ja-comic", "th",
+                SubtitleStyle.Overwrite, 6, borrowedCancellation.Token, hideOriginals: true);
+        try
+        {
+            await Until(() => SpatialOcr.FirstProgressiveChunk.Task.IsCompleted, borrowedRun);
+            var borrowed = SpatialOcr.LastBitmap!;
+            targetAvailable = false;
+            await Until(() => borrowedStatuses.Any(status => status.StartsWith("Waiting for the selected window", StringComparison.Ordinal)), borrowedRun);
+            Require(BitmapReadable(borrowed), "A frame still held by in-flight OCR must outlive a target change.");
+            SpatialOcr.NextProgressiveChunk.SetResult();
+            await Until(() => !BitmapReadable(borrowed), borrowedRun);
+            Require(!borrowedOverlay.IsVisible, "The superseded scan must not publish after the target disappeared.");
+            Console.WriteLine("PASS: scans borrow the unchanged capture without a copy, keep it for rescans, and release it after in-flight OCR or Stop.");
+        }
+        finally
+        {
+            SpatialOcr.NextProgressiveChunk?.TrySetResult();
+            borrowedCancellation.Cancel();
+            try { await borrowedRun; } catch (OperationCanceledException) { } catch (InvalidOperationException) { }
+            borrowedOverlay.Close();
+            SpatialOcr.FirstProgressiveChunk = null;
+            SpatialOcr.NextProgressiveChunk = null;
+        }
+
         var equivalentOverlay = new SubtitleOverlay();
         var equivalentStatuses = new List<string>();
         using var equivalentCancellation = new CancellationTokenSource();
@@ -1481,11 +1541,13 @@ namespace Translumo.Local
         public static TaskCompletionSource? NextProgressiveChunk;
         public static TaskCompletionSource? SecondProgressiveChunk;
         public static TaskCompletionSource? ProgressiveFinal;
+        public static Bitmap? LastBitmap;
         public Task<IReadOnlyList<TextRegion>> RecognizeAsync(Bitmap bitmap, string language, CancellationToken token)
             => Task.FromResult(Regions(bitmap));
         internal Task<(IReadOnlyList<TextRegion> Regions, bool HasOcrInputProof)> RecognizeFrameAsync(Bitmap bitmap,
             string language, CancellationToken token, IReadOnlyList<TextRegion> knownRegions)
         {
+            LastBitmap = bitmap;
             Interlocked.Increment(ref RecognizeCalls);
             KnownRequests.Add(knownRegions.Select(region => region.Text).ToArray());
             return Task.FromResult(((IReadOnlyList<TextRegion>)TextRegion.RetainVerifiedAssociations(Regions(bitmap), knownRegions), true));
@@ -1494,6 +1556,7 @@ namespace Translumo.Local
             Bitmap bitmap, string language, CancellationToken token, IReadOnlyList<TextRegion> knownRegions,
             Func<IReadOnlyList<TextRegion>, Task> progress)
         {
+            LastBitmap = bitmap;
             if (ScreenCapture.Marker is >= 10 and <= 20)
             {
                 var incomplete = Regions(bitmap);
