@@ -581,6 +581,9 @@ public sealed class LiveTranslationSession
                     id = index.ToString(), bounds = new[] { region.Bounds.X, region.Bounds.Y, region.Bounds.Width, region.Bounds.Height },
                     recognizedText = region.Text, translation = accepted.Translations[index],
                     passageId = region.PassageId, passageOrder = region.PassageOrder, passageCount = region.PassageCount,
+                    textCompleteness = region.TextCompleteness.ToString(), containerCompleteness = region.ContainerCompleteness.ToString(),
+                    membershipEvidence = region.MembershipEvidence.ToString(), membershipConfidence = region.MembershipConfidence.ToString(),
+                    sourceAssociationId = region.SourceAssociationId, contentRevision = region.ContentRevision,
                     coverOutcome = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].Cover : "unreviewed",
                     placementOutcome = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].Placement : "unreviewed",
                     passageContext = contexts[index], semanticAccuracy = "unreviewed",
@@ -765,9 +768,10 @@ public sealed class LiveTranslationSession
                 string[] currentTranslations, bool finalPass)
             {
                 var contexts = TextRegion.Contexts(currentRegions);
+                var ready = TextRegion.TranslationReady(currentRegions);
                 var pending = currentRegions.Select((region, index) => (Region: region, Index: index))
                     .Where(item => !string.IsNullOrWhiteSpace(item.Region.Text)
-                        && (finalPass || item.Region.PassageCount == 1 || contexts[item.Index].Length > 0)
+                        && ready[item.Index]
                         && string.IsNullOrWhiteSpace(currentTranslations[item.Index])).ToArray();
                 int offset = 0;
                 while (offset < pending.Length)
@@ -911,17 +915,18 @@ public sealed class LiveTranslationSession
             }
             var translationTimer = Stopwatch.StartNew();
             var translations = progressiveTranslations ?? new string[regions.Count];
+            var translationReady = TextRegion.TranslationReady(regions);
             if (progressiveManga && reusableTranslation is not null)
             {
                 var oldContexts = TextRegion.Contexts(reusableTranslation.Regions);
                 var currentContexts = TextRegion.Contexts(regions);
                 var known = reusableTranslation.Regions.Select((region, index) =>
-                        (Text: region.Text, Context: oldContexts[index], Translation: reusableTranslation.Translations[index]))
+                        (Text: region.Text, Context: oldContexts[index], Revision: region.ContentRevision, Translation: reusableTranslation.Translations[index]))
                     .Where(item => !string.IsNullOrWhiteSpace(item.Text) && !string.IsNullOrWhiteSpace(item.Translation))
-                    .GroupBy(item => (item.Text, item.Context))
+                    .GroupBy(item => (item.Text, item.Context, item.Revision))
                     .ToDictionary(group => group.Key, group => group.First().Translation);
                 for (int i = 0; i < regions.Count; i++)
-                    if (known.TryGetValue((regions[i].Text, currentContexts[i]), out var translation)) translations[i] = translation;
+                    if (translationReady[i] && known.TryGetValue((regions[i].Text, currentContexts[i], regions[i].ContentRevision), out var translation)) translations[i] = translation;
                 bool hasPendingRegions = regions.Select((region, index) => (Region: region, Index: index))
                     .Where(item => !string.IsNullOrWhiteSpace(item.Region.Text)
                         && string.IsNullOrWhiteSpace(translations[item.Index])).Any();
@@ -957,7 +962,7 @@ public sealed class LiveTranslationSession
                 }
             }
             var pendingRegions = regions.Select((region, index) => (Region: region, Index: index))
-                .Where(item => !string.IsNullOrWhiteSpace(item.Region.Text)
+                .Where(item => translationReady[item.Index]
                     && string.IsNullOrWhiteSpace(translations[item.Index])).ToArray();
             _status($"Translating {pendingRegions.Length} text blocks on this computer\u2026");
 

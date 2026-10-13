@@ -54,9 +54,9 @@ internal static class Program
                     drawing.DrawLine(Pens.Black, 0, y, regionBitmap.Width, (y * 11) % regionBitmap.Height);
             }
             var regions = new[] {
-                new TextRegion("", new Rectangle(20, 30, 1000, 600)),
-                new TextRegion("", new Rectangle(-40, 650, 300, 200)),
-                new TextRegion("", new Rectangle(1300, 900, 20, 20))
+                new TextRegion("", new Rectangle(20, 30, 1000, 600), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed),
+                new TextRegion("", new Rectangle(-40, 650, 300, 200), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed),
+                new TextRegion("", new Rectangle(1300, 900, 20, 20), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed)
             };
             byte[][] expected = regions.Select(region => LegacyRegionFingerprint(regionBitmap, region.Bounds)).ToArray();
             _ = RegionFingerprints(regionBitmap, regions);
@@ -86,7 +86,7 @@ internal static class Program
                 && SubtitleOverlay.ThaiWords(thaiSample).SequenceEqual(thaiWords),
                 "Thai layout warmup must preserve focus, visibility, content, and word segmentation.");
             warmupOverlay.Render(new Rectangle(80, 60, 600, 300),
-                new[] { new TextRegion("日本語", new Rectangle(120, 100, 100, 48)) },
+                new[] { new TextRegion("日本語", new Rectangle(120, 100, 100, 48), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) },
                 new[] { thaiSample }, SubtitleStyle.Overwrite, japaneseToThai: true);
             Require(((Canvas)warmupOverlay.Content).Children.OfType<Border>()
                     .Any(border => border.Child is TextBlock text
@@ -1158,7 +1158,7 @@ namespace Translumo.Local
             if (ScreenCapture.Marker != 9)
                 return await RecognizeFrameAsync(bitmap, language, token, knownRegions);
             var regions = Enumerable.Range(0, 5)
-                .Select(index => new TextRegion("", new Rectangle(30 + index * 115, 100, 85, 45))).ToArray();
+                .Select(index => new TextRegion("", new Rectangle(30 + index * 115, 100, 85, 45), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed)).ToArray();
             await progress(regions);
             for (int index = 0; index < 4; index++) regions[index] = regions[index] with { Text = $"9-{(char)('A' + index)}" };
             await progress(regions);
@@ -1172,22 +1172,22 @@ namespace Translumo.Local
         }
         private static IReadOnlyList<TextRegion> Regions(Bitmap bitmap)
             => ScreenCapture.Marker is 10 or 11
-                ? new[] { new TextRegion("7-0", new Rectangle(200, 100, 150, 60), "unresolved", 0, 2) }
+                ? new[] { new TextRegion("7-0", new Rectangle(200, 100, 150, 60), "unresolved", 0, 2, TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) }
                     .Concat(ScreenCapture.Marker == 11
-                        ? new[] { new TextRegion("", new Rectangle(30, 100, 150, 60), "unresolved", 1, 2) }
+                        ? new[] { new TextRegion("", new Rectangle(30, 100, 150, 60), "unresolved", 1, 2, TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) }
                         : Array.Empty<TextRegion>())
-                    .Concat(new[] { new TextRegion("3", new Rectangle(420, 200, 150, 60)) }).ToArray()
+                    .Concat(new[] { new TextRegion("3", new Rectangle(420, 200, 150, 60), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) }).ToArray()
                 : ScreenCapture.Marker == 6 ? Array.Empty<TextRegion>()
                 : ScreenCapture.Marker == 7
-                    ? Enumerable.Range(0, 5).Select(i => new TextRegion($"7-{i}", new Rectangle(25 + i * 110, 100, 80, 40))).ToArray()
+                    ? Enumerable.Range(0, 5).Select(i => new TextRegion($"7-{i}", new Rectangle(25 + i * 110, 100, 80, 40), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed)).ToArray()
                     : ScreenCapture.Marker == 8
                         ? new[] {
-                            new TextRegion("8-A", new Rectangle(50, 50 + ScreenCapture.ScrollOffset, 80, 40)),
-                            new TextRegion("8-B", new Rectangle(250, 120 + ScreenCapture.ScrollOffset, 80, 40))
+                            new TextRegion("8-A", new Rectangle(50, 50 + ScreenCapture.ScrollOffset, 80, 40), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed),
+                            new TextRegion("8-B", new Rectangle(250, 120 + ScreenCapture.ScrollOffset, 80, 40), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed)
                         }.Concat(ScreenCapture.ScrollOffset == 0 ? Array.Empty<TextRegion>()
-                            : new[] { new TextRegion("8-C", new Rectangle(420, 250, 80, 40)) }).ToArray()
+                            : new[] { new TextRegion("8-C", new Rectangle(420, 250, 80, 40), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) }).ToArray()
                     : new[] { new TextRegion(bitmap.GetPixel(0, 0).R.ToString(),
-                        new Rectangle(200, 100, ScreenCapture.Marker == 5 ? 40 : 150, 60)) };
+                        new Rectangle(200, 100, ScreenCapture.Marker == 5 ? 40 : 150, 60), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) };
         public void Dispose() { }
     }
     public static class ScreenCapture

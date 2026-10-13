@@ -87,7 +87,7 @@ public sealed class SubtitleOverlay : Window
     private Drawing.Rectangle[]? plainMargins;
     private BitmapSource? captionFrame;
     private Drawing.Rectangle[]? captionSources;
-    private (string? Id, int Order, int Count)[]? captionPassages;
+    private (string? Id, int Order, int Count, string Revision)[]? captionPassages;
     private DisplayLettering?[]? captionDisplays;
     private int captionPadding;
     private (Drawing.Rectangle Capture, SubtitleStyle Style, bool JapaneseToThai,
@@ -309,6 +309,9 @@ public sealed class SubtitleOverlay : Window
         if (regions.Count != translations.Count)
             throw new ArgumentException("Each recognized text region needs one translation.");
         TextRegion.ValidatePassages(regions);
+        var translationReady = TextRegion.TranslationReady(regions);
+        // Ineligible source is never covered, even when a caller supplies a translation.
+        translations = translations.Select((value, index) => translationReady[index] ? value : "").ToArray();
         long textLayoutWork = 0;
         foreach (string? translation in translations)
         {
@@ -359,7 +362,7 @@ public sealed class SubtitleOverlay : Window
             clipped.Offset(captureBounds.Location);
             return clipped;
         }).ToArray();
-        var passages = regions.Select(region => (region.PassageId, region.PassageOrder, region.PassageCount)).ToArray();
+        var passages = regions.Select(region => (region.PassageId, region.PassageOrder, region.PassageCount, region.ContentRevision)).ToArray();
         bool sameCaptionInputs = cacheCaptions && captionSources is not null && captionPassages is not null
             && captionSources.SequenceEqual(sources) && captionPassages.SequenceEqual(passages) && captionOptions == options;
         bool sameCaptionFrame = sameCaptionInputs && captionPadding == padding && ReferenceEquals(captionFrame, frame);
@@ -407,7 +410,7 @@ public sealed class SubtitleOverlay : Window
         if (autoOverwrite)
         {
             foreach (var item in regions.Select((region, index) => (Region: region, Index: index)))
-                if (string.IsNullOrWhiteSpace(item.Region.Text)) unavailableAuto.Add(item.Index);
+                if (!translationReady[item.Index]) unavailableAuto.Add(item.Index);
             foreach (var group in regions.Select((region, index) => (Region: region, Index: index))
                          .Where(item => item.Region.PassageId is not null).GroupBy(item => item.Region.PassageId))
             {
@@ -666,7 +669,7 @@ public sealed class SubtitleOverlay : Window
         for (int i = 0; i < regions.Count; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (sources[i].Width <= 0 || sources[i].Height <= 0) continue;
+            if (sources[i].Width <= 0 || sources[i].Height <= 0 || !translationReady[i]) continue;
             if (string.IsNullOrWhiteSpace(translations[i]))
             {
                 if (string.IsNullOrWhiteSpace(regions[i].Text)

@@ -227,8 +227,10 @@ internal static class SubtitleLayout
         Require(BodySize(Array.Empty<double>()) == 24 && BodySize(new[] { 24d, 30d, 35d }) == 30,
             "The body baseline must use reliable source lettering or the fixed fallback.");
         var blocks = new[] {
-            new TextRegion("first", new Rectangle(0, 0, 20, 20), "chain", 0, 2),
-            new TextRegion("second", new Rectangle(0, 50, 20, 20), "chain", 1, 2)
+            new TextRegion("first", new Rectangle(0, 0, 20, 20), "chain", 0, 2,
+                TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed),
+            new TextRegion("second", new Rectangle(0, 50, 20, 20), "chain", 1, 2,
+                TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed)
         };
         var contexts = TextRegion.Contexts(blocks);
         Require(contexts[0].Contains("[2] second") && contexts[1].StartsWith("Current block: 2")

@@ -8,38 +8,77 @@ using System.Security.Cryptography;
 
 namespace Translumo.Local;
 
+public enum SourceCompleteness { Unknown, Complete, Incomplete }
+public enum PassageMembershipEvidence { Unknown, IndependentDetection, ObservedContainerConnection, SourceAnnotation }
+public enum PassageMembershipConfidence { Unknown, Confirmed }
+
 public sealed record TextRegion(string Text, Rectangle Bounds,
-    string? PassageId = null, int PassageOrder = 0, int PassageCount = 1)
+    string? PassageId = null, int PassageOrder = 0, int PassageCount = 1,
+    SourceCompleteness TextCompleteness = SourceCompleteness.Unknown,
+    SourceCompleteness ContainerCompleteness = SourceCompleteness.Unknown,
+    PassageMembershipEvidence MembershipEvidence = PassageMembershipEvidence.Unknown,
+    PassageMembershipConfidence MembershipConfidence = PassageMembershipConfidence.Unknown,
+    string? SourceAssociationId = null, Rectangle? SourceEvidenceBounds = null)
 {
+    // Only verified source movement may retain an already complete passage outside the view.
+    internal string? VerifiedPassageContext { get; init; }
+    public string ContentRevision => Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
+        $"{Text}\0{PassageId}\0{PassageOrder}\0{PassageCount}\0{TextCompleteness}\0{ContainerCompleteness}\0{MembershipEvidence}\0{MembershipConfidence}\0{SourceAssociationId}")));
+
     internal static void ValidatePassages(IReadOnlyList<TextRegion> regions)
     {
         foreach (var region in regions)
             if (region.PassageCount is < 1 or > 16 || region.PassageOrder < 0
                 || region.PassageOrder >= region.PassageCount
                 || region.PassageId is null && (region.PassageOrder != 0 || region.PassageCount != 1)
-                || region.PassageId is not null && (string.IsNullOrWhiteSpace(region.PassageId) || region.PassageId.Length > 128))
-                throw new InvalidOperationException("Invalid passage membership.");
+                || region.PassageId is not null && (string.IsNullOrWhiteSpace(region.PassageId) || region.PassageId.Length > 128)
+                || !Enum.IsDefined(region.TextCompleteness) || !Enum.IsDefined(region.ContainerCompleteness)
+                || !Enum.IsDefined(region.MembershipEvidence) || !Enum.IsDefined(region.MembershipConfidence)
+                || region.SourceAssociationId is not null && (string.IsNullOrWhiteSpace(region.SourceAssociationId) || region.SourceAssociationId.Length > 128)
+                || region.SourceEvidenceBounds is { } proof && (proof.Width <= 0 || proof.Height <= 0))
+                throw new InvalidOperationException("Invalid passage membership or source evidence.");
         foreach (var group in regions.Where(region => region.PassageId is not null).GroupBy(region => region.PassageId))
             if (group.Select(region => region.PassageCount).Distinct().Count() != 1
-                || group.Select(region => region.PassageOrder).Distinct().Count() != group.Count())
+                || group.Select(region => region.PassageOrder).Distinct().Count() != group.Count()
+                || group.Count() > group.First().PassageCount)
                 throw new InvalidOperationException("Inconsistent passage membership.");
+    }
+
+    public static bool[] TranslationReady(IReadOnlyList<TextRegion> regions)
+    {
+        ValidatePassages(regions);
+        var ready = regions.Select(region => region.PassageId is null
+            && region.TextCompleteness == SourceCompleteness.Complete
+            && !string.IsNullOrWhiteSpace(region.Text)).ToArray();
+        foreach (var group in regions.Select((region, index) => (Region: region, Index: index))
+                     .Where(item => item.Region.PassageId is not null).GroupBy(item => item.Region.PassageId))
+        {
+            var blocks = group.OrderBy(item => item.Region.PassageOrder).ToArray();
+            bool usable = blocks.All(item => item.Region.TextCompleteness == SourceCompleteness.Complete
+                && !string.IsNullOrWhiteSpace(item.Region.Text)
+                && item.Region.MembershipConfidence == PassageMembershipConfidence.Confirmed
+                && item.Region.MembershipEvidence is PassageMembershipEvidence.ObservedContainerConnection or PassageMembershipEvidence.SourceAnnotation);
+            bool complete = blocks.Length == blocks[0].Region.PassageCount
+                && blocks.Select(item => item.Region.PassageOrder).SequenceEqual(Enumerable.Range(0, blocks.Length));
+            bool verified = blocks.All(item => !string.IsNullOrWhiteSpace(item.Region.VerifiedPassageContext))
+                && blocks.Select(item => item.Region.VerifiedPassageContext).Distinct(StringComparer.Ordinal).Count() == 1;
+            foreach (var item in blocks) ready[item.Index] = usable && (complete || verified);
+        }
+        return ready;
     }
 
     public static string[] Contexts(IReadOnlyList<TextRegion> regions)
     {
-        ValidatePassages(regions);
+        bool[] ready = TranslationReady(regions);
         var contexts = new string[regions.Count];
         Array.Fill(contexts, string.Empty);
         foreach (var group in regions.Select((region, index) => (Region: region, Index: index))
-                     .Where(item => item.Region.PassageId is not null)
-                     .GroupBy(item => item.Region.PassageId, StringComparer.Ordinal))
+                     .Where(item => item.Region.PassageId is not null).GroupBy(item => item.Region.PassageId, StringComparer.Ordinal))
         {
             var blocks = group.OrderBy(item => item.Region.PassageOrder).ToArray();
-            if (blocks.Length < 2 || blocks.Any(item => item.Region.PassageCount != blocks.Length
-                    || string.IsNullOrWhiteSpace(item.Region.Text))
-                || !blocks.Select(item => item.Region.PassageOrder).SequenceEqual(Enumerable.Range(0, blocks.Length)))
-                continue;
-            string passage = string.Join("\n", blocks.Select(item => $"[{item.Region.PassageOrder + 1}] {item.Region.Text}"));
+            if (!blocks.All(item => ready[item.Index])) continue;
+            string passage = blocks[0].Region.VerifiedPassageContext
+                ?? string.Join("\n", blocks.Select(item => $"[{item.Region.PassageOrder + 1}] {item.Region.Text}"));
             foreach (var item in blocks)
                 contexts[item.Index] = $"Current block: {item.Region.PassageOrder + 1}\n{passage}";
         }
