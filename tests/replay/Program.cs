@@ -40,6 +40,11 @@ internal static partial class Program
         string? failure = null;
         try
         {
+            if (args.Contains("--canonical-distribution-only"))
+            {
+                VerifyCanonicalDistribution(Value(args, "--diagnostics"));
+                return 0;
+            }
             if (args.Contains("--performance-self-check"))
             {
                 VerifyPerformanceReporting();
