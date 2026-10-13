@@ -1217,7 +1217,7 @@ public sealed class SubtitleOverlay : Window
             rollbackOutcomes ??= Outcomes;
             Outcomes = Enumerable.Range(0, regions.Count).Select(index => {
                 if (withheld.Contains(index)) return new CaptionOutcome("visible-source", "layout-failed");
-                if (!translationReady[index]) return new CaptionOutcome("visible-source", allowMissingTranslations ? "pending" : "unresolved");
+                if (!translationReady[index]) return new CaptionOutcome("visible-source", allowMissingTranslations ? "pending" : "incomplete-source");
                 // The leader carries the complete passage; this member is an explicit local-placement failure.
                 if (passageFollowers.Contains(index)) return new CaptionOutcome("visible-source", "passage-fallback");
                 bool pending = deferredAuto.Contains(index) || string.IsNullOrWhiteSpace(translations[index]) && !canonicalByRegion.ContainsKey(index);

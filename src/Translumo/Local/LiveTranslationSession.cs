@@ -430,6 +430,8 @@ public sealed class LiveTranslationSession
                                         ? $" · {unresolved} unplaced, {incomplete} incomplete source covers" : "";
                                     int pendingCaptions = _overlay.Outcomes.Count(outcome => outcome.Placement == "pending");
                                     if (pendingCaptions > 0) layoutStatus += $" · {pendingCaptions} pending captions";
+                                    int partlyVisible = _overlay.Outcomes.Count(outcome => outcome.Placement == "incomplete-source");
+                                    if (partlyVisible > 0) layoutStatus += $" · {partlyVisible} partly visible; scroll to read";
                                     int translatedCount = result.TranslatedBlockCount;
                                     _status($"{translatedCount} translated blocks{headingStatus} · local model · capture {result.CaptureMs:N0} ms · {processing} · layout {layoutTimer.ElapsedMilliseconds:N0} ms{unreadable}{layoutStatus}");
                                 }

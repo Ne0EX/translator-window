@@ -1519,7 +1519,7 @@ internal static partial class Program
                 {
                     var incompleteResult = Replay(incompleteChain, mixedFrame, allowMissing: allowPartial);
                     Require(incompleteResult.Items.All(item => item.RegionId != "upper")
-                        && incompleteResult.Outcomes[0].Placement == (allowPartial ? "pending" : "unresolved")
+                        && incompleteResult.Outcomes[0].Placement == (allowPartial ? "pending" : "incomplete-source")
                         && incompleteResult.Outcomes[1].Placement == "local",
                         "An incomplete connected passage must preserve its source even when every visible block has a translation.");
                     foreach (int inkTop in new[] { 160, 232 })
