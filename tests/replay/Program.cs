@@ -1738,7 +1738,7 @@ internal static partial class Program
             throw;
         }
         _processingMeasurement?.End("translation-call", true);
-        _processingMeasurement?.Record("translation-runtime", new { observedParallelism = translator.Parallelism });
+        _processingMeasurement?.Record("translation-runtime", new { observedParallelism = translator.Parallelism, nativeModeObserved = translator.Parallelism == 4 && _processingMeasurement.NativeChildObserved ? (bool?)true : null });
         var processingRegions = regions.Select((region, index) => new RegionFixture(index.ToString(), Box.From(region.Bounds),
             region.Text, translations[index], region.PassageId, region.PassageOrder, region.PassageCount)).ToArray();
         var fixture = new ReplayCase(input.Id, "complete-processing", bitmap.Width, bitmap.Height, input.Dpi,

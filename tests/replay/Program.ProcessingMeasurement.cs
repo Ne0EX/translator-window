@@ -40,7 +40,7 @@ internal static partial class Program
         _processingMeasurement.Record("configured-assets", new {
             files = files.OrderBy(path => path, StringComparer.Ordinal).Select(ProcessingFileIdentity).ToArray(),
             pythonBinaryVersion = File.Exists(Path.Combine(root, ".venv/Scripts/python.exe")) ? FileVersionInfo.GetVersionInfo(Path.Combine(root, ".venv/Scripts/python.exe")).ProductVersion : null,
-            ocrDeviceEnvironment = Environment.GetEnvironmentVariable("LOCAL_OCR_DEVICE"), detectorDeviceEnvironment = Environment.GetEnvironmentVariable("LOCAL_OCR_DETECTOR_DEVICE"),
+            ocrDeviceEnvironment = Environment.GetEnvironmentVariable("LOCAL_OCR_DEVICE"), detectorDeviceEnvironment = Environment.GetEnvironmentVariable("LOCAL_OCR_DETECTOR_DEVICE"), translatorDeviceEnvironment = Environment.GetEnvironmentVariable("LOCAL_TRANSLATOR_DEVICE"),
             selection = "Asset hashes identify the configured input/runtime candidates. Actual OCR provider/precision, fallback choice and effective expanded prompt are not exposed by the worker API. Worker/native source hashes pin their settings and prompt implementation."
         });
         _processingMeasurement.Begin("processing");
@@ -53,6 +53,7 @@ internal static partial class Program
         private readonly ConcurrentQueue<object> events = new();
         private readonly Dictionary<string, long> active = new();
         public bool TranslationOwnersObserved { get; set; }
+        public bool NativeChildObserved { get; private set; }
         public ProcessingMeasurement(object identity, string root) { this.identity = identity; this.root = root; }
         public void Record(string stage, object? data = null) => events.Enqueue(new { stage, elapsedTicks = clock.ElapsedTicks, elapsedMilliseconds = clock.Elapsed.TotalMilliseconds, observedUtc = DateTimeOffset.UtcNow, data });
         public void Begin(string stage) { active[stage] = clock.ElapsedTicks; Record(stage + "-start"); }
@@ -83,6 +84,7 @@ internal static partial class Program
                         : command.Contains(Path.Combine(root, "local-model/worker.py").Replace('\\', '/'), StringComparison.OrdinalIgnoreCase) ? "translation" : "unclassified";
                     return new { owner, processId = item.GetProperty("ProcessId").GetInt32(), parentProcessId = item.GetProperty("ParentProcessId").GetInt32(), executable = item.GetProperty("ExecutablePath").GetString() };
                 }).ToArray();
+                NativeChildObserved |= owners.Any(owner => owner.owner == "translation-native");
                 Record("owner-point/" + stage, new { owners, observerMilliseconds = watch.Elapsed.TotalMilliseconds, scope = "Observed replay children/grandchildren; Python role from exact worker path. No transient/lifetime peak claim." });
                 Console.WriteLine("PROCESSING OWNERS " + stage + ": " + JsonSerializer.Serialize(owners, _jsonOptions));
             }
