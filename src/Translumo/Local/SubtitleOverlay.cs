@@ -293,7 +293,9 @@ public sealed class SubtitleOverlay : Window
         Action<FrameComparisonMeasurement>? measured = null)
     {
         long started = measured is null ? 0 : System.Diagnostics.Stopwatch.GetTimestamp();
-        var comparison = ArrayPool<byte>.Shared.Rent(expected.Length);
+        int stride = checked(frame.PixelWidth * 4);
+        int rowsPerStrip = Math.Min(frame.PixelHeight, Math.Max(1, 262_144 / stride));
+        var comparison = ArrayPool<byte>.Shared.Rent(checked(stride * rowsPerStrip));
         long? copied = 0;
         bool? equal = null;
         bool canceled = false;
@@ -301,11 +303,21 @@ public sealed class SubtitleOverlay : Window
         {
             token.ThrowIfCancellationRequested();
             var converted = new FormatConvertedBitmap(frame, PixelFormats.Bgra32, null, 0);
-            copied = null; // A throwing CopyPixels call has no exposed partial-copy count.
-            converted.CopyPixels(comparison, frame.PixelWidth * 4, 0);
-            copied = expected.Length;
-            equal = expected.AsSpan().SequenceEqual(comparison.AsSpan(0, expected.Length));
-            return equal.Value;
+            for (int y = 0; y < frame.PixelHeight; y += rowsPerStrip)
+            {
+                token.ThrowIfCancellationRequested();
+                int rows = Math.Min(rowsPerStrip, frame.PixelHeight - y), length = checked(stride * rows);
+                long completed = copied.GetValueOrDefault();
+                copied = null; // A throwing CopyPixels call has no exposed partial-copy count.
+                converted.CopyPixels(new Int32Rect(0, y, frame.PixelWidth, rows), comparison, stride, 0);
+                copied = completed + length;
+                bool matches = expected.AsSpan(checked(y * stride), length).SequenceEqual(comparison.AsSpan(0, length));
+                token.ThrowIfCancellationRequested();
+                if (!matches) { equal = false; return false; }
+            }
+            token.ThrowIfCancellationRequested(); // Do not commit equality after the final strip was canceled.
+            equal = true;
+            return true;
         }
         catch (OperationCanceledException) { canceled = true; throw; }
         finally

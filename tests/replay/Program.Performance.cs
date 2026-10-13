@@ -178,16 +178,20 @@ internal static partial class Program
         var changed = (byte[])pixels.Clone(); changed[^4] = 254;
         Require(!SubtitleOverlay.FrozenFramePixelsEqual(Frame(changed), pixels, CancellationToken.None, samples.Add),
             "A changed final source pixel must invalidate equality, including the final partial chunk.");
+        var alphaChanged = (byte[])pixels.Clone(); alphaChanged[^1] = 254;
+        Require(!SubtitleOverlay.FrozenFramePixelsEqual(Frame(alphaChanged), pixels, CancellationToken.None, samples.Add),
+            "A changed final alpha pixel must also invalidate exact source equality.");
         using var canceled = new CancellationTokenSource(); canceled.Cancel();
         bool rejected = false;
         try { SubtitleOverlay.FrozenFramePixelsEqual(Frame(pixels), pixels, canceled.Token, samples.Add); }
         catch (OperationCanceledException) { rejected = true; }
-        Require(rejected && samples.Count == 3 && samples[0].DurationTicks > 0
-            && samples[0].LogicalCopiedBytes == pixels.Length && samples[1].Equal == false
+        Require(rejected && samples.Count == 4 && samples[0].DurationTicks > 0
+            && samples[0].LogicalCopiedBytes == pixels.Length && samples[1].Equal == false && samples[2].Equal == false
+            && samples[0].OwnedScratchPeakBytes < pixels.Length
             && samples.All(sample => sample.OwnedScratchPeakBytes == sample.RentedCapacityBytes && sample.RentedCapacityBytes > 0)
-            && samples[2].Canceled && samples[2].Equal is null && samples[2].LogicalCopiedBytes == 0,
+            && samples[3].Canceled && samples[3].Equal is null && samples[3].LogicalCopiedBytes == 0,
             "Comparator samples must preserve raw duration, copied bytes, actual scratch capacity and canceled proof failure.");
-        Console.WriteLine("PASS frame comparison: exact equality, changed last pixel, cancellation and owned scratch reporting; no models/window.");
+        Console.WriteLine("PASS frame comparison: exact equality, changed final color/alpha pixels, partial strip, cancellation and bounded owned scratch; no models/window.");
     }
 
     private static void VerifyPerformanceReporting()

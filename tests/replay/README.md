@@ -896,3 +896,11 @@ results must not materially regress beyond the measured, predeclared noise.
 Prototype remains unpromoted pending those root runs and parity/lifecycle checks.
 Existing `--performance-self-check` also verifies exact equality, changed last
 pixel/final partial chunk, cancellation and scratch sample semantics without models.
+
+The prototype now compares full-width strips using at most 256 KiB of requested
+scratch (or one row for unusually wide inputs), checking every BGRA byte including
+alpha and the final short strip. Actual pool capacity remains reported; copied
+bytes are not reduced for an equal frame. Cancellation is checked between strips
+and again after the final strip before accepting equality. Frame/cache identity
+updates remain conditional on a complete exact match. No source-cover, OCR, model
+or publication code is changed; paired root measurements still decide acceptance.
