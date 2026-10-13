@@ -20,6 +20,7 @@ using Forms = System.Windows.Forms;
 internal static partial class Program
 {
     private static readonly JsonSerializerOptions _jsonOptions = CreateJsonOptions();
+    private static bool _inspectPaintedBounds;
 
     private static JsonSerializerOptions CreateJsonOptions()
     {
@@ -40,6 +41,12 @@ internal static partial class Program
         string? failure = null;
         try
         {
+            _inspectPaintedBounds = args.Contains("--painted-bounds");
+            if (args.Contains("--placement-footprint-check"))
+            {
+                VerifyPlacementFootprints();
+                return 0;
+            }
             if (args.Contains("--performance-self-check"))
             {
                 VerifyPerformanceReporting();
@@ -2245,8 +2252,19 @@ internal static partial class Program
         {
             drawing.DrawImage(frame, new Rect(0, 0, width, height));
             for (int i = 0; i < visuals.Count; i++)
-                drawing.DrawRectangle(new VisualBrush(visuals[i]) { Stretch = Stretch.Fill }, null,
-                    new Rect(items[i].Bounds.X, items[i].Bounds.Y, items[i].Bounds.Width, items[i].Bounds.Height));
+            {
+                var visual = visuals[i];
+                var extent = PaintedVisualExtent(visual);
+                var viewbox = extent;
+                var offset = VisualTreeHelper.GetOffset(visual);
+                viewbox.Offset(offset.X, offset.Y);
+                double scaleX = items[i].Bounds.Width / visual.RenderSize.Width;
+                double scaleY = items[i].Bounds.Height / visual.RenderSize.Height;
+                drawing.DrawRectangle(new VisualBrush(visual) { Stretch = Stretch.Fill,
+                    ViewboxUnits = BrushMappingMode.Absolute, Viewbox = viewbox }, null,
+                    new Rect(items[i].Bounds.X + extent.X * scaleX, items[i].Bounds.Y + extent.Y * scaleY,
+                        extent.Width * scaleX, extent.Height * scaleY));
+            }
         }
         var bitmap = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
         bitmap.Render(drawingVisual);
@@ -2427,7 +2445,7 @@ internal static partial class Program
         IReadOnlyList<CaptionOutcome> Outcomes, IReadOnlyList<SceneItem>? PendingItems = null);
     private sealed record SceneItem(string Kind, string? RegionId, Box Bounds, string? Text, string[] Lines,
         string Typeface, string FontWeight, double FontSize, string Foreground, string Background,
-        string? FallbackReason)
+        string? FallbackReason, Box? PaintedBounds = null)
     {
         public static SceneItem From(Border border, ReplayCase fixture, Drawing.Rectangle capture,
             Drawing.Rectangle desktop, Matrix transform)
@@ -2447,7 +2465,8 @@ internal static partial class Program
             return new SceneItem(kind, regionId, bounds, text?.Text,
                 text?.Text.Replace("\r", "").Split('\n') ?? Array.Empty<string>(),
                 text?.FontFamily.Source ?? "", text?.FontWeight.ToString() ?? "", text?.FontSize ?? 0,
-                text?.Foreground?.ToString() ?? "", border.Background?.ToString() ?? "", fallback);
+                text?.Foreground?.ToString() ?? "", border.Background?.ToString() ?? "", fallback,
+                _inspectPaintedBounds ? PaintedBoundsFor(border, bounds) : null);
         }
     }
 }
