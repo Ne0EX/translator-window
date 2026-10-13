@@ -40,6 +40,12 @@ internal static partial class Program
         }
         Require(ThaiPassageDistribution.Propose("น้องสาวช่วยพี่ชาย", 3, default).Length == 0,
             "More lobes than natural clauses must not force arbitrary word cuts.");
+        const string lobes = "ช้าเกินไปแล้ว!! เอได ออกมาเลย!!  \nเมื่อเสร็จแล้ว ก็ต้องตรวจความเข้ากันได้ของเลือด!!";
+        var first = ThaiPassageDistribution.Propose(lobes, 2, default)[0];
+        Require(ThaiPassageDistribution.LayoutText(first[0].Slice(lobes)) == "ช้าเกินไปแล้ว!! เอได ออกมาเลย!!"
+            && ThaiPassageDistribution.LayoutText(first[1].Slice(lobes)) == "เมื่อเสร็จแล้ว ก็ต้องตรวจความเข้ากันได้ของเลือด!!",
+            "A model line break between lobes must be the first-ranked distribution boundary.");
+        Require(ThaiPassageDistribution.LayoutText("ก  \nข\r\n ค") == "ก ข ค", "Line breaks display as one space.");
         var budgetSource = new CanonicalSourcePassage(ImmutableArray.Create("a", "b"), "joined:2");
         var budgetText = string.Join("! แต่", Enumerable.Repeat("ไป", 80));
         var budgetCanonical = new CanonicalTranslation(budgetSource, "ja", "th", "recorded-fixture-v1", "not-used", "not-used", "fixture-reference", budgetText);

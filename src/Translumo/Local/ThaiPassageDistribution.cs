@@ -50,13 +50,15 @@ internal static class ThaiPassageDistribution
             position += word.Length;
             if (!graphemes.Contains(position) || BoundUnit(canonical, position)) continue;
             string previous = canonical[..position].TrimEnd();
-            int rank = previous.Length > 0 && ".!?;。！？…".Contains(previous[^1]) ? 0
+            // The model keeps source line breaks between lobes, so a break it emitted is the strongest boundary.
+            int rank = canonical[(previous.Length)..position].Contains('\n') ? -1
+                : previous.Length > 0 && ".!?;。！？…".Contains(previous[^1]) ? 0
                 : char.IsWhiteSpace(canonical[position - 1]) ? 1 : 2;
             string following = canonical[position..].TrimStart();
             bool clause = new[] { "แต่", "เพราะ", "ดังนั้น", "แล้ว", "จึง", "เมื่อ", "ถ้า" }
                 .Any(start => following.StartsWith(start, StringComparison.Ordinal));
             // Thai separates phrases and clauses with spaces, so a space is a natural boundary like a clause start.
-            if (rank < 2 || clause) cuts.Add((position, rank == 0 ? 0 : 1));
+            if (rank < 2 || clause) cuts.Add((position, Math.Min(rank, 1)));
         }
         var ranked = cuts.OrderBy(cut => cut.Rank).ThenBy(cut => cut.Position).ToArray();
         var results = new List<ImmutableArray<CanonicalTextSpan>>();
@@ -87,6 +89,10 @@ internal static class ThaiPassageDistribution
         return results.OrderBy(spans => spans.Skip(1).Sum(span => rankAt[span.Start]))
             .ThenBy(spans => spans.Max(span => span.Length) - spans.Min(span => span.Length)).ToArray();
     }
+
+    // Defined layout separator: whitespace around a model line break displays as one space; spans stay exact.
+    internal static string LayoutText(string value)
+        => System.Text.RegularExpressions.Regex.Replace(value, @"[ \t]*\r?\n\s*", " ").Trim();
 
     private static bool BoundUnit(string text, int at)
     {
@@ -122,7 +128,7 @@ internal static class ThaiPassageDistribution
                 int order = indices.IndexOf(index);
                 if (order == 0 && ++count > MaximumMeasuredDistributions) return null;
                 if (count > MaximumMeasuredDistributions) return null;
-                return fit(index, spans[order].Slice(canonical.Text), size);
+                return fit(index, LayoutText(spans[order].Slice(canonical.Text)), size);
             }, token);
             measured = Math.Min(count, MaximumMeasuredDistributions);
             if (plan is not null)

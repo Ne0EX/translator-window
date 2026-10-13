@@ -408,7 +408,7 @@ public sealed class SubtitleOverlay : Window
 
         // A one-block passage has nothing to distribute; it keeps the established per-block cover, heading and index paths.
         var singleCanonical = canonicalByRegion.Where(item => item.Value.Translation.Source.Blocks.Length == 1)
-            .ToDictionary(item => item.Key, item => item.Value.Translation.Text);
+            .ToDictionary(item => item.Key, item => ThaiPassageDistribution.LayoutText(item.Value.Translation.Text));
         foreach (int index in singleCanonical.Keys) canonicalByRegion.Remove(index);
         var translationReady = TextRegion.TranslationReady(regions);
         // Ineligible source is never covered, even when a caller supplies a translation.
@@ -539,8 +539,8 @@ public sealed class SubtitleOverlay : Window
                 for (int block = 0; block < passage.RegionIndices.Length; block++)
                 {
                     int index = passage.RegionIndices[block];
-                    if (!spans.IsDefault) canonicalValues[index] = spans[passage.SourceOrders[block]].Slice(passage.Translation.Text).Trim();
-                    else if (block == 0) canonicalValues[index] = passage.Translation.Text;
+                    if (!spans.IsDefault) canonicalValues[index] = ThaiPassageDistribution.LayoutText(spans[passage.SourceOrders[block]].Slice(passage.Translation.Text));
+                    else if (block == 0) canonicalValues[index] = ThaiPassageDistribution.LayoutText(passage.Translation.Text);
                     else passageFollowers.Add(index);
                 }
             }
@@ -717,7 +717,7 @@ public sealed class SubtitleOverlay : Window
                             if (index == indices[0]) { trial.Clear(); measured++; }
                             int at = Array.IndexOf(indices, index), order = canonical.SourceOrders[at];
                             var candidate = FitAutoBlock(index, size, reserved.Concat(trial).ToArray(),
-                                previous.Spans[order].Slice(canonical.Translation.Text));
+                                ThaiPassageDistribution.LayoutText(previous.Spans[order].Slice(canonical.Translation.Text)));
                             if (candidate is not null) trial.Add(candidate.Bounds);
                             return candidate;
                         }, cancellationToken);
@@ -727,7 +727,7 @@ public sealed class SubtitleOverlay : Window
                     {
                         int index = indices[block];
                         autoPlans[index] = canonicalPlan?[block];
-                        if (accepted is not null) canonicalValues[index] = accepted.Spans[canonical.SourceOrders[block]].Slice(canonical.Translation.Text);
+                        if (accepted is not null) canonicalValues[index] = ThaiPassageDistribution.LayoutText(accepted.Spans[canonical.SourceOrders[block]].Slice(canonical.Translation.Text));
                     }
                     if (canonicalPlan is not null)
                     {
@@ -738,7 +738,7 @@ public sealed class SubtitleOverlay : Window
                     else
                     {
                         canonicalFallbacks[indices[0]] = indices;
-                        canonicalValues[indices[0]] = canonical.Translation.Text;
+                        canonicalValues[indices[0]] = ThaiPassageDistribution.LayoutText(canonical.Translation.Text);
                     }
                     canonicalOutcomes.Add(new(canonical.Translation.Source.SourceRevision, canonical.Translation.Text,
                         canonical.RegionIndices.ToArray(), canonical.SourceOrders.ToArray(),
