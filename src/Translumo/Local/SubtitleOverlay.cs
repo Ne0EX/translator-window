@@ -22,7 +22,7 @@ using Forms = System.Windows.Forms;
 namespace Translumo.Local;
 
 public enum SubtitleStyle { Overlay, Overwrite }
-internal sealed record CaptionOutcome(string Cover, string Placement);
+internal sealed record CaptionOutcome(string Cover, string Placement, string Style = "body");
 
 public sealed class SubtitleLayoutException : InvalidOperationException
 {
@@ -499,9 +499,10 @@ public sealed class SubtitleOverlay : Window
             }
         }
         sourceStyles.BeginFrame(frame?.IsFrozen == true ? frame : null);
-        var regionStyles = regions.Select(region => CaptionStyles.FromSource(captionStyle,
-            backgroundPixels is null ? null : sourceStyles.Get(backgroundPixels, captureBounds.Width,
-                captureBounds.Height, region.Bounds, cancellationToken))).ToArray();
+        var regionEvidence = regions.Select(region => backgroundPixels is null ? null : sourceStyles.Get(backgroundPixels,
+            captureBounds.Width, captureBounds.Height, region.Bounds, cancellationToken)).ToArray();
+        var regionStyles = CaptionStyles.ForPassages(captionStyle, regionEvidence, regions.Select(region => region.PassageId).ToArray(),
+            translations, InstalledFamilies.Value, out var styleNotes);
         var placed = new List<Drawing.Rectangle>();
         var visuals = new List<(Border Border, Drawing.Rectangle Bounds)>();
         var marginIndices = new List<int>();
@@ -791,7 +792,7 @@ public sealed class SubtitleOverlay : Window
             var widths = new Dictionary<string, double>();
             TextBlock Text() => new() { Text = value, FontFamily = appearance.Font, FontWeight = appearance.Weight,
                 FontSize = size, Language = XmlLanguage.GetLanguage(thai ? "th-TH" : "en-US"),
-                Foreground = appearance.Foreground, Effect = appearance.Effect,
+                Foreground = appearance.Foreground, Effect = appearance.Effect, Padding = appearance.Padding,
                 TextWrapping = thai ? TextWrapping.NoWrap : TextWrapping.Wrap, TextAlignment = TextAlignment.Center };
             if (container && words is not null && plan is not null)
             {
@@ -908,7 +909,7 @@ public sealed class SubtitleOverlay : Window
                     placed.Add(headingCache.Bounds); visuals.Add((headingCache.Caption, headingCache.Bounds));
                     continue;
                 }
-                var headingStyle = CaptionStyles.FromSource(regionStyles[i], new SourceStyleEvidence(display.Ink, display.Outline));
+                var headingStyle = CaptionStyles.FromSource(regionStyles[i], DisplayLettering.Evidence(display));
                 for (double size = Math.Min(72, Math.Floor(source.Height * scaleY * 0.72)); size >= 12; size--)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -960,7 +961,7 @@ public sealed class SubtitleOverlay : Window
                             FontWeight = appearance.Weight, FontSize = previous.FontSize,
                             Language = XmlLanguage.GetLanguage(translation.Any(character => character is >= '\u0e00' and <= '\u0e7f')
                                 ? "th-TH" : "en-US"),
-                            Foreground = appearance.Foreground, Effect = appearance.Effect,
+                            Foreground = appearance.Foreground, Effect = appearance.Effect, Padding = appearance.Padding,
                             TextWrapping = translation.Any(character => character is >= '\u0e00' and <= '\u0e7f')
                                 ? TextWrapping.NoWrap : TextWrapping.Wrap,
                             TextAlignment = TextAlignment.Center,
@@ -1013,7 +1014,7 @@ public sealed class SubtitleOverlay : Window
                     var bubbleText = new TextBlock {
                         Text = translation, FontFamily = appearance.Font, FontWeight = appearance.Weight,
                         FontSize = fontSize, Language = XmlLanguage.GetLanguage("th-TH"),
-                        Foreground = appearance.Foreground, Effect = appearance.Effect,
+                        Foreground = appearance.Foreground, Effect = appearance.Effect, Padding = appearance.Padding,
                         TextWrapping = TextWrapping.NoWrap, TextAlignment = TextAlignment.Center
                     };
                     if (FitBubbleLines(bubbleText, words, placementArea, captureBounds, bubblePlan, neighborCovers, blockers,
@@ -1038,7 +1039,7 @@ public sealed class SubtitleOverlay : Window
                     var text = new TextBlock {
                         Text = translation, FontFamily = appearance.Font, FontWeight = appearance.Weight, FontSize = fontSize,
                         Language = XmlLanguage.GetLanguage(thai ? "th-TH" : "en-US"),
-                        Foreground = appearance.Foreground, Effect = appearance.Effect,
+                        Foreground = appearance.Foreground, Effect = appearance.Effect, Padding = appearance.Padding,
                         TextWrapping = thai ? TextWrapping.NoWrap : TextWrapping.Wrap,
                         TextAlignment = TextAlignment.Center, TextTrimming = TextTrimming.None
                     };
@@ -1198,7 +1199,7 @@ public sealed class SubtitleOverlay : Window
                         ? "qualified-lettering-covered" : sourceCovers[index]?.Plan is null ? "legacy-neutral" : "incomplete-footprint";
                 string placement = pending ? "pending" : !caption ? "unresolved"
                     : passageMargin || marginIndices.Contains(index) ? "margin" : "local";
-                return new CaptionOutcome(cover, placement);
+                return new CaptionOutcome(cover, placement, styleNotes[index]);
             }).ToArray();
         }
     }
@@ -1264,7 +1265,7 @@ public sealed class SubtitleOverlay : Window
             {
                 var candidate = new TextBlock { FontFamily = appearance.Font, FontWeight = appearance.Weight,
                     FontSize = fontSize, Language = XmlLanguage.GetLanguage("th-TH"),
-                    Foreground = appearance.Foreground, Effect = appearance.Effect,
+                    Foreground = appearance.Foreground, Effect = appearance.Effect, Padding = appearance.Padding,
                     TextAlignment = position < 0 ? TextAlignment.Center : TextAlignment.Left };
                 double width = (box.Width - 16) * scaleX;
                 if (!WrapWords(candidate, ThaiWords(value), width,
@@ -1349,7 +1350,7 @@ public sealed class SubtitleOverlay : Window
                 var text = new TextBlock {
                     Text = translation, FontFamily = appearance.Font, FontWeight = appearance.Weight,
                     FontSize = fontSize, Language = XmlLanguage.GetLanguage("th-TH"),
-                    Foreground = appearance.Foreground, Effect = appearance.Effect,
+                    Foreground = appearance.Foreground, Effect = appearance.Effect, Padding = appearance.Padding,
                     TextWrapping = TextWrapping.Wrap, TextAlignment = TextAlignment.Left
                 };
                 double insetX = 6 * scaleX, insetY = scaleY;
@@ -1438,6 +1439,8 @@ public sealed class SubtitleOverlay : Window
         return margins;
     }
 
+    private static readonly Lazy<string[]> InstalledFamilies = new(() => Fonts.SystemFontFamilies.Select(font => font.Source).ToArray());
+
     private static Border Badge(int number, int sourceIndex)
     {
         var text = new TextBlock { Text = number.ToString(CultureInfo.InvariantCulture), FontSize = 11,
@@ -1456,16 +1459,19 @@ public sealed class SubtitleOverlay : Window
             ? Brushes.White : Brushes.Black;
     }
 
-    private static (FontFamily Font, FontWeight Weight, Brush Foreground, Effect? Effect)
+    private static (FontFamily Font, FontWeight Weight, Brush Foreground, Effect? Effect, Thickness Padding)
         CaptionAppearance(CaptionStyleProfile style, Color? background = null)
     {
         style = CaptionStyles.OnBackground(style, background);
-        var foreground = new SolidColorBrush(style.Foreground);
+        Brush foreground = style.Gradient is { } pair && !style.ForegroundExplicit
+            ? new LinearGradientBrush(pair.Top, pair.Bottom, 90) : new SolidColorBrush(style.Foreground);
         foreground.Freeze();
+        // A measured source halo sets the glow radius; the same radius pads the block so fitting sees the painted extent.
+        double glow = style.EffectRatio > 0 ? Math.Clamp(style.EffectRatio * 36, 2, 4.5) : 2;
         Effect? effect = style.Effect switch
         {
             CaptionEffect.Outline => new DropShadowEffect {
-                Color = style.EffectColor, BlurRadius = 2, ShadowDepth = 0, Opacity = 1
+                Color = style.EffectColor, BlurRadius = glow, ShadowDepth = 0, Opacity = 1
             },
             CaptionEffect.Shadow => new DropShadowEffect {
                 Color = style.EffectColor, BlurRadius = 3, ShadowDepth = 1, Opacity = 1
@@ -1473,7 +1479,8 @@ public sealed class SubtitleOverlay : Window
             _ => null
         };
         effect?.Freeze();
-        return (new FontFamily(style.Typeface), style.Weight, foreground, effect);
+        var padding = style.Effect == CaptionEffect.Outline && style.EffectRatio > 0 ? new Thickness(Math.Ceiling(glow)) : new Thickness();
+        return (new FontFamily(style.Typeface), style.Weight, foreground, effect, padding);
     }
 
     private static string SafeThaiTranslation(string value)

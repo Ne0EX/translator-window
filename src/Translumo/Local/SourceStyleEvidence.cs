@@ -14,14 +14,17 @@ internal enum SourceStyleConfidence { Unknown, Qualified }
 // Source observations, not a caption preset. Unknown properties never acquire confidence
 // from the other properties or from translation, geometry, paper brightness or emotion.
 internal sealed record SourceStyleEvidence(Color? Foreground = null, Color? Outline = null,
-    double? LetterHeight = null, double? NormalizedStroke = null)
+    double? LetterHeight = null, double? NormalizedStroke = null,
+    (Color Top, Color Bottom)? ForegroundGradient = null, double? OutlineRatio = null, ThaiTypefaceCategory? FontCategory = null)
 {
+    internal SourceStyleConfidence GradientConfidence => ForegroundGradient is null ? SourceStyleConfidence.Unknown : SourceStyleConfidence.Qualified;
     internal SourceStyleConfidence ForegroundConfidence => Foreground is null ? SourceStyleConfidence.Unknown : SourceStyleConfidence.Qualified;
     internal SourceStyleConfidence OutlineConfidence => Outline is null ? SourceStyleConfidence.Unknown : SourceStyleConfidence.Qualified;
     internal SourceStyleConfidence ScaleConfidence => LetterHeight is null ? SourceStyleConfidence.Unknown : SourceStyleConfidence.Qualified;
     // A stroke measurement without a qualified font category does not identify a font weight.
     internal SourceStyleConfidence WeightConfidence => SourceStyleConfidence.Unknown;
-    internal SourceStyleConfidence TypefaceConfidence => SourceStyleConfidence.Unknown;
+    // The analyzer never reports a category; only a caller holding independent category evidence sets it.
+    internal SourceStyleConfidence TypefaceConfidence => FontCategory is null ? SourceStyleConfidence.Unknown : SourceStyleConfidence.Qualified;
     internal SourceStyleConfidence EffectConfidence => OutlineConfidence;
     internal static readonly SourceStyleEvidence Unknown = new();
 }
@@ -118,7 +121,7 @@ internal sealed class SourceStyleCache
         // they are never admitted as foreground just because white dominates the rectangle.
         var seen = new bool[length];
         var cores = new List<Color>(); var halos = new List<Color>(); var heights = new List<int>();
-        var strokeWidths = new List<double>(); int used = 0, unexplained = 0; bool ambiguousInk = false;
+        var strokeWidths = new List<double>(); var gradients = new List<(Color Top, Color Bottom)>(); var haloRatios = new List<double>(); int used = 0, unexplained = 0; bool ambiguousInk = false;
         for (int seed = 0; seed < length; seed++)
         {
             if ((seed & 4095) == 0) token.ThrowIfCancellationRequested();
@@ -142,13 +145,14 @@ internal sealed class SourceStyleCache
             if (left == 0 || top == 0 || right == width - 1 || bottom == height - 1
                 || h > height * .8 || w > width * .8 || h > w * 6 || w > h * 6)
                 return SourceStyleEvidence.Unknown; // border, large artwork or clipped shape
-            var interior = new List<Color>(); var edge = new List<Color>();
+            var interior = new List<Color>(); var edge = new List<Color>(); var interiorRows = new List<int>();
             for (int n = 0; n < tail; n++)
             {
                 int i = queue[n], x = i % width, y = i / width;
                 bool boundary = x == 0 || y == 0 || x == width - 1 || y == height - 1
                     || exterior[i - 1] || exterior[i + 1] || exterior[i - width] || exterior[i + width];
                 (boundary ? edge : interior).Add(At(i));
+                if (!boundary) interiorRows.Add(y);
             }
             Color? Dominant(List<Color> values, double fraction)
             {
@@ -183,6 +187,18 @@ internal sealed class SourceStyleCache
             var inner = outer is { } edgeColor && innerColors.Count >= interior.Count * .1
                 ? Endpoint(innerColors, edgeColor, .05) : Dominant(interior, .7);
             heights.Add(h); used += tail;
+            var blend = VerticalBlend(interior, interiorRows, top, h, outer);
+            if (blend is { } colors && (outer is null || Distance(outer.Value, colors.Top) >= 48 && Distance(outer.Value, colors.Bottom) >= 48))
+            {
+                gradients.Add(colors);
+                if (outer is { } gradientHalo)
+                {
+                    halos.Add(gradientHalo);
+                    haloRatios.Add((edge.Count(c => Distance(c, gradientHalo) <= 24) + interior.Count(c => Distance(c, gradientHalo) <= 24))
+                        / (double)Math.Max(1, edge.Count) / h);
+                }
+                continue;
+            }
             if (outer is null || inner is null || Distance(inner.Value, paper) < 48)
                 { ambiguousInk = true; continue; }
             // A small enclosed counter does not establish a second ink. Ambiguous large
@@ -191,16 +207,47 @@ internal sealed class SourceStyleCache
                 && interior.Count(c => Distance(c, inner.Value) >= 48) > interior.Count * .03)
                 { ambiguousInk = true; continue; }
             cores.Add(inner.Value);
-            if (Distance(outer.Value, inner.Value) >= 48) halos.Add(outer.Value);
+            if (Distance(outer.Value, inner.Value) >= 48)
+            {
+                halos.Add(outer.Value);
+                haloRatios.Add((edge.Count(c => Distance(c, outer.Value) <= 24) + interior.Count(c => Distance(c, outer.Value) <= 24))
+                    / (double)Math.Max(1, edge.Count) / h);
+            }
             else if (Distance(inner.Value, paper) < 48) { ambiguousInk = true; continue; }
             strokeWidths.Add(interior.Count / (double)Math.Max(1, edge.Count) / h);
         }
         if (heights.Count < 3 || unexplained > Math.Max(12, used / 10) || used > length * .7) return SourceStyleEvidence.Unknown;
         heights.Sort();
-        Color? ink = !ambiguousInk && cores.Count >= 3 && cores.All(c => Distance(cores[0], c) <= 24)
+        (Color Top, Color Bottom)? gradient = !ambiguousInk && cores.Count == 0 && gradients.Count >= 3
+            && gradients.All(g => Distance(gradients[0].Top, g.Top) <= 32 && Distance(gradients[0].Bottom, g.Bottom) <= 32)
+            ? (Mean(gradients.Select(g => g.Top)), Mean(gradients.Select(g => g.Bottom))) : null;
+        Color? ink = gradients.Count == 0 && !ambiguousInk && cores.Count >= 3 && cores.All(c => Distance(cores[0], c) <= 24)
             ? Color.FromRgb((byte)cores.Average(c => c.R), (byte)cores.Average(c => c.G), (byte)cores.Average(c => c.B)) : null;
-        Color? outline = ink is not null && halos.Count == cores.Count && halos.All(c => Distance(halos[0], c) <= 24) ? halos[0] : null;
+        Color? outline = (ink is not null || gradient is not null) && halos.Count == cores.Count + gradients.Count
+            && halos.Count > 0 && halos.All(c => Distance(halos[0], c) <= 24) ? halos[0] : null;
+        double? ratio = outline is null ? null : haloRatios.Order().ElementAt(haloRatios.Count / 2);
         double? scale = heights.Last() <= heights.First() * 1.8 ? heights[heights.Count * 4 / 5] : null;
-        return new(ink, outline, scale, ink is null || strokeWidths.Count == 0 ? null : strokeWidths.Order().ElementAt(strokeWidths.Count / 2));
+        return new(ink, outline, scale, ink is null || strokeWidths.Count == 0 ? null : strokeWidths.Order().ElementAt(strokeWidths.Count / 2),
+            gradient, ratio);
+
+        static Color Mean(IEnumerable<Color> values) => Color.FromRgb((byte)values.Average(c => c.R), (byte)values.Average(c => c.G), (byte)values.Average(c => c.B));
+
+        // Two endpoint colors (top/bottom quarter of the glyph, halo pixels excluded) that most core pixels lie between.
+        (Color Top, Color Bottom)? VerticalBlend(List<Color> colors, List<int> rows, int top, int h, Color? halo)
+        {
+            var pool = Enumerable.Range(0, colors.Count).Where(i => halo is null || Distance(colors[i], halo.Value) > 24).ToArray();
+            var upper = pool.Where(i => rows[i] - top < h / 4.0).ToArray(); var lower = pool.Where(i => rows[i] - top >= h * .75).ToArray();
+            if (pool.Length < 12 || upper.Length < 4 || lower.Length < 4) return null;
+            var a = Mean(upper.Select(i => colors[i])); var b = Mean(lower.Select(i => colors[i]));
+            if (Distance(a, b) < 64 || Distance(a, paper) < 48 || Distance(b, paper) < 48) return null;
+            int fit = pool.Count(i =>
+            {
+                double t = Math.Clamp((rows[i] - top - h / 8.0) / (h * .75), 0, 1);
+                var c = colors[i];
+                return Math.Abs(c.R - (a.R + (b.R - a.R) * t)) <= 28 && Math.Abs(c.G - (a.G + (b.G - a.G) * t)) <= 28
+                    && Math.Abs(c.B - (a.B + (b.B - a.B) * t)) <= 28;
+            });
+            return fit >= pool.Length * .85 ? (a, b) : null;
+        }
     }
 }

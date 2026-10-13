@@ -431,6 +431,31 @@ internal static class Program
             Require(caption.Foreground is SolidColorBrush { Color: var customColor } && customColor == Colors.Coral
                 && caption.FontWeight == FontWeights.Bold && caption.Effect is null,
                 "Dark-fill contrast must retain explicit nonblack color, weight, and effect choices.");
+            var plainStyle = emphasis with { Role = CaptionRole.Dialogue, Choices = new CaptionStyleOptions(), Weight = FontWeights.Normal,
+                Foreground = Colors.White, Effect = CaptionEffect.Outline, EffectColor = Colors.Black, SourceForegroundQualified = true };
+            var richStyle = plainStyle with { Gradient = (Colors.Yellow, Colors.Red), EffectRatio = .12 };
+            TextBlock RenderStyled(CaptionStyleProfile styled)
+            {
+                overlay.Render(new Drawing.Rectangle(0, 0, width, height),
+                    new[] { new TextRegion("縦書き", new Drawing.Rectangle(280, 90, 40, 120), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) },
+                    new[] { "ที่นี่คือคำแปล" }, SubtitleStyle.Overwrite, 6, frame, captionStyle: styled);
+                overlay.UpdateLayout();
+                return (TextBlock)((Canvas)overlay.Content).Children.OfType<Border>().Single(border => border.Child is TextBlock).Child;
+            }
+            var plainCaption = RenderStyled(plainStyle);
+            var richCaption = RenderStyled(richStyle);
+            Require(plainCaption.Padding == new Thickness(0) && plainCaption.Foreground is SolidColorBrush,
+                "A caption without measured effects keeps its established bounds and solid fill.");
+            Require(richCaption.Foreground is LinearGradientBrush { GradientStops.Count: 2 }
+                && richCaption.Effect is DropShadowEffect { BlurRadius: > 2 } glow
+                && richCaption.Padding.Left >= Math.Ceiling(glow.BlurRadius)
+                && richCaption.DesiredSize.Height >= plainCaption.DesiredSize.Height + 2 * Math.Ceiling(glow.BlurRadius) - 0.5,
+                "A qualified gradient and measured halo paint a gradient fill and reserve the whole glow in the fitted block.");
+            var lockedRich = RenderStyled(richStyle with { Choices = new CaptionStyleOptions(CaptionRole.Dialogue, null, null, "#FF0066CC", CaptionEffect.None),
+                Effect = CaptionEffect.None, Foreground = Color.FromRgb(0, 102, 204) });
+            Require(lockedRich.Foreground is SolidColorBrush && lockedRich.Effect is null && lockedRich.Padding == new Thickness(0),
+                "Explicit foreground and no-effect choices remove the gradient, glow and its padding.");
+
             using var cancelled = new System.Threading.CancellationTokenSource();
             cancelled.Cancel();
             bool cancellationObserved = false;
