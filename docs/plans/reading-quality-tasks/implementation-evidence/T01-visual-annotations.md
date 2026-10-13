@@ -26,15 +26,23 @@ relationships. One weak sloped-rule locator stays unresolved. A one-pixel overla
 between a chart-text locator and a relationship-mark locator is recorded for exact
 mask adjudication rather than treated as a demonstrated rendering intrusion.
 
+Every passage now explicitly requires bounded local-placement evaluation first.
+Associated side text is the last resort after a recorded source-safety or complete
+readable-fit failure; it never satisfies required local-placement acceptance.
+Unknown masks alone do not establish that no safe local space exists.
+
 Local artifacts remain under ignored .cache/implement-spec/corpus/:
 
-- visual-expectations-v1.json and its adjacent SHA256 lock.
+- visual-expectations-v2.json and its adjacent SHA256 lock.
 - check-visual-integrity-v1.mjs checks 100 unique IDs, 138 ordered blocks, complete
   source-string concatenation, valid bounded geometry, source image hashes,
   paragraph placement corrections, frozen v1–v3 identity and explicit acceptance limits.
 
-Visual supplement SHA256:
-199e95f47bd472014df190b01e8dedadfc8a9aecaf4bbc43fd8ea2b6cc7721fd
+The original visual v1 remains frozen. Run the existing private integrity checker
+with visual-expectations-v2.json to validate this reader-preference clarification.
+
+Visual supplement v2 SHA256:
+9cf05f497d8975651de5ac4e41367097ef194193ce215559490e33ffaefe53ad
 
 Validation: private integrity self-check passed on 2026-10-13. Frozen corpus versions
 v1–v3 and their source images remain unchanged. The supplement reuses the existing
