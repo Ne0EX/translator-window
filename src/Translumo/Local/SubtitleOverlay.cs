@@ -285,6 +285,41 @@ public sealed class SubtitleOverlay : Window
         if (canvas.Children.Count == 0) Hide(); else Show();
     }
 
+    internal sealed record FrameComparisonMeasurement(long DurationTicks, double DurationMilliseconds,
+        long? LogicalCopiedBytes, int RentedCapacityBytes, int OwnedScratchPeakBytes, bool? Equal, bool Canceled);
+    internal Action<FrameComparisonMeasurement>? FrameComparisonMeasured { get; set; }
+
+    internal static bool FrozenFramePixelsEqual(BitmapSource frame, byte[] expected, CancellationToken token,
+        Action<FrameComparisonMeasurement>? measured = null)
+    {
+        long started = measured is null ? 0 : System.Diagnostics.Stopwatch.GetTimestamp();
+        var comparison = ArrayPool<byte>.Shared.Rent(expected.Length);
+        long? copied = 0;
+        bool? equal = null;
+        bool canceled = false;
+        try
+        {
+            token.ThrowIfCancellationRequested();
+            var converted = new FormatConvertedBitmap(frame, PixelFormats.Bgra32, null, 0);
+            copied = null; // A throwing CopyPixels call has no exposed partial-copy count.
+            converted.CopyPixels(comparison, frame.PixelWidth * 4, 0);
+            copied = expected.Length;
+            equal = expected.AsSpan().SequenceEqual(comparison.AsSpan(0, expected.Length));
+            return equal.Value;
+        }
+        catch (OperationCanceledException) { canceled = true; throw; }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(comparison);
+            if (measured is not null)
+            {
+                long ticks = System.Diagnostics.Stopwatch.GetTimestamp() - started;
+                measured(new FrameComparisonMeasurement(ticks, ticks * 1000d / System.Diagnostics.Stopwatch.Frequency,
+                    copied, comparison.Length, comparison.Length, equal, canceled));
+            }
+        }
+    }
+
     public void Render(Drawing.Rectangle captureBounds, IReadOnlyList<TextRegion> regions,
         IReadOnlyList<string> translations, SubtitleStyle style, int padding = 6, BitmapSource? frame = null,
         bool japaneseToThai = false, bool allowMissingTranslations = false,
@@ -328,20 +363,12 @@ public sealed class SubtitleOverlay : Window
             && !ReferenceEquals(layoutFrame, frame) && frame.PixelWidth == layoutFrame.PixelWidth
             && frame.PixelHeight == layoutFrame.PixelHeight)
         {
-            var comparison = ArrayPool<byte>.Shared.Rent(layoutPixels.Length);
-            try
+            if (FrozenFramePixelsEqual(frame, layoutPixels, cancellationToken, FrameComparisonMeasured))
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                var converted = new FormatConvertedBitmap(frame, PixelFormats.Bgra32, null, 0);
-                converted.CopyPixels(comparison, frame.PixelWidth * 4, 0);
-                if (layoutPixels.AsSpan().SequenceEqual(comparison.AsSpan(0, layoutPixels.Length)))
-                {
-                    if (ReferenceEquals(maskFrame, layoutFrame)) maskFrame = frame;
-                    if (ReferenceEquals(captionFrame, layoutFrame)) captionFrame = frame;
-                    layoutFrame = frame;
-                }
+                if (ReferenceEquals(maskFrame, layoutFrame)) maskFrame = frame;
+                if (ReferenceEquals(captionFrame, layoutFrame)) captionFrame = frame;
+                layoutFrame = frame;
             }
-            finally { ArrayPool<byte>.Shared.Return(comparison); }
         }
         if (frame is null || !ReferenceEquals(layoutFrame, frame))
         {
