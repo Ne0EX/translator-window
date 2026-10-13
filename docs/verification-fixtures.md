@@ -50,18 +50,25 @@ repository. An annotation denominator must come from direct source inspection,
 including visible passages that detection or recognition misses.
 
 The versioned local source draft now records 100 passages and distinct chart/
-sign labels from 23 PDF pages, plus 31 supplemental sound-effect or incidental
-text regions. Eleven unresolved region groups retain explicit unknown readings
-instead of disappearing from the denominator. Records include PDF/image hashes,
+sign labels from 23 PDF pages, plus 44 supplemental sound-effect, incidental
+text, or punctuation-only regions. Eleven unresolved region groups retain
+explicit unknown readings instead of disappearing from the denominator. Records include PDF/image hashes,
 page indexes, rendered pixel bounds, ordered visual blocks, visible readings,
 completeness, critical source meanings, and ambiguities.
 
-Version 1 remains unchanged. A separate agent independently inspected its 60
-main source/English proposition records against the rendered source and reported
-one meaning clarification and missing source metadata. Version 2 links that
-review, applies the corrections, and adds 40 passage records pending independent
-review. This is source inspection independent of OCR output; T01 does not require
-a human or native reviewer by name. Canonical Thai judgments remain unreviewed.
+Versions 1 and 2 remain unchanged. Independent source inspection across two
+agent reviews checks all 100 main source/English proposition records, including
+roles, negation, and numeric thresholds. Version 3 links both review digests,
+reconciles an inclusive numeric comparison and a sound-effect repetition count,
+and adds 13 explicitly reviewed omission regions without increasing passage
+counts. Uncertain stylized effects and ellipsis-only balloons retain explicit
+unknown literals. New coordinates are source inventory drafts, not certified
+cover masks.
+
+The checks are independent of OCR output and establish the stated source/English
+proposition scope only. T01 does not require a human or native reviewer by name.
+Canonical Thai judgments, complete visible-text coverage, exact visual safety,
+and untouched tuning provenance remain open.
 
 Thirty passages remain reserved before new tuning as holdout candidates. No
 recorded tuning exposure was found for the first six pages in the inspected
@@ -70,8 +77,8 @@ do not yet qualify as verified untouched holdouts. Diagnostic inference has not
 been run on the new annotations.
 
 The draft is still incomplete. Stylized effects, small incidental lettering,
-complete container/protected-artwork expectations, canonical Thai judgments,
-and independent review of the 40 new passages remain open. Do not count the
-draft as a whole-page coverage denominator or as satisfying the approximately
-100 reviewed passages / 30 untouched holdouts gate. Record candidate exposure
-if later tuning uses any reserved passages.
+complete container/protected-artwork expectations, and canonical Thai judgments
+remain open. Do not count source/English review alone as a whole-page coverage
+denominator or as satisfying the full approximately 100 reviewed passages /
+30 untouched holdouts gate. Record candidate exposure if later tuning uses any
+reserved passages.
