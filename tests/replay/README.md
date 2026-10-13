@@ -821,10 +821,10 @@ resolve relative to the sequence JSON:
 {
   "schemaVersion": 1,
   "trials": [
-    { "fixturePath": "original-development.json", "trialClass": "warmup" },
-    { "fixturePath": "dense-development-v2.json", "trialClass": "warm-uncached" },
-    { "fixturePath": "original-development.json", "trialClass": "cached-revisit" },
-    { "fixturePath": "dense-development-v2.json", "trialClass": "cached-revisit" }
+    { "fixturePath": "../local-manga/page-01-processing-v1.json", "trialClass": "warmup" },
+    { "fixturePath": "../evaluation-freeze-v1/pdf-scenes/pdf-v1-page-034-source-v3-processing-v2.json", "trialClass": "warm-uncached" },
+    { "fixturePath": "../local-manga/page-01-processing-v1.json", "trialClass": "cached-revisit" },
+    { "fixturePath": "../evaluation-freeze-v1/pdf-scenes/pdf-v1-page-034-source-v3-processing-v2.json", "trialClass": "cached-revisit" }
   ]
 }
 ```
@@ -832,8 +832,12 @@ resolve relative to the sequence JSON:
 Use only frozen development fixtures, preserving their source/meaning/visual
 expectations. Every intended passage requires a known `expectedStage`; missing
 or unknown oracles reject before OCR. The earlier dense v1 fixture omitted that
-field: preserve its bytes and cold reports, and declare a private v2/hash with
-source-driven expectations before collecting new trials.
+field; preserve its bytes and cold reports. The example uses the private v2 at
+`.cache/implement-spec/evaluation-freeze-v1/pdf-scenes/pdf-v1-page-034-source-v3-processing-v2.json`,
+raw SHA256 `013d72d264e83b7d1013662b6609c7d365b5946ffb2ca4367df521f033d0afbf`.
+Its declaration is `baseline/renderer-actual-source-v1/dense-fixture-correction.json`
+under the ignored implementation cache. Only source-driven caption-complete
+expectations were added; source/visual expectations remain unchanged.
 
 ```powershell
 .\.tools\dotnet\dotnet.exe run --project tests\replay\ReplayCheck.csproj -c Release -- `
