@@ -14,8 +14,33 @@ The input observer's 450 ms quiet gate leaves only 50 ms of the proposed 500 ms 
 
 ## Remaining task frontier
 
-T01 is in progress. Its public evaluation manifest, negative quality controls, and repeatable renderer measurement report are being implemented. Independent corpus review and executable live/resource measurements remain acceptance requirements. A smaller existing holdout set has already been evaluated and cannot be relabeled as thirty untouched examples.
+T01 is in progress. Its frozen public evaluation manifest, negative quality controls, repeatable renderer measurement report, and lightweight CI callers are implemented. Independent corpus review and executable live/resource measurements remain acceptance requirements. A smaller existing holdout set has already been evaluated and cannot be relabeled as thirty untouched examples.
 
 Production tasks T02–T16 retain the prerequisites in their specifications; no task is promoted solely because candidate code or a synthetic check exists. T17 still requires every hard dependency, T16 disposition, sustained resource checks, exact-candidate local/hosted/fresh-machine checks, direct caption observation, and ten distinct complete chapters.
 
 Track pass/fail/unresolved results independently for detection, grouping, recognition, meaning, distribution, placement, style, navigation and composition. Existing critical semantic failures recorded in `local-model/QUALITY.md` remain failing evidence. No implementation or release acceptance is claimed from this baseline.
+
+## Implemented T01 tooling and retained feature branches
+
+- `implement/t01-evaluation`: frozen synthetic manifest and report checks.
+- `implement/t01-baseline`: identified renderer measurements, raw samples, resource point samples, and failure retention.
+- `implement/t01-corpus`: independent source-only corpus draft and sanitized provenance.
+- `implement/t01-ci`: lightweight evaluation/reporting checks in the existing Windows workflow.
+- `implement/t01-review-fixes`: independent association and frozen source-image validation corrections from review.
+- `implement/t01-measurement-protocol`: prospective counts, run order, noise rules and resource attribution for later comparisons.
+
+Completed features are integrated into `implement/reading-spec`; each remaining feature keeps a separate branch and worktree as requested.
+
+The structured renderer run on `3bf33f1` passed all fourteen measured fixtures and retained 126 ordered repeated-layout samples. Per-fixture medians ranged from 0.1918 to 2.639 ms; worst observed redraw was 6.6395 ms. Detailed identity, raw samples and limitations are in ignored `.cache/implement-spec/baseline/renderer-run-01.json`. This instrumentation measures the existing renderer; it changes no production behavior.
+
+A separate untimed diagnostics replay passed the existing renderer assertions. Checking the fourteen frozen scene reports produced thirteen passes and correctly retained the intentionally missing stylized heading as `unresolved-before-recognized-text`. Additional dynamically generated renderer controls are outside the fourteen-scene evaluation manifest and retain their own renderer assertions.
+
+The first private corpus version has sixty source-only draft annotations over twelve directly inspected author-provided PDF pages and thirty reserved holdout candidates. Current source PDF, page-image hashes, rectangle bounds, and draft identity pass integrity checks. A separate source review checked all sixty main readings, critical roles, numbers and negations against the images. It clarified one English gloss and identified omitted ruby, patient vocalizations and a payment arrow needing protection. Full visible-text/container/artwork annotation, Thai judgments and tuning-exposure verification remain unfinished; these drafts do not yet satisfy the corpus gate.
+
+Review corrections are integrated in `5981f19`. Null-ID processing reports are associated using frozen source bounds before recognized literals are checked; ambiguous or combined blocks remain grouping failures. Every referenced private source image requires a frozen raw hash, and report images must match its decoded pixels. Corrupt, missing and oversized images fail the check. Integrated Python negative controls and the Release C# reporting self-check pass. Qualification still deliberately fails the outstanding identity, reviewed corpus, untouched split, latency, resources, live-observation and feasible-budget gates.
+
+The separate v2 private corpus freeze has one hundred main source annotations over twenty-three pages, thirty-one supplemental text regions and eleven explicitly unresolved region groups. Both version integrity checks pass. It incorporates the first review's corrections and preserves v1. A second independent review checked the forty new main entries and supplemental regions; it found an inclusive numeric threshold recorded as strict, a repeated-character count error, and additional omitted effects and silent balloons. Corrections are being frozen in v3. The thirty reserved holdouts still have no qualifying untouched status. Source/English proposition review does not close the source/Thai meaning/visual gate.
+
+The prospective [measurement protocol](implementation-evidence/T01-measurement-protocol-v1.md) is integrated with explicit counts, alternating order, noise rules, source-motion-end definition, censored timeouts, process ownership and point-versus-peak limitations. It preserves the proposed budgets as unconfirmed; previous renderer samples are exploratory. Intentional declared baseline/candidate changes are permitted; drift from declared identities or unmatched conditions invalidates pairing.
+
+An isolated Release self-contained baseline app is built from `cbfd3d0`, with production source unchanged from `e629b78`, and opens successfully. Local `isolated-baseline-identity.json` records executable hashes and module ID `6ceea699-fe9a-42d6-97fd-bdf58ec8a213`. The previously running app identified itself as `df53db7` and is not substituted for the checkpoint baseline. No launcher is changed. Computer Use could inspect the fresh app controls, but reader-window access encountered an app-approval timeout; no live timing, compositor or flicker acceptance is inferred from setup. Translation remains stopped.
