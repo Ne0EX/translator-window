@@ -5,6 +5,7 @@ import hashlib
 from collections import OrderedDict
 import json
 import os
+import re
 from pathlib import Path
 import sys
 
@@ -17,11 +18,26 @@ os.environ['HF_HUB_OFFLINE'] = '1'
 os.environ['TRANSFORMERS_OFFLINE'] = '1'
 os.environ['HF_HUB_DISABLE_TELEMETRY'] = '1'
 
-CANONICAL_PROMPT_REVISION = 'canonical-passage-v2'
+CANONICAL_PROMPT_REVISION = 'canonical-passage-v3'
 CANONICAL_CONTEXT_TOKENS = 2048
 
 LANGUAGES = {'ja': 'Japanese', 'ko': 'Korean', 'en': 'English', 'th': 'Thai'}
 THAI_MANGA_GRAMMAR = r'root ::= [^\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]+'
+
+
+def balloons(reply, count):
+    # One translation per <n>...</n> balloon tag, read leniently (a missing or repeated closing tag still bounds a
+    # balloon); None unless every balloon has text and nothing sits outside the tags.
+    pieces = re.split(r'</?(\d+)>', reply)
+    if pieces[0].strip():
+        return None
+    parts = {}
+    for number, text in zip(pieces[1::2], pieces[2::2]):
+        if text.strip():
+            parts.setdefault(int(number), []).append(text.strip())
+    if sorted(parts) != list(range(1, count + 1)):
+        return None
+    return [' '.join(parts[n]) for n in range(1, count + 1)]
 
 
 class Translator:
@@ -200,14 +216,26 @@ class Translator:
         return hashlib.sha256(json.dumps(configuration, sort_keys=True).encode('utf-8')).hexdigest().upper()
 
     @staticmethod
-    def _canonical_prompt(source, target, comic, text, series=None):
+    def _canonical_prompt(source, target, comic, text, series=None, balloons=1):
         # Hy-MT2's documented default and terminology templates; source-derived name readings use the latter.
         pairs = (names.glossary(text) if source == 'ja' and names.available() else []) + (
             vocabulary.matches(text, series=series) if source == 'ja' else [])
         reference = ''.join(f'{name} translates to {thai}\n' for name, thai in pairs)
         prefix = f'Reference the following translations:\n{reference}\n' if reference else ''
+        if balloons > 1:
+            # Connected balloons: tagged blocks keep one translation per balloon (36/38 live passages, against 10/38
+            # for newline-separated blocks) while the model still reads the whole passage.
+            tagged = ''.join(f'<{n}>{block}</{n}>' for n, block in enumerate(text.split('\n'), 1))
+            return (f'{prefix}Translate the following text into {LANGUAGES[target]}. Each <n>...</n> is one speech balloon; '
+                    f'keep every tag and translate only the text inside it. Output only the tagged translation:\n\n{tagged}')
         return (f'{prefix}Translate the following text into {LANGUAGES[target]}. Note that you must ONLY output '
                 f'the translated result without any additional explanation:\n\n{text}')
+
+    @staticmethod
+    def _balloon_count(scope, text):
+        # A canonical 'joined:N' scope is N connected balloons, one source line each.
+        count = int(scope.split(':', 1)[1]) if isinstance(scope, str) and re.fullmatch(r'joined:\d+', scope) else 1
+        return count if count > 1 and len(text.split('\n')) == count else 1
 
     def _legacy_chat_tokens(self, prompt):
         from llama_cpp.llama_chat_format import Jinja2ChatFormatter
@@ -316,7 +344,8 @@ class Translator:
                 if (input_tokens if canonical else len(self._tokens(text + '\n' + context))) > 512:
                     raise ValueError('A text region and its passage context exceed 512 model tokens.')
                 max_tokens = min(512, max(128, input_tokens * 3 + 32))
-                prompt = self._canonical_prompt(source, target, comic, text, series) if canonical else self._prompt(source, target, comic, text, context, series)
+                prompt = (self._canonical_prompt(source, target, comic, text, series, self._balloon_count(context, text))
+                          if canonical else self._prompt(source, target, comic, text, context, series))
                 if canonical:
                     tokens = self.engine.chat_prompt_tokens(prompt) if self.using_native else self._legacy_chat_tokens(prompt)[0]
                     if len(tokens) + max_tokens > CANONICAL_CONTEXT_TOKENS:
@@ -339,6 +368,10 @@ class Translator:
         emitted = set()
 
         def publish_key(key, translated):
+            if canonical and isinstance(translated, str) and (count := self._balloon_count(key[-2], key[-1])) > 1:
+                # One line per balloon; an unreadable reply loses its tags and the caller falls back per balloon.
+                parts = balloons(translated, count)
+                translated = '\n'.join(parts) if parts else re.sub(r'</?\d+>', ' ', translated).strip()
             if isinstance(translated, str) and target == 'th':
                 translated = vocabulary.edit(translated, key[-1] if source == 'ja' else '', key[-2] if source == 'ja' else '', series)
             if canonical and (not isinstance(translated, str) or not translated.strip() or len(translated) > 16000):

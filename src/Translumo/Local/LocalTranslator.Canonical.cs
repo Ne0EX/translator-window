@@ -12,7 +12,7 @@ namespace Translumo.Local;
 
 public sealed partial class LocalTranslator
 {
-    private const string CanonicalPromptRevision = "canonical-passage-v2";
+    private const string CanonicalPromptRevision = "canonical-passage-v3";
     private const string BlockContextRevision = "block-with-passage-context-v1";
     // Connected passages keep their per-block meaning across geometry, zoom and association changes, like canonical text.
     private readonly Dictionary<string, (CanonicalTranslation Translation, ImmutableArray<string> Blocks)> _connectedCache = new(StringComparer.Ordinal);

@@ -343,7 +343,15 @@ def main():
         assert names.glossary('妹が兄を助けたんだ。') == []
         prompt = Translator._canonical_prompt('ja', 'th', True, '牛田さん!!')
         assert prompt.startswith('Reference the following translations:\n牛田 translates to อุชิดะ\n'), prompt
-    print('PASS: source-derived name glossary readings, country/common-word exclusion and terminology prompt.')
+    from worker import balloons
+    assert balloons('<1>อา...</1><2>ตกลงมาที่นี่</2>', 2) == ['อา...', 'ตกลงมาที่นี่']
+    assert balloons('<1>โอตาเคย์</1><2>คุณวาดอะไรอยู่เหรอ?', 2) == ['โอตาเคย์', 'คุณวาดอะไรอยู่เหรอ?'], 'a missing closing tag'
+    assert balloons('<1>เป็นยังไงบ้าง? <1><2>คิดว่า… <2>', 2) == ['เป็นยังไงบ้าง?', 'คิดว่า…'], 'a repeated opening tag closes'
+    assert balloons('อา <1>x</1><2>y</2>', 2) is None and balloons('<1>x</1>', 2) is None and balloons('<1>x</1><2> </2>', 2) is None
+    prompt = Translator._canonical_prompt('ja', 'th', True, 'あー\nこっちに落ちてる', balloons=2)
+    assert prompt.endswith('<1>あー</1><2>こっちに落ちてる</2>') and Translator._balloon_count('joined:2', 'a\nb') == 2
+    assert Translator._balloon_count('independent', 'a\nb') == 1 and Translator._balloon_count('joined:3', 'a\nb') == 1
+    print('PASS: source-derived name glossary readings, country/common-word exclusion and terminology prompt; tagged connected balloons.')
     with tempfile.TemporaryDirectory() as empty:
         replies = run(empty, [
             'invalid json',
@@ -585,7 +593,9 @@ def check_canonical_protocol():
         assert [index for index, _, _ in events] == [2, 1, 0]
         assert len(native.calls) == 3 and not probe.cache
         for index, ((key, prompt, output_limit), proof) in enumerate(zip(native.calls, probe.reply_metadata)):
-            assert prompt.endswith(request['texts'][index]) and key[-1] == request['texts'][index]
+            tail = (''.join(f'<{n}>{block}</{n}>' for n, block in enumerate(blocks[index], 1))
+                    if request['scopes'][index].startswith('joined:') else request['texts'][index])
+            assert prompt.endswith(tail) and key[-1] == request['texts'][index]
             assert 'neighbor' not in prompt if index < 2 else True
             expected = ''.join(f'{len(text.encode("utf-8"))}:{text}' for text in [request['scopes'][index], *blocks[index]])
             assert proof['sourceRevision'] == hashlib.sha256(expected.encode('utf-8')).hexdigest().upper()
