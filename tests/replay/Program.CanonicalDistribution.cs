@@ -49,6 +49,13 @@ internal static partial class Program
         var clusters = SubtitleLayout.ClusterSizes(new System.Collections.Generic.Dictionary<int, double> { [0] = 17, [1] = 19, [2] = 18.4, [3] = 12, [4] = 13, [5] = 37 });
         Require(clusters[0] == 18 && clusters[1] == 18 && clusters[2] == 18 && clusters[3] == 13 && clusters[4] == 13 && clusters[5] == 37,
             "Similar balloons share one body size; page chrome and display lettering keep their own.");
+        var fragments = SpatialOcr.WithoutContainedDuplicates(new[] {
+            new TextRegion("好みだとか良いとかそういう言葉ほど出てこなくて余計なことばかり", new Drawing.Rectangle(1316, 1179, 403, 251)),
+            new TextRegion("余計なことばかり言ってしまう", new Drawing.Rectangle(1251, 1226, 145, 225)),
+            new TextRegion("あの時から", new Drawing.Rectangle(2297, 1744, 98, 200)) });
+        Require(fragments.Count == 2 && fragments[0].Text == "好みだとか良いとかそういう言葉ほど出てこなくて余計なことばかり言ってしまう"
+            && fragments[0].Bounds == new Drawing.Rectangle(1251, 1179, 468, 272) && fragments[1].Text == "あの時から",
+            "Overlapping fragments of one narration join at their shared column; separate text stays separate.");
         Require(SameSourceText("あ...・・あの・・・", "あ……あの……") && SameSourceText("今夜は２人!!", "今夜は2人!!")
             && !SameSourceText("ハイドロコーン100ミリ", "ハイドロコーン1000ミリ") && !SameSourceText("べッド", "ベッド"),
             "Ellipsis/width conventions must match while real character errors stay recognition errors.");

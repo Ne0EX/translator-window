@@ -1477,7 +1477,8 @@ internal static partial class Program
                 // Readable text is typeset on the page: an opaque box may cover the lettering box and clean paper, never art.
                 var lettering = Drawing.Rectangle.Inflate(fixture.Regions[0].Bounds.Drawing, 2, 2);
                 var connectedSource = Pixels(connectedArtworkFrame);
-                foreach (var opaque in connectedArtworkResult.Items.Where(candidate => candidate.Kind is "caption" or "cover" && candidate.Background != "#00FFFFFF"))
+                // An erase patch (image brush) repeats the source outside the lettering it removes; solid fills are the risk.
+                foreach (var opaque in connectedArtworkResult.Items.Where(candidate => candidate.Kind is "caption" or "cover" && candidate.Background?.StartsWith("#") == true && candidate.Background != "#00FFFFFF"))
                     for (int y = opaque.Bounds.Drawing.Top; y < opaque.Bounds.Drawing.Bottom; y++)
                     for (int x = opaque.Bounds.Drawing.Left; x < opaque.Bounds.Drawing.Right; x++)
                         Require(lettering.Contains(x, y) || connectedSource.AsSpan((y * fixture.Width + x) * 4, 3).ToArray().All(channel => channel >= 230),

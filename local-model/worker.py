@@ -128,6 +128,14 @@ class Translator:
 
     @staticmethod
     def _prompt(source, target, comic, text, context=''):
+        if context:
+            # Hy-MT2's documented contextual template: the passage informs the block, but only the block is translated.
+            pairs = names.glossary(context) if source == 'ja' and names.available() else []
+            reference = ''.join(f'{name} translates to {thai}\n' for name, thai in pairs)
+            prefix = f'Reference the following translations:\n{reference}\n' if reference else ''
+            return (f'{prefix}{context}\nReference the above information and translate the following text into '
+                    f'{LANGUAGES[target]}. Do not translate the above information, and ONLY output the translated result '
+                    f'without any additional explanation:\n\n{text}')
         kind = 'manga text' if comic else 'text'
         shared = (f'The following source passage is context only. Preserve its subjects and relationships. '
                   f'Translate only the current block below; do not repeat neighboring blocks.\n{context}\n'

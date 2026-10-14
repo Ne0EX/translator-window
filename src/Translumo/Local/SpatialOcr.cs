@@ -81,12 +81,58 @@ public sealed class SpatialOcr : IDisposable
             var baseLanguage = language.Split('-')[0];
             var ocrLanguage = new Language(baseLanguage);
             if (vertical || language.EndsWith("-comic", StringComparison.OrdinalIgnoreCase))
-                return await RecognizeComicAsync(bitmap, baseLanguage, vertical, token, knownRegions, progress);
+            {
+                var comic = await RecognizeComicAsync(bitmap, baseLanguage, vertical, token, knownRegions, progress);
+                return (WithoutContainedDuplicates(comic.Regions), comic.HasOcrInputProof);
+            }
             if (!OcrEngine.IsLanguageSupported(ocrLanguage))
                 return (ObservedIndependentRegions(bitmap, await Task.Run(() => RecognizeTesseract(bitmap, language, vertical, token), token)), false);
             return (ObservedIndependentRegions(bitmap, await RecognizeWindowsAsync(bitmap, language, token)), false);
         }
         finally { recognitionGate.Release(); }
+    }
+
+    // The detector can return one narration twice: a paragraph and, again, one of its columns, or two overlapping
+    // fragments that share a column. Keeping both makes two captions fight over one piece of lettering, so a contained
+    // repeat is dropped and fragments sharing their boundary text are joined.
+    internal static IReadOnlyList<TextRegion> WithoutContainedDuplicates(IReadOnlyList<TextRegion> regions)
+    {
+        static string Letters(string text) => new(text.Where(char.IsLetterOrDigit).ToArray());
+        static long Area(System.Drawing.Rectangle box) => (long)box.Width * box.Height;
+        static int SharedBoundary(string first, string second)
+        {
+            for (int length = Math.Min(first.Length, second.Length) - 1; length >= 3; length--)
+                if (first.EndsWith(second[..length], StringComparison.Ordinal)) return length;
+            return 0;
+        }
+        var list = regions.ToList();
+        for (bool changed = true; changed;)
+        {
+            changed = false;
+            for (int a = 0; a < list.Count && !changed; a++)
+                for (int b = 0; b < list.Count && !changed; b++)
+                {
+                    var first = list[a]; var second = list[b];
+                    if (a == b || first.PassageId is not null || second.PassageId is not null) continue;
+                    long overlap = Area(System.Drawing.Rectangle.Intersect(first.Bounds, second.Bounds));
+                    long smaller = Math.Min(Area(first.Bounds), Area(second.Bounds));
+                    if (overlap == 0 || overlap < smaller / 4) continue;
+                    string own = Letters(second.Text);
+                    if (Area(first.Bounds) > Area(second.Bounds) && overlap >= Area(second.Bounds) * 4 / 5 && own.Length >= 2
+                        && Letters(first.Text).Contains(own, StringComparison.Ordinal))
+                    {
+                        list.RemoveAt(b); changed = true; continue;
+                    }
+                    int shared = SharedBoundary(first.Text, second.Text);
+                    if (shared == 0) continue;
+                    var bounds = System.Drawing.Rectangle.Union(first.Bounds, second.Bounds);
+                    var evidence = first.SourceEvidenceBounds is { } one && second.SourceEvidenceBounds is { } two
+                        ? System.Drawing.Rectangle.Union(System.Drawing.Rectangle.Union(one, two), bounds) : (System.Drawing.Rectangle?)null;
+                    list[a] = first with { Text = first.Text + second.Text[shared..], Bounds = bounds, SourceEvidenceBounds = evidence };
+                    list.RemoveAt(b); changed = true;
+                }
+        }
+        return list.Count == regions.Count ? regions : list;
     }
 
     internal static TextRegion[] ObservedIndependentRegions(Bitmap bitmap, IReadOnlyList<TextRegion> regions)

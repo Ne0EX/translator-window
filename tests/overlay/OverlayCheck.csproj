@@ -9,6 +9,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../src/Translumo/Local/SubtitleOverlay.cs" />
+    <Compile Include="../../src/Translumo/Local/LetteringEraser.cs" />
     <Compile Include="../../src/Translumo/Local/SubtitleLayout.cs" />
     <Compile Include="../../src/Translumo/Local/CaptionStyle.cs" />
     <Compile Include="../../src/Translumo/Local/ThaiTypefaces.cs" />

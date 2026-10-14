@@ -44,16 +44,20 @@ public sealed record CanonicalTranslation(CanonicalSourcePassage Source, string 
 
 // Geometry-dependent distribution is a separate consumer. Both arrays are in source order;
 // SourceOrders retain original block positions when verified scroll retains a subset.
+// BlockTexts, when present, holds one Thai phrase per source block (in source order), each translated with the whole
+// passage as context, so every bubble of a connected group carries its own clause instead of a split of one sentence.
 public sealed record CanonicalPassageResult(CanonicalTranslation Translation,
     ImmutableArray<int> RegionIndices, ImmutableArray<int> SourceOrders, string? AssociationId,
-    ImmutableArray<string> ProtectedTargetUnits = default, string? LayoutEvidenceIdentity = null)
+    ImmutableArray<string> ProtectedTargetUnits = default, string? LayoutEvidenceIdentity = null,
+    ImmutableArray<string> BlockTexts = default)
 {
     public bool Equals(CanonicalPassageResult? other) => other is not null && Translation == other.Translation
         && AssociationId == other.AssociationId && LayoutEvidenceIdentity == other.LayoutEvidenceIdentity
         && RegionIndices.AsSpan().SequenceEqual(other.RegionIndices.AsSpan())
         && SourceOrders.AsSpan().SequenceEqual(other.SourceOrders.AsSpan())
         && ProtectedTargetUnits.IsDefault == other.ProtectedTargetUnits.IsDefault
-        && ProtectedTargetUnits.AsSpan().SequenceEqual(other.ProtectedTargetUnits.AsSpan());
+        && ProtectedTargetUnits.AsSpan().SequenceEqual(other.ProtectedTargetUnits.AsSpan())
+        && BlockTexts.IsDefault == other.BlockTexts.IsDefault && BlockTexts.AsSpan().SequenceEqual(other.BlockTexts.AsSpan());
     public override int GetHashCode() => HashCode.Combine(Translation, AssociationId, RegionIndices.Length);
 }
 

@@ -79,6 +79,27 @@ public sealed class SubtitleOverlay : Window
     private readonly Dictionary<Drawing.Rectangle, Brush> maskCache = new();
     private readonly Dictionary<(Drawing.Rectangle Source, Drawing.Rectangle Mask),
         (Brush Patch, Drawing.Rectangle Bounds, Brush Caption, Color Background, SourceCoverPlan? Plan, bool LetteringComplete)?> sourceCoverCache = new();
+    private readonly Dictionary<Drawing.Rectangle, (ErasedLettering? Value, Brush? Brush)> erasedCache = new();
+    private object? erasedFrame;
+
+    // Capture-local lettering bounds; one erase per frame and source box, shared by style evidence, covers and fallbacks.
+    private (ErasedLettering? Value, Brush? Brush) ErasedFor(byte[] pixels, Drawing.Rectangle capture, Drawing.Rectangle local,
+        object? frame, CancellationToken cancellationToken)
+    {
+        if (frame is null || !ReferenceEquals(frame, erasedFrame)) { erasedCache.Clear(); erasedFrame = frame; }
+        if (erasedCache.TryGetValue(local, out var known)) return known;
+        var value = LetteringEraser.Erase(pixels, capture.Width, capture.Height, local, cancellationToken);
+        Brush? brush = null;
+        if (value is not null)
+        {
+            var image = BitmapSource.Create(value.Bounds.Width, value.Bounds.Height, 96, 96, PixelFormats.Bgra32, null,
+                value.Patch, value.Bounds.Width * 4);
+            image.Freeze();
+            brush = new ImageBrush(image) { Stretch = Stretch.Fill };
+            brush.Freeze();
+        }
+        return erasedCache[local] = (value, brush);
+    }
     private readonly Dictionary<(Drawing.Rectangle Source, Drawing.Rectangle Mask),
         (SourceCoverPlan? Plan, SourceCoverPlan? Footprint)> sourcePlanCache = new();
     private readonly Dictionary<Drawing.Rectangle, DisplayLettering?> displayCache = new();
@@ -414,9 +435,11 @@ public sealed class SubtitleOverlay : Window
             }
         }
 
-        // A one-block passage has nothing to distribute; it keeps the established per-block cover, heading and index paths.
-        var singleCanonical = canonicalByRegion.Where(item => item.Value.Translation.Source.Blocks.Length == 1)
-            .ToDictionary(item => item.Key, item => ThaiPassageDistribution.LayoutText(item.Value.Translation.Text));
+        // A one-block passage has nothing to distribute, and a connected passage with per-block phrases is already
+        // distributed; both keep the established per-block cover, heading and index paths, sized together by passage.
+        var singleCanonical = canonicalByRegion.Where(item => item.Value.Translation.Source.Blocks.Length == 1 || !item.Value.BlockTexts.IsDefault)
+            .ToDictionary(item => item.Key, item => ThaiPassageDistribution.LayoutText(item.Value.BlockTexts.IsDefault
+                ? item.Value.Translation.Text : item.Value.BlockTexts[regions[item.Key].PassageOrder]));
         foreach (int index in singleCanonical.Keys) canonicalByRegion.Remove(index);
         var translationReady = TextRegion.TranslationReady(regions);
         foreach (int index in withheld) translationReady[index] = false;
@@ -508,8 +531,15 @@ public sealed class SubtitleOverlay : Window
             }
         }
         sourceStyles.BeginFrame(frame?.IsFrozen == true ? frame : null);
-        var regionEvidence = regions.Select(region => backgroundPixels is null ? null : sourceStyles.Get(backgroundPixels,
-            captureBounds.Width, captureBounds.Height, region.Bounds, cancellationToken)).ToArray();
+        var regionEvidence = regions.Select(region => {
+            if (backgroundPixels is null) return null;
+            var evidence = sourceStyles.Get(backgroundPixels, captureBounds.Width, captureBounds.Height, region.Bounds, cancellationToken);
+            if (evidence.Foreground is not null || evidence.ForegroundGradient is not null) return evidence;
+            // Lettering over tone, speed lines or art: read its fill and outline against the rebuilt background instead.
+            if (ErasedFor(backgroundPixels, captureBounds, region.Bounds, frame, cancellationToken).Value is not { FlatBackground: false } erased)
+                return evidence;
+            return evidence with { Foreground = erased.Fill, Outline = erased.Outline, OutlineRatio = erased.Outline is null ? null : 0.08 };
+        }).ToArray();
         var regionStyles = CaptionStyles.ForPassages(captionStyle, regionEvidence, regions.Select(region => region.PassageId).ToArray(),
             translations, InstalledFamilies.Value, out var styleNotes);
         var placed = new List<Drawing.Rectangle>();
@@ -791,7 +821,17 @@ public sealed class SubtitleOverlay : Window
             double sourceScale = plannedSizes.TryGetValue(index, out var planned) ? planned
                 : letterHeights.TryGetValue(index, out var measured) ? measured
                 : glyphs ?? Math.Min(source.Width, source.Height) * scaleY * 0.8;
-            var paperColor = sourceCovers[index]?.Background is { A: > 0 } background ? background : Colors.White;
+            var local = source;
+            local.Offset(-captureBounds.X, -captureBounds.Y);
+            var erased = backgroundPixels is null ? default : ErasedFor(backgroundPixels, captureBounds, local, frame, cancellationToken);
+            if (erased.Value is { } erasedValue)
+            {
+                var reach = erasedValue.Bounds;
+                reach.Offset(captureBounds.Location);
+                // Never erase another region's lettering; it may still be waiting for its own translation.
+                if (sources.Where((_, at) => at != index).Any(other => other.IntersectsWith(reach))) erased = default;
+            }
+            var paperColor = erased.Value?.Background ?? (sourceCovers[index]?.Background is { A: > 0 } background ? background : Colors.White);
             var paper = new SolidColorBrush(paperColor);
             paper.Freeze();
             // Each width option fixes the wrap width, so the box only grows with the font: every acceptance rule below is
@@ -853,6 +893,22 @@ public sealed class SubtitleOverlay : Window
                 if (best is not { } chosen) continue;
                 var (chosenSize, text, chosenBounds) = chosen;
                 bool overArt = tier > 0;
+                if (erased.Brush is not null)
+                {
+                    // The source lettering is erased in place; the Thai keeps the source's own outline, or a halo of the
+                    // rebuilt background where the source had none.
+                    if (appearance.Effect is null && overArt)
+                    {
+                        var backing = new DropShadowEffect { Color = paperColor, BlurRadius = 6, ShadowDepth = 0, Opacity = 1 };
+                        backing.Freeze();
+                        text.Effect = backing;
+                    }
+                    var patchBounds = erased.Value!.Bounds;
+                    patchBounds.Offset(captureBounds.Location);
+                    stickerPatches[index] = (new Border { Tag = index, Background = erased.Brush }, patchBounds);
+                    return new(new Border { Tag = index, Background = Brushes.Transparent,
+                        Padding = new Thickness(4 * scaleX, 4 * scaleY, 4 * scaleX, 4 * scaleY), Child = text }, chosenBounds, chosenSize, text.Text);
+                }
                 if (overArt)
                 {
                     var halo = new DropShadowEffect { Color = paperColor, BlurRadius = 6, ShadowDepth = 0, Opacity = 1 };
@@ -1090,8 +1146,11 @@ public sealed class SubtitleOverlay : Window
                     if (stickerPatches.TryGetValue(i, out var autoPatch)) visuals.Add(autoPatch);
                     placed.Add(planned.Bounds);
                     visuals.Add((planned.Caption, planned.Bounds));
-                    if (cacheCaptions) captionCache[i] = new CachedCaption(translation, regions[i].Text, source,
-                        planned.Caption, planned.Bounds, null, Drawing.Rectangle.Empty, planned.FontSize, planned.Text);
+                    // A placement without a qualified container only fits this frame's pixels; never reuse it on another.
+                    if (cacheCaptions && sourceCovers[i]?.Plan is not null && !stickerPatches.ContainsKey(i))
+                        captionCache[i] = new CachedCaption(translation, regions[i].Text, source,
+                            planned.Caption, planned.Bounds, null, Drawing.Rectangle.Empty, planned.FontSize, planned.Text);
+                    else captionCache.Remove(i);
                 }
                 continue;
             }
@@ -1343,7 +1402,10 @@ public sealed class SubtitleOverlay : Window
             placed.Add(position.Value);
             visuals.Add((caption, position.Value));
             // A sticker is this frame's fallback; a changed frame must refit rather than reuse its geometry.
-            if (cacheCaptions && !stickered) captionCache[i] = new CachedCaption(translation, regions[i].Text, source,
+            // An erase cover (no qualified container) only fits this frame's pixels; its placement is never reused.
+            bool erasedCover = sourceCovers[i] is { Plan: null } legacy && ReferenceEquals(legacy.Caption, Brushes.Transparent);
+            if (erasedCover) captionCache.Remove(i);
+            if (cacheCaptions && !stickered && !erasedCover) captionCache[i] = new CachedCaption(translation, regions[i].Text, source,
                 caption, position.Value, null, Drawing.Rectangle.Empty, selectedFontSize, displayText, neighborCovers);
             else captionCache.Remove(i);
         }
@@ -2046,6 +2108,15 @@ public sealed class SubtitleOverlay : Window
             }
             if (plan is null)
             {
+                if (ErasedFor(pixels, capture, localSource, frame, cancellationToken) is { Value: { } erased, Brush: { } erasedBrush })
+                {
+                    var erasedBounds = erased.Bounds;
+                    erasedBounds.Offset(capture.Location);
+                    // Never erase another region's lettering; it may still be waiting for its own translation.
+                    if (!sources.Any(other => other != source && other.IntersectsWith(erasedBounds)))
+                        // The caption keeps its own source colors; the rebuilt background is not a backing to contrast with.
+                        return (erasedBrush, erasedBounds, Brushes.Transparent, Colors.Transparent, null, false);
+                }
                 if (!CanUseLegacyMonochromeCover(source, mask, capture, pixels, cancellationToken)) return null;
                 var plain = MaskBrushForFrame(mask, capture, pixels, frame, cancellationToken);
                 return (plain, mask, plain, Colors.Transparent, null, false);
