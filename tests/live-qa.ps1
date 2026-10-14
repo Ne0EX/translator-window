@@ -1,7 +1,8 @@
 # Drives the real app over the local source viewer and keeps the app's own accepted caption-layer exports.
 # Usage: live-qa.ps1 (-Pages <folder of page-*.png> | -Window <title substring>) -Out <evidence dir> [-Steps "..."] [-Stationary 60]
 # -Window attaches to an already open source application (for example a browser) instead of the local viewer.
-param([string]$Pages, [Parameter(Mandatory)][string]$Out, [string]$Window,
+# -AppRoot runs another checkout's build (for example a baseline) under the same driver; metrics.csv samples resources each second.
+param([string]$Pages, [Parameter(Mandatory)][string]$Out, [string]$Window, [string]$AppRoot, [string]$Evidence,
       [string]$Steps = "wait:25,pgdn,wait:12,pgup,wait:12,right,wait:25", [int]$Stationary = 0)
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
@@ -26,7 +27,8 @@ public static class LiveQaNative {
 }
 "@
 $root = Split-Path $PSScriptRoot -Parent
-$evidence = Join-Path $root ".cache\live-qa"
+if (-not $AppRoot) { $AppRoot = $root }
+$evidence = if ($Evidence) { $Evidence } else { Join-Path $AppRoot ".cache\live-qa" }
 $settings = Join-Path $env:LOCALAPPDATA "TranslumoLocal\settings.json"
 $backup = "$settings.live-qa-backup"
 New-Item -ItemType Directory -Force $Out, $evidence | Out-Null
@@ -62,6 +64,19 @@ function Combo($parent, [string]$name) {
     }
     Named $parent $name ([System.Windows.Automation.ControlType]::ComboBox)
 }
+# Older builds leave the window picker unnamed; it is the combo whose items list the source window.
+function Window-Combo($parent, [scriptblock]$match) {
+    try { return Combo $parent "Application window" } catch { }
+    $comboType = New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty, [System.Windows.Automation.ControlType]::ComboBox)
+    foreach ($combo in $parent.FindAll($Tree::Descendants, $comboType)) {
+        $combo.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern).Expand(); Start-Sleep -Milliseconds 300
+        $hit = $combo.FindAll($Tree::Descendants, [System.Windows.Automation.Condition]::TrueCondition) |
+            Where-Object { $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::ListItem -and (& $match $_.Current.Name) }
+        $combo.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern).Collapse()
+        if ($hit) { return $combo }
+    }
+    throw "No combo lists the source window."
+}
 function Select-Item($combo, [scriptblock]$match) {
     $combo.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
     Start-Sleep -Milliseconds 400
@@ -73,12 +88,12 @@ function Select-Item($combo, [scriptblock]$match) {
 }
 function Status($app) {
     ($app.FindAll($Tree::Descendants, (New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty, [System.Windows.Automation.ControlType]::Text))) |
-        ForEach-Object { $_.Current.Name } | Where-Object { $_ -match "translated|Translat|Recogniz|caption|text|model|stopped|Watching|Scrolling" -and $_ -notlike "Keep reading*" } | Select-Object -Last 1)
+        ForEach-Object { $_.Current.Name } | Where-Object { $_ -match "translated|Translat|Recogniz|caption|text|model|stopped|Watching|Scrolling" -and $_ -notlike "Keep reading*" -and $_ -notin "Start translation", "Stop" } | Select-Object -Last 1)
 }
 $log = New-Object System.Collections.Generic.List[string]
 function Note([string]$line) { $stamp = (Get-Date).ToString("HH:mm:ss.fff"); $log.Add("$stamp $line"); Write-Host "$stamp $line" }
 
-$viewerProcess = $null; $appProcess = $null; $hidden = @()
+$viewerProcess = $null; $appProcess = $null; $hidden = @(); $sampler = $null
 try {
     if ($Window) {
         $viewer = $A::RootElement.FindAll($Tree::Children, [System.Windows.Automation.Condition]::TrueCondition) |
@@ -97,13 +112,28 @@ try {
         Where-Object { -not $Window -and "$($_.Current.Name)".StartsWith("Local manga source viewer") -and $_.Current.ProcessId -ne $viewerProcess.Id } |
         ForEach-Object { [IntPtr]$_.Current.NativeWindowHandle })
     foreach ($handle in $hidden) { [LiveQaNative]::ShowWindow($handle, 6) | Out-Null }
-    $appProcess = Start-Process -FilePath (Join-Path $root "src\Translumo\bin\Release\net8.0-windows10.0.19041.0\win-x64\Translumo.exe") -PassThru
+    $appProcess = Start-Process -FilePath (Join-Path $AppRoot "src\Translumo\bin\Release\net8.0-windows10.0.19041.0\win-x64\Translumo.exe") -PassThru
+    $sampler = Start-Job -ArgumentList $appProcess.Id, (Join-Path $Out "metrics.csv") {
+        param($appId, $path)
+        "utc,app_mb,translator_mb,ocr_mb,gpu_util,gpu_mem_mb" | Set-Content $path
+        while ($true) {
+            $processes = Get-CimInstance Win32_Process -Filter "Name='Translumo.exe' OR Name='llama-server.exe' OR Name='python.exe'"
+            $mb = { param($filter) [int](($processes | Where-Object $filter | Measure-Object WorkingSetSize -Sum).Sum / 1MB) }
+            $app = & $mb { $_.ProcessId -eq $appId }
+            $translator = & $mb { $_.Name -eq 'llama-server.exe' -or $_.CommandLine -like '*local-model*' }
+            $ocr = & $mb { $_.CommandLine -like '*local-ocr*' }
+            $gpu = (nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv,noheader,nounits 2>$null) -replace ' ', ''
+            "$((Get-Date).ToUniversalTime().ToString('HH:mm:ss.fff')),$app,$translator,$ocr,$gpu" | Add-Content $path
+            Start-Sleep -Milliseconds 1000
+        }
+    }
     $app = Find-Window "Translumo Local" $appProcess.Id
     Select-Item (Combo $app "Capture") { param($n) $n -eq "Window" }
     Start-Sleep -Milliseconds 500
     (Named $app "Refresh").GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
     Start-Sleep -Milliseconds 500
-    Select-Item (Combo $app "Application window") { param($n) $n -eq $viewerTitle -or (-not $Window -and $n -like "*Local manga source viewer*") }
+    $isSource = { param($n) $n -eq $viewerTitle -or (-not $Window -and $n -like "*Local manga source viewer*") }
+    Select-Item (Window-Combo $app $isSource) $isSource
     Select-Item (Combo $app "Subtitle style") { param($n) $n -like "*overwrite*" }
     New-Item -ItemType File -Force (Join-Path $evidence "request"), (Join-Path $evidence "trace-request") | Out-Null
     (Named $app "Start translation").GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
@@ -131,6 +161,14 @@ try {
         }
         [LiveQaNative]::SetForegroundWindow($viewerHandle) | Out-Null
         Start-Sleep -Milliseconds 150
+        if ($step -like "goto:*") {
+            # The running browser opens the URL as a new foreground tab in the same window; nothing is typed into the page.
+            Start-Process -FilePath (Get-Process -Id $viewer.Current.ProcessId).Path -ArgumentList $step.Substring(5)
+            Start-Sleep -Seconds 2
+            [LiveQaNative]::SetForegroundWindow($viewerHandle) | Out-Null
+            Note "key: goto $($step.Substring(5))"
+            continue
+        }
         $keys = @{ pgdn = "{PGDN}"; pgup = "{PGUP}"; right = "{RIGHT}"; left = "{LEFT}"; plus = "{ADD}"; zero = "0"; home = "{HOME}" }[$step]
         if (-not $keys) { throw "Unknown step $step" }
         [System.Windows.Forms.SendKeys]::SendWait($keys)
@@ -142,12 +180,14 @@ try {
         while ((Get-Date) -lt $until) { $s = Status $app; if ($s -ne $last) { Note "status: $s"; $last = $s }; Start-Sleep -Milliseconds 250 }
         Note "stationary end"
     }
+    Note "texts: $(($app.FindAll($Tree::Descendants, (New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty, [System.Windows.Automation.ControlType]::Text))) | ForEach-Object { $_.Current.Name }) -join ' | ')"
     $stop = Named $app "Stop"
     $stop.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
     Start-Sleep -Seconds 2
     Note "stopped; status: $(Status $app)"
 }
 finally {
+    if ($sampler) { Stop-Job $sampler; Remove-Job $sampler -Force }
     $log | Set-Content -Encoding utf8 (Join-Path $Out "driver.log")
     Get-ChildItem $evidence -File | Where-Object { $_.Name -notin "request", "trace-request" } | Copy-Item -Destination $Out
     if ($appProcess -and -not $appProcess.HasExited) { $appProcess.CloseMainWindow() | Out-Null; if (-not $appProcess.WaitForExit(15000)) { $appProcess.Kill() } }
