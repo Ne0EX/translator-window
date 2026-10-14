@@ -49,6 +49,10 @@ public sealed class LiveTranslationSession
         Task layoutWarmup = Task.CompletedTask;
         byte[]? previousHash = null;
         byte[]? lastScanHash = null;
+        // Frames already scanned to the captions now shown; a flashing tab title or blinking cursor alternates between
+        // such frames and must not trigger a full OCR pass on every flip.
+        var captionFrameHashes = new List<byte[]>();
+        bool scanChangeDeferred = false;
         Bitmap? previousFrame = null;
         Bitmap? lastScanFrame = null;
         RegionFingerprint[]? stableRegions = null;
@@ -155,6 +159,7 @@ public sealed class LiveTranslationSession
                         motionTranslation = null;
                         recognizedFrame = null;
                         lastScanHash = null;
+                        captionFrameHashes.Clear();
                         DropScanFrame();
                         captionsSuppressedForMotion = false;
                         quietCapturedFrames = 0;
@@ -194,6 +199,20 @@ public sealed class LiveTranslationSession
                             ? stableRegions.Length == 0 || !RegionsMatch(bitmap, stableRegions)
                             : recognizedFrame is not null ? !RegionsMatch(bitmap, recognizedFrame.RegionFingerprints)
                             : pending is null || lastScanHash is not null && !hash.AsSpan().SequenceEqual(lastScanHash));
+                        // A scan in flight survives small changes (a flashing tab title, a blinking cursor); scrolling or a page
+                        // turn shifts the whole page. A deferred change is scanned once the current scan lands.
+                        if (textChanged && pending is not null && stableRegions is null && recognizedFrame is null
+                            && previousFrame is not null && !boundsChanged
+                            && !MeaningfullyDifferent(previousFrame, bitmap, Math.Max(128, bitmap.Width * bitmap.Height / 500)))
+                        {
+                            textChanged = false;
+                            scanChangeDeferred = true;
+                        }
+                        else if (pending is null && scanChangeDeferred && stableRegions is null && recognizedFrame is null)
+                        {
+                            scanChangeDeferred = false;
+                            textChanged = lastScanHash is null || !hash.AsSpan().SequenceEqual(lastScanHash);
+                        }
                         traceFrameChanged = frameChanged;
                         traceTextChanged = textChanged;
                         traceBoundsChanged = boundsChanged;
@@ -255,6 +274,7 @@ public sealed class LiveTranslationSession
                         bool motionQuiet = quietCapturedFrames >= 2 && now - changedAt >= 160;
                         bool scanDue = pending is null && stableRegions is not null && lastScanHash is not null
                             && !hash.AsSpan().SequenceEqual(lastScanHash) && now - lastScanStarted >= 1000
+                            && !captionFrameHashes.Any(known => hash.AsSpan().SequenceEqual(known))
                             && motionQuiet && (lastScanFrame is null || (capture.ChangedFromScan ?? MeaningfullyDifferent(lastScanFrame, bitmap)));
                         traceScanDue = scanDue;
                         if (captionsSuppressedForMotion && motionQuiet && !textChanged)
@@ -336,6 +356,7 @@ public sealed class LiveTranslationSession
                                 motionTranslation = null;
                                 recognizedFrame = null;
                                 lastScanHash = null;
+                                captionFrameHashes.Clear();
                                 DropScanFrame();
                                 captionsSuppressedForMotion = false;
                                 quietCapturedFrames = 0;
@@ -427,6 +448,8 @@ public sealed class LiveTranslationSession
                                     recognizedFrame = null;
                                     lastScanHash = result.FrameHash;
                                     lastScanStarted = result.ScanStarted;
+                                    if (!captionsUnchanged) captionFrameHashes.Clear();
+                                    if (result.FrameHash is { } scanned && captionFrameHashes.Count < 8) captionFrameHashes.Add(scanned);
                                     TraceFlicker(captionsUnchanged ? "accepted-without-render" : "render-complete");
                                     var unreadable = result.UnreadableCount > 0 ? $" \u00b7 {result.UnreadableCount} unreadable blocks; try zooming in" : "";
                                     string processing = progressiveManga
@@ -1034,7 +1057,7 @@ public sealed class LiveTranslationSession
     }
 
     // ponytail: Ignore fewer than 128 visibly changed pixels; lower this if tiny readable glyph edits are missed.
-    internal static bool MeaningfullyDifferent(Bitmap first, Bitmap second)
+    internal static bool MeaningfullyDifferent(Bitmap first, Bitmap second, int threshold = 128)
     {
         if (first.Size != second.Size) return true;
         int width = first.Width;
@@ -1056,7 +1079,7 @@ public sealed class LiveTranslationSession
                 for (int x = 0; x < rowLength; x += 4)
                     if (Math.Abs(left[x] - right[x]) >= 16 || Math.Abs(left[x + 1] - right[x + 1]) >= 16
                         || Math.Abs(left[x + 2] - right[x + 2]) >= 16)
-                        if (++changed >= 128) return true;
+                        if (++changed >= threshold) return true;
             }
             return false;
         }

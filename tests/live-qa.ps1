@@ -10,6 +10,19 @@ using System; using System.Runtime.InteropServices;
 public static class LiveQaNative {
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int cmd);
+  public delegate bool EnumProc(IntPtr hwnd, IntPtr data);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc proc, IntPtr data);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+  public static string VisibleWindows(uint pid) {
+    var lines = new System.Collections.Generic.List<string>();
+    EnumWindows((h, d) => { uint p; GetWindowThreadProcessId(h, out p); RECT r;
+      if (p == pid && IsWindowVisible(h) && GetWindowRect(h, out r)) lines.Add(h + ":" + r.Left + "," + r.Top + "," + (r.Right - r.Left) + "," + (r.Bottom - r.Top));
+      return true; }, IntPtr.Zero);
+    return string.Join(" ", lines);
+  }
 }
 "@
 $root = Split-Path $PSScriptRoot -Parent
@@ -102,6 +115,18 @@ try {
         if ($step -like "wait:*") {
             $until = (Get-Date).AddSeconds([int]$step.Substring(5)); $last = ""
             while ((Get-Date) -lt $until) { $s = Status $app; if ($s -ne $last) { Note "status: $s"; $last = $s }; Start-Sleep -Milliseconds 250 }
+            continue
+        }
+        if ($step -eq "shot") {
+            # What the reader sees: the real desktop with the overlay window composited over the source application.
+            Add-Type -AssemblyName System.Drawing
+            $screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bitmap = New-Object System.Drawing.Bitmap $screen.Width, $screen.Height
+            $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+            $graphics.CopyFromScreen($screen.Location, [System.Drawing.Point]::Empty, $screen.Size, [System.Drawing.CopyPixelOperation]::SourceCopy)
+            $shot = Join-Path $Out ("screen-{0:HHmmss}.png" -f (Get-Date))
+            $bitmap.Save($shot, [System.Drawing.Imaging.ImageFormat]::Png); $graphics.Dispose(); $bitmap.Dispose()
+            Note "shot: $shot windows: $([LiveQaNative]::VisibleWindows([uint32]$app.Current.ProcessId)) viewer: $([LiveQaNative]::VisibleWindows([uint32]$viewer.Current.ProcessId))"
             continue
         }
         [LiveQaNative]::SetForegroundWindow($viewerHandle) | Out-Null
