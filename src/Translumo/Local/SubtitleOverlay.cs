@@ -788,50 +788,80 @@ public sealed class SubtitleOverlay : Window
             var paperColor = sourceCovers[index]?.Background is { A: > 0 } background ? background : Colors.White;
             var paper = new SolidColorBrush(paperColor);
             paper.Freeze();
-            // First an opaque paper box that may grow only over clean paper; over artwork, as in a printed edition, only
-            // the lettering is patched and the Thai is typeset over the art with a paper halo.
-            foreach (int tier in new[] { 0, 1, 2, 3 })
-            for (double size = Math.Clamp(Math.Round(sourceScale), 12, 40); size >= 12; size--)
-                foreach (double factor in new[] { 1.0, 1.5, 2.0, 2.5, 3.0 })
+            // Each width option fixes the wrap width, so the box only grows with the font: every acceptance rule below is
+            // monotone in size and a binary search per width finds the largest fitting size. Measurements are shared by tiers.
+            var measurements = new Dictionary<(int Size, double Factor), (TextBlock Text, Drawing.Rectangle Bounds)?>();
+            var lineWidths = new Dictionary<int, Dictionary<string, double>>();
+            (TextBlock Text, Drawing.Rectangle Bounds)? Measure(int size, double factor)
+            {
+                if (measurements.TryGetValue((size, factor), out var known)) return known;
+                cancellationToken.ThrowIfCancellationRequested();
+                workBudget.CheckPlacement();
+                var text = new TextBlock { Text = value, FontFamily = appearance.Font, FontWeight = appearance.Weight,
+                    FontSize = size, Language = XmlLanguage.GetLanguage(thai ? "th-TH" : "en-US"),
+                    Foreground = appearance.Foreground, Effect = appearance.Effect, Padding = appearance.Padding,
+                    TextWrapping = TextWrapping.NoWrap, TextAlignment = TextAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center };
+                double widthDip = Math.Max(source.Width * scaleX, Math.Max(source.Width, source.Height) * scaleX * factor / 3);
+                (TextBlock, Drawing.Rectangle)? result = null;
+                if (WrapWords(text, words, Math.Max(1, widthDip - 8),
+                    lineWidths.TryGetValue(size, out var widths) ? widths : lineWidths[size] = new(), cancellationToken))
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    workBudget.CheckPlacement();
-                    bool overArt = tier > 0;
-                    Effect? halo = null;
-                    if (overArt)
-                    {
-                        halo = new DropShadowEffect { Color = paperColor, BlurRadius = 6, ShadowDepth = 0, Opacity = 1 };
-                        halo.Freeze();
-                    }
-                    var text = new TextBlock { Text = value, FontFamily = appearance.Font, FontWeight = appearance.Weight,
-                        FontSize = size, Language = XmlLanguage.GetLanguage(thai ? "th-TH" : "en-US"),
-                        Foreground = appearance.Foreground, Effect = halo ?? appearance.Effect, Padding = appearance.Padding,
-                        TextWrapping = TextWrapping.NoWrap, TextAlignment = TextAlignment.Center,
-                        VerticalAlignment = VerticalAlignment.Center };
-                    double widthDip = Math.Max(source.Width * scaleX, Math.Max(source.Width, source.Height) * scaleX * factor / 3);
-                    if (!WrapWords(text, words, widthDip, null, cancellationToken)) continue;
                     text.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
                     int w = Math.Max(source.Width, (int)Math.Ceiling((text.DesiredSize.Width + 8) / scaleX));
                     int h = Math.Max(source.Height, (int)Math.Ceiling((text.DesiredSize.Height + 8) / scaleY));
                     var bounds = new Drawing.Rectangle(source.Left + source.Width / 2 - w / 2, source.Top + source.Height / 2 - h / 2, w, h);
-                    if (!captureBounds.Contains(bounds) || others.Any(other => other.IntersectsWith(bounds))) continue;
-                    // Over art, first keep the Thai near its lettering; grow freely only when nothing else keeps it on the page.
-                    if (tier == 1 && !Drawing.Rectangle.Inflate(source, source.Width / 8, source.Height / 8).Contains(bounds)) continue;
-                    if (tier == 2 && CrossesFrameLine(bounds, source, paperColor)) continue;
-                    if (!overArt && (!PrintLike(source, paperColor) || !source.Contains(bounds)
-                        && !MostlyPaper(bounds, source, paperColor))) continue;
-                    if (overArt)
-                    {
-                        // Display lettering overhangs its detected box; cover the same scaled overhang allowed for glyphs.
-                        int overhang = Math.Max(4, Math.Min(source.Width, source.Height) / 12);
-                        var patch = Drawing.Rectangle.Inflate(source, overhang, overhang);
-                        if (others.Any(other => other.IntersectsWith(patch))) patch = source;
-                        patch.Intersect(captureBounds);
-                        stickerPatches[index] = (new Border { Tag = index, Background = paper }, patch);
-                    }
-                    return new(new Border { Tag = index, Background = overArt ? Brushes.Transparent : paper,
-                        Padding = new Thickness(4 * scaleX, 4 * scaleY, 4 * scaleX, 4 * scaleY), Child = text }, bounds, size, text.Text);
+                    if (captureBounds.Contains(bounds) && !others.Any(other => other.IntersectsWith(bounds))) result = (text, bounds);
                 }
+                return measurements[(size, factor)] = result;
+            }
+            bool printLike = PrintLike(source, paperColor);
+            bool Accept(int tier, Drawing.Rectangle bounds) => tier switch {
+                0 => printLike && (source.Contains(bounds) || MostlyPaper(bounds, source, paperColor)),
+                // Over art, first keep the Thai near its lettering; grow freely only when nothing else keeps it on the page.
+                1 => Drawing.Rectangle.Inflate(source, source.Width / 8, source.Height / 8).Contains(bounds),
+                2 => !CrossesFrameLine(bounds, source, paperColor),
+                _ => true };
+            int largest = (int)Math.Clamp(Math.Round(sourceScale), 12, 40);
+            // First an opaque paper box that may grow only over clean paper; over artwork, as in a printed edition, only
+            // the lettering is patched and the Thai is typeset over the art with a paper halo.
+            foreach (int tier in new[] { 0, 1, 2, 3 })
+            {
+                if (tier == 0 && !printLike) continue;
+                (int Size, TextBlock Text, Drawing.Rectangle Bounds)? best = null;
+                // Last, the source's own width: a tall column wedged between balloons may only fit inside its footprint.
+                foreach (double factor in new[] { 1.0, 1.5, 2.0, 2.5, 3.0, 0.0 })
+                {
+                    int low = Math.Max(12, (best?.Size ?? 11) + 1), high = largest;
+                    while (low <= high)
+                    {
+                        int size = (low + high + 1) / 2;
+                        if (Measure(size, factor) is { } candidate && Accept(tier, candidate.Bounds))
+                        {
+                            best = (size, candidate.Text, candidate.Bounds);
+                            low = size + 1;
+                        }
+                        else high = size - 1;
+                    }
+                }
+                if (best is not { } chosen) continue;
+                var (chosenSize, text, chosenBounds) = chosen;
+                bool overArt = tier > 0;
+                if (overArt)
+                {
+                    var halo = new DropShadowEffect { Color = paperColor, BlurRadius = 6, ShadowDepth = 0, Opacity = 1 };
+                    halo.Freeze();
+                    text.Effect = halo;
+                    // Display lettering overhangs its detected box; cover the same scaled overhang allowed for glyphs.
+                    int overhang = Math.Max(4, Math.Min(source.Width, source.Height) / 12);
+                    var patch = Drawing.Rectangle.Inflate(source, overhang, overhang);
+                    if (others.Any(other => other.IntersectsWith(patch))) patch = source;
+                    patch.Intersect(captureBounds);
+                    stickerPatches[index] = (new Border { Tag = index, Background = paper }, patch);
+                }
+                return new(new Border { Tag = index, Background = overArt ? Brushes.Transparent : paper,
+                    Padding = new Thickness(4 * scaleX, 4 * scaleY, 4 * scaleX, 4 * scaleY), Child = text }, chosenBounds, chosenSize, text.Text);
+            }
             return null;
         }
 
@@ -864,30 +894,40 @@ public sealed class SubtitleOverlay : Window
             return false;
         }
 
-        // Printed lettering on paper is bimodal (paper or ink); hatching, gradients and tone inside the box are artwork.
+        // Printed lettering on paper is bimodal (paper or ink): its only midtones are antialiasing beside ink strokes.
+        // Midtones away from ink (hatching, gradients, tone) inside the box are artwork.
         bool PrintLike(Drawing.Rectangle box, Color paper)
         {
             if (backgroundPixels is null) return false;
-            int midtone = 0, total = 0;
+            int Distance(int x, int y)
+            {
+                int lx = x - captureBounds.X, ly = y - captureBounds.Y;
+                if (lx < 0 || ly < 0 || lx >= captureBounds.Width || ly >= captureBounds.Height) return -1;
+                int at = (ly * captureBounds.Width + lx) * 4;
+                return Math.Max(Math.Abs(backgroundPixels[at] - paper.B), Math.Max(Math.Abs(backgroundPixels[at + 1] - paper.G),
+                    Math.Abs(backgroundPixels[at + 2] - paper.R)));
+            }
+            int isolated = 0, total = 0;
             for (int y = box.Top; y < box.Bottom; y += 2)
                 for (int x = box.Left; x < box.Right; x += 2)
                 {
-                    int lx = x - captureBounds.X, ly = y - captureBounds.Y;
-                    if (lx < 0 || ly < 0 || lx >= captureBounds.Width || ly >= captureBounds.Height) continue;
-                    int at = (ly * captureBounds.Width + lx) * 4;
-                    int distance = Math.Max(Math.Abs(backgroundPixels[at] - paper.B), Math.Max(Math.Abs(backgroundPixels[at + 1] - paper.G),
-                        Math.Abs(backgroundPixels[at + 2] - paper.R)));
+                    int distance = Distance(x, y);
+                    if (distance < 0) continue;
                     total++;
-                    if (distance >= 24 && distance < 140) midtone++;
+                    if (distance < 24 || distance >= 140) continue;
+                    bool besideInk = false;
+                    for (int dy = -2; dy <= 2 && !besideInk; dy++)
+                        for (int dx = -2; dx <= 2 && !besideInk; dx++) besideInk = Distance(x + dx, y + dy) >= 140;
+                    if (!besideInk) isolated++;
                 }
             workBudget.SampleBackgroundRow(total);
-            return total > 0 && midtone <= total / 10;
+            return total > 0 && isolated <= total / 40;
         }
 
         bool MostlyPaper(Drawing.Rectangle bounds, Drawing.Rectangle source, Color paper)
         {
             if (backgroundPixels is null) return false;
-            int near = 0, total = 0, ink = 0;
+            int near = 0, total = 0, ink = 0, strong = 0;
             for (int y = bounds.Top; y < bounds.Bottom; y += 2)
                 for (int x = bounds.Left; x < bounds.Right; x += 2)
                 {
@@ -900,10 +940,11 @@ public sealed class SubtitleOverlay : Window
                         Math.Abs(backgroundPixels[at + 2] - paper.R)));
                     if (distance < 24) near++;
                     else if (distance >= 40) ink++;
+                    if (distance >= 140) strong++;
                 }
             workBudget.SampleBackgroundRow(total);
-            // Clean paper: light noise is fine, but any real stroke (art line, screentone) under the box is not.
-            return total > 0 && near >= total * 0.97 && ink <= total / 200;
+            // Clean paper: light noise is fine, but any real stroke or mark (art line, screentone, solid ink) is not.
+            return total > 0 && near >= total * 0.97 && ink <= total / 200 && strong == 0;
         }
 
         PlannedCaption? FitAutoBlock(int index, double size, Drawing.Rectangle[] reserved, string? canonicalValue = null)
@@ -1375,7 +1416,9 @@ public sealed class SubtitleOverlay : Window
                         && visual.Border.Uid != "association-badge");
                 bool caption = passageMargin || visuals.Any(visual => Equals(visual.Border.Tag, index) && visual.Border.Child is TextBlock
                     && visual.Border.Uid != "association-badge");
-                bool covered = visuals.Any(visual => Equals(visual.Border.Tag, index) && visual.Border.Child is null);
+                // An opaque paper caption over the whole source lettering covers it as well as a separate patch does.
+                bool covered = visuals.Any(visual => Equals(visual.Border.Tag, index) && (visual.Border.Child is null
+                    || visual.Border.Background is SolidColorBrush { Color.A: 255 } && visual.Bounds.Contains(sources[index])));
                 string cover = style != SubtitleStyle.Overwrite ? "not-applicable" : pending ? "pending"
                     : sourceCovers[index] is { Plan: not null, LetteringComplete: false } ? "incomplete-footprint"
                     : !covered ? "unresolved" : sourceCovers[index] is { Plan: not null, LetteringComplete: true }

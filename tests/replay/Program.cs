@@ -1474,11 +1474,14 @@ internal static partial class Program
                     allowLayoutRejection: true);
                 Require(Pixels(connectedArtworkResult.Rendered)[(160 * fixture.Width + 252) * 4] == 18,
                     "Artwork connected through lettering must remain visible outside the text region.");
-                // Readable text is typeset on the page: only the lettering box itself may be patched, never art outside it.
-                var artCaption = connectedArtworkResult.Items.Where(item => item.Kind is "caption" or "cover").ToArray();
-                Require(artCaption.All(item => Drawing.Rectangle.Inflate(fixture.Regions[0].Bounds.Drawing, 2, 2).Contains(item.Bounds.Drawing)
-                        || item.Background == "#00FFFFFF"),
-                    "A rejected source cover may patch only the lettering box; anything wider must be a transparent halo caption.");
+                // Readable text is typeset on the page: an opaque box may cover the lettering box and clean paper, never art.
+                var lettering = Drawing.Rectangle.Inflate(fixture.Regions[0].Bounds.Drawing, 2, 2);
+                var connectedSource = Pixels(connectedArtworkFrame);
+                foreach (var opaque in connectedArtworkResult.Items.Where(candidate => candidate.Kind is "caption" or "cover" && candidate.Background != "#00FFFFFF"))
+                    for (int y = opaque.Bounds.Drawing.Top; y < opaque.Bounds.Drawing.Bottom; y++)
+                    for (int x = opaque.Bounds.Drawing.Left; x < opaque.Bounds.Drawing.Right; x++)
+                        Require(lettering.Contains(x, y) || connectedSource.AsSpan((y * fixture.Width + x) * 4, 3).ToArray().All(channel => channel >= 230),
+                            $"An opaque {opaque.Kind} may grow beyond the lettering box only over clean paper; art at {x},{y} was covered.");
                 foreach (bool narrowGlyph in new[] { false, true })
                 {
                     var glyphPixels = Pixels(frame);
@@ -1879,6 +1882,7 @@ internal static partial class Program
             }).ToArray(), false, false, detected ?? Array.Empty<Box>(), AutoStyle: input.AutoStyle);
         ReplayResult result;
         _processingMeasurement?.Begin("replay-call");
+        var layoutClock = System.Diagnostics.Stopwatch.StartNew();
         try { result = Replay(fixture, frame, canonical: canonical); _processingMeasurement?.End("replay-call", true); }
         catch (SubtitleLayoutException error)
         {
@@ -1888,11 +1892,26 @@ internal static partial class Program
                 "caption-placement", error);
             throw;
         }
+        layoutClock.Stop();
         _processingMeasurement?.End("processing", true);
         _processingMeasurement?.Record("renderer-result", new { captionCount = result.Items.Count(item => item.Kind == "caption"), fonts = result.Items.Where(item => item.Kind == "caption").Select(item => new { item.Typeface, item.FontWeight, item.FontSize }).Distinct().ToArray() });
         if (diagnostics is not null) WriteDiagnostics(diagnostics, fixture, frame, result, "complete-processing");
-        Verify(fixture, result);
-        Console.WriteLine($"PASS complete processing: {regions.Count} recognized regions reached {result.Items.Count(item => item.Kind == "caption")} captions.");
+        // Joined passage members carry no per-region text; their captions together must show the whole passage.
+        string Squash(string text) => string.Concat(text.Where(character => !char.IsWhiteSpace(character)));
+        var joined = canonical.Where(passage => passage.RegionIndices.Length > 1).ToArray();
+        foreach (var passage in joined)
+        {
+            var pieces = passage.RegionIndices.Select(index => result.Items.SingleOrDefault(item =>
+                item.Kind == "caption" && item.RegionId == index.ToString())).ToArray();
+            Require(pieces.All(piece => piece is not null && piece.FontSize >= 12),
+                $"{fixture.Id}/{passage.RegionIndices[0]}: joined passage did not reach readable captions.");
+            Require(Squash(string.Concat(pieces.Select(piece => CaptionText(piece!.Text))))
+                    == Squash(ThaiPassageDistribution.LayoutText(passage.Translation.Text)),
+                $"{fixture.Id}/{passage.RegionIndices[0]}: joined passage text was shortened or changed.");
+        }
+        var members = joined.SelectMany(passage => passage.RegionIndices).Select(index => index.ToString()).ToHashSet();
+        Verify(fixture with { Regions = fixture.Regions.Where(region => !members.Contains(region.Id)).ToArray() }, result);
+        Console.WriteLine($"PASS complete processing: {regions.Count} recognized regions reached {result.Items.Count(item => item.Kind == "caption")} captions in {layoutClock.ElapsedMilliseconds} ms of layout.");
     }
 
     private static void WriteFailureDiagnostics(string? directory, ProcessingInput input, BitmapSource frame,
