@@ -1399,6 +1399,10 @@ def main():
             progress = request_progress(request)
             reply = process_image(image, language, request.get("known"), detector, get_recognizer,
                                   progress, emit)
+            if request.get("warm") is True and language == "ja":
+                # Session start: load the recognizer and run it once so the first page skips model and kernel setup.
+                from PIL import Image
+                get_recognizer().recognize([Image.new("RGB", (64, 64), "white")])
         except Exception as error:
             reply = {"error": str(error)}
         print(json.dumps(reply), flush=True)

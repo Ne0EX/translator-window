@@ -46,6 +46,9 @@ public sealed class LiveTranslationSession
         var captionProfile = CaptionStyles.ResolveInstalled(captionStyle ?? new CaptionStyleOptions());
         bool progressiveManga = hideOriginals && style == SubtitleStyle.Overwrite;
         var warmup = _translator.TranslateAsync(Array.Empty<string>(), source, target, token);
+        // The manga worker loads alongside the translator; the first page then only waits for real work.
+        if (source.EndsWith("-comic", StringComparison.OrdinalIgnoreCase) || source.EndsWith("-vert", StringComparison.OrdinalIgnoreCase))
+            _ = _ocr.WarmAsync(token).ContinueWith(task => _ = task.Exception, TaskContinuationOptions.OnlyOnFaulted);
         Task layoutWarmup = Task.CompletedTask;
         byte[]? previousHash = null;
         byte[]? lastScanHash = null;

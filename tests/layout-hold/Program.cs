@@ -1542,6 +1542,7 @@ namespace Translumo.Local
         public static TaskCompletionSource? SecondProgressiveChunk;
         public static TaskCompletionSource? ProgressiveFinal;
         public static Bitmap? LastBitmap;
+        public Task WarmAsync(CancellationToken token) => Task.CompletedTask;
         public Task<IReadOnlyList<TextRegion>> RecognizeAsync(Bitmap bitmap, string language, CancellationToken token)
             => Task.FromResult(Regions(bitmap));
         internal Task<(IReadOnlyList<TextRegion> Regions, bool HasOcrInputProof)> RecognizeFrameAsync(Bitmap bitmap,

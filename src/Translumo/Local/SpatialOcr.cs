@@ -145,9 +145,24 @@ public sealed class SpatialOcr : IDisposable
             SourceAssociationId = Convert.ToHexString(ScrollAlignment.FingerprintOcrInputs(bitmap, new[] { region })[0].Hash)
         }).ToArray();
 
+    // Starts the manga worker and loads its detector and recognizer before the first page arrives, so the first view
+    // does not pay for process start, model sessions and GPU kernel setup. Failures surface on the first real page.
+    public async Task WarmAsync(CancellationToken token)
+    {
+        using var blank = new Bitmap(64, 64, PixelFormat.Format32bppArgb);
+        using (var graphics = Graphics.FromImage(blank)) graphics.Clear(Color.White);
+        await recognitionGate.WaitAsync(token);
+        try
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            await RecognizeComicAsync(blank, "ja", false, token, Array.Empty<TextRegion>(), null, warm: true);
+        }
+        finally { recognitionGate.Release(); }
+    }
+
     private async Task<(IReadOnlyList<TextRegion> Regions, bool HasOcrInputProof)> RecognizeComicAsync(Bitmap bitmap,
         string language, bool verticalJapanese, CancellationToken token, IReadOnlyList<TextRegion> knownRegions,
-        Func<IReadOnlyList<TextRegion>, Task>? progress)
+        Func<IReadOnlyList<TextRegion>, Task>? progress, bool warm = false)
     {
         if (!File.Exists(detectorPython) || !File.Exists(detectorWorker) || !File.Exists(detectorModel))
             throw new InvalidOperationException("Local manga detector is missing. Run local-ocr/setup.ps1, then select the installed Python runtime.");
@@ -192,7 +207,7 @@ public sealed class SpatialOcr : IDisposable
                 process = detectorProcess;
             }
             ComicRequest? request = await Task.Run(() => EncodeComicRequest(bitmap, language, knownRegions,
-                progress is not null), token);
+                progress is not null, warm), token);
             ComicReply? response;
             try
             {
@@ -277,7 +292,7 @@ public sealed class SpatialOcr : IDisposable
     }
 
     private static ComicRequest EncodeComicRequest(Bitmap bitmap, string language,
-        IReadOnlyList<TextRegion> knownRegions, bool progressive)
+        IReadOnlyList<TextRegion> knownRegions, bool progressive, bool warm = false)
     {
         if (bitmap.Width < 4 || bitmap.Height < 4 || bitmap.Width > 20000 || bitmap.Height > 20000
             || (long)bitmap.Width * bitmap.Height > 100_000_000)
@@ -319,8 +334,8 @@ public sealed class SpatialOcr : IDisposable
                     ? new[] { Math.Max(0, proof.X), Math.Max(0, proof.Y), Math.Min(bitmap.Width, proof.Right) - Math.Max(0, proof.X), Math.Min(bitmap.Height, proof.Bottom) - Math.Max(0, proof.Y) } : null }).ToArray();
             var mapping = new { name, width = bitmap.Width, height = bitmap.Height, stride, length,
                 pixelFormat = "bgra32" };
-            string payload = progressive
-                ? JsonSerializer.Serialize(new { mapping, language, known, progress = true })
+            string payload = warm ? JsonSerializer.Serialize(new { mapping, language, known, warm = true })
+                : progressive ? JsonSerializer.Serialize(new { mapping, language, known, progress = true })
                 : JsonSerializer.Serialize(new { mapping, language, known });
             return new ComicRequest(payload, mapped);
         }
