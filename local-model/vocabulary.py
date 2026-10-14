@@ -94,8 +94,15 @@ def edit(thai, source='', context='', series=None):
             if candidate in thai:
                 thai = thai.replace(candidate, preferred, 1)
                 break
+    # A male speaker's own words (俺, 僕, ぜ, だろ) never carry the female polite particles.
+    male = bool(source) and re.search(r'俺|僕|だぜ|ぜ[!！?？]|だろ', source) is not None
     lines = []
     for line in thai.split('\n'):
+        # Slash alternatives are a translator's note, not lettering: keep the first reading.
+        line = re.sub(rf'([{_THAI}]+)/[{_THAI}]+', r'\1', line)
+        if male:
+            line = re.sub(r'นะคะ(?=[\s!?！？…]|$)', 'นะ', line)
+            line = re.sub(rf'(?<=[{_THAI}])(ค่ะ|คะ)(?=[\s!?！？…]|$)', '', line)
         line = re.sub(rf'(?<=[{_THAI}])\.(?=\s|$)', '', line)
         line = re.sub(rf'([?!？！]+)(?=[{_THAI}])', r'\1 ', line)
         lines.append(re.sub(r'[ \t]{2,}', ' ', line).strip())
@@ -115,6 +122,9 @@ def self_check():
     assert fixed == 'พิชิตใจพ่อบ้านสุดที่รักของฉันให้ได้', fixed
     assert edit('เอาชนะศัตรู', 'このダンジョンを攻略する') == 'เอาชนะศัตรู', 'replacements follow the context rule'
     assert edit('สาวน้อยที่ไม่เอาไหน', '恋愛ポンコツなお嬢様が') == 'คุณหนูที่ไม่เอาไหน'
+    assert edit('คำชม/คำพูดที่ดี') == 'คำชม'
+    assert edit('ฉันทำได้ค่ะ!', '俺がやるぜ!') == 'ฉันทำได้!' and edit('ไปกันนะคะ', '行くぞ、だろ') == 'ไปกันนะ'
+    assert edit('ฉันทำได้ค่ะ', 'わたしがやる') == 'ฉันทำได้ค่ะ', 'a female speaker keeps her particles'
     assert ('レン', 'เรน') in matches('レンは?', series='zarame-no-koi') and not matches('レンは?'), 'series names stay in their series'
 
 
