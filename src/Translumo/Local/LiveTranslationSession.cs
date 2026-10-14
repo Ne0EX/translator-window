@@ -199,11 +199,13 @@ public sealed class LiveTranslationSession
                             ? stableRegions.Length == 0 || !RegionsMatch(bitmap, stableRegions)
                             : recognizedFrame is not null ? !RegionsMatch(bitmap, recognizedFrame.RegionFingerprints)
                             : pending is null || lastScanHash is not null && !hash.AsSpan().SequenceEqual(lastScanHash));
-                        // A scan in flight survives small changes (a flashing tab title, a blinking cursor); scrolling or a page
-                        // turn shifts the whole page. A deferred change is scanned once the current scan lands.
-                        if (textChanged && pending is not null && stableRegions is null && recognizedFrame is null
-                            && previousFrame is not null && !boundsChanged
-                            && !MeaningfullyDifferent(previousFrame, bitmap, Math.Max(128, bitmap.Width * bitmap.Height / 500)))
+                        // A small change (a flashing tab title, a blinking cursor) is not motion: scrolling or a page turn
+                        // shifts the whole page. Shown captions stay; the background rescan picks up any real text change,
+                        // and a scan in flight lands first, then the deferred change is scanned.
+                        bool smallChange = textChanged && previousFrame is not null && !boundsChanged
+                            && !MeaningfullyDifferent(previousFrame, bitmap, Math.Max(128, bitmap.Width * bitmap.Height / 500));
+                        if (smallChange && (stableRegions is not null || recognizedFrame is not null)) textChanged = false;
+                        else if (smallChange && pending is not null && stableRegions is null && recognizedFrame is null)
                         {
                             textChanged = false;
                             scanChangeDeferred = true;
