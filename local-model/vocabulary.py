@@ -96,6 +96,8 @@ def edit(thai, source='', context='', series=None):
                 break
     # A male speaker's own words (俺, 僕, ぜ, だろ) never carry the female polite particles.
     male = bool(source) and re.search(r'俺|僕|だぜ|ぜ[!！?？]|だろ', source) is not None
+    # ...and a female speaker's (あたし, わよ, かしら, のよ) never carry ครับ (ผม stays: it also means hair).
+    female = not male and bool(source) and re.search(r'あたし|わよ|わね|かしら|のよ[!！?？。…]|のよ$', source) is not None
     lines = []
     for line in thai.split('\n'):
         # Slash alternatives are a translator's note, not lettering: keep the first reading.
@@ -103,6 +105,9 @@ def edit(thai, source='', context='', series=None):
         if male:
             line = re.sub(r'นะคะ(?=[\s!?！？…]|$)', 'นะ', line)
             line = re.sub(rf'(?<=[{_THAI}])(ค่ะ|คะ)(?=[\s!?！？…]|$)', '', line)
+        if female:
+            line = re.sub(r'นะครับ(?=[\s!?！？…]|$)', 'นะ', line)
+            line = re.sub(rf'(?<=[{_THAI}])ครับ(?=[\s!?！？…]|$)', '', line)
         line = re.sub(rf'(?<=[{_THAI}])\.(?=\s|$)', '', line)
         line = re.sub(rf'([?!？！]+)(?=[{_THAI}])', r'\1 ', line)
         lines.append(re.sub(r'[ \t]{2,}', ' ', line).strip())
@@ -125,6 +130,8 @@ def self_check():
     assert edit('คำชม/คำพูดที่ดี') == 'คำชม'
     assert edit('ฉันทำได้ค่ะ!', '俺がやるぜ!') == 'ฉันทำได้!' and edit('ไปกันนะคะ', '行くぞ、だろ') == 'ไปกันนะ'
     assert edit('ฉันทำได้ค่ะ', 'わたしがやる') == 'ฉันทำได้ค่ะ', 'a female speaker keeps her particles'
+    assert edit('ฉันไม่รู้ครับ!', 'あたし知らないわよ!') == 'ฉันไม่รู้!' and edit('ไปนะครับ', '行くのよ!') == 'ไปนะ'
+    assert edit('ผมไม่รู้ครับ', '僕は知らない') == 'ผมไม่รู้ครับ', 'a male speaker keeps his particles'
     assert ('レン', 'เรน') in matches('レンは?', series='zarame-no-koi') and not matches('レンは?'), 'series names stay in their series'
 
 

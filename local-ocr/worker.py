@@ -1177,6 +1177,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None):
             ink = ((image[y:y+height, x:x+width].min(axis=2) < 220)
                    & (silhouette[y-y0:y-y0+height, x-x0:x-x0+width] != 0))
             yy, xx = np.indices(ink.shape)
+            paper_y, paper_x = np.nonzero(silhouette)
             candidates = []
             candidate_lines = []
             shortest_neck = shortest_clear = float("inf")
@@ -1192,6 +1193,12 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None):
                         continue
                     shortest_neck = min(shortest_neck, length)
                     if np.any(ink & (abs(distance) <= max(2, length*.04))):
+                        continue
+                    # A neck pinches: each lobe is wider along the cut than the cut itself. Two columns of one
+                    # balloon (a thought cloud's scallops give it concave corners) only have a full-height gap.
+                    across = ((paper_x-a[0])*dy - (paper_y-a[1])*dx)/length
+                    along = ((paper_x-a[0])*dx + (paper_y-a[1])*dy)/length
+                    if any(np.ptp(along[side]) * .7 < length for side in (across > 0, across < 0) if np.any(side)):
                         continue
                     lettering = []
                     for side in sides:

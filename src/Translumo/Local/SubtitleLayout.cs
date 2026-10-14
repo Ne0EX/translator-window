@@ -29,6 +29,22 @@ internal static class SubtitleLayout
         return sizes;
     }
 
+    // Thai line-breaking etiquette: particles that lean on the previous word never open a line (วัน|นี้, เอา|ล่ะ),
+    // words that lean on the next never close one (ที่|…, การ|…). A space or punctuation is the natural break.
+    private static readonly HashSet<string> Enclitics = new(StringComparer.Ordinal) {
+        "นี้", "นั้น", "โน้น", "ล่ะ", "ละ", "นะ", "น่ะ", "สิ", "ซิ", "ก็", "จ้ะ", "จ้า", "ครับ", "ค่ะ", "คะ",
+        "เถอะ", "หรอก", "เลย", "ไหม", "มั้ย", "เหรอ", "ไง", "กัน", "ๆ" };
+    private static readonly HashSet<string> Proclitics = new(StringComparer.Ordinal) {
+        "ที่", "ของ", "การ", "ความ", "ผู้", "น่า", "แห่ง", "ซึ่ง", "ไม่", "อย่า" };
+
+    // Fraction of a full line's squared slack that breaking between these two tokens costs.
+    internal static double BreakPenalty(string before, string after)
+    {
+        if (before.Length == 0 || after.Length == 0 || char.IsWhiteSpace(before[^1]) || char.IsWhiteSpace(after[0])
+            || char.IsPunctuation(before[^1]) || char.IsPunctuation(after[0])) return 0;
+        return Enclitics.Contains(after.Trim()) || Proclitics.Contains(before.Trim()) ? 1 : .05;
+    }
+
     internal static T[]? PlanGroup<T>(IReadOnlyList<int> blocks, double baseline,
         Func<int, double, T?> fit, CancellationToken cancellationToken = default) where T : class
     {
@@ -239,6 +255,9 @@ internal static class SubtitleLayout
         Require(PlanGroup(new[] { 0, 1 }, 30,
             (int index, double size) => size < 24 ? "too small" : null) is null,
             "A passage that needs excessive shrinking must report no readable local plan.");
+        Require(BreakPenalty("วัน", "นี้") == 1 && BreakPenalty("เอา", "ล่ะ ") == 1 && BreakPenalty("ที่", "บ้าน") == 1
+            && BreakPenalty("ล่ะ ", "วัน") == 0 && BreakPenalty("บ้าง?", "คิด") == 0 && BreakPenalty("บ้าน", "หลัง") < .1,
+            "Thai lines must not open on a particle or close on a linking word; spaces and punctuation break freely.");
         Require(BodySize(Array.Empty<double>()) == 24 && BodySize(new[] { 24d, 30d, 35d }) == 30,
             "The body baseline must use reliable source lettering or the fixed fallback.");
         var blocks = new[] {

@@ -52,7 +52,7 @@ public sealed class SubtitleOverlay : Window
         {
             // A large captured view needs room to qualify all its bubbles, including later results.
             // ponytail: one view's pixels with a fixed ceiling; denser views retain footprint fallback.
-            maxBubblePixels = Math.Clamp(capturePixels, MaxCoverPixels, MaxBackgroundPixelSamples);
+            maxBubblePixels = Math.Clamp(capturePixels * 2, MaxCoverPixels, MaxBackgroundPixelSamples);
         }
 
         public bool TryBubble(int pixels) => (bubblePixels += pixels) <= maxBubblePixels;
@@ -1049,7 +1049,8 @@ public sealed class SubtitleOverlay : Window
             {
                 var text = Text();
                 if (FitBubbleLines(text, words, area, captureBounds, plan, neighbors, blockers, scaleX, scaleY,
-                        widths, workBudget, cancellationToken, out var bounds))
+                        widths, workBudget, cancellationToken, out var bounds,
+                        contiguousFirst: neighbors.Length == 0 && regions[index].PassageCount == 1))
                     return new(new Border { Tag = index, Background = CaptionBacking(regionStyles[index], Brushes.Transparent), Child = text }, bounds, size, text.Text);
             }
             double maxWidth = container ? area.Width * scaleX : Math.Min(320, Math.Max(80, source.Width * scaleX * 2.5));
@@ -1275,7 +1276,8 @@ public sealed class SubtitleOverlay : Window
                         TextWrapping = TextWrapping.NoWrap, TextAlignment = TextAlignment.Center
                     };
                     if (FitBubbleLines(bubbleText, words, placementArea, captureBounds, bubblePlan, neighborCovers, blockers,
-                            scaleX, scaleY, lineWidths, workBudget, cancellationToken, out var bubbleBounds))
+                            scaleX, scaleY, lineWidths, workBudget, cancellationToken, out var bubbleBounds,
+                            contiguousFirst: neighborCovers.Length == 0 && regions[i].PassageCount == 1))
                     {
                         caption = new Border { Tag = i, Background = CaptionBacking(regionStyles[i], Brushes.Transparent), Child = bubbleText };
                         position = bubbleBounds;
@@ -1885,7 +1887,8 @@ public sealed class SubtitleOverlay : Window
                 if (remaining < 0) break;
                 if (counts[end + 1] == int.MaxValue) continue;
                 int count = counts[end + 1] + 1;
-                double cost = remaining * remaining + costs[end + 1];
+                double cost = remaining * remaining + costs[end + 1]
+                    + (end + 1 < words.Count ? SubtitleLayout.BreakPenalty(words[end], words[end + 1]) * width * width : 0);
                 if (count < counts[start] || count == counts[start] && cost < costs[start])
                 {
                     counts[start] = count;
@@ -1986,6 +1989,7 @@ public sealed class SubtitleOverlay : Window
     {
         var key = (source, mask);
         SourceCoverPlan? originalPlan = null;
+        bool budgetDenied = false;
         if (frame?.IsFrozen == true)
         {
             EnsureMaskCache(frame, capture);
@@ -1999,7 +2003,7 @@ public sealed class SubtitleOverlay : Window
 
         var result = Create();
         sourcePlan = originalPlan;
-        if (frame?.IsFrozen == true) sourceCoverCache[key] = result;
+        if (frame?.IsFrozen == true && !budgetDenied) sourceCoverCache[key] = result;
         return result;
 
         (Brush Patch, Drawing.Rectangle Bounds, Brush Caption, Color Background, SourceCoverPlan? Plan, bool LetteringComplete)? Create()
@@ -2048,14 +2052,15 @@ public sealed class SubtitleOverlay : Window
                     plan = SourceCover.TryCreateBubble(pixels, capture.Width, capture.Height,
                         containerSource, search, footprint, Array.ConvertAll(sources, area => {
                             area.Offset(-capture.X, -capture.Y); return area;
-                        }), workBudget.TryBubble, cancellationToken);
+                        }), pixels => workBudget.TryBubble(pixels) || !(budgetDenied = true), cancellationToken);
                     if (plan is not null || footprint is null || passageSources is not { Length: > 1 }) break;
                 }
                 if (plan is not null && footprint is not null)
                     plan = plan.IncludeFootprint(footprint, localSource, workBudget.SampleBackgroundRow, cancellationToken);
                 plan ??= footprint;
-                // Neighbor readiness changes clipping, not the source pixels or their qualified bubble contour.
-                if (frame?.IsFrozen == true) sourcePlanCache[key] = (plan, footprint);
+                // Neighbor readiness changes clipping, not the source pixels or their qualified bubble contour. A balloon
+                // this pass had no budget to flood is retried on the next pass instead of keeping its lettering-only cover.
+                if (frame?.IsFrozen == true && !budgetDenied) sourcePlanCache[key] = (plan, footprint);
             }
             originalPlan = plan;
             if (plan is not null)
@@ -2158,8 +2163,27 @@ public sealed class SubtitleOverlay : Window
         Drawing.Rectangle capture, SourceCoverPlan plan, SourceCoverPlan[] neighbors,
         Drawing.Rectangle[] blockers, double scaleX, double scaleY,
         Dictionary<string, double> widths, RenderWorkBudget budget, CancellationToken cancellationToken,
-        out Drawing.Rectangle bounds)
+        out Drawing.Rectangle bounds, bool allowGaps = true, bool contiguousFirst = false)
     {
+        if (contiguousFirst)
+        {
+            // One block keeps its words together: a fit that splits them around empty rows (artwork crossing the middle
+            // of a box) is replaced by a contiguous top- or bottom-anchored fit when one exists; a narrow waist keeps it.
+            string original = text.Text;
+            if (!FitBubbleLines(text, words, bubble, capture, plan, neighbors, blockers, scaleX, scaleY, widths, budget,
+                    cancellationToken, out bounds)) return false;
+            var fitted = text.Text.Split('\n');
+            int first = Array.FindIndex(fitted, row => row.Length > 0), last = Array.FindLastIndex(fitted, row => row.Length > 0);
+            if (first < 0 || !fitted[first..last].Any(row => row.Length == 0)) return true;
+            var split = (text.Text, text.TextEffects, Bounds: bounds, LineHeight: text.LineHeight,
+                Stacking: text.LineStackingStrategy);
+            text.Text = original;
+            text.TextEffects = null;
+            if (FitBubbleLines(text, words, bubble, capture, plan, neighbors, blockers, scaleX, scaleY, widths, budget,
+                    cancellationToken, out bounds, allowGaps: false)) return true;
+            (text.Text, text.TextEffects, bounds, text.LineHeight, text.LineStackingStrategy) = split;
+            return true;
+        }
         bounds = Drawing.Rectangle.Empty;
         // ponytail: bound contour search for dialogue; long passages retain the existing paragraph fitter.
         if (words.Length > 64 || text.Text.Contains('\n')) return false;
@@ -2171,12 +2195,23 @@ public sealed class SubtitleOverlay : Window
         text.Text = originalText;
         var typeface = new Typeface(text.FontFamily, text.FontStyle, text.FontWeight, text.FontStretch);
         var strips = new Dictionary<int, (double Width, double Center)>();
+        // Each pixel row of the contour is sampled once; every anchor and line count reuses it.
+        var rows = new Dictionary<int, bool[]>();
+        bool[] Row(int y)
+        {
+            if (rows.TryGetValue(y, out var row)) return row;
+            budget.SampleBackgroundRow(bubble.Width);
+            row = new bool[bubble.Width];
+            for (int x = 0; x < row.Length; x++)
+                row[x] = CoveredForCaption(bubble.Left + x - capture.X, y - capture.Y, plan, neighbors, budget);
+            return rows[y] = row;
+        }
         // Each line uses a contiguous strip contained by the contour throughout its full height.
         for (int count = minimumLines; count <= Math.Min(16, (bubble.Height - 4) / lineHeight); count++)
         {
             (string Text, TextEffectCollection Effects, Drawing.Rectangle Bounds, double Spread)? unaligned = null;
-            // Only a valid but staggered joined-bubble fit needs the two alternate vertical anchors.
-            for (int anchor = 0; anchor < (unaligned is null ? 1 : 3); anchor++)
+            // A staggered joined-bubble fit, or a single block whose centered rows cross artwork, tries the top and bottom.
+            for (int anchor = 0; anchor < (unaligned is null && allowGaps ? 1 : 3); anchor++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 budget.CheckPlacement();
@@ -2202,10 +2237,8 @@ public sealed class SubtitleOverlay : Window
                     for (int y = rowTop; y < rowTop + lineHeight; y++)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
-                        budget.SampleBackgroundRow(bubble.Width);
-                        for (int x = 0; x < common.Length; x++)
-                            common[x] &= CoveredForCaption(bubble.Left + x - capture.X, y - capture.Y,
-                                plan, neighbors, budget);
+                        var row = Row(y);
+                        for (int x = 0; x < common.Length; x++) common[x] &= row[x];
                     }
                     int bestLeft = 0, bestWidth = 0;
                     for (int x = 0, start = 0; x <= common.Length; x++)
@@ -2227,8 +2260,11 @@ public sealed class SubtitleOverlay : Window
                 for (int start = words.Length - 1; start >= 0; start--)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    // A narrow neck can remain empty while complete words use the adjoining lobes.
-                    costs[line, start] = available[line] * available[line] + costs[line + 1, start];
+                    // A narrow neck can remain empty while complete words use the adjoining lobes. One block's own
+                    // words never straddle artwork with an empty line between them; empty rows above them only skip a
+                    // narrow top of the contour.
+                    costs[line, start] = allowGaps || start == 0
+                        ? available[line] * available[line] + costs[line + 1, start] : double.PositiveInfinity;
                     breaks[line, start] = start;
                     string value = "";
                     for (int end = start; end < words.Length; end++)
@@ -2240,7 +2276,8 @@ public sealed class SubtitleOverlay : Window
                                 VisualTreeHelper.GetDpi(text).PixelsPerDip).WidthIncludingTrailingWhitespace;
                         if (width > available[line]) break;
                         double remaining = available[line] - width;
-                        double cost = remaining * remaining + costs[line + 1, end + 1];
+                        double cost = remaining * remaining + costs[line + 1, end + 1] + (end + 1 < words.Length
+                            ? SubtitleLayout.BreakPenalty(words[end], words[end + 1]) * available[line] * available[line] : 0);
                         if (cost >= costs[line, start]) continue;
                         costs[line, start] = cost;
                         breaks[line, start] = end + 1;
