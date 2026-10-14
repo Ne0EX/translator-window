@@ -10,6 +10,7 @@ import sys
 
 from native_server import NativeServer, NativeServerError
 import names
+import vocabulary
 
 
 os.environ['HF_HUB_OFFLINE'] = '1'
@@ -130,7 +131,8 @@ class Translator:
     def _prompt(source, target, comic, text, context=''):
         if context:
             # Hy-MT2's documented contextual template: the passage informs the block, but only the block is translated.
-            pairs = names.glossary(context) if source == 'ja' and names.available() else []
+            pairs = (names.glossary(context) if source == 'ja' and names.available() else []) + (
+                vocabulary.matches(text, context) if source == 'ja' else [])
             reference = ''.join(f'{name} translates to {thai}\n' for name, thai in pairs)
             prefix = f'Reference the following translations:\n{reference}\n' if reference else ''
             return (f'{prefix}{context}\nReference the above information and translate the following text into '
@@ -200,7 +202,8 @@ class Translator:
     @staticmethod
     def _canonical_prompt(source, target, comic, text):
         # Hy-MT2's documented default and terminology templates; source-derived name readings use the latter.
-        pairs = names.glossary(text) if source == 'ja' and names.available() else []
+        pairs = (names.glossary(text) if source == 'ja' and names.available() else []) + (
+            vocabulary.matches(text) if source == 'ja' else [])
         reference = ''.join(f'{name} translates to {thai}\n' for name, thai in pairs)
         prefix = f'Reference the following translations:\n{reference}\n' if reference else ''
         return (f'{prefix}Translate the following text into {LANGUAGES[target]}. Note that you must ONLY output '
@@ -334,6 +337,8 @@ class Translator:
         emitted = set()
 
         def publish_key(key, translated):
+            if isinstance(translated, str) and target == 'th':
+                translated = vocabulary.edit(translated, key[-1] if source == 'ja' else '', key[-2] if source == 'ja' else '')
             if canonical and (not isinstance(translated, str) or not translated.strip() or len(translated) > 16000):
                 raise ValueError('Invalid or over-budget canonical output.')
             for index, item_key in enumerate(keys):

@@ -1,0 +1,24 @@
+# Translator's vocabulary: Japanese term, preferred Thai, optional context (a regex that must match the passage),
+# optional editor replacements (|-separated Thai the model writes instead; replaced with the preferred Thai).
+# Longer terms win over the shorter terms inside them. Edit freely; the identity changes with the file.
+恋愛ポンコツ	ไม่เอาไหนเรื่องความรัก
+恋愛ボンコツ	ไม่เอาไหนเรื่องความรัก
+ボンコツ	ไม่เอาไหน
+ポンコツ	ไม่เอาไหน
+お嬢様	คุณหนู		สาวน้อย|หญิงสาว
+執事	พ่อบ้าน		ผู้ดูแล|ผู้ช่วย
+攻略	พิชิตใจ	恋|愛|好き|告白|執事|お嬢|彼氏|彼女|デート	เอาชนะใจ|เอาชนะ|จับใจ
+最愛	สุดที่รัก		ผู้เป็นที่รักที่สุด|ผู้เป็นที่รัก|ที่รักที่สุด|คนโปรด
+告白	สารภาพรัก
+第六感	สัมผัสที่หก
+ハイスペ	สเปกสูง
+財力	ฐานะการเงิน
+予鈴	ออดเตือนเข้าเรียน
+朝礼	เข้าแถวตอนเช้า
+風紀委員	กรรมการฝ่ายระเบียบ
+家庭科	วิชาคหกรรม
+調理実習	คาบทำอาหาร
+褒め言葉	คำชม
+幼馴染	เพื่อนสมัยเด็ก
+先輩	รุ่นพี่
+後輩	รุ่นน้อง

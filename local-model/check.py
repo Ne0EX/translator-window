@@ -335,7 +335,9 @@ def main():
     sys.stdout.reconfigure(encoding='utf-8')
     check_manga_output_language()
     import names
+    import vocabulary
     names.self_check()
+    vocabulary.self_check()
     if names.available():
         assert names.glossary('美咲は健太に赤い傘を貸した。日本の牛田さん') == [('美咲', 'มิซากิ'), ('健太', 'เคนตะ'), ('牛田', 'อุชิดะ')]
         assert names.glossary('妹が兄を助けたんだ。') == []

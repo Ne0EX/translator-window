@@ -95,7 +95,8 @@ def identity():
     if not available():
         return 'none'
     import unidic_lite
-    return f'{GLOSSARY_REVISION}+unidic-lite-{getattr(unidic_lite, "__version__", "1.0.8")}'
+    import vocabulary
+    return f'{GLOSSARY_REVISION}+unidic-lite-{getattr(unidic_lite, "__version__", "1.0.8")}+{vocabulary.identity()}'
 
 
 def glossary(text):

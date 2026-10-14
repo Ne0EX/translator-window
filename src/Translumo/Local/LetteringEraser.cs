@@ -107,6 +107,15 @@ internal static class LetteringEraser
                 inkCount++;
             }
         }
+        int InkInsideText()
+        {
+            int count = 0;
+            for (int y = Math.Max(0, text.Top - bounds.Top); y < Math.Min(h, text.Bottom - bounds.Top); y++)
+                for (int x = Math.Max(0, text.Left - bounds.Left); x < Math.Min(w, text.Right - bounds.Left); x++)
+                    if (ink[y * w + x] != 0) count++;
+            return count;
+        }
+        int insideBefore = InkInsideText();
         // Ink connected to the box edge runs past the lettering (a balloon outline, a panel border, art): keep it.
         var edgeQueue = new Queue<int>();
         void Release(int i) { if (ink[i] != 0) { ink[i] = 0; inkCount--; edgeQueue.Enqueue(i); } }
@@ -118,8 +127,12 @@ internal static class LetteringEraser
             if (x > 0) Release(i - 1); if (x + 1 < w) Release(i + 1);
             if (y > 0) Release(i - w); if (y + 1 < h) Release(i + w);
         }
-        // Mostly "ink" means the rebuild does not describe this background; leave it to the established covers.
-        if (inkCount < 12 || inkCount > w * h * 0.55) return null;
+        // Busy background (speed lines, hatching, tone through the lettering): the glyphs cannot be separated from the art.
+        // Clean the whole text box with the smooth background rebuilt from its ring instead, so no Japanese survives
+        // under the Thai; the panel keeps its art everywhere else.
+        // Glyphs fused with lines that run off the box (speed lines) leave almost nothing inside; an outline leaves glyphs.
+        bool busy = inkCount > w * h * 0.55 || insideBefore >= 24 && InkInsideText() < insideBefore / 8;
+        if (!busy && inkCount < 12) return null;
 
         // The outline is the ink that meets the background; the other ink is the fill. Single-ink lettering has no outline.
         long darkCount = 0, lightCount = 0, darkEdge = 0, lightEdge = 0;
@@ -146,13 +159,38 @@ internal static class LetteringEraser
             return Mean(sum, take);
         }
         var surround = Mean(backgroundSum, (long)w * h);
+        static int Distance(Color a, Color b) => Math.Max(Math.Abs(a.R - b.R), Math.Max(Math.Abs(a.G - b.G), Math.Abs(a.B - b.B)));
+        static Color Contrast(Color c) => 0.299 * c.R + 0.587 * c.G + 0.114 * c.B < 145 ? Color.FromRgb(255, 255, 255) : Color.FromRgb(0, 0, 0);
         Color fill; Color? outline = null;
         bool both = darkCount >= inkCount * .15 && lightCount >= inkCount * .15;
-        if (both && darkEdge * lightCount > lightEdge * darkCount)
+        if (busy || inkCount == 0) fill = Contrast(surround);
+        else if (both && darkEdge * lightCount > lightEdge * darkCount)
         { fill = Core(lightPixels, false); outline = Core(darkPixels, true); }
         else if (both)
         { fill = Core(darkPixels, true); outline = Core(lightPixels, false); }
         else fill = darkCount >= lightCount ? Core(darkPixels, true) : Core(lightPixels, false);
+        // Reading comes first: a fill that would vanish into its background, or an outline that does not separate from
+        // its fill, is replaced by black or white with the opposite outline.
+        if (Distance(fill, surround) < 110) { fill = Contrast(surround); outline = Contrast(fill); }
+        else if (outline is { } edgeInk && Distance(fill, edgeInk) < 90) outline = null;
+        if (busy)
+        {
+            outline = Contrast(fill);
+            var whole = new byte[w * h * 4];
+            // Feather the rebuilt box into the art over a few pixels so the clean area reads as toned, not as a plate.
+            int feather = Math.Max(2, Math.Min(w, h) / 24);
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++)
+                {
+                    int i = y * w + x, at = At(bounds.Left + x, bounds.Top + y);
+                    double edge = Math.Min(Math.Min(x, w - 1 - x), Math.Min(y, h - 1 - y));
+                    double t = Math.Clamp(edge / feather, 0, 1);
+                    for (int c = 0; c < 3; c++)
+                        whole[i * 4 + c] = (byte)Math.Round(background[i * 3 + c] * t + pixels[at + c] * (1 - t));
+                    whole[i * 4 + 3] = 255;
+                }
+            return new(bounds, whole, fill, outline, surround, flat);
+        }
 
         // Replace the lettering and a 2-pixel antialias fringe; every other pixel keeps the source.
         var covered = new bool[w * h];

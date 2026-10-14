@@ -45,10 +45,12 @@ internal static class CanonicalChecks
             var results = await translator.TranslatePassagesAsync(regions, "ja-comic", "th", default);
             Require(results.Length == 2 && results[0].Translation.Source.SourceText == "one\ntwo\nthree"
                 && results[0].RegionIndices.SequenceEqual(new[] { 1, 2, 0 }) && results[1].Translation.Source.SourceText == "neighbor", "Passage/neighbor job boundary changed ordered raw source");
+            int firstView = Calls();
             var moved = regions.Select(region => region with { Bounds = new Rectangle(region.Bounds.X + 50, 20, 80, 160), PassageId = region.PassageId is null ? null : "new-view" }).ToArray();
             var reused = await translator.TranslatePassagesAsync(moved, "ja-comic", "th", default);
-            // Connected bubbles carry one phrase per block; geometry, zoom or association-locator changes reuse it.
-            Require(Calls() == calls + 1 && ReferenceEquals(results[0].Translation, reused[0].Translation)
+            // Connected bubbles carry one phrase per block; geometry, zoom or association-locator changes reuse it
+            // without asking the worker again.
+            Require(firstView > calls && Calls() == firstView && ReferenceEquals(results[0].Translation, reused[0].Translation)
                 && !results[0].BlockTexts.IsDefault && results[0].BlockTexts.Length == 3, "Geometry/zoom/association locator changed semantic job");
             var clipped = new[] { regions[2] with { VerifiedPassageContext = "[1] one\n[2] two\n[3] three" } };
             var subset = await translator.TranslatePassagesAsync(clipped, "ja-comic", "th", default, retained: results);

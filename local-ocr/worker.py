@@ -1249,9 +1249,21 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None):
                 continue
             rows = np.flatnonzero(band == band.min())+lo
             cut = int(np.median(rows))+y0
-            # A lobe neck may have border ink at its sides, never lettering across its center.
-            if np.any(image[cut, x+width//4:x+3*width//4].min(axis=1) < 220):
-                continue
+            # A lobe neck may have border ink at its sides, never lettering across its center. The narrowest row can
+            # graze the last glyph of a lobe; any clear row within the narrow part of the neck marks the same cut.
+            def clear(row):
+                # Only the balloon interior counts: an offset neck curves its outline through the middle columns.
+                inside = np.flatnonzero(silhouette[row-y0])
+                if len(inside) < 8:
+                    return False
+                left, right = inside[0]+x0+4, inside[-1]+x0-3
+                return right > left and not np.any(image[row, left:right].min(axis=1) < 220)
+            if not clear(cut):
+                narrow = [int(r)+lo+y0 for r in np.flatnonzero(band <= band.min()*1.15)]
+                narrow = [r for r in narrow if abs(r-cut) <= max(12, width//4) and clear(r)]
+                if not narrow:
+                    continue
+                cut = min(narrow, key=lambda r: abs(r-cut))
             cuts.add(cut)
             pinches.append(band.min() / band.max())
         necks = []
