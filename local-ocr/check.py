@@ -181,6 +181,11 @@ def check_passage_evidence():
         else: raise AssertionError('Invalid passage contract was accepted')
     native = {**complete, 'membershipEvidence': 'NativeParagraph', 'membershipConfidence': 'Confirmed'}
     assert worker.passage_metadata(native)['membershipEvidence'] == 'NativeParagraph', 'Native known-region metadata must roundtrip'
+    shifted, _ = worker.reconcile_known_regions(
+        [{"x": 20, "y": 20, "width": 30, "height": 40, "text": "new", "sourceEvidenceBounds": [20, 20, 30, 40]}],
+        [{"x": 14, "y": 16, "width": 30, "height": 40, "text": "cached"}], 100, 100)
+    assert shifted[0]['sourceEvidenceBounds'] == [14, 16, 36, 44], 'A known box inside its guard must stay inside its evidence'
+    worker.validate_passages(shifted)
     try: worker.passage_metadata({**complete, 'sourceEvidenceBounds': [10, 10, 10, 10]})
     except ValueError: pass
     else: raise AssertionError('Support bounds excluding lettering were accepted')

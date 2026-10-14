@@ -857,11 +857,11 @@ def reconcile_known_regions(regions, known, width, height):
     for index, region in enumerate(regions):
         if index in claimed:
             item = claimed[index]
-            output.append({**region, "x": item["x"], "y": item["y"], "width": item["width"],
+            output.append(contain_lettering({**region, "x": item["x"], "y": item["y"], "width": item["width"],
                            "height": item["height"], "text": item["text"],
                            **(passage_metadata(item) if all(region.get(key) == item.get(key) for key in
                                ("passageOrder", "passageCount", "membershipEvidence", "membershipConfidence", "sourceAssociationId"))
-                              else passage_metadata(region))})
+                              else passage_metadata(region))}))
         else:
             output.append(region)
     output.extend({"x": item["x"], "y": item["y"], "width": item["width"],
@@ -915,6 +915,19 @@ def validate_passages(regions):
         orders = [member.get('passageOrder', 0) for member in members]
         if len(counts) != 1 or len(set(orders)) != len(orders) or len(members) > next(iter(counts)):
             raise ValueError('Inconsistent passage membership.')
+
+
+def contain_lettering(region):
+    """A known box may sit up to its guard outside the detector's evidence; the evidence must still contain it."""
+    bounds = region.get('sourceEvidenceBounds')
+    if bounds is None:
+        return region
+    x, y, w, h = (region[key] for key in ('x', 'y', 'width', 'height'))
+    left, top = min(bounds[0], x), min(bounds[1], y)
+    right, bottom = max(bounds[0] + bounds[2], x + w), max(bounds[1] + bounds[3], y + h)
+    if (right - left) * (bottom - top) > 2_000_000:
+        return {**region, 'sourceEvidenceBounds': [x, y, w, h]}
+    return {**region, 'sourceEvidenceBounds': [left, top, right - left, bottom - top]}
 
 
 def annotate_source_evidence(image, regions):
