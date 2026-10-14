@@ -127,8 +127,13 @@ class OnnxMangaRecognizer:
 
     def _create_session(self, filename, options, providers, encoder=False):
         arguments = {"providers": providers}
-        if encoder and providers[0] == "CUDAExecutionProvider":
-            arguments["provider_options"] = [{"cudnn_conv_algo_search": "HEURISTIC"}, {}]
+        if providers[0] == "CUDAExecutionProvider":
+            # Grow the CUDA arena by exact requests: the default power-of-two growth never shrinks, and a dense page
+            # can push a 6 GB card past capacity into shared system memory.
+            cuda = {"arena_extend_strategy": "kSameAsRequested"}
+            if encoder:
+                cuda["cudnn_conv_algo_search"] = "HEURISTIC"
+            arguments["provider_options"] = [cuda, {}]
         return ort.InferenceSession(str(self.model_path / filename), options, **arguments)
 
     def _select_graphs(self, providers):

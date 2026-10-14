@@ -140,6 +140,7 @@ public sealed class SpatialOcr : IDisposable
                     info.ArgumentList.Add("-u"); info.ArgumentList.Add(detectorWorker!);
                     info.ArgumentList.Add("--model"); info.ArgumentList.Add(detectorModel!);
                     detectorProcess = Process.Start(info) ?? throw new InvalidOperationException("Could not start local manga detector.");
+                    ChildProcessJob.Add(detectorProcess);
                     detectorErrors = detectorProcess.StandardError.ReadToEndAsync();
                 }
                 process = detectorProcess;

@@ -231,6 +231,7 @@ public sealed partial class LocalTranslator : IDisposable
             info.Environment["TRANSFORMERS_OFFLINE"] = "1";
             info.Environment["HF_HUB_DISABLE_TELEMETRY"] = "1";
             _process = Process.Start(info) ?? throw new InvalidOperationException("Could not start the local translation worker.");
+            ChildProcessJob.Add(_process);
             _workerLaunchIdentity = RuntimeLaunchIdentity();
             _standardError = _process.StandardError.ReadToEndAsync();
             return _process;
