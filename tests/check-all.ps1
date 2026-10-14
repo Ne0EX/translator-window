@@ -1,4 +1,5 @@
-param([string]$Dotnet = "dotnet", [string]$Python = "python", [switch]$SkipPython)
+# -OutRoot builds every project into its own folder there, so the suite runs while the app's bin\Release is in use.
+param([string]$Dotnet = "dotnet", [string]$Python = "python", [switch]$SkipPython, [string]$OutRoot)
 $ErrorActionPreference = "Continue"
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
@@ -6,6 +7,16 @@ $results = [ordered]@{}
 # Per-worktree logs: parallel worktrees must not share or lock each other's files.
 $logs = Join-Path $env:TEMP ("check-all-" + (Split-Path $root -Leaf))
 New-Item -ItemType Directory -Force $logs | Out-Null
+function Out([string]$project) { if ($OutRoot) { "--property:OutDir=$(Join-Path $OutRoot $project)\" } else { "--property:CheckAllDefaultOut=1" } }
+# dotnet run ignores a redirected OutDir when choosing what to launch; build there and launch that assembly instead.
+function Run([string]$project, [string]$name, [string[]]$arguments, [switch]$NoBuild) {
+    if (-not $OutRoot) {
+        if ($NoBuild) { & $Dotnet run --project $project -c Release --no-build -- @arguments } else { & $Dotnet run --project $project -c Release -- @arguments }
+        return
+    }
+    if (-not $NoBuild) { & $Dotnet build $project -c Release --nologo -v q (Out $name); if ($LASTEXITCODE -ne 0) { return } }
+    & $Dotnet (Join-Path (Join-Path $OutRoot $name) ([IO.Path]::GetFileNameWithoutExtension($project) + ".dll")) @arguments
+}
 function Step([string]$name, [scriptblock]$body) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $log = Join-Path $logs "$name.log"
@@ -14,17 +25,17 @@ function Step([string]$name, [scriptblock]$body) {
     $results[$name] = if ($LASTEXITCODE -eq 0) { "pass" } else { "FAIL ($LASTEXITCODE) see $log" }
     Write-Host ("{0,-22} {1} {2:n1}s" -f $name, $results[$name], $watch.Elapsed.TotalSeconds)
 }
-Step build { & $Dotnet build src/Translumo/Translumo.csproj -c Release --nologo }
-Step overlay { & $Dotnet run --project tests/overlay/OverlayCheck.csproj -c Release }
-Step overlay-vertical { & $Dotnet run --project tests/overlay/OverlayCheck.csproj -c Release --no-restore -- --vertical }
-Step layout-hold { & $Dotnet run --project tests/layout-hold/LayoutHoldCheck.csproj -c Release }
-Step replay { & $Dotnet run --project tests/replay/ReplayCheck.csproj -c Release }
-Step replay-perf { & $Dotnet run --project tests/replay/ReplayCheck.csproj -c Release --no-build -- --performance-self-check }
-Step replay-canonical { & $Dotnet run --project tests/replay/ReplayCheck.csproj -c Release --no-build -- --canonical-distribution-only }
-Step replay-footprint { & $Dotnet run --project tests/replay/ReplayCheck.csproj -c Release --no-build -- --placement-footprint-check }
-Step color-style { & $Dotnet run --project tests/color-style/ColorStyleCheck.csproj -c Release }
-Step scroll-alignment { & $Dotnet run --project tests/scroll-alignment/ScrollAlignmentCheck.csproj -c Release }
-Step bridge { & $Dotnet run --project local-model/check/BridgeCheck.csproj -c Release -- $Python }
+Step build { & $Dotnet build src/Translumo/Translumo.csproj -c Release --nologo (Out app) }
+Step overlay { Run tests/overlay/OverlayCheck.csproj overlay @() }
+Step overlay-vertical { Run tests/overlay/OverlayCheck.csproj overlay @("--vertical") -NoBuild }
+Step layout-hold { Run tests/layout-hold/LayoutHoldCheck.csproj layout-hold @() }
+Step replay { Run tests/replay/ReplayCheck.csproj replay @() }
+Step replay-perf { Run tests/replay/ReplayCheck.csproj replay @("--performance-self-check") -NoBuild }
+Step replay-canonical { Run tests/replay/ReplayCheck.csproj replay @("--canonical-distribution-only") -NoBuild }
+Step replay-footprint { Run tests/replay/ReplayCheck.csproj replay @("--placement-footprint-check") -NoBuild }
+Step color-style { Run tests/color-style/ColorStyleCheck.csproj color-style @() }
+Step scroll-alignment { Run tests/scroll-alignment/ScrollAlignmentCheck.csproj scroll-alignment @() }
+Step bridge { Run local-model/check/BridgeCheck.csproj bridge @($Python) }
 if (-not $SkipPython) {
     Step model-contract { & $Python -B local-model/check.py }
     Step ocr-contract { & $Python -B local-ocr/check.py --device-self-check }
