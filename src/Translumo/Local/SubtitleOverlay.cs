@@ -667,6 +667,7 @@ public sealed class SubtitleOverlay : Window
         }
 
         var autoPlans = new Dictionary<int, PlannedCaption?>();
+        var plannedSizes = new Dictionary<int, double>();
         if (captionStyle.Role == CaptionRole.Auto && style == SubtitleStyle.Overwrite
             && backgroundPixels is not null && frame is not null)
         {
@@ -681,6 +682,7 @@ public sealed class SubtitleOverlay : Window
                 .ToDictionary(item => item.Key, item => item.Value);
             double baseline = SubtitleLayout.BodySize(letterHeights.Where(item => !enlarged.ContainsKey(item.Key))
                 .Select(item => item.Value));
+            var clustered = SubtitleLayout.ClusterSizes(letterHeights);
             var reserved = new List<Drawing.Rectangle>();
             foreach (var group in body.GroupBy(item => item.Region.PassageId ?? $"independent:{item.Index}", StringComparer.Ordinal)
                          .OrderBy(group => group.Min(item => item.Region.Bounds.Top))
@@ -693,10 +695,9 @@ public sealed class SubtitleOverlay : Window
                     foreach (int index in indices) deferredAuto.Add(index);
                     continue;
                 }
-                // A passage's own measured lettering sets its size; small unrelated text (site UI, asides) must not shrink it.
-                double groupSize = indices.All(letterHeights.ContainsKey)
-                    ? Math.Max(baseline, SubtitleLayout.BodySize(indices.Select(index => letterHeights[index])))
-                    : indices.All(enlarged.ContainsKey) ? SubtitleLayout.BodySize(indices.Select(index => enlarged[index])) : baseline;
+                double groupSize = indices.All(clustered.ContainsKey)
+                    ? SubtitleLayout.BodySize(indices.Select(index => clustered[index])) : baseline;
+                if (indices.All(clustered.ContainsKey)) foreach (int index in indices) plannedSizes[index] = groupSize;
                 var trial = new List<Drawing.Rectangle>();
                 if (canonicalByRegion.TryGetValue(indices[0], out var canonical))
                 {
@@ -783,8 +784,13 @@ public sealed class SubtitleOverlay : Window
             bool thai = value.Any(character => character is >= '฀' and <= '๿');
             var words = thai ? ThaiWords(value) : value.Split(' ').Select((word, at) => at == 0 ? word : " " + word).ToArray();
             var others = sources.Where((_, other) => other != index).Concat(placed).ToArray();
-            double sourceScale = letterHeights.TryGetValue(index, out var measured) ? measured
-                : Math.Min(source.Width, source.Height) * scaleY * 0.8;
+            // Unmeasured print still sizes its own fallback from its glyphs; the box alone overstates column text.
+            double? glyphs = plannedSizes.ContainsKey(index) || letterHeights.ContainsKey(index) || backgroundPixels is null
+                || !PrintLike(source, Colors.White) ? null : SourceCover.EstimateLetterHeight(backgroundPixels, captureBounds.Width,
+                    captureBounds.Height, regions[index].Bounds, cancellationToken) * scaleY;
+            double sourceScale = plannedSizes.TryGetValue(index, out var planned) ? planned
+                : letterHeights.TryGetValue(index, out var measured) ? measured
+                : glyphs ?? Math.Min(source.Width, source.Height) * scaleY * 0.8;
             var paperColor = sourceCovers[index]?.Background is { A: > 0 } background ? background : Colors.White;
             var paper = new SolidColorBrush(paperColor);
             paper.Freeze();
@@ -907,13 +913,14 @@ public sealed class SubtitleOverlay : Window
                 return Math.Max(Math.Abs(backgroundPixels[at] - paper.B), Math.Max(Math.Abs(backgroundPixels[at + 1] - paper.G),
                     Math.Abs(backgroundPixels[at + 2] - paper.R)));
             }
-            int isolated = 0, total = 0;
+            int isolated = 0, total = 0, paperLike = 0;
             for (int y = box.Top; y < box.Bottom; y += 2)
                 for (int x = box.Left; x < box.Right; x += 2)
                 {
                     int distance = Distance(x, y);
                     if (distance < 0) continue;
                     total++;
+                    if (distance < 24) paperLike++;
                     if (distance < 24 || distance >= 140) continue;
                     bool besideInk = false;
                     for (int dy = -2; dy <= 2 && !besideInk; dy++)
@@ -921,7 +928,8 @@ public sealed class SubtitleOverlay : Window
                     if (!besideInk) isolated++;
                 }
             workBudget.SampleBackgroundRow(total);
-            return total > 0 && isolated <= total / 40;
+            // Lettering sits on paper: a box that is mostly ink is solid artwork, not print.
+            return total > 0 && isolated <= total / 40 && paperLike * 2 >= total;
         }
 
         bool MostlyPaper(Drawing.Rectangle bounds, Drawing.Rectangle source, Color paper)

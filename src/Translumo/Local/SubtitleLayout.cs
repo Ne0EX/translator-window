@@ -14,6 +14,21 @@ internal static class SubtitleLayout
         return heights.Length == 0 ? 24 : Math.Clamp(Math.Round(heights[heights.Length / 2]), 12, 48);
     }
 
+    // Lettering a letterer set at one size measures within a few percent; heights within 20% of their sorted neighbor
+    // share their cluster's body size, so similar balloons read alike and small page chrome keeps its own size.
+    internal static Dictionary<int, double> ClusterSizes(IReadOnlyDictionary<int, double> letterHeights)
+    {
+        var sorted = letterHeights.Where(item => double.IsFinite(item.Value) && item.Value > 0).OrderBy(item => item.Value).ToArray();
+        var sizes = new Dictionary<int, double>();
+        for (int start = 0, end; start < sorted.Length; start = end)
+        {
+            for (end = start + 1; end < sorted.Length && sorted[end].Value <= sorted[end - 1].Value * 1.2; end++) { }
+            double size = BodySize(sorted[start..end].Select(item => item.Value));
+            foreach (var item in sorted[start..end]) sizes[item.Key] = size;
+        }
+        return sizes;
+    }
+
     internal static T[]? PlanGroup<T>(IReadOnlyList<int> blocks, double baseline,
         Func<int, double, T?> fit, CancellationToken cancellationToken = default) where T : class
     {
