@@ -63,7 +63,7 @@ public sealed partial class LocalTranslator
             comic = source.EndsWith("-comic", StringComparison.OrdinalIgnoreCase) || source.EndsWith("-vert", StringComparison.OrdinalIgnoreCase),
             model = _modelPath, worker = _workerPath, python = _pythonPath,
             device = Environment.GetEnvironmentVariable("LOCAL_TRANSLATOR_DEVICE") ?? "auto",
-            promptRevision = CanonicalPromptRevision, glossary = "source-derived-names" });
+            promptRevision = CanonicalPromptRevision, glossary = "source-derived-names", series = Series?.Invoke() });
 
     private string RuntimeLaunchIdentity()
     {

@@ -33,6 +33,8 @@ public sealed partial class LocalTranslator : IDisposable
     }
 
     internal int Parallelism => Volatile.Read(ref _parallelism);
+    // The reading session's series tag (see ReadingSeries), read for each request; null outside a known series.
+    public Func<string?>? Series { get; set; }
 
     public Task<string[]> TranslateAsync(IReadOnlyList<string> texts, string source, string target, CancellationToken token,
         IReadOnlyList<string>? contexts = null)
@@ -74,11 +76,12 @@ public sealed partial class LocalTranslator : IDisposable
             }
             token.ThrowIfCancellationRequested();
             Process process = StartWorker();
+            string? series = Series?.Invoke();
             string request = canonical is not null
                 ? JsonSerializer.Serialize(new { texts, source, target, canonical = true, cache = false, progress = true,
-                    blocks = canonical.Select(passage => passage.Blocks).ToArray(), scopes = canonical.Select(passage => passage.Scope).ToArray() })
-                : progress is null ? JsonSerializer.Serialize(new { texts, source, target, contexts })
-                : JsonSerializer.Serialize(new { texts, source, target, contexts, progress = true });
+                    blocks = canonical.Select(passage => passage.Blocks).ToArray(), scopes = canonical.Select(passage => passage.Scope).ToArray(), series })
+                : progress is null ? JsonSerializer.Serialize(new { texts, source, target, contexts, series })
+                : JsonSerializer.Serialize(new { texts, source, target, contexts, progress = true, series });
             await process.StandardInput.WriteLineAsync(request).ConfigureAwait(false);
             await process.StandardInput.FlushAsync().ConfigureAwait(false);
             var responseTask = ReadResponseAsync(process, texts.Count, progress, token, canonical is not null);

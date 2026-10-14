@@ -56,6 +56,15 @@ internal static partial class Program
         Require(fragments.Count == 2 && fragments[0].Text == "好みだとか良いとかそういう言葉ほど出てこなくて余計なことばかり言ってしまう"
             && fragments[0].Bounds == new Drawing.Rectangle(1251, 1179, 468, 272) && fragments[1].Text == "あの時から",
             "Overlapping fragments of one narration join at their shared column; separate text stays separate.");
+        string seriesFile = System.IO.Path.Combine(AppContext.BaseDirectory, "../../../../../local-model/series.json");
+        foreach (var dir in new[] { Environment.CurrentDirectory, AppContext.BaseDirectory })
+            for (var at = new System.IO.DirectoryInfo(dir); at is not null; at = at.Parent)
+                if (System.IO.File.Exists(System.IO.Path.Combine(at.FullName, "local-model", "series.json")))
+                { seriesFile = System.IO.Path.Combine(at.FullName, "local-model", "series.json"); goto found; }
+        found:
+        Require(ReadingSeries.Resolve("ザラメな恋は甘くない　読切 - Chapter 1 - Page 1 - Sen Manga - Comet", seriesFile) == "zarame-no-koi"
+            && ReadingSeries.Resolve("Google แปลภาษา - Comet", seriesFile) is null,
+            "A reader tab's title identifies its series; other windows have none.");
         Require(SameSourceText("あ...・・あの・・・", "あ……あの……") && SameSourceText("今夜は２人!!", "今夜は2人!!")
             && !SameSourceText("ハイドロコーン100ミリ", "ハイドロコーン1000ミリ") && !SameSourceText("べッド", "ベッド"),
             "Ellipsis/width conventions must match while real character errors stay recognition errors.");

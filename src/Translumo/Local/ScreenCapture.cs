@@ -125,6 +125,14 @@ public static class ScreenCapture
     // Coordinates are physical desktop pixels, including negative monitor origins.
     public static Rectangle VirtualBounds => System.Windows.Forms.SystemInformation.VirtualScreen;
 
+    public static string? WindowTitle(nint handle)
+    {
+        int length = GetWindowTextLength(handle);
+        if (length <= 0) return null;
+        var title = new StringBuilder(length + 1);
+        return GetWindowText(handle, title, title.Capacity) > 0 ? title.ToString() : null;
+    }
+
     public static IReadOnlyList<WindowTarget> ListWindows()
     {
         var windows = new List<WindowTarget>();

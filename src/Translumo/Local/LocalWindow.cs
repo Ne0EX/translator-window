@@ -164,6 +164,7 @@ public sealed class LocalWindow : Window
         {
             Func<Rectangle?> getBounds;
             nint selectedWindow = 0;
+            Func<string?>? seriesTitle = null;
             if (mode.SelectedIndex == 0)
             {
                 if (area.Width < 4 || area.Height < 4) throw new InvalidOperationException("Select an area first.");
@@ -174,6 +175,8 @@ public sealed class LocalWindow : Window
                 if (windows.SelectedItem is not WindowTarget selected) throw new InvalidOperationException("Select a visible application window.");
                 getBounds = () => ScreenCapture.GetWindowBounds(selected.Handle);
                 selectedWindow = selected.Handle;
+                var seriesFile = Path.Combine(root, "local-model", "series.json");
+                seriesTitle = () => ReadingSeries.Resolve(ScreenCapture.WindowTitle(selected.Handle), seriesFile);
             }
             else
             {
@@ -184,7 +187,7 @@ public sealed class LocalWindow : Window
                 throw new InvalidOperationException("Install the local model first: run local-model/setup.ps1 in the project folder, then verify the paths under Local model setup.");
             SaveSettings();
             translator?.Dispose();
-            translator = new LocalTranslator(python.Text, Path.Combine(root, "local-model", "worker.py"), model.Text);
+            translator = new LocalTranslator(python.Text, Path.Combine(root, "local-model", "worker.py"), model.Text) { Series = seriesTitle };
             cancellation = new CancellationTokenSource();
             settings.IsEnabled = false; start.IsEnabled = false; stop.IsEnabled = true;
             var sourceCode = (string)source.SelectedValue;

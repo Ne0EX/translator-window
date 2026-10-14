@@ -1,0 +1,36 @@
+[
+  {
+    "tag": "zarame-no-koi",
+    "match": "ザラメな恋は甘くない",
+    "genre": "school romcom one-shot; childhood friends",
+    "vocabulary": [
+      ["ザラメ", "ซาราเมะ"],
+      ["レン", "เรน"],
+      ["蓮", "เรน"]
+    ]
+  },
+  {
+    "tag": "ore-ga-kokuhaku",
+    "match": "俺が告白されてから|お嬢の様子がおかしい",
+    "genre": "romcom; rich young lady and her butler",
+    "vocabulary": [
+      ["お嬢", "คุณหนู"],
+      ["攻略", "พิชิตใจ", "", "เอาชนะใจ|เอาชนะ|จับใจ"]
+    ]
+  },
+  {
+    "tag": "mada-kimi-wo-miageteru",
+    "match": "まだ君を見上げてる",
+    "genre": "romance drama; hometown reunion"
+  },
+  {
+    "tag": "kojiki-gekan",
+    "match": "古事記",
+    "genre": "educational manga on Japanese classics",
+    "vocabulary": [
+      ["古事記", "โคจิกิ"],
+      ["日本書紀", "นิฮงโชกิ"],
+      ["本居宣長", "โมโตโอริ โนรินางะ"]
+    ]
+  }
+]

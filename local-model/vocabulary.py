@@ -6,12 +6,33 @@ every translation.
 """
 
 import hashlib
+import json
 import re
 from pathlib import Path
 
 PATH = Path(__file__).with_name('vocabulary-ja-th.tsv')
+SERIES = Path(__file__).with_name('series.json')
 _entries = None
 _digest = None
+_series = None
+
+
+def _entry(fields):
+    if len(fields) < 2 or not str(fields[0]).strip() or not str(fields[1]).strip():
+        return None
+    context = re.compile(fields[2]) if len(fields) > 2 and str(fields[2]).strip() else None
+    wrong = [item.strip() for item in fields[3].split('|') if item.strip()] if len(fields) > 3 else []
+    return fields[0].strip(), fields[1].strip(), context, sorted(wrong, key=len, reverse=True)
+
+
+def series_entries(tag):
+    """The session's series term sheet (names, the series' own vocabulary); empty for an unknown series."""
+    global _series
+    if _series is None:
+        profiles = json.loads(SERIES.read_text(encoding='utf-8')) if SERIES.is_file() else []
+        _series = {profile['tag']: [entry for entry in map(_entry, profile.get('vocabulary', [])) if entry]
+                   for profile in profiles}
+    return _series.get(tag or '', [])
 
 
 def _load():
@@ -23,26 +44,31 @@ def _load():
         for line in data.decode('utf-8').splitlines():
             if not line.strip() or line.startswith('#'):
                 continue
-            fields = line.split('\t')
-            if len(fields) < 2 or not fields[0].strip() or not fields[1].strip():
-                continue
-            context = re.compile(fields[2]) if len(fields) > 2 and fields[2].strip() else None
-            wrong = [item.strip() for item in fields[3].split('|') if item.strip()] if len(fields) > 3 else []
-            entries.append((fields[0].strip(), fields[1].strip(), context, sorted(wrong, key=len, reverse=True)))
+            entry = _entry(line.split('\t'))
+            if entry:
+                entries.append(entry)
         _entries = sorted(entries, key=lambda entry: -len(entry[0]))
     return _entries
 
 
 def identity():
     _load()
-    return f'vocab-{_digest}'
+    series = hashlib.sha256(SERIES.read_bytes()).hexdigest()[:4] if SERIES.is_file() else '0000'
+    return f'vocab-{_digest}{series}'
 
 
-def matches(text, context=''):
+def _sheet(series):
+    # The series sheet comes first: a series' own reading of a term overrides the general one.
+    own = series_entries(series)
+    terms = {entry[0] for entry in own}
+    return sorted(own + [entry for entry in _load() if entry[0] not in terms], key=lambda entry: -len(entry[0]))
+
+
+def matches(text, context='', series=None):
     """[(term, thai)] for terms in text whose context rule holds for text plus its passage; inner terms are skipped."""
     passage = text + '\n' + context
     found, covered = [], []
-    for term, thai, rule, _ in _load():
+    for term, thai, rule, _ in _sheet(series):
         start = text.find(term)
         if start < 0 or (rule is not None and not rule.search(passage)):
             continue
@@ -57,11 +83,11 @@ def matches(text, context=''):
 _THAI = '฀-๿'
 
 
-def edit(thai, source='', context=''):
+def edit(thai, source='', context='', series=None):
     """Editor pass: enforce the term sheet where the model ignored it, drop Thai's non-existent sentence-final
     period, and space a ?/! before the next sentence."""
-    wrongs = {term: (preferred, wrong) for term, preferred, _, wrong in _load()}
-    for term, preferred in matches(source, context) if source else []:
+    wrongs = {term: (preferred, wrong) for term, preferred, _, wrong in _sheet(series)}
+    for term, preferred in matches(source, context, series) if source else []:
         if preferred in thai:
             continue
         for candidate in wrongs[term][1]:
@@ -89,6 +115,8 @@ def self_check():
     assert fixed == 'พิชิตใจพ่อบ้านสุดที่รักของฉันให้ได้', fixed
     assert edit('เอาชนะศัตรู', 'このダンジョンを攻略する') == 'เอาชนะศัตรู', 'replacements follow the context rule'
     assert edit('สาวน้อยที่ไม่เอาไหน', '恋愛ポンコツなお嬢様が') == 'คุณหนูที่ไม่เอาไหน'
+    assert ('レン', 'เรน') in matches('レンは?', series='zarame-no-koi') and not matches('レンは?'), 'series names stay in their series'
+
 
 
 if __name__ == '__main__':
