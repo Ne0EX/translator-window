@@ -17,6 +17,8 @@ public static class LiveQaNative {
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, int data, UIntPtr extra);
   public static string VisibleWindows(uint pid) {
     var lines = new System.Collections.Generic.List<string>();
     EnumWindows((h, d) => { uint p; GetWindowThreadProcessId(h, out p); RECT r;
@@ -161,6 +163,26 @@ try {
         }
         [LiveQaNative]::SetForegroundWindow($viewerHandle) | Out-Null
         Start-Sleep -Milliseconds 150
+        if ($step -like "flow:*") {
+            # flow:<screens>:<wheel notches>: wait until the app exports a complete view, hold 1 s, then wheel-scroll smoothly.
+            $parts = $step.Split(":"); $rect = New-Object LiveQaNative+RECT
+            [LiveQaNative]::GetWindowRect($viewerHandle, [ref]$rect) | Out-Null
+            [LiveQaNative]::SetCursorPos([int](($rect.Left + $rect.Right) / 2), [int](($rect.Top + $rect.Bottom) / 2)) | Out-Null
+            $misses = 0
+            for ($screen = 0; $screen -lt [int]$parts[1]; $screen++) {
+                $before = @(Get-ChildItem $evidence -Filter *.layer.png).Count
+                New-Item -ItemType File -Force (Join-Path $evidence "request") | Out-Null
+                $until = (Get-Date).AddSeconds(40)
+                while ((Get-Date) -lt $until -and @(Get-ChildItem $evidence -Filter *.layer.png).Count -eq $before) { Start-Sleep -Milliseconds 100 }
+                if (@(Get-ChildItem $evidence -Filter *.layer.png).Count -eq $before) {
+                    Note "flow: screen $screen never completed"; if (++$misses -ge 2) { break }
+                } else { $misses = 0; Note "flow: screen $screen complete" }
+                Start-Sleep -Seconds 1
+                Note "flow: scroll $screen utc $((Get-Date).ToUniversalTime().ToString('o'))"
+                for ($notch = 0; $notch -lt [int]$parts[2]; $notch++) { [LiveQaNative]::mouse_event(0x0800, 0, 0, -120, [UIntPtr]::Zero); Start-Sleep -Milliseconds 110 }
+            }
+            continue
+        }
         if ($step -like "goto:*") {
             # The running browser opens the URL as a new foreground tab in the same window; nothing is typed into the page.
             Start-Process -FilePath (Get-Process -Id $viewer.Current.ProcessId).Path -ArgumentList $step.Substring(5)

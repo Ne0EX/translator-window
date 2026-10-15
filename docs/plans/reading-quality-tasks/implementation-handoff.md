@@ -90,7 +90,8 @@ Spec status against `T01.md` to `T17.md`. "Done" means the code is integrated an
 1. **Memory on the user's machine.** The laptop has 14 GB RAM and a 6 GB GPU. Our stack peaks near 5.0 GB VRAM. Claude Code killed replay runs twice when free RAM fell to about 0.2 to 2.3 GB. Check free RAM before heavy runs, and serialize every model run through `tests/gpu-lane.ps1`.
 2. **Live-only colour-page failures do not reproduce offline.** Ask the user to drop a `request` file while on the page so the app exports that exact frame.
 3. **Translation quality is bounded by the 1.8B model.** The judged corpus scored Hy-MT2 at 2.0 to 3.1 out of 5 and Sonnet at about 4.7. Term sheets, editor rules and layout are the levers. Training is not.
-4. **Stale builds poison measurements.** The running app locks `bin/Release`. Use `check-all.ps1 -OutRoot <dir>`, and build replay into its own `OutDir`. One comparison in the last session had to be redone because of this.
+4. **The live export's JSON report fails to save.** `TryWriteLiveEvidence` in `LiveTranslationSession.cs` writes the source, layer and rendered PNGs. It then throws while serializing the JSON report. The error is swallowed, so `request` is never deleted and every later complete view exports again. Found on 2026-10-15 during the senmanga video run, at `af0b52a`. The cause is not diagnosed.
+5. **Stale builds poison measurements.** The running app locks `bin/Release`. Use `check-all.ps1 -OutRoot <dir>`, and build replay into its own `OutDir`. One comparison in the last session had to be redone because of this.
 
 ## Next moves, in order
 
@@ -119,6 +120,10 @@ Run these from `.cache/implement-spec/product`. `.tools`, `.venv` and `models` a
   - senmanga, titled "Sen Manga - Comet". Use `pgdn`, about 30 screens.
   - comic-days, titled "コミックDAYS - Comet". Use `left`, 22 screens.
   - tameshiyo, titled "小学館 - Comet". Use `left`, 27 screens.
+- **Demo video of a live read.** Run `qa/tools/record-read.ps1 -Out <dir> -Window "<title>" -Flow flow:40:7` inside `tests/gpu-lane.ps1`. It runs ffmpeg gdigrab while `live-qa.ps1` uses its `flow:<screens>:<notches>` step: wait for a complete caption export, hold 1 s, then wheel-scroll smoothly. On senmanga 7 notches is about one screen.
+  - Then `qa/tools/composite-video.py <dir> x,y,w,h` lays each exported `*.layer.png` over the recording from its export time until the next scroll, crops and writes `video.mp4`.
+  - The overlay is excluded from capture, so the raw recording has no captions.
+  - The first senmanga video is `qa/sen-video/senmanga-live-thai.mp4`, sent to the user on 2026-10-15. The display is 3840x2160 physical at 150% scaling. gdigrab managed about 15 fps at 4K.
 - **Previous-build comparison.** The `baseline-check` worktree holds the pre-implementation build `121075c`, and it is already built. Pass it with `-AppRoot`.
 
 ## Gotchas
