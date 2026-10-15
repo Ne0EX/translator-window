@@ -93,9 +93,35 @@ Spec status against `T01.md` to `T17.md`. "Done" means the code is integrated an
 4. **Fixed: the live export's JSON report failed to save.** `CanonicalPassageResult.BlockTexts` and `ProtectedTargetUnits` default to an uninitialized `ImmutableArray`, which System.Text.Json cannot serialize. The report now writes them as arrays or null. The fix is not yet confirmed in a live run.
 5. **Stale builds poison measurements.** The running app locks `bin/Release`. Use `check-all.ps1 -OutRoot <dir>`, and build replay into its own `OutDir`. One comparison in the last session had to be redone because of this.
 
+## Readable placement (2026-10-16, built from the 8.5 feedback)
+
+- **The problem.** Placement used a fixed tier order. The last tier ("anywhere") let drawn lines run through text. The text also shrank to fit the shape. The side note on screen 28 showed both failures.
+- **The fix.** `Choose` in `SubtitleOverlay.RenderCore` picks the cheapest of three options:
+  - the existing fit or sticker;
+  - a **box** (`Box`): a rectangular source frame redrawn larger, with the old frame painted out, or a new rectangle; paper fill on plain areas and frosted glass on art;
+  - **bare** white text with a black outline on even dark ground.
+- **Costs.** A size below the page body size, narrow lines (fewer than ~10 visible glyphs), busy art behind bare text, art a box hides, and distance from the source.
+- **Hard rules.**
+  - A line through the text or text off the page costs 3, so any box beats it, but the caption is never dropped.
+  - A box never exceeds 8× its source or frame area, and it covers the source's centre.
+  - A box never crosses panel borders or leaves the page.
+- **Readability pass.** `EnsureReadable` measures the patched page under every automatic see-through caption outside a balloon. It switches the caption to glass on busy ground, or to an outline on dark or low-contrast ground.
+- **Exemptions.**
+  - Explicit user colours and effects are kept.
+  - Fits inside a real balloon (`Balloon()`) are kept.
+  - A connected-passage member whose group plan failed keeps the old sticker path (T07 atomic publication).
+- **Pixel helpers.** `ReadablePlacement.cs`: `Detail`, `OffPageColumns`, `RectangleFrame`, `RuleThrough`, `Underlay`, `Glass`, plus a self-check run by `tests/overlay`.
+- **Measurement.** `tests/placement-metrics.py` counts small, off-page, ruled and margin captions, art hidden, and treatments. The replay JSON now records `treatment` (Border.Uid).
+- **Scenes.** The 32 frames of the 8.5 video were turned into replay scenes in `qa/sen-live`.
+- **Test change.** `navigation-gutters` in `tests/replay` had asserted that every region lands in the margin. It now asserts that every margin caption has a badge. The shorter caption fits on the page in a box, as the "no side text for readable text" rule requires.
+- **Open.**
+  - No live run of this build yet. It needs the user's go.
+  - Edge density is the proxy for art detail, with no face detector, so a box may still cover a quiet face.
+  - The ty-survey view-22 trial failure ("translation did not reach a caption") exists on the baseline too.
+
 ## Next moves, in order
 
-1. **The user's feedback on the 8.5 video (2026-10-15).** Screen numbers refer to `qa/sen-video/run/judge/NN.png`.
+1. **The user's feedback on the 8.5 video (2026-10-15).** Placement items are addressed by the section above, pending the user's final check. Screen numbers refer to `qa/sen-video/run/judge/NN.png`.
    - The chapter-title caption on page 1 is badly arranged ("3 ตอนที่ / ช่วงเวลา…" scattered over the art). Use a simple rectangle box. Screen 00.
    - **Dark background:** white text with a black outline. Today it gets dark or grey blurred plates (screens 07, 08, 27).
    - **Gradient or art background:** glassmorphism, a translucent blurred plate. It reads better and still shows the art underneath (screens 06, 12).

@@ -2263,8 +2263,9 @@ internal static partial class Program
                 $"{fixture.Id}: side captions need at least 16 DIP and opaque black-on-white reading cards.");
             Require(result.Items.Any(item => item.Kind == "caption" && item.FallbackReason == "readable-margin"),
                 $"{fixture.Id}: dense content did not use its readable margin.");
-            Require(fixture.Regions.All(region => result.Items.Count(item => item.Kind == "association-badge"
-                    && item.RegionId == region.Id) == 1),
+            // Text that fits on the page in a box stays there; only regions moved to the margin carry a badge.
+            Require(captions.Where(item => item.FallbackReason == "readable-margin").All(caption => result.Items.Count(item =>
+                    item.Kind == "association-badge" && item.RegionId == caption.RegionId) == 1),
                 $"{fixture.Id}: every margin caption needs exactly one associated badge.");
         }
         if (fixture.ExpectColoredCaption)
@@ -2598,7 +2599,7 @@ internal static partial class Program
         IReadOnlyList<CaptionOutcome> Outcomes, IReadOnlyList<SceneItem>? PendingItems = null);
     private sealed record SceneItem(string Kind, string? RegionId, Box Bounds, string? Text, string[] Lines,
         string Typeface, string FontWeight, double FontSize, string Foreground, string Background,
-        string? FallbackReason, Box? PaintedBounds = null)
+        string? FallbackReason, Box? PaintedBounds = null, string? Treatment = null)
     {
         public static SceneItem From(Border border, ReplayCase fixture, Drawing.Rectangle capture,
             Drawing.Rectangle desktop, Matrix transform)
@@ -2619,7 +2620,7 @@ internal static partial class Program
                 text?.Text.Replace("\r", "").Split('\n') ?? Array.Empty<string>(),
                 text?.FontFamily.Source ?? "", text?.FontWeight.ToString() ?? "", text?.FontSize ?? 0,
                 text?.Foreground?.ToString() ?? "", border.Background?.ToString() ?? "", fallback,
-                _inspectPaintedBounds ? PaintedBoundsFor(border, bounds) : null);
+                _inspectPaintedBounds ? PaintedBoundsFor(border, bounds) : null, string.IsNullOrEmpty(border.Uid) ? null : border.Uid);
         }
     }
 }

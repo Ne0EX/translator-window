@@ -209,6 +209,7 @@ internal static class Program
         CheckLargeMaskGradient();
         CheckThaiWrapping();
         SubtitleLayout.SelfCheck();
+        ReadablePlacement.SelfCheck();
         CheckCometMarginIfAvailable();
         Console.WriteLine("Subtitle geometry checks passed.");
         if (args.Contains("--vertical"))
