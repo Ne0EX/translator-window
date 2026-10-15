@@ -11,7 +11,7 @@ Source sessions, in the main checkout's Claude Code transcript directory (`~/.cl
 ## Capsule
 
 - **Product.** Japanese manga in a browser window gets live Thai captions typeset on the page: Windows WPF overlay, local manga OCR, local Hy-MT2 1.8B Q8 translator.
-- **Where the code is.** Everything is on branch `implement/reading-product` in worktree `.cache/implement-spec/product`. The head is `af0b52a` plus this docs commit. It is 98 commits past `local-translator`. Nothing has been pushed, and no PR or release exists.
+- **Where the code is.** Everything is on branch `implement/reading-product` in worktree `.cache/implement-spec/product`. The head is `9f59bd3` plus this docs commit (readable placement `fccea0b`, recorder fix `9f59bd3`). It is 98 commits past `local-translator`. Nothing has been pushed, and no PR or release exists.
 - **Health.** All 14 steps of `tests/check-all.ps1` passed at `af0b52a` on 2026-10-15.
 - **User rating.** 8/10 on 2026-10-14 13:05, then 8.2/10 on 2026-10-14 14:27 (build `b1ed6f2`). Then **8.5/10 on 2026-10-15** for the senmanga live-read video at `af0b52a`. Claude's own rubric scored the same run 7.80; see `qa/sen-video/run/judge/scorecard.md`.
 - **Next move.** Work the user's 8.5 feedback list under Next moves. Re-score each change with the `live-read-qa` skill (`.agents/skills/live-read-qa`), which handles recording, timings, judge frames and the scorecard.
@@ -90,7 +90,7 @@ Spec status against `T01.md` to `T17.md`. "Done" means the code is integrated an
 1. **Memory on the user's machine.** The laptop has 14 GB RAM and a 6 GB GPU. Our stack peaks near 5.0 GB VRAM. Claude Code killed replay runs twice when free RAM fell to about 0.2 to 2.3 GB. Check free RAM before heavy runs, and serialize every model run through `tests/gpu-lane.ps1`.
 2. **Live-only colour-page failures do not reproduce offline.** Ask the user to drop a `request` file while on the page so the app exports that exact frame.
 3. **Translation quality is bounded by the 1.8B model.** The judged corpus scored Hy-MT2 at 2.0 to 3.1 out of 5 and Sonnet at about 4.7. Term sheets, editor rules and layout are the levers. Training is not.
-4. **Fixed: the live export's JSON report failed to save.** `CanonicalPassageResult.BlockTexts` and `ProtectedTargetUnits` default to an uninitialized `ImmutableArray`, which System.Text.Json cannot serialize. The report now writes them as arrays or null. The fix is not yet confirmed in a live run.
+4. **Fixed: the live export's JSON report failed to save.** `CanonicalPassageResult.BlockTexts` and `ProtectedTargetUnits` default to an uninitialized `ImmutableArray`, which System.Text.Json cannot serialize. The report now writes them as arrays or null. Confirmed live on 2026-10-16: 40 of 40 reports saved.
 5. **Stale builds poison measurements.** The running app locks `bin/Release`. Use `check-all.ps1 -OutRoot <dir>`, and build replay into its own `OutDir`. One comparison in the last session had to be redone because of this.
 
 ## Readable placement (2026-10-16, built from the 8.5 feedback)
@@ -115,9 +115,49 @@ Spec status against `T01.md` to `T17.md`. "Done" means the code is integrated an
 - **Scenes.** The 32 frames of the 8.5 video were turned into replay scenes in `qa/sen-live`.
 - **Test change.** `navigation-gutters` in `tests/replay` had asserted that every region lands in the margin. It now asserts that every margin caption has a badge. The shorter caption fits on the page in a box, as the "no side text for readable text" rule requires.
 - **Open.**
-  - No live run of this build yet. It needs the user's go.
+  - Live runs done on 2026-10-16 (see QA scores below). The user's verdict is pending.
   - Edge density is the proxy for art detail, with no face detector, so a box may still cover a quiet face.
   - The ty-survey view-22 trial failure ("translation did not reach a caption") exists on the baseline too.
+
+## QA scores and metrics
+
+Scored with the `live-read-qa` skill. Six dimensions from 0 to 10; overall is their mean. Times are measured from the scroll or page turn. Per-screen notes are in each run's `judge/scorecard.md`.
+
+| Run | Build | Screens judged | User | Claude | Coverage | Translation | Fit | Legibility | Styling | Cleanliness | Cold start | First caption (median) | All shown (median) |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| senmanga, 2026-10-15, `qa/sen-video` | `af0b52a` | 32 | 8.5 | 7.80 | 9.38 | 6.56 | 7.97 | 7.88 | 7.25 | 7.78 | 9.0 s | 3.91 s | 4.46 s |
+| senmanga, 2026-10-16, `qa/sen-video2` | `fccea0b` | 28 of 32 | pending | 8.18 | 9.79 | 6.39 | 8.57 | 8.57 | 7.61 | 8.18 | 8.3 s | 3.90 s | 4.46 s |
+| comic-days, 2026-10-16, `qa/cd-video` | `fccea0b` | 4 sampled | pending | 7.75 | 8.75 | 6.75 | 8.00 | 7.75 | 7.50 | 7.75 | 16.4 s | 6.15 s | 12.59 s |
+| tameshiyo, 2026-10-16, `qa/ty-video` | `fccea0b` | 4 sampled | pending | 7.04 | 7.75 | 6.25 | 6.50 | 8.00 | 7.00 | 6.75 | 6.0 s | 6.04 s | 12.89 s |
+
+- comic-days and tameshiyo show a two-page spread per screen, so their per-screen times are longer.
+- comic-days screens 17 to 20 are invalid: the recorder turned the page on a `restored` export. Fixed in `9f59bd3`. tameshiyo screens 0 and 7 never completed.
+- Remaining defects seen live:
+  - senmanga: screen 13 has an oversized box; screen 29 keeps a stray "ててて"; one red balloon on screen 31 is untranslated; T05 meaning errors; ซารามะ/ลารามะ.
+  - comic-days: screen 10 keeps margin badges 20/21 with Japanese visible and a blurred strip "คาอา~~~"; screen 16 has untranslated SFX.
+  - tameshiyo: chapter heading and poems untranslated; family-tree names forced into narrow vertical Thai; blur residue.
+
+Offline placement metrics (`tests/placement-metrics.py`, hard-failure caption counts, baseline → `fccea0b`; raw output in `qa/regress-metrics.txt`):
+
+| Set | Captions | small | off_page | ruled | margin | Treatments at `fccea0b` |
+|---|---|---|---|---|---|---|
+| sen-survey | 209 | 18 → 18 | 2 → 2 | 2 → 1 | 2 → 2 | 179 plain, 20 box, 5 glass, 5 outline |
+| cd-survey | 445 | 18 → 14 | 1 → 1 | 0 → 0 | 11 → 11 | 371 plain, 52 box, 14 glass, 8 outline |
+| ty-survey | 313 | 19 → 12 | 2 → 2 | 1 → 1 | 10 → 10 | 276 plain, 35 box, 2 outline |
+| sen-live (32 frames of the 8.5 video) | 223 | 11 → 7 | 1 → 1 | 1 → 0 | 5 → 4 | 178 plain, 35 box, 7 glass, 3 outline |
+
+Cramped captions (`qa/tools/narrow.py`, all four sets): 159 → 72.
+
+## Family trees and diagram labels (user reference, 2026-10-16)
+
+The user shared professional Thai translations of family-tree pages (a Siam Inter Comics tree from "A Witch's Life in Mongol" and a fan-translated Jujutsu Kaisen tree). They show how the tameshiyo family-tree page should look:
+
+- Names are horizontal Thai under or beside each portrait, never one glyph per line.
+- A tall, narrow name box takes two or three short horizontal lines broken at syllables (มอง/เค, อาริค/โบเค), centred in the box.
+- When the box is too narrow even for that, the label may sit just outside it (under the portrait) at the page's body size, instead of shrinking.
+- Relation labels on the tree lines (คนเล็ก, คนกลาง, พี่ชาย, รุ่นที่ 25) stay short and horizontal beside the line.
+- Notes and footers become ordinary horizontal paragraphs.
+- Fix this generally: vertical Japanese in a narrow box becomes horizontal Thai, broken at syllables, with a fallback to a box beside it. Do not special-case family trees.
 
 ## Next moves, in order
 
@@ -130,7 +170,9 @@ Spec status against `T01.md` to `T17.md`. "Done" means the code is integrated an
    - Claude's own notes from the same run: thought balloons split into scattered pieces (screen 28), Japanese visible under Thai at screen edges (09, 10, 26), and the T05 meaning items below.
 2. Speaker register consistency through a chapter (ครับ/ค่ะ, ฉัน/ผม) from the series sheet. This was agreed. Do not swap ผม blindly, because it also means "hair".
 4. Colour-page capture and replay, once the user provides a frame.
-5. Optional: the 30-page benchmark sheet, and a formal T02 stationary and navigation run.
+5. Tameshiyo dense-text placement: narrow vertical name boxes (see Family trees above), untranslated headings and poems, blur residue. Then SFX.
+6. Name consistency across a chapter (ซารามะ/ลารามะ).
+7. Optional: the 30-page benchmark sheet, and a formal T02 stationary and navigation run.
 
 ## How to run things
 
