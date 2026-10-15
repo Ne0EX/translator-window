@@ -13,8 +13,8 @@ Source sessions, in the main checkout's Claude Code transcript directory (`~/.cl
 - **Product.** Japanese manga in a browser window gets live Thai captions typeset on the page: Windows WPF overlay, local manga OCR, local Hy-MT2 1.8B Q8 translator.
 - **Where the code is.** Everything is on branch `implement/reading-product` in worktree `.cache/implement-spec/product`. The head is `af0b52a` plus this docs commit. It is 98 commits past `local-translator`. Nothing has been pushed, and no PR or release exists.
 - **Health.** All 14 steps of `tests/check-all.ps1` passed at `af0b52a` on 2026-10-15.
-- **User rating.** 8/10 on 2026-10-14 13:05, then 8.2/10 on 2026-10-14 14:27 (build `b1ed6f2`). The fixes for the 8.2 feedback (`a5a6f22` to `af0b52a`) have been replay-checked on saved pages only. **The user has not seen them live.**
-- **Next move.** Reopen the app at the head for the user to judge, then work the feedback list they return.
+- **User rating.** 8/10 on 2026-10-14 13:05, then 8.2/10 on 2026-10-14 14:27 (build `b1ed6f2`). Then **8.5/10 on 2026-10-15** for the senmanga live-read video at `af0b52a`. Claude's own rubric scored the same run 7.80; see `qa/sen-video/run/judge/scorecard.md`.
+- **Next move.** Work the user's 8.5 feedback list under Next moves. Re-score each change with the `live-read-qa` skill (`.agents/skills/live-read-qa`), which handles recording, timings, judge frames and the scorecard.
 
 ## Waiting on the user
 
@@ -90,14 +90,19 @@ Spec status against `T01.md` to `T17.md`. "Done" means the code is integrated an
 1. **Memory on the user's machine.** The laptop has 14 GB RAM and a 6 GB GPU. Our stack peaks near 5.0 GB VRAM. Claude Code killed replay runs twice when free RAM fell to about 0.2 to 2.3 GB. Check free RAM before heavy runs, and serialize every model run through `tests/gpu-lane.ps1`.
 2. **Live-only colour-page failures do not reproduce offline.** Ask the user to drop a `request` file while on the page so the app exports that exact frame.
 3. **Translation quality is bounded by the 1.8B model.** The judged corpus scored Hy-MT2 at 2.0 to 3.1 out of 5 and Sonnet at about 4.7. Term sheets, editor rules and layout are the levers. Training is not.
-4. **The live export's JSON report fails to save.** `TryWriteLiveEvidence` in `LiveTranslationSession.cs` writes the source, layer and rendered PNGs. It then throws while serializing the JSON report. The error is swallowed, so `request` is never deleted and every later complete view exports again. Found on 2026-10-15 during the senmanga video run, at `af0b52a`. The cause is not diagnosed.
+4. **Fixed: the live export's JSON report failed to save.** `CanonicalPassageResult.BlockTexts` and `ProtectedTargetUnits` default to an uninitialized `ImmutableArray`, which System.Text.Json cannot serialize. The report now writes them as arrays or null. The fix is not yet confirmed in a live run.
 5. **Stale builds poison measurements.** The running app locks `bin/Release`. Use `check-all.ps1 -OutRoot <dir>`, and build replay into its own `OutDir`. One comparison in the last session had to be redone because of this.
 
 ## Next moves, in order
 
-1. Get the user's answers on the two waiting items. Rebuild and reopen the app when they say go.
-2. Collect the user's live verdict on `a5a6f22` to `af0b52a`: neck cut, balloon tags, busy-art clean, contrast guard, term sheets, narrow columns and Thai breaks.
-3. Speaker register consistency through a chapter (ครับ/ค่ะ, ฉัน/ผม) from the series sheet. This was agreed. Do not swap ผม blindly, because it also means "hair".
+1. **The user's feedback on the 8.5 video (2026-10-15).** Screen numbers refer to `qa/sen-video/run/judge/NN.png`.
+   - The chapter-title caption on page 1 is badly arranged ("3 ตอนที่ / ช่วงเวลา…" scattered over the art). Use a simple rectangle box. Screen 00.
+   - **Dark background:** white text with a black outline. Today it gets dark or grey blurred plates (screens 07, 08, 27).
+   - **Gradient or art background:** glassmorphism, a translucent blurred plate. It reads better and still shows the art underneath (screens 06, 12).
+   - **Colour page:** some balloons are not translated, and some colour is wrong. The user's sentence was cut off at "some color". Screens 29 to 31 show red/pink emphasis text drawn black, and balloons and the title banner flipping between translated and untranslated.
+   - **The margin side text on the page before the last** (◆甘いだけじゃない…) looks odd. The user will send a better version. Screen 28 also shows an empty stray white box beside it.
+   - Claude's own notes from the same run: thought balloons split into scattered pieces (screen 28), Japanese visible under Thai at screen edges (09, 10, 26), and the T05 meaning items below.
+2. Speaker register consistency through a chapter (ครับ/ค่ะ, ฉัน/ผม) from the series sheet. This was agreed. Do not swap ผม blindly, because it also means "hair".
 4. Colour-page capture and replay, once the user provides a frame.
 5. Optional: the 30-page benchmark sheet, and a formal T02 stationary and navigation run.
 
@@ -120,8 +125,9 @@ Run these from `.cache/implement-spec/product`. `.tools`, `.venv` and `models` a
   - senmanga, titled "Sen Manga - Comet". Use `pgdn`, about 30 screens.
   - comic-days, titled "コミックDAYS - Comet". Use `left`, 22 screens.
   - tameshiyo, titled "小学館 - Comet". Use `left`, 27 screens.
-- **Demo video of a live read.** Run `qa/tools/record-read.ps1 -Out <dir> -Window "<title>" -Flow flow:40:7` inside `tests/gpu-lane.ps1`. It runs ffmpeg gdigrab while `live-qa.ps1` uses its `flow:<screens>:<notches>` step: wait for a complete caption export, hold 1 s, then wheel-scroll smoothly. On senmanga 7 notches is about one screen.
-  - Then `qa/tools/composite-video.py <dir> x,y,w,h` lays each exported `*.layer.png` over the recording from its export time until the next scroll, crops and writes `video.mp4`.
+- **Live read QA (record, time, judge, score).** Follow the `live-read-qa` skill. Use `tests/record-read.ps1`, then `tests/read-scorecard.py frames|report`. `tests/live-metrics.py` now treats each flow scroll as a view and reports `all_shown_s`.
+- **Demo video of a live read.** Run `tests/record-read.ps1 -Out <dir> -Window "<title>" -Flow flow:40:7` inside `tests/gpu-lane.ps1`. It runs ffmpeg gdigrab while `live-qa.ps1` uses its `flow:<screens>:<notches>` step: wait for a complete caption export, hold 1 s, then wheel-scroll smoothly. On senmanga 7 notches is about one screen.
+  - Then `tests/composite-video.py <dir> x,y,w,h` lays each exported `*.layer.png` over the recording from its export time until the next scroll, crops and writes `video.mp4`.
   - The overlay is excluded from capture, so the raw recording has no captions.
   - The first senmanga video is `qa/sen-video/senmanga-live-thai.mp4`, sent to the user on 2026-10-15. The display is 3840x2160 physical at 150% scaling. gdigrab managed about 15 fps at 4K.
 - **Previous-build comparison.** The `baseline-check` worktree holds the pre-implementation build `121075c`, and it is already built. Pass it with `-AppRoot`.

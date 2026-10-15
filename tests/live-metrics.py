@@ -25,7 +25,7 @@ def summarize(folder):
     marks = []
     for line in (folder / 'driver.log').read_text(encoding='utf-8-sig').splitlines():
         stamp, _, text = line.partition(' ')
-        if text == 'started' or text.startswith('key: ') or text in ('stationary start', 'stationary end'):
+        if text == 'started' or text.startswith(('key: ', 'flow: scroll ')) or text in ('stationary start', 'stationary end'):
             marks.append(((utc_seconds(stamp) - offset) % 86400, text))
         if text.startswith('stopped'):
             marks.append(((utc_seconds(stamp) - offset) % 86400, 'stopped'))
@@ -41,7 +41,7 @@ def summarize(folder):
                 samples.append((utc_seconds(row['utc']), {key: float(value) for key, value in row.items() if key != 'utc' and value}))
             except ValueError:
                 continue
-    starts = [(time, text) for time, text in marks if text == 'started' or text.startswith('key: ')]
+    starts = [(time, text) for time, text in marks if text == 'started' or text.startswith(('key: ', 'flow: scroll '))]
     end = next((time for time, text in marks if text == 'stopped'), events[-1][0] if events else 0)
     views = []
     for index, (start, label) in enumerate(starts):
@@ -49,6 +49,9 @@ def summarize(folder):
         inside = [(time, reason, event) for time, reason, event in events if start <= time < stop]
         first = next((time for time, reason, _ in inside if reason in SHOWN), None)
         complete = next((time for time, reason, _ in inside if reason == 'render-complete'), None)
+        # Every recognized block has a caption on screen; render-complete lands later, after the settle check.
+        all_shown = next((time for time, reason, event in inside if reason in SHOWN
+                          and event['regionCount'] and event['translatedCount'] == event['regionCount']), None)
         restored = next((time for time, reason, _ in inside if reason == 'render-restored'), None)
         # The next key's navigation events land just before the driver logs the key; they belong to the next view.
         settled = [item for item in inside if complete is not None and complete < item[0] < stop - 0.6]
@@ -57,6 +60,7 @@ def summarize(folder):
             'view': label,
             'seconds': round(stop - start, 1),
             'first_caption_s': None if first is None else round(first - start, 2),
+            'all_shown_s': None if all_shown is None else round(all_shown - start, 2),
             'complete_s': None if complete is None else round(complete - start, 2),
             # Retained captions re-shown by frame similarity (scroll back, unchanged page) rather than new recognition.
             'restored_s': None if restored is None else round(restored - start, 2),
@@ -77,7 +81,8 @@ def summarize(folder):
     report = {'run': folder.name, 'views': views, 'summary': {
         'views_with_new_captions': sum(view['first_caption_s'] is not None for view in views),
         'cold_first_caption_s': views[0]['first_caption_s'] if views else None,
-        'median_first_caption_s': median('first_caption_s'), 'median_complete_s': median('complete_s'),
+        'median_first_caption_s': median('first_caption_s'), 'median_all_shown_s': median('all_shown_s'),
+        'median_complete_s': median('complete_s'),
         'median_ocr_passes': median('ocr_passes'), 'total_rescans_after_complete': sum(view['rescans_after_complete'] for view in views),
         'total_interruptions_after_complete': sum(view['interruptions_after_complete'] for view in views),
         'peak_total_mb': max((view['peak_total_mb'] or 0 for view in views), default=None),

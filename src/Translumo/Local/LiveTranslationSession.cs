@@ -620,7 +620,13 @@ public sealed class LiveTranslationSession
             var ready = TextRegion.TranslationReady(accepted.Regions);
             var report = new {
                 schemaVersion = 1, id, capturedUtc = DateTime.UtcNow, phase, acceptedGeneration = generation,
-                sourceGeneration = accepted.Version, canonicalPassages = accepted.CanonicalPassages,
+                sourceGeneration = accepted.Version,
+                // Unset ImmutableArray members (BlockTexts, ProtectedTargetUnits) throw when serialized directly.
+                canonicalPassages = accepted.CanonicalPassages?.Select(passage => new {
+                    passage.Translation, passage.RegionIndices, passage.SourceOrders, passage.AssociationId,
+                    protectedTargetUnits = passage.ProtectedTargetUnits.IsDefault ? null : passage.ProtectedTargetUnits.ToArray(),
+                    passage.LayoutEvidenceIdentity,
+                    blockTexts = passage.BlockTexts.IsDefault ? null : passage.BlockTexts.ToArray() }).ToArray(),
                 assemblyInformationalVersion = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion,
                 assemblyModuleVersionId = assembly.ManifestModule.ModuleVersionId,
                 source = id + ".source.png", layer = id + ".layer.png", rendered = id + ".rendered.png",
