@@ -942,8 +942,10 @@ public sealed class SubtitleOverlay : Window
         // larger in the frame's own rule; free lettering gets a thin rule. The box keeps the page size, never crosses a
         // panel border or leaves the page, and grows toward the least detailed art. Paper fill over plain areas,
         // frosted glass over art. Returns the caption, any paper patch erasing the old frame, and its cost.
+        // rotate: a short name in a tall, narrow rectangular frame (a family tree, a diagram) set as one line turned 90°
+        // clockwise, read top to bottom like the source column. Never for balloons or free lettering.
         bool[]? offPage = null;
-        (PlannedCaption Caption, (Border Border, Drawing.Rectangle Bounds)? Patch, double Cost)? Box(int index, string value)
+        (PlannedCaption Caption, (Border Border, Drawing.Rectangle Bounds)? Patch, double Cost)? Box(int index, string value, bool rotate = false)
         {
             var source = sources[index];
             if (backgroundPixels is null || string.IsNullOrWhiteSpace(value) || value.Length > MaxCaptionLength
@@ -972,6 +974,7 @@ public sealed class SubtitleOverlay : Window
                 else seed.Inflate(4, 4);
             }
             seed.Intersect(new Drawing.Rectangle(0, 0, width, height));
+            if (rotate && (rule is null || seed.Height < 3 * seed.Width || value.Contains('\n') || Glyphs(value) > 12)) return null;
             // The page size, or for display lettering outside the body sizes, the source's own glyph scale.
             double target = plannedSizes.TryGetValue(index, out var planned) ? planned
                 : letterHeights.TryGetValue(index, out var measured) ? measured : Math.Min(source.Width, source.Height) * scaleY * 0.8;
@@ -1003,7 +1006,8 @@ public sealed class SubtitleOverlay : Window
             (Drawing.Rectangle Box, int Size, TextBlock Text, bool Glass, bool Dark, double Cost, bool Bare)? best = null;
             for (int size = (int)target; size >= floor && best is null; size--)
             {
-                foreach (double measure in new[] { 5.0, 7.0, 9.0, 12.0, 16.0 }.Select(glyphs => size * glyphs * 0.62)
+                foreach (double measure in rotate ? new[] { double.PositiveInfinity }
+                             : new[] { 5.0, 7.0, 9.0, 12.0, 16.0 }.Select(glyphs => size * glyphs * 0.62)
                              .Append(seed.Width * scaleX - (rulePixels + 6) * 2 * scaleX).Where(measure => measure > size * 2).Distinct())
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -1011,7 +1015,8 @@ public sealed class SubtitleOverlay : Window
                     var text = new TextBlock { Text = value, FontFamily = appearance.Font, FontWeight = appearance.Weight,
                         FontSize = size, Language = XmlLanguage.GetLanguage(thai ? "th-TH" : "en-US"),
                         TextWrapping = TextWrapping.NoWrap, TextAlignment = TextAlignment.Center };
-                    if (!WrapWords(text, words, measure, lineWidths.TryGetValue(size, out var known) ? known : lineWidths[size] = new(),
+                    if (rotate) text.LayoutTransform = new RotateTransform(90);
+                    else if (!WrapWords(text, words, measure, lineWidths.TryGetValue(size, out var known) ? known : lineWidths[size] = new(),
                             cancellationToken)) continue;
                     text.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
                     int pad = rulePixels + (int)Math.Ceiling(6 / scaleX);
@@ -1046,7 +1051,7 @@ public sealed class SubtitleOverlay : Window
                             double shared = 4 * (target - size) / target
                                 + .3 * (Math.Abs(box.Left + box.Width / 2d - seed.Left - seed.Width / 2d)
                                     + Math.Abs(box.Top - anchorTop(box.Height))) / Math.Max(1, seedDiagonal)
-                                + Narrow(text.Text);
+                                + Narrow(text.Text) + (rotate ? 1 : 0);
                             double cost = .4 + shared + Math.Min(3, covered * (0.05 + detail * (glass ? .5 : 1)));
                             // Bare text: on even dark ground, white Thai with a black outline needs no box at all once the
                             // source lettering is erased. It hides no art, so it wins wherever it reads.
@@ -1082,7 +1087,7 @@ public sealed class SubtitleOverlay : Window
             won.Text.Foreground = automaticStyle ? won.Dark ? Brushes.White : Brushes.Black : appearance.Foreground;
             won.Text.Effect = automaticStyle ? null : appearance.Effect;
             won.Text.VerticalAlignment = VerticalAlignment.Center;
-            var caption = new Border { Tag = index, Uid = "caption-box", Background = fill, BorderBrush = ink,
+            var caption = new Border { Tag = index, Uid = rotate ? "caption-rotated" : "caption-box", Background = fill, BorderBrush = ink,
                 // A rule where the source had a frame, or around glass over art; on plain paper the box is just paper.
                 BorderThickness = new Thickness(rule is not null || won.Glass ? rulePixels * scaleX : 0), Child = won.Text };
             // The redrawn frame is smaller than the old one: paper over the old frame and its rule first.
@@ -1105,15 +1110,17 @@ public sealed class SubtitleOverlay : Window
             return false;
         }
 
-        // Lines of a few visible glyphs read as a broken column; Thai vowel and tone marks do not count as glyphs.
+        // Lines of a few visible glyphs read as a broken column.
         static double Narrow(string wrapped)
         {
             var lines = wrapped.Split('\n');
             if (lines.Length < 3) return 0;
-            double glyphs = lines.Average(line => line.Count(character => !char.IsWhiteSpace(character)
-                && character is not ('\u0e31' or >= '\u0e34' and <= '\u0e3a' or >= '\u0e47' and <= '\u0e4e')));
-            return Math.Clamp((10 - glyphs) / 4, 0, 1.5);
+            return Math.Clamp((10 - lines.Average(Glyphs)) / 4, 0, 1.5);
         }
+
+        // Visible glyphs; Thai vowel and tone marks do not count.
+        static int Glyphs(string line) => line.Count(character => !char.IsWhiteSpace(character)
+            && character is not ('\u0e31' or >= '\u0e34' and <= '\u0e3a' or >= '\u0e47' and <= '\u0e4e'));
 
         // A container not much larger than its lettering, around a column or a compact block, is a balloon.
         static bool Balloon(Drawing.Rectangle container, Drawing.Rectangle lettering)
@@ -1135,11 +1142,12 @@ public sealed class SubtitleOverlay : Window
                 cost += Narrow(caption.Text);
                 return cost;
             }
-            // A fit inside the source's own balloon is the ideal and is kept as is. A wide open area around lettering
-            // (a shirt, the sky) is not a balloon: a fit there competes with a box like any other placement.
+            // A fit inside the source's own balloon is the ideal and is kept as is, unless it shrank or broke into a
+            // column. A wide open area around lettering (a shirt, the sky) is not a balloon: a fit there competes with a
+            // box like any other placement.
             if (fitted is not null && sourceCovers[index] is { Plan: { Classification: SourceCoverClass.Plain } } own
                 && own.Bounds.Contains(source) && Drawing.Rectangle.Inflate(own.Bounds, 2, 2).Contains(fitted.Bounds)
-                && Balloon(own.Bounds, source)) return fitted;
+                && Balloon(own.Bounds, source) && Shape(fitted) < .4) return fitted;
             var candidates = new List<(PlannedCaption Caption, (Border Border, Drawing.Rectangle Bounds)? Patch, double Cost)>();
             stickerPatches.Remove(index);
             // A drawn rule through the text area, or text off the page, costs more than any box: the box wins wherever
@@ -1169,6 +1177,11 @@ public sealed class SubtitleOverlay : Window
             // A box costs at least .4, so a good fit never pays for measuring one.
             if (candidates.Count == 0 || candidates[0].Cost >= .4)
                 if (Box(index, value) is { } box) candidates.Add(box);
+            // Turned text is the last resort: only when every horizontal option shrinks below 80% of the page size,
+            // breaks into a column of a few glyphs per line, crosses a rule or leaves the page.
+            if (!candidates.Any(candidate => candidate.Caption.FontSize >= target * .8 - .5 && candidate.Cost < RuledCost
+                    && Narrow(candidate.Caption.Text) < 1.5)
+                && Box(index, value, rotate: true) is { } turned) candidates.Add(turned);
             stickerPatches.Remove(index);
             if (candidates.Count == 0) return null;
             var best = candidates.MinBy(candidate => candidate.Cost);
@@ -1401,7 +1414,7 @@ public sealed class SubtitleOverlay : Window
                     visuals.Add((planned.Caption, planned.Bounds));
                     // A placement without a qualified container only fits this frame's pixels; never reuse it on another.
                     if (cacheCaptions && sourceCovers[i]?.Plan is not null && !stickerPatches.ContainsKey(i)
-                        && planned.Caption.Uid != "caption-box")
+                        && planned.Caption.Uid is not ("caption-box" or "caption-rotated"))
                         captionCache[i] = new CachedCaption(translation, regions[i].Text, source,
                             planned.Caption, planned.Bounds, null, Drawing.Rectangle.Empty, planned.FontSize, planned.Text);
                     else captionCache.Remove(i);
@@ -2021,7 +2034,7 @@ public sealed class SubtitleOverlay : Window
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (border.Child is not TextBlock text || border.Tag is not int owner || !automatic(owner, bounds)
-                || border.Uid is "association-badge" or "caption-box"
+                || border.Uid is "association-badge" or "caption-box" or "caption-rotated"
                 || border.Background is SolidColorBrush { Color.A: > 0 } or ImageBrush || text.Foreground is not SolidColorBrush current) continue;
             var area = Drawing.Rectangle.Intersect(bounds, capture);
             if (area.Width < 4 || area.Height < 4) continue;

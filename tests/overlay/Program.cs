@@ -215,7 +215,7 @@ internal static class Program
         if (args.Contains("--vertical"))
         {
             var verticalApp = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
-            try { CheckReadableVerticalCaption(); CheckVerticalIndex(); }
+            try { CheckReadableVerticalCaption(); CheckVerticalIndex(); CheckRotatedLabel(); }
             finally { verticalApp.Shutdown(); }
             return;
         }
@@ -235,6 +235,7 @@ internal static class Program
         CheckDenseMarginFallback();
         CheckReadableVerticalCaption();
         CheckVerticalIndex();
+        CheckRotatedLabel();
         var screen = Forms.Screen.PrimaryScreen!.Bounds;
         var capture = new Drawing.Rectangle(screen.Left + 80, screen.Top + 60, 720, Math.Min(800, screen.Height - 100));
         var regions = new[] {
@@ -978,6 +979,58 @@ internal static class Program
             Console.WriteLine("Dense Thai side-margin fallback passed: .cache/diagnostics/dense-margin-fallback.png");
         }
         finally { overlay.Close(); fixture.Close(); }
+    }
+
+    // A short name in a tall, narrow frame between neighbouring frames (a family tree) turns 90°; a short line in a
+    // small balloon ("くそ") never does, however cramped.
+    private static void CheckRotatedLabel()
+    {
+        const int width = 900, height = 600;
+        var pixels = new byte[width * height * 4];
+        bool Ink(int x, int y)
+        {
+            foreach (int left in new[] { 400, 452, 504 })
+            {
+                bool inFrame = x >= left && x < left + 46 && y >= 180 && y < 420;
+                if (inFrame && (x < left + 3 || x >= left + 43 || y < 183 || y >= 417)) return true;
+                if (inFrame && x >= left + 14 && x < left + 32 && y >= 200 && y < 400 && (y - 200) % 22 < 4) return true;
+            }
+            if (x is >= 690 and < 710 && y is >= 275 and < 325 && (y - 275) % 22 < 4) return true;
+            return false;
+        }
+        for (int y = 0; y < height; y++)
+            for (int x = 0; x < width; x++)
+            {
+                int offset = (y * width + x) * 4;
+                double dx = (x - 700) / 32.0, dy = (y - 300) / 48.0;
+                byte shade = Ink(x, y) ? (byte)0 : x >= 600 && dx * dx + dy * dy > 1 ? (byte)150 : (byte)240;
+                pixels[offset] = pixels[offset + 1] = pixels[offset + 2] = shade;
+                pixels[offset + 3] = 255;
+            }
+        var frame = new WriteableBitmap(width, height, 96, 96, PixelFormats.Bgra32, null);
+        frame.WritePixels(new Int32Rect(0, 0, width, height), pixels, width * 4, 0);
+        frame.Freeze();
+        TextRegion Region(string text, Drawing.Rectangle bounds) => new(text, bounds, TextCompleteness: SourceCompleteness.Complete,
+            MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed);
+        var overlay = new SubtitleOverlay();
+        try
+        {
+            overlay.Render(new Drawing.Rectangle(0, 0, width, height),
+                new[] { Region("グユク", new(412, 196, 22, 206)), Region("アリクボケ", new(464, 196, 22, 206)),
+                    Region("モンケ", new(516, 196, 22, 206)), Region("くそ", new(686, 272, 28, 56)) },
+                new[] { "กูยุค", "อาริคโบเค", "มองเค", "บ้าเอ๊ย" }, SubtitleStyle.Overwrite, 6, frame, japaneseToThai: true,
+                captionStyle: CaptionStyles.ResolveInstalled(new CaptionStyleOptions(CaptionRole.Auto)));
+            var captions = ((Canvas)overlay.Content).Children.OfType<Border>()
+                .Where(border => border.Child is TextBlock && border.Uid != "association-badge").ToArray();
+            var name = captions.Single(border => (int)border.Tag == 1);
+            Require(name.Uid == "caption-rotated" && ((TextBlock)name.Child).LayoutTransform is RotateTransform { Angle: 90 }
+                    && ((TextBlock)name.Child).FontSize >= 12,
+                $"A short name in a narrow frame between neighbours must turn 90° at a readable size (got {name.Uid}, {((TextBlock)name.Child).FontSize}).");
+            var curse = captions.Single(border => (int)border.Tag == 3);
+            Require(curse.Uid != "caption-rotated" && ((TextBlock)curse.Child).LayoutTransform is not RotateTransform,
+                "A short line in a small balloon must stay horizontal.");
+        }
+        finally { overlay.Close(); }
     }
 
     private static void CheckReadableVerticalCaption()

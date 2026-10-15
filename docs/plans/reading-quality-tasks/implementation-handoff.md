@@ -159,6 +159,16 @@ The user shared professional Thai translations of family-tree pages (a Siam Inte
 - Notes and footers become ordinary horizontal paragraphs.
 - Fix this generally: vertical Japanese in a narrow box becomes horizontal Thai, broken at syllables, with a fallback to a box beside it. Do not special-case family trees.
 
+**Rotated labels (built 2026-10-16, user-approved design).** `Box(index, value, rotate: true)` in `SubtitleOverlay.cs` sets a short name as one line turned 90° clockwise (`caption-rotated`), read top to bottom. Guards, in order:
+
+1. **Only rectangular frames.** `RectangleFrame` must find a frame, the frame must be at least 3× taller than wide, and the text must be one line of at most 12 visible glyphs. Balloons, ovals and free lettering never rotate (the user's "くそ in a small balloon" case).
+2. **Horizontal first.** `Choose` tries rotation only when every horizontal candidate (fit, sticker, box) is below 80% of the page size, costs a rule or off-page penalty, or is a broken column (`Narrow` = 1.5: three or more lines averaging about four glyphs or fewer). Two-line syllable breaks (มอง/เค) stay horizontal.
+3. **Extra cost.** A rotated box pays +1 over a horizontal box.
+
+A fit inside a balloon is no longer kept unconditionally: it is kept only when `Shape` < .4, so a shrunk or broken-column fit competes with the box options. Self-check: `CheckRotatedLabel` in `tests/overlay` (runs with `--vertical`).
+
+Replay (`out-r1`) against `out-n4`: one caption rotates across all four sets, ty view-06's 大日下王 name frame. It was "กษัตริย์/แห่งดา/นิชิ", with the name split mid-word, and is now one turned line. No balloon or speech line rotated. Failure counts moved by at most 2 (ty small 12 → 14, sen-live margin 4 → 5). A second run of the unchanged build (`out-b2`) shows that this is translation noise: its Thai differed in 51 of 330 ty captions from `out-n4`, and its own counts moved too (small 12 → 13, ruled 1 → 0). Each flagged caption got a different translation in `out-r1`. Compare failure counts only within the same run, or across repeated runs.
+
 ## Next moves, in order
 
 1. **The user's feedback on the 8.5 video (2026-10-15).** Placement items are addressed by the section above, pending the user's final check. Screen numbers refer to `qa/sen-video/run/judge/NN.png`.
