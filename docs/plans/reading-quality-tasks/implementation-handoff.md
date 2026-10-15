@@ -14,24 +14,12 @@ Source sessions, in the main checkout's Claude Code transcript directory (`~/.cl
 - **Where the code is.** Everything is on branch `implement/reading-product` in worktree `.cache/implement-spec/product`. The head is `af0b52a` plus this docs commit. It is 98 commits past `local-translator`. Nothing has been pushed, and no PR or release exists.
 - **Health.** All 14 steps of `tests/check-all.ps1` passed at `af0b52a` on 2026-10-15.
 - **User rating.** 8/10 on 2026-10-14 13:05, then 8.2/10 on 2026-10-14 14:27 (build `b1ed6f2`). The fixes for the 8.2 feedback (`a5a6f22` to `af0b52a`) have been replay-checked on saved pages only. **The user has not seen them live.**
-- **Next move.** The user decides two waiting items (below). Then rebuild the app at the head, reopen it for the user to judge, and work the feedback list they return.
+- **Next move.** Reopen the app at the head for the user to judge, then work the feedback list they return.
 
 ## Waiting on the user
 
 1. **Reopen the app on the new build.** The user wants to be pinged before any live testing. The app is not running as of this checkpoint. Rebuild it with `.tools/dotnet/dotnet.exe build src/Translumo/Translumo.csproj -c Release` from the product worktree, then launch it only once the user says go.
-2. **QA data on disk is about 12 GB, and drive D is 95% full (48 GB free).** The last session told the user "about 1 GB". That was wrong. Measured on 2026-10-15:
-
-   | Part | Size | Role |
-   |---|---|---|
-   | `qa/*-survey/out-*`, old replay outputs (b2, base, gaps, pinch, tags, and more) | 4.3 GB | Regenerable. `out-base` (old build) and `out-tags` (current) are the only reference pair still cited. |
-   | `.cache/live-qa` in the main checkout, baseline-build live reads | 3.4 GB | Evidence behind `qa/reading-comparison.md`. That summary is already written. |
-   | `qa/read-*`, current-build live chapter reads | 2.7 GB | Same as above. |
-   | `qa/` older probes, crops and repros (cd-*, ty-*, comet-*, live*) | 0.9 GB | Debug leftovers. |
-   | `qa/chapter*`, PDF chapter reports and scenes | 0.3 GB | Development-page reports. |
-   | `qa/*-survey/vNN`, the 115 saved survey views | 0.6 GB | Needed for every offline replay. Keep. |
-   | `qa/corpus`, the evaluation corpus, and `qa/tools` | 2 MB | The only meaning measurement. Keep. |
-
-   The user must say which parts may go. Delete nothing without that answer.
+2. ~~QA data cleanup.~~ Done on 2026-10-15 at the user's request. `qa/` went from 8.6 GB to 2.3 GB. Kept: survey views with `out-base` and `out-tags`, `chapter*`, `corpus`, `tools`, `t05` and `reading-comparison.md`. Deleted: other replay outputs, `read-*` live reads and debug probes. In the main checkout, `.cache/live-qa` still holds about 3.4 GB of Codex-era audit folders, which were left untouched. Drive D is 95% full with 54 GB free.
 
 ## Standing rules from the user
 
