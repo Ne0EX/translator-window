@@ -1,3 +1,7 @@
+## Current work
+
+Reading-quality work lives on `implement/reading-product` (worktree `.cache/implement-spec/product`). Before any work on it, read `docs/plans/reading-quality-tasks/implementation-handoff.md`. It holds the user's standing rules, per-spec status and next steps.
+
 ## Agent skills
 
 ### Issue tracker

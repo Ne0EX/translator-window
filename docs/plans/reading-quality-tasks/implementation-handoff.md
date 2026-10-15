@@ -1,0 +1,151 @@
+# Reading quality handoff
+
+Checkpoint 2026-10-15, Asia/Bangkok. Written for a cold-start agent (Claude Code or Codex) resuming under pstack's **session-pickup** playbook. It replaces the 2026-10-13 Codex handoff, which described six unmerged branches. All of those branches are now merged.
+
+Source sessions, in the main checkout's Claude Code transcript directory (`~/.claude/projects/D--Codingspace-translater-window/`):
+
+- `8d7548a1-f319-4736-bdca-9a26e2ae856a` covers integration, implementation and live QA from 2026-10-13 to 2026-10-15. It is 82 MB with two compaction summaries inside.
+- `36532996-6064-4989-890b-8d0b2bd242ac` covers the pstack and cross-agent setup.
+- The earlier Codex session is `codex resume 01a131a3-1e31-7082-9eda-40c3cad0d361`. It kept writing evidence documents instead of code. Do not repeat that pattern.
+
+## Capsule
+
+- **Product.** Japanese manga in a browser window gets live Thai captions typeset on the page: Windows WPF overlay, local manga OCR, local Hy-MT2 1.8B Q8 translator.
+- **Where the code is.** Everything is on branch `implement/reading-product` in worktree `.cache/implement-spec/product`. The head is `af0b52a` plus this docs commit. It is 98 commits past `local-translator`. Nothing has been pushed, and no PR or release exists.
+- **Health.** All 14 steps of `tests/check-all.ps1` passed at `af0b52a` on 2026-10-15.
+- **User rating.** 8/10 on 2026-10-14 13:05, then 8.2/10 on 2026-10-14 14:27 (build `b1ed6f2`). The fixes for the 8.2 feedback (`a5a6f22` to `af0b52a`) have been replay-checked on saved pages only. **The user has not seen them live.**
+- **Next move.** The user decides two waiting items (below). Then rebuild the app at the head, reopen it for the user to judge, and work the feedback list they return.
+
+## Waiting on the user
+
+1. **Reopen the app on the new build.** The user wants to be pinged before any live testing. The app is not running as of this checkpoint. Rebuild it with `.tools/dotnet/dotnet.exe build src/Translumo/Translumo.csproj -c Release` from the product worktree, then launch it only once the user says go.
+2. **QA data on disk is about 12 GB, and drive D is 95% full (48 GB free).** The last session told the user "about 1 GB". That was wrong. Measured on 2026-10-15:
+
+   | Part | Size | Role |
+   |---|---|---|
+   | `qa/*-survey/out-*`, old replay outputs (b2, base, gaps, pinch, tags, and more) | 4.3 GB | Regenerable. `out-base` (old build) and `out-tags` (current) are the only reference pair still cited. |
+   | `.cache/live-qa` in the main checkout, baseline-build live reads | 3.4 GB | Evidence behind `qa/reading-comparison.md`. That summary is already written. |
+   | `qa/read-*`, current-build live chapter reads | 2.7 GB | Same as above. |
+   | `qa/` older probes, crops and repros (cd-*, ty-*, comet-*, live*) | 0.9 GB | Debug leftovers. |
+   | `qa/chapter*`, PDF chapter reports and scenes | 0.3 GB | Development-page reports. |
+   | `qa/*-survey/vNN`, the 115 saved survey views | 0.6 GB | Needed for every offline replay. Keep. |
+   | `qa/corpus`, the evaluation corpus, and `qa/tools` | 2 MB | The only meaning measurement. Keep. |
+
+   The user must say which parts may go. Delete nothing without that answer.
+
+## Standing rules from the user
+
+These hold until the user changes them.
+
+- **Never use side text for readable text.** The user's words: "if the text is readable DONT USE THE SIDE TEXT. TRANSLATE IT LIKE READING ON REAL PAPER." Side captions are a last resort for unreadable or unplaceable text only.
+- **Connected balloons get one clause per balloon.** For example `เป็นไงบ้าง` in the first balloon and `คิดว่าตัวเองกลายเป็นสาวน้อยน่ารักแล้วใช่ไหม` in the second. Never put one long merged sentence in a single balloon.
+- **Mimic the source style.** Match the source font feel, fill and outline. Use a transparent caption, or a cleaned or gradient background. No blank white plates over art, no inverted colours, and no text the same colour as its background.
+- **Similar lettering gets one Thai size** across the page.
+- **Ping the user before live testing.** Live runs take focus, send keys to Comet and use the GPU. Never assume what the user is doing. A past assumption that they were gaming was wrong.
+- **No model training of any kind.** No fine-tuning or distillation of Hy-MT2 on any corpus, synthetic data included. Claude's terms forbid training on its outputs, and OpenAI's terms are a risk. Manga text, official or scanlation, belongs to its creators. The corpus is for internal evaluation only. Future "smarter" translation will be an opt-in translation API, not a trained model.
+- **Stay on Hy-MT2 1.8B.** The 7B does not fit next to OCR on the 6 GB GPU. Sending earlier bubbles as context was measured and rejected. It scored chrF 50.2 now, against 45.6 with context and 48.4 with a repeat guard.
+- **Window mode is acceptable.** Browser menus and tab text getting translated is acceptable in window mode, so it is off the list.
+- **Keep the user's frame-similarity restore path.** It is the authority for keeping captions up through scrolls and page turns. Rescans are fine as long as captions stay up during them.
+- **Handoff rules from the Codex era.**
+  - Never open, OCR, process or tune on the sealed holdouts in `local-manga/holdouts-v1.json`.
+  - Treat PDF pages 13 to 35 as development pages with unknown prior tuning exposure.
+  - Never edit frozen expectations to make a test pass.
+  - Add no fixture-specific or publication-specific hacks.
+  - Do not push, open a PR, release or change the launcher unless asked.
+  - Preserve the unrelated `skills-lock.json`, `.claude/` and `AGENTS.md` edits in the main checkout.
+
+## Threads
+
+Spec status against `T01.md` to `T17.md`. "Done" means the code is integrated and the suite passes. The acceptance gates in each spec stay open unless stated.
+
+- `[in flight implement/reading-product]` **T01 evaluation.** Codex built the corpus, protocol and baselines. This session added the `tests/live-qa.ps1` live driver, `tests/live-metrics.py`, `tests/chapter-report.py`, and a three-manga live comparison in `qa/reading-comparison.md`. Still open: ten complete chapters, feasible budgets and the user's 30-page benchmark (time to read, semantic accuracy, visual coverage, reading interruption). The benchmark was offered and not built.
+- `[in flight implement/reading-product]` **T02 flicker.**
+  - Added: a rescan repaint guard, and frames already scanned to the shown captions no longer rescan.
+  - Added: changes under 0.2% of the frame, such as a flashing browser tab title, neither suspend captions nor restart OCR.
+  - Open: 1 to 4 restore blips per chapter on paged viewers, the formal five-minute stationary check, and 30 navigation/Stop trials.
+- `[in flight implement/reading-product]` **T03 and T04, passage completeness and canonical whole-passage translation.** Both are merged and the session migration builds. Single-block passages use the per-block path. Codex's independent hidden-column negative (crop `[932,50,92,315]`, page 01) has not been re-run since the merge.
+- `[in flight implement/reading-product]` **T05 meaning.**
+  - Added: Hy-MT2 official templates, a fugashi/unidic-lite name glossary, `local-model/vocabulary.py` with `vocabulary-ja-th.tsv` (terms, context regex, wrong variants) and editor rules.
+  - Added: per-series term sheets in `local-model/series.json`, chosen from the browser window title.
+  - Gate still fails: zero critical errors. Meaning slips on slang and speaker are the largest error class (27 of 162 blocks in the judged corpus). The term-sheet gain (chrF 44.4 to 50.4) is in-sample.
+  - Not implemented: casual register (คุณ to เธอ/นาย), hedge removal, 変 meaning "strange", implied-subject insertion, and a consistent per-speaker ครับ/ค่ะ and ฉัน/ผม through a chapter. That last one was agreed as the next translation item.
+- `[in flight implement/reading-product]` **T06 Thai distribution and connected balloons.**
+  - Added: the OCR neck cut tests clearance inside the balloon only, and a diagonal neck must pinch.
+  - Added: connected passages go to the model tagged `<1>…</1><2>…</2>` (prompt revision `canonical-passage-v3`). On 38 connected passages, 36 came back split cleanly, against 10 before.
+  - Fallbacks: per-balloon translation with passage context, then distribution when `Repeats()` fires.
+  - Open: one remaining repeat on senmanga v03 (ชอบอะไรมากกว่ากัน).
+- `[in flight implement/reading-product]` **T07 atomic publication.** Merged from `implement/t07-publication-placement`. A connected passage appears all at once or not at all.
+- `[in flight implement/reading-product]` **T08 recognition.**
+  - Fixed: the glyph-gap seam (二 strokes) and ordinary character spacing hiding independent bubbles.
+  - Fixed: two columns in one thought cloud are no longer split as connected balloons, and the rescan merge no longer ends the session.
+  - Open: sound effects, white-on-dark lettering and scene signs are mostly missed by the detector.
+- `[in flight implement/reading-product]` **T09 placement.**
+  - Added: on-page "sticker" tiers instead of side text, and a plain-paper cover that erases the lettering and typesets at source size.
+  - Added: frame-line avoidance, with captions crossing a panel border only as the very last option.
+  - Added: page size clustering in `SubtitleLayout.ClusterSizes`, binary-search fitting at about 0.25 s per page, and Thai line breaks that never open on a particle or close on a linking word.
+  - Narrow-column Thai fell from 162 to 128 cramped captions, and from 42 to 32 severe ones, across 115 saved views.
+  - Open: free text squeezed between art and a panel border stays narrow, deliberately, to keep sizes consistent.
+- `[in flight implement/reading-product]` **T10 to T13 style, fonts, effects and emphasis.**
+  - Added: `LetteringEraser` (Coons-patch background rebuild, reads fill and outline) and a busy-art feathered gradient clean.
+  - Added: a contrast guard that switches a fill within distance 110 of its background to black or white with the opposite outline.
+  - Added: Thai typeface categories with glyph coverage, a source size hierarchy, gradient and halo evidence, and conservative emphasis.
+  - Open: on the user's colour page, red text on red and two untranslated left bubbles happened live and do not reproduce offline. The capture recipe is under Gotchas.
+- `[in flight implement/reading-product]` **T14 memory and T16 Rust.** Two full-frame copies per scan were removed, and frame comparison moved off the UI thread. Rust measured under 6% faster against a 20% gate, so the decision is no port (`docs/plans/rust-performance-feasibility.md`).
+- `[in flight implement/reading-product]` **T15 inference.**
+  - Added: the OCR worker warms up in parallel with the translator at Start. The first OCR call went from 5.6 to 7.7 s down to 3.7 s, measured offline.
+  - Added: the OCR CUDA arena uses kSameAsRequested, saving about 250 MB of VRAM, and a kill-on-close job ties the workers to the app.
+  - The first page after Start still takes about 9 s live.
+- `[planned, not started]` **T17 release acceptance.** No chapter is accepted. The DEBUG-flicker frame dump must be removed before any release. It is only active with a `trace-request` file.
+
+## Problems that keep coming back
+
+1. **Memory on the user's machine.** The laptop has 14 GB RAM and a 6 GB GPU. Our stack peaks near 5.0 GB VRAM. Claude Code killed replay runs twice when free RAM fell to about 0.2 to 2.3 GB. Check free RAM before heavy runs, and serialize every model run through `tests/gpu-lane.ps1`.
+2. **Live-only colour-page failures do not reproduce offline.** Ask the user to drop a `request` file while on the page so the app exports that exact frame.
+3. **Translation quality is bounded by the 1.8B model.** The judged corpus scored Hy-MT2 at 2.0 to 3.1 out of 5 and Sonnet at about 4.7. Term sheets, editor rules and layout are the levers. Training is not.
+4. **Stale builds poison measurements.** The running app locks `bin/Release`. Use `check-all.ps1 -OutRoot <dir>`, and build replay into its own `OutDir`. One comparison in the last session had to be redone because of this.
+
+## Next moves, in order
+
+1. Get the user's answers on the two waiting items. Rebuild and reopen the app when they say go.
+2. Collect the user's live verdict on `a5a6f22` to `af0b52a`: neck cut, balloon tags, busy-art clean, contrast guard, term sheets, narrow columns and Thai breaks.
+3. Speaker register consistency through a chapter (ครับ/ค่ะ, ฉัน/ผม) from the series sheet. This was agreed. Do not swap ผม blindly, because it also means "hair".
+4. Colour-page capture and replay, once the user provides a frame.
+5. Optional: the 30-page benchmark sheet, and a formal T02 stationary and navigation run.
+
+## How to run things
+
+Run these from `.cache/implement-spec/product`. `.tools`, `.venv` and `models` are junctions to the main checkout. Never delete them.
+
+- **Full suite.** Run `powershell -NoProfile -ExecutionPolicy Bypass -File tests/check-all.ps1 -Dotnet D:/Codingspace/translater-window/.tools/dotnet/dotnet.exe -Python D:/Codingspace/translater-window/.venv/Scripts/python.exe`. Add `-OutRoot <dir>` while the app is running. Logs are UTF-16 in `%TEMP%\check-all-product\<step>.log`.
+- **Real-model replay of a saved view.** Build with `.tools/dotnet/dotnet.exe build tests/replay -c Release "--property:OutDir=<dir>/"`. Then run `tests/gpu-lane.ps1 <dotnet> <dir>/ReplayCheck.dll --processing <scene.json> --root . --diagnostics <out>`. A warm multi-view run uses `--processing-sequence <sequence.json>`.
+- **Saved survey views.** These are under `.cache/implement-spec/qa/{sen,cd,ty}-survey/vNN/scene.json`: 39 senmanga, 53 comic-days and 23 tameshiyo views. Baseline and candidate outputs are in `out-*`.
+- **QA helpers.** These were moved out of the old temp scratchpad into `.cache/implement-spec/qa/tools/`:
+  - `narrow.py` scores cramped captions over a survey. Its `S` path still points at the old scratchpad's `replay-out`, so point it at your own replay build.
+  - `read.ps1` runs a real-time chapter read.
+  - `browse.ps1` and `close-dupes.ps1` handle Comet tabs.
+  - `survey.py` and `derive_scenes.py` build scenes.
+  - `trial.py` computes corpus chrF through the worker.
+  - `judge.py` and `review_sheet.py` support corpus judging.
+  - `warmtime.py` and `vram.ps1` take timing and VRAM measurements.
+- **Live QA.** Run `tests/live-qa.ps1 -Window "<title substring>" -Out <dir> -Steps "wait:20,left,wait:12,..." -Stationary 10`. Wrap it in `tests/gpu-lane.ps1`, and only run it after the user says go. The Comet tabs are:
+  - senmanga, titled "Sen Manga - Comet". Use `pgdn`, about 30 screens.
+  - comic-days, titled "コミックDAYS - Comet". Use `left`, 22 screens.
+  - tameshiyo, titled "小学館 - Comet". Use `left`, 27 screens.
+- **Previous-build comparison.** The `baseline-check` worktree holds the pre-implementation build `121075c`, and it is already built. Pass it with `-AppRoot`.
+
+## Gotchas
+
+- In the Bash tool, heredocs collapse `\\n` and `\t`. Write edit scripts with the Write tool, or use Edit.
+- Windows PowerShell 5 needs a UTF-8 BOM in any `.ps1` that contains Japanese. Commit with `git commit -F <file>`, because `-m` breaks on embedded quotes.
+- The caption overlay is excluded from screen capture by design. Judge renders from the app's exports: create `.cache/live-qa/request` in the app root, and `*.source.png`, `*.rendered.png` and `*.json` appear.
+- The test harnesses `tests/overlay`, `tests/layout-hold` and `tests/replay` compile `src/Translumo/Local/*.cs` by explicit `<Compile Include>`. Add any new source file to each.
+- `layout-hold` has fake `LocalTranslator`, `SpatialOcr` and `ScreenCapture` classes. Give them any new interface member, such as `WarmAsync`.
+- 4K-only replay controls report SKIP when the primary display is below 3840x2160. The user's display changed to 2560x1440 once during the last session.
+- Hy-MT2 output varies slightly between runs, likely from four parallel GPU slots. Treat differences of one or two captions as noise.
+
+## Machine state at checkpoint
+
+- No Translumo, OCR or llama-server process is running.
+- In the last session the agent closed 11 duplicate Comet tabs, stopped an orphaned llama-server and closed several apps at the user's request.
+- fugashi 1.5.2 and unidic-lite 1.0.8 are installed in the shared `.venv`.
+- The older feature worktrees under `.cache/implement-spec/` are all merged into product. They are safe to prune after the user agrees.

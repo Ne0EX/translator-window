@@ -1,5 +1,7 @@
 # Reading specification implementation status
 
+**Current status (2026-10-15).** Work continues on `implement/reading-product`. Per-spec status, user rules and next steps are in [implementation-handoff.md](implementation-handoff.md). Everything below is the Codex-era T01 record and is kept as history.
+
 Implementation branch: `implement/reading-spec`. Scope remains [specification #19](https://github.com/Ne0EX/translator-window/issues/19) and its seventeen task specifications. Remote-provider backlog remains deferred under that specification. No checkpoint, private content, launcher change, or release is published by this work.
 
 ## T01 checkpoint verification — 2026-10-13
