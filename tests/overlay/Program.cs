@@ -215,7 +215,7 @@ internal static class Program
         if (args.Contains("--vertical"))
         {
             var verticalApp = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
-            try { CheckReadableVerticalCaption(); CheckVerticalIndex(); CheckRotatedLabel(); }
+            try { CheckReadableVerticalCaption(); CheckVerticalIndex(); CheckForcedLabels(); }
             finally { verticalApp.Shutdown(); }
             return;
         }
@@ -235,7 +235,7 @@ internal static class Program
         CheckDenseMarginFallback();
         CheckReadableVerticalCaption();
         CheckVerticalIndex();
-        CheckRotatedLabel();
+        CheckForcedLabels();
         var screen = Forms.Screen.PrimaryScreen!.Bounds;
         var capture = new Drawing.Rectangle(screen.Left + 80, screen.Top + 60, 720, Math.Min(800, screen.Height - 100));
         var regions = new[] {
@@ -981,19 +981,27 @@ internal static class Program
         finally { overlay.Close(); fixture.Close(); }
     }
 
-    // A short name in a tall, narrow frame between neighbouring frames (a family tree) turns 90°; a short line in a
-    // small balloon ("くそ") never does, however cramped.
-    private static void CheckRotatedLabel()
+    // Forced label shapes on a family tree: a name that fits in up to three lines stays horizontal; one that breaks into
+    // four or more stacks one syllable per line; a name
+    // whose stack would outgrow its short frame turns 90°; a short line in a small balloon ("くそ") stays horizontal.
+    private static void CheckForcedLabels()
     {
+        foreach (var (name, expected) in new[] {
+                     ("นากาดาโนอิราสุเมะ", "นา|กา|ดา|โน|อิ|รา|สุ|เมะ"), ("ดานิชิ", "ดา|นิ|ชิ"), ("อาริคโบเค", "อา|ริค|โบ|เค"),
+                     ("กูยุค", "กู|ยุค"), ("มองเค", "มอง|เค"), ("กษัตริย์แห่งดานิชิ", "กษัต|ริย์|แห่ง|ดา|นิ|ชิ"),
+                     ("ราชแห่งวันลีขาว", "ราช|แห่ง|วัน|ลี|ขาว"), ("คนดี", "คน|ดี"), ("ท่านโอโฮ", "ท่าน|โอ|โฮ") })
+            Require(string.Join("|", SubtitleOverlay.ThaiSyllables(name)) == expected,
+                $"{name} must split into spoken syllables {expected}, got {string.Join("|", SubtitleOverlay.ThaiSyllables(name))}.");
         const int width = 900, height = 600;
         var pixels = new byte[width * height * 4];
+        var frames = new[] { (Left: 400, Width: 64, Bottom: 420), (Left: 470, Width: 64, Bottom: 420), (Left: 540, Width: 50, Bottom: 340), (Left: 596, Width: 64, Bottom: 420) };
         bool Ink(int x, int y)
         {
-            foreach (int left in new[] { 400, 452, 504 })
+            foreach (var (left, frameWidth, bottom) in frames)
             {
-                bool inFrame = x >= left && x < left + 46 && y >= 180 && y < 420;
-                if (inFrame && (x < left + 3 || x >= left + 43 || y < 183 || y >= 417)) return true;
-                if (inFrame && x >= left + 14 && x < left + 32 && y >= 200 && y < 400 && (y - 200) % 22 < 4) return true;
+                bool inFrame = x >= left && x < left + frameWidth && y >= 180 && y < bottom;
+                if (inFrame && (x < left + 3 || x >= left + frameWidth - 3 || y < 183 || y >= bottom - 3)) return true;
+                if (inFrame && x >= left + 8 && x < left + frameWidth - 8 && y >= 196 && y < bottom - 16 && (y - 196) % 22 < 4) return true;
             }
             if (x is >= 690 and < 710 && y is >= 275 and < 325 && (y - 275) % 22 < 4) return true;
             return false;
@@ -1016,19 +1024,23 @@ internal static class Program
         try
         {
             overlay.Render(new Drawing.Rectangle(0, 0, width, height),
-                new[] { Region("グユク", new(412, 196, 22, 206)), Region("アリクボケ", new(464, 196, 22, 206)),
-                    Region("モンケ", new(516, 196, 22, 206)), Region("くそ", new(686, 272, 28, 56)) },
-                new[] { "กูยุค", "อาริคโบเค", "มองเค", "บ้าเอ๊ย" }, SubtitleStyle.Overwrite, 6, frame, japaneseToThai: true,
+                new[] { Region("アリクボケ", new(408, 194, 48, 210)), Region("ラジャ", new(478, 194, 48, 210)),
+                    Region("シキミヒルスクニシユ", new(552, 194, 26, 130)), Region("くそ", new(686, 272, 28, 56)), Region("グユク", new(604, 194, 48, 210)) },
+                new[] { "อาริคโบเค", "ราชแห่งวันลีขาว", "ชิกิมิฮิรุสุคุนิชิยุ", "บ้าเอ๊ย", "กูยุค" }, SubtitleStyle.Overwrite, 6, frame, japaneseToThai: true,
                 captionStyle: CaptionStyles.ResolveInstalled(new CaptionStyleOptions(CaptionRole.Auto)));
             var captions = ((Canvas)overlay.Content).Children.OfType<Border>()
-                .Where(border => border.Child is TextBlock && border.Uid != "association-badge").ToArray();
-            var name = captions.Single(border => (int)border.Tag == 1);
-            Require(name.Uid == "caption-rotated" && ((TextBlock)name.Child).LayoutTransform is RotateTransform { Angle: 90 }
-                    && ((TextBlock)name.Child).FontSize >= 12,
-                $"A short name in a narrow frame between neighbours must turn 90° at a readable size (got {name.Uid}, {((TextBlock)name.Child).FontSize}).");
-            var curse = captions.Single(border => (int)border.Tag == 3);
-            Require(curse.Uid != "caption-rotated" && ((TextBlock)curse.Child).LayoutTransform is not RotateTransform,
-                "A short line in a small balloon must stay horizontal.");
+                .Where(border => border.Child is TextBlock && border.Uid != "association-badge").ToDictionary(border => (int)border.Tag);
+            string Shape(int index) => $"{captions[index].Uid}, {((TextBlock)captions[index].Child).FontSize}, "
+                + ((TextBlock)captions[index].Child).Text.Replace('\n', '/');
+            var stacked = (TextBlock)captions[1].Child;
+            Require(captions[1].Uid == "caption-stack" && stacked.Text.Replace("\r", "") == "ราช\nแห่ง\nวัน\nลี\nขาว" && stacked.FontSize >= 12,
+                $"A name that only fits as four or more broken lines must stack one syllable per line (got {Shape(1)}).");
+            Require(captions[0].Uid is not ("caption-rotated" or "caption-stack"),
+                $"A name that fits in up to three horizontal lines must stay horizontal (got {Shape(0)}).");
+            Require(captions[2].Uid == "caption-rotated" && ((TextBlock)captions[2].Child).LayoutTransform is RotateTransform { Angle: 90 },
+                $"A name whose stack outgrows its short frame must turn 90° (got {Shape(2)}; neighbour {Shape(1)} at {Canvas.GetLeft(captions[1])},{captions[1].Width}).");
+            Require(captions[3].Uid is not ("caption-rotated" or "caption-stack") && ((TextBlock)captions[3].Child).LayoutTransform is not RotateTransform,
+                $"A short line in a small balloon must stay horizontal (got {Shape(3)}).");
         }
         finally { overlay.Close(); }
     }

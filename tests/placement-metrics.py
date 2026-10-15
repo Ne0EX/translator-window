@@ -54,7 +54,7 @@ def summarize(folder):
                 issues.append('small')
             if x1 > x0 and off_page[x0:x1].any() and caption.get('fallbackReason') != 'readable-margin':
                 issues.append('off_page')
-            inset = 8 if kind in ('caption-box', 'caption-rotated') else 5
+            inset = 8 if kind in ('caption-box', 'caption-rotated', 'caption-stack') else 5
             # A rule is thin: darker than the pixels 3 px to both sides across it. Dark fills are not rules.
             block = rendered[max(0, y0 + inset - 3):y1 - inset + 3, max(0, x0 + inset - 3):x1 - inset + 3]
             core = block[3:-3, 3:-3]
@@ -66,7 +66,7 @@ def summarize(folder):
                 issues.append('ruled')
             if caption.get('fallbackReason') == 'readable-margin':
                 issues.append('margin')
-            if kind in ('caption-box', 'caption-rotated', 'caption-glass') or caption['background'].startswith('#FF'):
+            if kind in ('caption-box', 'caption-rotated', 'caption-stack', 'caption-glass') or caption['background'].startswith('#FF'):
                 patch = source[y0:y1, x0:x1].astype(np.int32)
                 if patch.size:
                     gradient = np.zeros_like(patch, dtype=bool)

@@ -942,10 +942,12 @@ public sealed class SubtitleOverlay : Window
         // larger in the frame's own rule; free lettering gets a thin rule. The box keeps the page size, never crosses a
         // panel border or leaves the page, and grows toward the least detailed art. Paper fill over plain areas,
         // frosted glass over art. Returns the caption, any paper patch erasing the old frame, and its cost.
-        // rotate: a short name in a tall, narrow rectangular frame (a family tree, a diagram) set as one line turned 90°
-        // clockwise, read top to bottom like the source column. Never for balloons or free lettering.
+        // Forced shapes for a short label from a vertical column (a family tree, a diagram) when no horizontal line fits:
+        // stack sets one syllable per line within the column's height; rotate sets one line turned 90° clockwise, read
+        // top to bottom, only inside a tall rectangular frame. Never for balloons.
         bool[]? offPage = null;
-        (PlannedCaption Caption, (Border Border, Drawing.Rectangle Bounds)? Patch, double Cost)? Box(int index, string value, bool rotate = false)
+        (PlannedCaption Caption, (Border Border, Drawing.Rectangle Bounds)? Patch, double Cost)? Box(int index, string value,
+            bool rotate = false, bool stack = false)
         {
             var source = sources[index];
             if (backgroundPixels is null || string.IsNullOrWhiteSpace(value) || value.Length > MaxCaptionLength
@@ -975,6 +977,8 @@ public sealed class SubtitleOverlay : Window
             }
             seed.Intersect(new Drawing.Rectangle(0, 0, width, height));
             if (rotate && (rule is null || seed.Height < 3 * seed.Width || value.Contains('\n') || Glyphs(value) > 12)) return null;
+            var syllables = stack ? ThaiSyllables(value) : [];
+            if (stack && (syllables.Length is < 2 or > 10 || value.Contains('\n'))) return null;
             // The page size, or for display lettering outside the body sizes, the source's own glyph scale.
             double target = plannedSizes.TryGetValue(index, out var planned) ? planned
                 : letterHeights.TryGetValue(index, out var measured) ? measured : Math.Min(source.Width, source.Height) * scaleY * 0.8;
@@ -1006,7 +1010,7 @@ public sealed class SubtitleOverlay : Window
             (Drawing.Rectangle Box, int Size, TextBlock Text, bool Glass, bool Dark, double Cost, bool Bare)? best = null;
             for (int size = (int)target; size >= floor && best is null; size--)
             {
-                foreach (double measure in rotate ? new[] { double.PositiveInfinity }
+                foreach (double measure in rotate || stack ? new[] { double.PositiveInfinity }
                              : new[] { 5.0, 7.0, 9.0, 12.0, 16.0 }.Select(glyphs => size * glyphs * 0.62)
                              .Append(seed.Width * scaleX - (rulePixels + 6) * 2 * scaleX).Where(measure => measure > size * 2).Distinct())
                 {
@@ -1016,10 +1020,12 @@ public sealed class SubtitleOverlay : Window
                         FontSize = size, Language = XmlLanguage.GetLanguage(thai ? "th-TH" : "en-US"),
                         TextWrapping = TextWrapping.NoWrap, TextAlignment = TextAlignment.Center };
                     if (rotate) text.LayoutTransform = new RotateTransform(90);
+                    else if (stack) text.Text = string.Join("\n", syllables);
                     else if (!WrapWords(text, words, measure, lineWidths.TryGetValue(size, out var known) ? known : lineWidths[size] = new(),
                             cancellationToken)) continue;
                     text.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
-                    int pad = rulePixels + (int)Math.Ceiling(6 / scaleX);
+                    // A stacked or turned name fills its own narrow frame, as the source column did.
+                    int pad = rulePixels + (int)Math.Ceiling((stack || rotate ? 2 : 6) / scaleX);
                     int boxWidth = Math.Max(seed.Width, (int)Math.Ceiling(text.DesiredSize.Width / scaleX) + pad * 2);
                     int boxHeight = (int)Math.Ceiling(text.DesiredSize.Height / scaleY) + pad * 2;
                     // Without paper to erase the old frame's remainder, the box keeps the whole frame's height; lettering
@@ -1027,6 +1033,10 @@ public sealed class SubtitleOverlay : Window
                     if (rule is not null && !paintable) boxHeight = Math.Max(boxHeight, seed.Height);
                     var lettering = erased ? Drawing.Rectangle.Empty : local;
                     if (!erased) boxHeight = Math.Max(boxHeight, local.Height + pad * 2);
+                    // A stack stands in for the column: it never grows much past the column's own height.
+                    if (stack && boxHeight > Math.Max(seed.Height, local.Height + pad * 2) * 1.2) continue;
+                    // A stacked or turned name keeps its own frame's width, leaving the neighbouring frames of a tree free.
+                    if ((stack || rotate) && rule is not null && boxWidth > seed.Width) continue;
                     foreach (int left in new[] { seed.Left, seed.Right - boxWidth, seed.Left + (seed.Width - boxWidth) / 2 }.Distinct())
                         foreach (int top in Enumerable.Range(0, 7).Select(step => seed.Top + (seed.Height - boxHeight) * step / 6).Distinct())
                         {
@@ -1051,7 +1061,7 @@ public sealed class SubtitleOverlay : Window
                             double shared = 4 * (target - size) / target
                                 + .3 * (Math.Abs(box.Left + box.Width / 2d - seed.Left - seed.Width / 2d)
                                     + Math.Abs(box.Top - anchorTop(box.Height))) / Math.Max(1, seedDiagonal)
-                                + Narrow(text.Text) + (rotate ? 1 : 0);
+                                + (stack ? 0 : Narrow(text.Text)) + (rotate ? 1 : 0);
                             double cost = .4 + shared + Math.Min(3, covered * (0.05 + detail * (glass ? .5 : 1)));
                             // Bare text: on even dark ground, white Thai with a black outline needs no box at all once the
                             // source lettering is erased. It hides no art, so it wins wherever it reads.
@@ -1087,7 +1097,7 @@ public sealed class SubtitleOverlay : Window
             won.Text.Foreground = automaticStyle ? won.Dark ? Brushes.White : Brushes.Black : appearance.Foreground;
             won.Text.Effect = automaticStyle ? null : appearance.Effect;
             won.Text.VerticalAlignment = VerticalAlignment.Center;
-            var caption = new Border { Tag = index, Uid = rotate ? "caption-rotated" : "caption-box", Background = fill, BorderBrush = ink,
+            var caption = new Border { Tag = index, Uid = rotate ? "caption-rotated" : stack ? "caption-stack" : "caption-box", Background = fill, BorderBrush = ink,
                 // A rule where the source had a frame, or around glass over art; on plain paper the box is just paper.
                 BorderThickness = new Thickness(rule is not null || won.Glass ? rulePixels * scaleX : 0), Child = won.Text };
             // The redrawn frame is smaller than the old one: paper over the old frame and its rule first.
@@ -1177,11 +1187,14 @@ public sealed class SubtitleOverlay : Window
             // A box costs at least .4, so a good fit never pays for measuring one.
             if (candidates.Count == 0 || candidates[0].Cost >= .4)
                 if (Box(index, value) is { } box) candidates.Add(box);
-            // Turned text is the last resort: only when every horizontal option shrinks below 80% of the page size,
-            // breaks into a column of a few glyphs per line, crosses a rule or leaves the page.
+            // A short label from a vertical column reads as up to three horizontal lines. When no such fit keeps 80% of
+            // the page size clear of rules and the page edge, it is set as a syllable stack within the column's height,
+            // or failing that turned 90° inside its frame.
+            bool label = Glyphs(value) <= 16 && source.Height >= source.Width * 2 && !value.Contains('\n');
             if (!candidates.Any(candidate => candidate.Caption.FontSize >= target * .8 - .5 && candidate.Cost < RuledCost
-                    && Narrow(candidate.Caption.Text) < 1.5)
-                && Box(index, value, rotate: true) is { } turned) candidates.Add(turned);
+                    && (!label || candidate.Caption.Text.Split('\n').Length <= 3))
+                && (label ? Box(index, value, stack: true) ?? Box(index, value, rotate: true) : Box(index, value, rotate: true)) is { } forced)
+                candidates = [forced];
             stickerPatches.Remove(index);
             if (candidates.Count == 0) return null;
             var best = candidates.MinBy(candidate => candidate.Cost);
@@ -1414,7 +1427,7 @@ public sealed class SubtitleOverlay : Window
                     visuals.Add((planned.Caption, planned.Bounds));
                     // A placement without a qualified container only fits this frame's pixels; never reuse it on another.
                     if (cacheCaptions && sourceCovers[i]?.Plan is not null && !stickerPatches.ContainsKey(i)
-                        && planned.Caption.Uid is not ("caption-box" or "caption-rotated"))
+                        && planned.Caption.Uid is not ("caption-box" or "caption-rotated" or "caption-stack"))
                         captionCache[i] = new CachedCaption(translation, regions[i].Text, source,
                             planned.Caption, planned.Bounds, null, Drawing.Rectangle.Empty, planned.FontSize, planned.Text);
                     else captionCache.Remove(i);
@@ -2034,7 +2047,7 @@ public sealed class SubtitleOverlay : Window
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (border.Child is not TextBlock text || border.Tag is not int owner || !automatic(owner, bounds)
-                || border.Uid is "association-badge" or "caption-box" or "caption-rotated"
+                || border.Uid is "association-badge" or "caption-box" or "caption-rotated" or "caption-stack"
                 || border.Background is SolidColorBrush { Color.A: > 0 } or ImageBrush || text.Foreground is not SolidColorBrush current) continue;
             var area = Drawing.Rectangle.Intersect(bounds, capture);
             if (area.Width < 4 || area.Height < 4) continue;
@@ -2217,6 +2230,51 @@ public sealed class SubtitleOverlay : Window
             if (iterator != 0) IcuBreakClose(iterator);
             if (pinned.IsAllocated) pinned.Free();
         }
+    }
+
+    // Spoken syllables of a Thai label (a transliterated name the dictionary does not know), for a stack of one syllable
+    // per line: นา/กา/ดา/โน, อา/ริค/โบ/เค. A unit is a consonant with its marks; a leading vowel opens a unit, a
+    // following vowel closes one. A unit with a vowel opens a syllable; a bare consonant closes the open syllable as
+    // its final, or joins one still without a vowel (มอง, คน); a lone bare consonant before a vowel unit is a hidden-
+    // vowel onset and joins it (กษัต). Silent consonants (์) and repeat marks stay with what precedes them.
+    internal static string[] ThaiSyllables(string value)
+    {
+        static bool Consonant(char c) => c is >= 'ก' and <= 'ฮ';
+        static bool Leading(char c) => c is >= 'เ' and <= 'ไ';
+        static bool Following(char c) => c is 'ะ' or 'า' or 'ำ' or 'ๅ';
+        static bool Mark(char c) => c is 'ั' or >= 'ิ' and <= 'ฺ' or >= '็' and <= '๎';
+        static bool Vowel(char c) => Leading(c) || Following(c) || c is 'ั' or >= 'ิ' and <= 'ู' or '็';
+        var units = new List<string>();
+        for (int at = 0; at < value.Length;)
+        {
+            int start = at;
+            while (at < value.Length && Leading(value[at])) at++;
+            if (at < value.Length) at++;
+            while (at < value.Length && (Mark(value[at]) || Following(value[at]))) at++;
+            units.Add(value[start..at]);
+        }
+        var syllables = new List<(string Text, bool Vowel, bool Final, bool Bare)>();
+        foreach (string unit in units)
+        {
+            bool thai = Consonant(unit[^1]) || unit.Any(Mark) || unit.Any(Vowel);
+            bool vowel = unit.Any(Vowel), silent = unit.Contains('์');
+            if (syllables.Count > 0 && (!thai && !char.IsWhiteSpace(unit[0]) || silent || unit == "ๆ"))
+            {
+                var last = syllables[^1]; syllables[^1] = (last.Text + unit, last.Vowel, last.Final, false);
+            }
+            else if (char.IsWhiteSpace(unit[0])) continue;
+            else if (!vowel && !Leading(unit[0]) && syllables.Count > 0 && (!syllables[^1].Vowel || !syllables[^1].Final))
+            {
+                var last = syllables[^1];
+                syllables[^1] = (last.Text + unit, last.Vowel || unit == "อ", last.Vowel, false);
+            }
+            else if (vowel && !Leading(unit[0]) && syllables.Count > 0 && syllables[^1].Bare)
+            {
+                var last = syllables[^1]; syllables[^1] = (last.Text + unit, true, false, false);
+            }
+            else syllables.Add((unit, vowel, false, !vowel));
+        }
+        return syllables.Select(syllable => syllable.Text).ToArray();
     }
 
     internal static bool WrapWords(TextBlock text, IReadOnlyList<string> words, double width,
