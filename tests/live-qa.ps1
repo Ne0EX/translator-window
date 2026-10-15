@@ -1,4 +1,4 @@
-# Drives the real app over the local source viewer and keeps the app's own accepted caption-layer exports.
+﻿# Drives the real app over the local source viewer and keeps the app's own accepted caption-layer exports.
 # Usage: live-qa.ps1 (-Pages <folder of page-*.png> | -Window <title substring>) -Out <evidence dir> [-Steps "..."] [-Stationary 60]
 # -Window attaches to an already open source application (for example a browser) instead of the local viewer.
 # -AppRoot runs another checkout's build (for example a baseline) under the same driver; metrics.csv samples resources each second.
@@ -164,22 +164,27 @@ try {
         [LiveQaNative]::SetForegroundWindow($viewerHandle) | Out-Null
         Start-Sleep -Milliseconds 150
         if ($step -like "flow:*") {
-            # flow:<screens>:<wheel notches>: wait until the app exports a complete view, hold 1 s, then wheel-scroll smoothly.
+            # flow:<screens>:<wheel notches or key>: wait until the app exports a complete view, hold 1 s, then wheel-scroll smoothly.
             $parts = $step.Split(":"); $rect = New-Object LiveQaNative+RECT
             [LiveQaNative]::GetWindowRect($viewerHandle, [ref]$rect) | Out-Null
             [LiveQaNative]::SetCursorPos([int](($rect.Left + $rect.Right) / 2), [int](($rect.Top + $rect.Bottom) / 2)) | Out-Null
             $misses = 0
+            # A 'restored' export re-shows the previous captions after navigation; only a 'complete' one means translated.
+            function Complete { @(Get-ChildItem $evidence -Filter *.json | Where-Object { (Get-Content $_.FullName -Raw) -match '"phase": "complete"' }).Count }
             for ($screen = 0; $screen -lt [int]$parts[1]; $screen++) {
-                $before = @(Get-ChildItem $evidence -Filter *.layer.png).Count
+                $before = (Complete)
                 New-Item -ItemType File -Force (Join-Path $evidence "request") | Out-Null
                 $until = (Get-Date).AddSeconds(40)
-                while ((Get-Date) -lt $until -and @(Get-ChildItem $evidence -Filter *.layer.png).Count -eq $before) { Start-Sleep -Milliseconds 100 }
-                if (@(Get-ChildItem $evidence -Filter *.layer.png).Count -eq $before) {
+                while ((Get-Date) -lt $until -and (Complete) -eq $before) { Start-Sleep -Milliseconds 100 }
+                if ((Complete) -eq $before) {
                     Note "flow: screen $screen never completed"; if (++$misses -ge 2) { break }
                 } else { $misses = 0; Note "flow: screen $screen complete" }
                 Start-Sleep -Seconds 1
                 Note "flow: scroll $screen utc $((Get-Date).ToUniversalTime().ToString('o'))"
-                for ($notch = 0; $notch -lt [int]$parts[2]; $notch++) { [LiveQaNative]::mouse_event(0x0800, 0, 0, -120, [UIntPtr]::Zero); Start-Sleep -Milliseconds 110 }
+                # A paged viewer turns with a key (flow:<screens>:left); a scrolling one takes wheel notches.
+                if ($parts[2] -match '^\d+$') {
+                    for ($notch = 0; $notch -lt [int]$parts[2]; $notch++) { [LiveQaNative]::mouse_event(0x0800, 0, 0, -120, [UIntPtr]::Zero); Start-Sleep -Milliseconds 110 }
+                } else { [System.Windows.Forms.SendKeys]::SendWait("{$($parts[2].ToUpper())}") }
             }
             continue
         }
