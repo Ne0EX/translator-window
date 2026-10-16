@@ -1713,6 +1713,17 @@ public sealed class SubtitleOverlay : Window
             else captionCache.Remove(i);
         }
 
+        // Before any margin layout returns: on-page captions on a page with margin text must read too.
+        // Only automatic styling is corrected; an explicit color or effect from the user is kept as chosen.
+        if (backgroundPixels is not null) EnsureReadable(visuals, backgroundPixels, captureBounds,
+            // A caption fitted inside its own balloon sits on that balloon's paper; its outline is not busy art, so only
+            // its contrast is checked (false). Explicit choices are skipped (null).
+            (index, bounds) => index < 0 || index >= regionStyles.Length || regionStyles[index].ForegroundExplicit
+                || regionStyles[index].EffectExplicit ? null
+                : !(sourceCovers[index] is { Plan: { Classification: SourceCoverClass.Plain } } own
+                    && Drawing.Rectangle.Inflate(own.Bounds, 2, 2).Contains(bounds)),
+            cancellationToken);
+
         if (marginIndices.Count > 0)
         {
             foreach (var fallback in canonicalFallbacks)
@@ -1735,15 +1746,6 @@ public sealed class SubtitleOverlay : Window
                 || canonicalFallbacks.Values.Any(group => group.Contains(index))));
         }
 
-        // Only automatic styling is corrected; an explicit color or effect from the user is kept as chosen.
-        if (backgroundPixels is not null) EnsureReadable(visuals, backgroundPixels, captureBounds,
-            // A caption fitted inside its own balloon sits on that balloon's paper; its outline is not busy art, so only
-            // its contrast is checked (false). Explicit choices are skipped (null).
-            (index, bounds) => index < 0 || index >= regionStyles.Length || regionStyles[index].ForegroundExplicit
-                || regionStyles[index].EffectExplicit ? null
-                : !(sourceCovers[index] is { Plan: { Classification: SourceCoverClass.Plain } } own
-                    && Drawing.Rectangle.Inflate(own.Bounds, 2, 2).Contains(bounds)),
-            cancellationToken);
 
         // A plain container cover replaces only its lettering and caption area; surrounding paper stays source pixels.
         if (backgroundPixels is not null)
