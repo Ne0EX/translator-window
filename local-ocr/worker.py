@@ -1196,9 +1196,10 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None):
                         continue
                     # A neck pinches: each lobe is wider along the cut than the cut itself. Two columns of one
                     # balloon (a thought cloud's scallops give it concave corners) only have a full-height gap.
+                    # Lobes joined along a wide, shallow notch pinch less: 1.33x the cut suffices.
                     across = ((paper_x-a[0])*dy - (paper_y-a[1])*dx)/length
                     along = ((paper_x-a[0])*dx + (paper_y-a[1])*dy)/length
-                    if any(np.ptp(along[side]) * .7 < length for side in (across > 0, across < 0) if np.any(side)):
+                    if any(np.ptp(along[side]) * .75 < length for side in (across > 0, across < 0) if np.any(side)):
                         continue
                     lettering = []
                     for side in sides:

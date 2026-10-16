@@ -108,6 +108,75 @@ internal static class ReadablePlacement
             Color.FromRgb((byte)(r / inked), (byte)(g / inked), (byte)(b / inked)), bounds);
     }
 
+    // Lettering set on even pale paper inside drawn lines: a speech balloon (also one whose contour flood failed at a
+    // tail gap or cloud edge), or prose on an open page. Nearly every direction outward crosses at least 4 px of that
+    // paper, and most end at a sharp edge (an outline, anti-aliased gray at display scale) within reach. A title over
+    // art has no paper margin; a soft gradient sky has no sharp edge. Such lettering is erased to paper and its Thai
+    // set plain in place: a white plate on white paper only hides the balloon's shape. interior spans the paper the
+    // four straight rays crossed: the room the Thai may take.
+    internal static bool OnPaper(byte[] pixels, int width, int height, Rectangle lettering, out int paper, out Rectangle interior)
+    {
+        paper = 0;
+        interior = lettering;
+        if (lettering.Left < 6 || lettering.Top < 6 || lettering.Right > width - 6 || lettering.Bottom > height - 6) return false;
+        int cx = lettering.Left + lettering.Width / 2, cy = lettering.Top + lettering.Height / 2;
+        var sides = new[] { Luma(pixels, (cy * width + lettering.Left - 3) * 4), Luma(pixels, (cy * width + lettering.Right + 2) * 4),
+            Luma(pixels, ((lettering.Top - 3) * width + cx) * 4), Luma(pixels, ((lettering.Bottom + 2) * width + cx) * 4) };
+        paper = Math.Max(Math.Max(sides[0], sides[1]), Math.Max(sides[2], sides[3]));
+        if (paper < 200 || Math.Min(Math.Min(sides[0], sides[1]), Math.Min(sides[2], sides[3])) < paper - 30) return false;
+        int reach = Math.Max(lettering.Width, lettering.Height) * 3 / 4 + 30, margin = 0, edged = 0;
+        var runs = new int[4];
+        int direction = 0;
+        foreach (var (dx, dy) in new[] { (1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1) })
+        {
+            // Start just outside the lettering box along this direction.
+            int x = dx > 0 ? lettering.Right + 1 : dx < 0 ? lettering.Left - 2 : cx;
+            int y = dy > 0 ? lettering.Bottom + 1 : dy < 0 ? lettering.Top - 2 : cy;
+            int run = 0, before = paper, last = paper;
+            for (int step = 0; step < reach; step++, x += dx, y += dy)
+            {
+                if (x < 0 || y < 0 || x >= width || y >= height) break;
+                int value = Luma(pixels, (y * width + x) * 4);
+                if (value >= paper - 40) { run++; before = last; last = value; continue; }
+                if (run >= 4 && before - value >= 25) edged++;
+                break;
+            }
+            if (run >= 4) margin++;
+            if (direction < 4) runs[direction] = run;
+            direction++;
+        }
+        interior = Rectangle.FromLTRB(lettering.Left - 1 - runs[1], lettering.Top - 1 - runs[3],
+            lettering.Right + 1 + runs[0], lettering.Bottom + 1 + runs[2]);
+        if (margin < 7 || edged < 4) return false;
+        // A balloon's paper is clean: within the oval the interior inscribes, almost nothing but the lettering is inked.
+        // Speed lines or a tree's rules that the rays slipped between leave several percent.
+        var letters = Rectangle.Inflate(lettering, 3, 3);
+        double halfWidth = Math.Max(1, interior.Width / 2d - 3), halfHeight = Math.Max(1, interior.Height / 2d - 3);
+        double centerX = interior.Left + interior.Width / 2d, centerY = interior.Top + interior.Height / 2d;
+        int sampled = 0, inked = 0;
+        for (int y = interior.Top; y < interior.Bottom; y += 2)
+            for (int x = interior.Left; x < interior.Right; x += 2)
+            {
+                double ex = (x - centerX) / halfWidth, ey = (y - centerY) / halfHeight;
+                if (ex * ex + ey * ey > 0.8 || letters.Contains(x, y) || x < 0 || y < 0 || x >= width || y >= height) continue;
+                sampled++;
+                if (Luma(pixels, (y * width + x) * 4) < paper - 40) inked++;
+            }
+        return inked <= sampled * 0.03;
+    }
+
+    // Every pixel along the edge of area is paper, apart from the lettering (erased before the Thai is drawn). Within
+    // the interior OnPaper measured, a box whose edge meets no line stays inside the balloon, rounded corners included.
+    internal static bool PaperEdge(byte[] pixels, int width, int height, Rectangle area, Rectangle lettering, int paper)
+    {
+        bool Ink(int x, int y) => !lettering.Contains(x, y) && Luma(pixels, (y * width + x) * 4) < paper - 40;
+        for (int x = area.Left; x < area.Right; x++)
+            if (Ink(x, area.Top) || Ink(x, area.Bottom - 1)) return false;
+        for (int y = area.Top; y < area.Bottom; y++)
+            if (Ink(area.Left, y) || Ink(area.Right - 1, y)) return false;
+        return true;
+    }
+
     // A drawn rule (panel border, frame line) running through an area: a thin line darker than the pixels 3 px to both
     // sides of it, present along at least 60% of the area's width or height. Lettering strokes are short; dark fills
     // are not thin. Text laid across a rule cannot be read, so captions never take an area this returns true for.
@@ -237,6 +306,33 @@ internal static class ReadablePlacement
         Array.Fill(gray, (byte)200);
         Require(OffPageColumns(gray, width, height)[100 / 4], "A flat gray column through the capture is viewer chrome.");
         Require(Underlay(gray, width, height, new Rectangle(0, 0, 40, 40)).Unevenness < 1, "Flat gray is even.");
+        var balloon = new byte[width * height * 4];
+        Array.Fill(balloon, (byte)255);
+        void Dot(int x, int y) { int at = (y * width + x) * 4; balloon[at] = balloon[at + 1] = balloon[at + 2] = 0; }
+        for (int angle = 0; angle < 720; angle++)
+        {
+            double t = angle * Math.PI / 360;
+            Dot(60 + (int)Math.Round(30 * Math.Cos(t)), 60 + (int)Math.Round(45 * Math.Sin(t)));
+            Dot(60 + (int)Math.Round(31 * Math.Cos(t)), 60 + (int)Math.Round(46 * Math.Sin(t)));
+        }
+        Require(OnPaper(balloon, width, height, Rectangle.FromLTRB(52, 40, 68, 80), out int paper, out var interior) && paper == 255
+            && interior.Left > 30 && interior.Right < 91 && interior.Top > 15 && interior.Bottom < 106, "Lettering ringed by an oval outline is in a balloon.");
+        for (int y = 50; y < 70; y++) for (int x = 55; x < 65; x++) Dot(x, y);
+        var letters = Rectangle.FromLTRB(54, 48, 66, 72);
+        Require(interior.Contains(new Rectangle(45, 30, 30, 60)) && PaperEdge(balloon, width, height, new Rectangle(45, 60, 30, 30), letters, paper),
+            "A box well inside the oval fits its interior on paper, its edge crossing only the erased lettering.");
+        Require(!PaperEdge(balloon, width, height, new Rectangle(32, 18, 56, 84), letters, paper), "A box reaching the oval's corners crosses its outline.");
+        Require(!interior.Contains(new Rectangle(20, 10, 80, 100)), "A box around the whole oval is outside its interior.");
+        Require(!OnPaper(page, width, height, Rectangle.FromLTRB(80, 40, 96, 80), out _, out _), "Lettering on open paper is not in a balloon.");
+        Require(!OnPaper(gray, width, height, Rectangle.FromLTRB(52, 40, 68, 80), out _, out _), "Lettering on gray art is not in a balloon.");
+        var lined = (byte[])balloon.Clone();
+        for (int i = 0; i < 50; i++) foreach (int x0 in new[] { 38, 44, 72, 78 }) for (int w = 0; w < 3; w++)
+            { int at = ((35 + i) * width + x0 + w + i / 5) * 4; lined[at] = lined[at + 1] = lined[at + 2] = 0; }
+        Require(!OnPaper(lined, width, height, Rectangle.FromLTRB(52, 40, 68, 80), out _, out _), "Speed lines inside the ring are art, not balloon paper.");
+        var sky = new byte[width * height * 4];
+        for (int y = 0; y < height; y++) for (int x = 0; x < width; x++)
+            { int at = (y * width + x) * 4; sky[at] = sky[at + 1] = sky[at + 2] = (byte)(255 - Math.Abs(x - 60) * 2 / 3); sky[at + 3] = 255; }
+        Require(!OnPaper(sky, width, height, Rectangle.FromLTRB(52, 40, 68, 80), out _, out _), "A soft gradient sky has no drawn edge: not paper in lines.");
 
         static void Require(bool condition, string message)
         {

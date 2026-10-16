@@ -129,6 +129,26 @@ Scored with the `live-read-qa` skill. Six dimensions from 0 to 10; overall is th
 | senmanga, 2026-10-16, `qa/sen-video2` | `fccea0b` | 28 of 32 | pending | 8.18 | 9.79 | 6.39 | 8.57 | 8.57 | 7.61 | 8.18 | 8.3 s | 3.90 s | 4.46 s |
 | comic-days, 2026-10-16, `qa/cd-video` | `fccea0b` | 4 sampled | pending | 7.75 | 8.75 | 6.75 | 8.00 | 7.75 | 7.50 | 7.75 | 16.4 s | 6.15 s | 12.59 s |
 | tameshiyo, 2026-10-16, `qa/ty-video` | `fccea0b` | 4 sampled | pending | 7.04 | 7.75 | 6.25 | 6.50 | 8.00 | 7.00 | 6.75 | 6.0 s | 6.04 s | 12.89 s |
+| senmanga, 2026-10-16 16:21, `qa/sen-video3` | `60cc3df` | 32 | — | 8.15 | 9.59 | 6.50 | 8.19 | 9.00 | 7.00 | 8.59 | 6.8 s | 3.97 s | 4.62 s |
+| comic-days, 2026-10-16, `qa/cd-video3` | `60cc3df` | 8 of 25 | — | 6.83 | 8.00 | 5.38 | 6.12 | 7.75 | 5.75 | 8.00 | 11.4 s | 4.96 s | 10.95 s |
+| tameshiyo, 2026-10-16, `qa/ty-video3` | `60cc3df` | 8 of 27 | — | 7.58 | 9.50 | 6.38 | 6.12 | 8.75 | 6.75 | 8.00 | 7.7 s | 5.94 s | 11.63 s |
+
+The full three-manga read on `60cc3df` (2026-10-16), and what the user said while it was judged:
+- **Connected balloons are wrong in many places** (user, with a professional Thai scan as reference: the right lobe takes the first clause ตอนนี้ถ้าอัครอัคดีได้เคลื่อนไหวตามใจชอบ, the left lobe the rest มันจะเป็นหายนะ, each centred in its own lobe). Two causes:
+  1. The OCR worker returns one block across two lobes when they join along a wide, shallow notch instead of a narrow waist: cd-video3 09 (サウナと水風呂… / さすがにもう帰ってるだろ…), ty-video3 09 (兄に向かって… / 兵を引き揚げて…), 17 (もともと亡き兄上が… / ま、そのせいで…), 21 (困ったなあ… / だいたい大長谷様が…), 25 (three lobes). The neck code is `visual_regions` in `local-ocr/worker.py` (the pinch test `min(pinches) <= .6` and `band.min() >= .85*band.max()`). Signal seen in all of them: the column gap at the notch is clearly wider than the gaps inside each lobe, and the outline dips toward the text there. Crops: `scratchpad/lobe1.png`, `lobe3.png` of this session.
+  2. Blocks split correctly, but the Thai distribution repeats a clause: cd-video3 13 (俺はまだ飲むけど / 椿月はどうする…? both lobes say "จะทำอย่างไร").
+- **Glass or box plates replaced balloons** (user). Fixed, see "Balloons keep their own shape" below.
+- **Matching free lines** (user, on the カステラ panel): free lettering in one panel must take the same plate. Fixed: free lettering outside a frame always takes the borderless frosted plate.
+- comic-days screen 21: the reader saw a whole spread with no Thai; the app's complete export at that time was of the next spread. Unexplained (page-turn race or a skipped spread).
+- comic-days screen 01: the colour cover's big title was erased into glitchy colour streaks with no Thai.
+- Association badges (side text) still appear for readable narration (cd 03, ty 10, ty 21).
+
+**Balloons keep their own shape (built 2026-10-16).** The balloon test in `Box` compared the cover with the OCR box, but the cover is the lettering footprint a few pixels inside it, so it never fired; balloons whose contour flood failed (tail gaps, cloud edges, colour lettering) took white or glass boxes. Now:
+- `ReadablePlacement.OnPaper` decides that lettering sits on paper inside drawn lines: the four sides read pale paper, 7 of 8 rays cross at least 4 px of it, 4 end at a sharp edge (outlines are anti-aliased grey at display scale; a soft gradient has no sharp edge), and the oval inscribed in the measured interior holds at most 3% ink apart from the lettering (real balloons measured 0 to 2.3%; speed lines, art and tree rules 6% and up).
+- Such lettering never takes a box or glass: its Thai is set plain (`caption-paper`, transparent, black) over the erased lettering, inside the measured interior, with a box edge that meets no ink outside the lettering, and it may shrink to 12 px. Without a qualified cover it keeps the earlier fit.
+- Free lettering outside a frame always takes the frosted plate, borderless with a 3 px radius; a ruled white box is drawn only where the source had a frame.
+- Self-checks in `ReadablePlacement.SelfCheck`: oval balloon, open paper, grey art, gradient sky, speed lines, interior and paper-edge boxes.
+- Replay (`out-bt` = `60cc3df`, `out-bb` = this change): balloons set (`qa/balloons`, 7 frames of wrongly boxed balloons) boxes 25 → 15 with 7 balloons now plain on paper, failures unchanged (small 4 → 4); sen-live boxes 36 → 30, failures unchanged; ty-survey boxes 36 → 21, failures unchanged, art hidden 533k → 475k px. sen-survey boxes 22 → 19, failures unchanged. cd-survey boxes 51 → 31, art hidden 361k → 186k px, small 14 → 15 (one balloon now plain at 19 px instead of a full-size box), others unchanged. All 14 `check-all` steps pass.
 
 - comic-days and tameshiyo show a two-page spread per screen, so their per-screen times are longer.
 - comic-days screens 17 to 20 are invalid: the recorder turned the page on a `restored` export. Fixed in `9f59bd3`. tameshiyo screens 0 and 7 never completed.
@@ -185,6 +205,11 @@ Open:
 
 ## Next moves, in order
 
+0. **Connected lobes merged by OCR** (see the three-manga read under QA scores). The user flagged this as the main remaining error on 2026-10-16.
+   - Done: the side-by-side neck test in `visual_regions` accepted only lobes 1.43× wider than the cut; shallow notches measure about 1.4×, so it is now 1.33× (`* .75`). cd-video3 09 (サウナと… / さすがにもう…) now splits; new `local-ocr/check.py` case "Lobes joined along a wide, shallow notch are two balloons" fails on the old ratio. All worker checks pass. Offline harness: `scratchpad/neck.py` runs `visual_regions` on the merged live regions.
+   - Still merged: ty-video3 09/17/21. There a cut from a tail corner through the lettering is shorter than the clean cut between the notches, and the "a wider cut cannot bypass lettering across a narrower neck" rule vetoes the clean one. The two deepest concavities are the ink-crossing pair, so "prefer the deepest notches" does not separate it. Needs another signal (for example the column gap at the cut against the gaps inside each lobe).
+   - Then fix the repeated clause in distribution (cd-video3 13).
+   - The cd-survey replay was redone on both builds after a low-memory kill, and all 14 `check-all` steps pass.
 1. **The user's feedback on the 8.5 video (2026-10-15).** Placement items are addressed by the section above, pending the user's final check. Screen numbers refer to `qa/sen-video/run/judge/NN.png`.
    - The chapter-title caption on page 1 is badly arranged ("3 ตอนที่ / ช่วงเวลา…" scattered over the art). Use a simple rectangle box. Screen 00.
    - **Dark background:** white text with a black outline. Today it gets dark or grey blurred plates (screens 07, 08, 27).

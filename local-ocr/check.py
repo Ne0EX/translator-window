@@ -444,6 +444,16 @@ def check_visual_blocks():
     for left, top in [(285, 85), (305, 85), (150, 205), (180, 205), (210, 205)]:
         image[top:top+45, left:left+9] = 0
     assert worker.visual_regions(image, [region]) == [region], 'Offset columns of one scalloped thought cloud are not lobes.'
+    shallow = np.zeros_like(silhouette)
+    for center in (175, 285):
+        cv2.ellipse(shallow, (center, 200), (80, 120), 0, 0, 360, 255, -1)
+    image = np.full_like(original, 100)
+    image[shallow != 0] = 0
+    image[cv2.erode(shallow, np.ones((5, 5), np.uint8)) != 0] = 255
+    for left, top in [(300, 140), (320, 140), (140, 150), (160, 150)]:
+        image[top:top+90, left:left+9] = 0
+    joined = worker.visual_regions(image, [dict(x=135, y=135, width=200, height=110)])
+    assert len(joined) == 2 and joined[0]['x'] > joined[1]['x'], 'Lobes joined along a wide, shallow notch are two balloons.'
     from unittest.mock import patch
     with patch.object(worker.cv2, 'convexityDefects', side_effect=cv2.error('non-monotonic hull')):
         assert worker.visual_regions(original, [region]) == [region], 'Invalid contours must preserve the unsplit source region.'
