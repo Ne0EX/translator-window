@@ -187,17 +187,30 @@ Related records, which hold the detail this log only points to:
   3. Outline colours sometimes match the ground: white with a black outline on white, and black with a white outline on black at the end of the comic-days chapter.
   4. Focus on comic-days, where reading is worst.
   5. Run a QA agent over all previous tests, then a resolving agent that proposes fixes.
-- **Built (uncommitted at the time of writing).**
-  - Prompt revision `canonical-passage-v4`: connected blocks are joined into one sentence and translated as plain text, so Thai word order is free. The `<n>` tags and their parser are removed.
-  - `ThaiPassageDistribution.Propose(..., words: true)` may also cut between words, never after a linking word (ของ, ที่, ความ…) or before a particle (เลย, นะ, ครับ…). A cut that leaves one lobe under a third of an equal share loses to a balanced word cut.
-  - `LocalTranslator` splits the whole Thai at the best cut into one phrase per lobe, in Thai reading order. The per-lobe retranslation fallback and `Repeats` were deleted.
-  - New check: `ความรักของซาราเมะไม่หวานเลย` splits to `ความรักของซาราเมะ / ไม่หวานเลย`.
-- **Open.** Outline-colour contrast; cd 13 (should be fixed by the whole translation); tameshiyo merged lobes; dark narration plates; red emphasis; the cd 01 cover title; the cd 21 empty spread; auto-styling for special and colour text.
+- **QA and resolution agents.** `qa/experience-audit.md` catalogues about 116 defects from every live read, comic-days first. `qa/resolution-plan.md` ranks 18 fix patterns by harm per effort, each with file:line, root cause and an offline verification.
+- **Built** (`f3a9b97`, `f1b9430`):
+  - Prompt revision `canonical-passage-v4`: the lobes are joined with a space and translated whole. The `<n>` tags and the per-lobe retranslation fallback are removed.
+  - `ThaiPassageDistribution.Lobes` splits the whole Thai into one phrase per lobe in the session and the replay. Ranking:
+    - the model's punctuation, spaces and clause starts (แต่, และ, หรือ…) first;
+    - then word breaks that never touch a particle or linking word, and never open on ของ/แห่ง;
+    - breaks beside ICU name fragments last;
+    - ties go to the cut closest to each lobe's source share.
+  - Punctuation or a space glued to the next word by ICU counts as a boundary.
+  - `EnsureReadable` runs before any margin layout returns. It now also checks plates, a caption's own balloon and boxes: a fill within 60 luma of its ground becomes black or white with the opposite outline.
+- **Measured.**
+  - Real-model replay of 20 comic-days connected views: 0 unreadable joined passages; the whole-text attempt without the per-lobe split had 7.
+  - Splits read in Thai order, e.g. คุณชอบสิ่งที่แข็ง / หรือสิ่งที่นุ่มฟูมากกว่ากัน? and ~~~… / ไม่เป็นไรหรอก.
+  - Contrast audit (`scratchpad/contrast_audit.py`): senmanga 4→0, tameshiyo 4→0, comic-days view 16 2→0. White-on-white (sen v33) is now black on paper.
+  - check-all 14 of 14.
+- **Lessons.**
+  - Placing the whole text through the measured group fit puts the sentence in one lobe with badges whenever the fit fails. Splitting before placement avoids that.
+  - Joining lobes with no separator lost vocatives (オタケイ).
+- **Open.** Not live-verified yet. Next is the resolution plan's order: overlapping OCR boxes sent to side badges; the cd 21 empty spread (a scan never retried after a restore); stepped narration merged by OCR; 12–13 px comic-days Thai; syllable-stacked balloons; mid-word wraps; dark narration plates; titles.
 
 ## Open, by harm to reading (2026-10-17)
 
-1. Connected bubbles: whole-utterance translation built, not yet live-verified.
-2. Caption colour matching its ground.
+1. Connected bubbles and caption contrast: built and replay-verified, not yet live-verified.
+2. The ranked list in `qa/resolution-plan.md`.
 3. comic-days: the empty spread (21) and the glitched cover title (01).
 4. tameshiyo lobes still merged by OCR (screens 9, 17, 21, 25).
 5. Dark narration panels get a dark glass plate with blur residue; red emphasis is drawn black.

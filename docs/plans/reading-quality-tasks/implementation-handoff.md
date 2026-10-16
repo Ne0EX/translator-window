@@ -212,6 +212,8 @@ Open:
 
 ## Next moves, in order
 
+Updated 2026-10-17. Connected bubbles are now translated whole and split per lobe, and captions that vanish into their ground flip (`f3a9b97`, `f1b9430`); see the research log. **Work from `.cache/implement-spec/qa/resolution-plan.md`**, which ranks the remaining defects from `qa/experience-audit.md` by harm per effort, with file:line and how to verify each offline. Its items 2 (overlapping OCR boxes sent to side badges), 4 (cd 21 empty spread), 5 (stepped narration), 6 (comic-days 12–13 px Thai) and 7 (syllable-stacked balloons) come next. The older items below remain for history.
+
 0. **Connected lobes merged by OCR** (see the three-manga read under QA scores). The user flagged this as the main remaining error on 2026-10-16.
    - Done: the side-by-side neck test in `visual_regions` accepted only lobes 1.43× wider than the cut; shallow notches measure about 1.4×, so it is now 1.33× (`* .75`). cd-video3 09 (サウナと… / さすがにもう…) now splits; new `local-ocr/check.py` case "Lobes joined along a wide, shallow notch are two balloons" fails on the old ratio. All worker checks pass. Offline harness: `scratchpad/neck.py` runs `visual_regions` on the merged live regions.
    - Still merged: ty-video3 09/17/21. There a cut from a tail corner through the lettering is shorter than the clean cut between the notches, and the "a wider cut cannot bypass lettering across a narrower neck" rule vetoes the clean one. The two deepest concavities are the ink-crossing pair, so "prefer the deepest notches" does not separate it. Needs another signal (for example the column gap at the cut against the gaps inside each lobe).
