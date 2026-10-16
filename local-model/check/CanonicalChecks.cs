@@ -48,10 +48,10 @@ internal static class CanonicalChecks
             int firstView = Calls();
             var moved = regions.Select(region => region with { Bounds = new Rectangle(region.Bounds.X + 50, 20, 80, 160), PassageId = region.PassageId is null ? null : "new-view" }).ToArray();
             var reused = await translator.TranslatePassagesAsync(moved, "ja-comic", "th", default);
-            // Connected bubbles carry one phrase per block; geometry, zoom or association-locator changes reuse it
-            // without asking the worker again.
+            // Connected bubbles are one utterance translated whole (the overlay splits it across the lobes); geometry, zoom
+            // or association-locator changes reuse it without asking the worker again.
             Require(firstView > calls && Calls() == firstView && ReferenceEquals(results[0].Translation, reused[0].Translation)
-                && !results[0].BlockTexts.IsDefault && results[0].BlockTexts.Length == 3, "Geometry/zoom/association locator changed semantic job");
+                && results[0].BlockTexts.IsDefault, "Geometry/zoom/association locator changed semantic job");
             var clipped = new[] { regions[2] with { VerifiedPassageContext = "[1] one\n[2] two\n[3] three" } };
             var subset = await translator.TranslatePassagesAsync(clipped, "ja-comic", "th", default, retained: results);
             Require(subset.Length == 1 && subset[0].SourceOrders.SequenceEqual(new[] { 1 }) && ReferenceEquals(subset[0].Translation, results[0].Translation), "Verified subset regenerated/reallocated full source");

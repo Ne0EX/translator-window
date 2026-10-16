@@ -40,6 +40,23 @@ internal static partial class Program
         }
         Require(ThaiPassageDistribution.Propose("น้องสาวช่วยพี่ชาย", 3, default).Length == 0,
             "More lobes than natural clauses must not force arbitrary word cuts.");
+        const string utterance = "ความรักของซาราเมะไม่หวานเลย";
+        var halves = ThaiPassageDistribution.Propose(utterance, 2, default, null, new[] { "ザラメの", "恋は甘くない" })[0];
+        Require(halves[0].Slice(utterance) == "ความรักของซาราเมะ" && halves[1].Slice(utterance) == "ไม่หวานเลย",
+            "One utterance across two lobes splits at a balanced word break, never inside the name or around ของ or เลย: "
+            + string.Join(" / ", halves.Select(span => span.Slice(utterance))) + " | " + string.Join("|", SubtitleOverlay.ThaiWords(utterance)));
+        foreach (var (whole, sources, opening) in new[] {
+            ("~~~…ไม่เป็นไรหรอก", new[] { "~~~...", "いいだろ別にっ" }, "~~~…"),
+            ("คุณชอบสิ่งที่แข็งหรือสิ่งที่นุ่มฟูมากกว่ากัน?", new[] { "硬い物とふわふわの物", "どっちが好き?" }, "คุณชอบสิ่งที่แข็ง"),
+            ("อ้อ วันพรุ่งนี้ก่อนเข้าแถวตอนเช้า ที่หลังอาคารเรียนนะ", new[] { "そうそう", "明日朝礼前校舎裏ね" }, "อ้อ "),
+            ("…·… แล้วเป็นอย่างไรบ้าง?", new[] { "...・・", "...どう?" }, "…·… ") })
+        {
+            var split = ThaiPassageDistribution.Propose(whole, 2, default, null, sources);
+            Require(split.Length > 0 && split[0][0].Slice(whole) == opening,
+                "A connected utterance splits at the model's pause or a clause start: " + whole + " -> "
+                + (split.Length == 0 ? "none" : string.Join(" / ", split[0].Select(span => span.Slice(whole))))
+                + " | " + string.Join("|", SubtitleOverlay.ThaiWords(whole)));
+        }
         const string lobes = "ช้าเกินไปแล้ว!! เอได ออกมาเลย!!  \nเมื่อเสร็จแล้ว ก็ต้องตรวจความเข้ากันได้ของเลือด!!";
         var first = ThaiPassageDistribution.Propose(lobes, 2, default)[0];
         Require(ThaiPassageDistribution.LayoutText(first[0].Slice(lobes)) == "ช้าเกินไปแล้ว!! เอได ออกมาเลย!!"
@@ -176,7 +193,8 @@ internal static partial class Program
             Require(pending.Items.Count == 0 && Pixels(pending.Rendered).AsSpan().SequenceEqual(Pixels(twoFrame)),
                 "A failed sibling must remove every associated caption and cover, leaving all source pixels intact.");
 
-            var fallbackCanonical = Canonical(twoRegions, "น้องสาวช่วยพี่ชายไว้น่ะ");
+            // One protected word has no break at all; a whole utterance with words now splits between them.
+            var fallbackCanonical = Canonical(twoRegions, "น้องสาว");
             var fallback = Publish(two with { Id = "canonical-complete-fallback" }, twoFrame, twoRegions, fallbackCanonical);
             Require(fallback.Items.Count(item => item.Kind == "caption") == 1
                 && CaptionText(fallback.Items.Single(item => item.Kind == "caption").Text) == fallbackCanonical.Translation.Text

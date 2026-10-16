@@ -1856,6 +1856,7 @@ internal static partial class Program
                 if (_processingMeasurement is { TranslationOwnersObserved: false }) { _processingMeasurement.TranslationOwnersObserved = true; _processingMeasurement.Inventory("first-translation-ready"); }
                 return System.Threading.Tasks.Task.CompletedTask;
             }).GetAwaiter().GetResult();
+            canonical = System.Collections.Immutable.ImmutableArray.CreateRange(canonical.Select(passage => ThaiPassageDistribution.Lobes(passage)));
             translations = new string[regions.Count];
             Array.Fill(translations, "");
             foreach (var passage in canonical.Where(passage => passage.Translation.Source.Blocks.Length == 1))

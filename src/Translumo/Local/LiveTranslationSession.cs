@@ -869,8 +869,9 @@ public sealed class LiveTranslationSession
                 translatorReadyObserved = true;
             }
             var retained = canonicalPassages.Concat(reusableTranslation?.CanonicalPassages ?? Array.Empty<CanonicalPassageResult>()).ToArray();
-            await _translator.TranslatePassagesAsync(currentRegions, source, target, token, async passage =>
+            await _translator.TranslatePassagesAsync(currentRegions, source, target, token, async whole =>
             {
+                var passage = ThaiPassageDistribution.Lobes(whole, token);
                 await _overlay.Dispatcher.InvokeAsync(() =>
                 {
                     if (version != _version || token.IsCancellationRequested) return;

@@ -12,10 +12,7 @@ namespace Translumo.Local;
 
 public sealed partial class LocalTranslator
 {
-    private const string CanonicalPromptRevision = "canonical-passage-v3";
-    private const string BlockContextRevision = "block-with-passage-context-v1";
-    // Connected passages keep their per-block meaning across geometry, zoom and association changes, like canonical text.
-    private readonly Dictionary<string, (CanonicalTranslation Translation, ImmutableArray<string> Blocks)> _connectedCache = new(StringComparer.Ordinal);
+    private const string CanonicalPromptRevision = "canonical-passage-v4";
     private readonly object _canonicalLock = new();
     private readonly Dictionary<string, CanonicalWork> _canonicalPending = new(StringComparer.Ordinal);
     private readonly Dictionary<string, CanonicalCached> _canonicalCache = new(StringComparer.Ordinal);
@@ -39,7 +36,7 @@ public sealed partial class LocalTranslator
     private static int RetentionAllowance(string text, string key)
         => checked(2 * (Encoding.UTF8.GetByteCount(text) + Encoding.UTF8.GetByteCount(key)) + 2048);
     private void ClearCanonicalCache()
-    { _canonicalCache.Clear(); _canonicalOrder.Clear(); _canonicalBytes = 0; _canonicalConfiguration = null; _connectedCache.Clear(); }
+    { _canonicalCache.Clear(); _canonicalOrder.Clear(); _canonicalBytes = 0; _canonicalConfiguration = null; }
     private void InvalidateCanonicalCache() { lock (_canonicalLock) ClearCanonicalCache(); }
     private sealed class CanonicalBatch
     {
@@ -95,84 +92,17 @@ public sealed partial class LocalTranslator
         var all = CanonicalPassages.Bind(regions, retained);
         var result = ImmutableArray.CreateBuilder<CanonicalPassageResult>(all.Length);
         var bindings = new List<CanonicalPassageBinding>();
-        var connected = new List<CanonicalPassageBinding>();
         foreach (var binding in all)
         {
             if (CanonicalPassages.Reuse(binding, retained, source, target) is not { } reused)
             {
-                (binding.Source.Blocks.Length > 1 ? connected : bindings).Add(binding);
+                // Connected bubbles are one utterance and are translated whole like any passage; the overlay splits
+                // the Thai across the lobes in reading order (ความรักของซาราเมะ / ไม่หวานเลย).
+                bindings.Add(binding);
                 continue;
             }
             result.Add(reused);
             if (progress is not null) await progress(reused).ConfigureAwait(false);
-        }
-        var known = new Dictionary<CanonicalPassageBinding, (CanonicalTranslation Translation, ImmutableArray<string> Blocks)>();
-        lock (_canonicalLock)
-            foreach (var binding in connected)
-                if (_connectedCache.TryGetValue(CanonicalKey(binding.Source, source, target) + BlockContextRevision, out var hit)) known[binding] = hit;
-        foreach (var (binding, hit) in known)
-        {
-            var value = new CanonicalPassageResult(hit.Translation, binding.RegionIndices, binding.SourceOrders, binding.AssociationId,
-                BlockTexts: hit.Blocks);
-            result.Add(value);
-            if (progress is not null) await progress(value).ConfigureAwait(false);
-        }
-        connected.RemoveAll(known.ContainsKey);
-        if (connected.Count != 0)
-        {
-            // Connected bubbles: the passage is translated once, one source line per lobe, so its meaning stays whole.
-            // When the model keeps one line per lobe, each lobe takes its own line, as a letterer would set it.
-            var whole = new Dictionary<CanonicalPassageBinding, CanonicalTranslation>();
-            for (int offset = 0; offset < connected.Count; offset += 4)
-            {
-                var batch = connected.Skip(offset).Take(4).ToArray();
-                var values = await TranslateCanonicalBatchAsync(batch.Select(binding => binding.Source).ToArray(), source, target, token).ConfigureAwait(false);
-                for (int index = 0; index < batch.Length; index++) whole[batch[index]] = values[index];
-            }
-            void Publish(CanonicalPassageBinding binding, CanonicalTranslation translation, ImmutableArray<string> own)
-            {
-                lock (_canonicalLock)
-                {
-                    if (_connectedCache.Count >= _canonicalEntryLimit) _connectedCache.Clear();
-                    _connectedCache[CanonicalKey(binding.Source, source, target) + BlockContextRevision] = (translation, own);
-                }
-                result.Add(new CanonicalPassageResult(translation, binding.RegionIndices, binding.SourceOrders, binding.AssociationId,
-                    BlockTexts: own));
-            }
-            var unsplit = new List<CanonicalPassageBinding>();
-            foreach (var binding in connected)
-            {
-                var lines = whole[binding].Text.Split('\n').Select(line => line.Trim()).Where(line => line.Length > 0).ToImmutableArray();
-                if (lines.Length == binding.Source.Blocks.Length && !Repeats(lines)) Publish(binding, whole[binding], lines);
-                else unsplit.Add(binding);
-            }
-            if (unsplit.Count != 0)
-            {
-                // Otherwise each lobe is translated on its own with the passage as context; if that repeats a neighbor's
-                // meaning, the whole translation is distributed across the lobes at natural breaks instead.
-                var blocks = unsplit.SelectMany(binding => binding.Source.Blocks.Select(block => (Text: block,
-                    Context: string.Join(CanonicalSourcePassage.Separator, binding.Source.Blocks)))).ToArray();
-                var texts = await TranslateAsync(blocks.Select(block => block.Text).ToArray(), source, target, token,
-                    blocks.Select(block => block.Context).ToArray()).ConfigureAwait(false);
-                int next = 0;
-                foreach (var binding in unsplit)
-                {
-                    token.ThrowIfCancellationRequested();
-                    var own = texts.Skip(next).Take(binding.Source.Blocks.Length).Select(text => text.Trim()).ToImmutableArray();
-                    next += binding.Source.Blocks.Length;
-                    if (Repeats(own))
-                    {
-                        result.Add(new CanonicalPassageResult(whole[binding], binding.RegionIndices, binding.SourceOrders, binding.AssociationId));
-                        continue;
-                    }
-                    Publish(binding, new CanonicalTranslation(binding.Source, BaseLanguage(source), BaseLanguage(target),
-                        BlockContextRevision, BlockContextRevision, "none", "stop", string.Join(CanonicalSourcePassage.Separator, own),
-                        source.EndsWith("-comic", StringComparison.OrdinalIgnoreCase) || source.EndsWith("-vert", StringComparison.OrdinalIgnoreCase)), own);
-                }
-            }
-            if (progress is not null)
-                foreach (var value in result.Where(item => connected.Any(binding => binding.RegionIndices[0] == item.RegionIndices[0])).ToArray())
-                    await progress(value).ConfigureAwait(false);
         }
         for (int offset = 0; offset < bindings.Count;)
         {
@@ -303,21 +233,6 @@ public sealed partial class LocalTranslator
             }
         }
         finally { batch.Cancellation.Dispose(); }
-    }
-    // Two lobes carrying the same clause: a long run of one lobe's text appears again in another.
-    internal static bool Repeats(IReadOnlyList<string> texts)
-    {
-        for (int a = 0; a < texts.Count; a++)
-            for (int b = a + 1; b < texts.Count; b++)
-            {
-                string first = texts[a], second = texts[b];
-                int shorter = Math.Min(first.Length, second.Length);
-                if (shorter < 6) continue;
-                int run = Math.Max(6, shorter * 3 / 5);
-                for (int at = 0; at + run <= first.Length; at++)
-                    if (second.Contains(first.Substring(at, run), StringComparison.Ordinal)) return true;
-            }
-        return false;
     }
     private static bool Digest(string? value) => value is { Length: 64 } && value.All(Uri.IsHexDigit);
     private static CanonicalTranslation CanonicalValue(CanonicalSourcePassage passage, string source, string target, string text, JsonElement proof)

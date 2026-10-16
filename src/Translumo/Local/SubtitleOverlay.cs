@@ -575,7 +575,7 @@ public sealed class SubtitleOverlay : Window
             {
                 // Without measured Auto fitting, place the best-ranked natural spans through the per-block path.
                 var spans = ThaiPassageDistribution.Propose(passage.Translation.Text, passage.Translation.Source.Blocks.Length,
-                    cancellationToken, passage.ProtectedTargetUnits.IsDefault ? null : passage.ProtectedTargetUnits).FirstOrDefault();
+                    cancellationToken, passage.ProtectedTargetUnits.IsDefault ? null : passage.ProtectedTargetUnits, passage.Translation.Source.Blocks).FirstOrDefault();
                 for (int block = 0; block < passage.RegionIndices.Length; block++)
                 {
                     int index = passage.RegionIndices[block];
@@ -1737,9 +1737,11 @@ public sealed class SubtitleOverlay : Window
 
         // Only automatic styling is corrected; an explicit color or effect from the user is kept as chosen.
         if (backgroundPixels is not null) EnsureReadable(visuals, backgroundPixels, captureBounds,
-            // A caption fitted inside its own balloon sits on that balloon's paper; its outline is not busy art.
-            (index, bounds) => index >= 0 && index < regionStyles.Length && !regionStyles[index].ForegroundExplicit
-                && !regionStyles[index].EffectExplicit && !(sourceCovers[index] is { Plan: { Classification: SourceCoverClass.Plain } } own
+            // A caption fitted inside its own balloon sits on that balloon's paper; its outline is not busy art, so only
+            // its contrast is checked (false). Explicit choices are skipped (null).
+            (index, bounds) => index < 0 || index >= regionStyles.Length || regionStyles[index].ForegroundExplicit
+                || regionStyles[index].EffectExplicit ? null
+                : !(sourceCovers[index] is { Plan: { Classification: SourceCoverClass.Plain } } own
                     && Drawing.Rectangle.Inflate(own.Bounds, 2, 2).Contains(bounds)),
             cancellationToken);
 
@@ -2063,21 +2065,49 @@ public sealed class SubtitleOverlay : Window
     // Busy art or a steep gradient: frosted glass behind the text, built from the patched pixels so no source lettering
     // shows through.
     private static void EnsureReadable(List<(Border Border, Drawing.Rectangle Bounds)> visuals, byte[] pixels,
-        Drawing.Rectangle capture, Func<int, Drawing.Rectangle, bool> automatic, CancellationToken cancellationToken)
+        Drawing.Rectangle capture, Func<int, Drawing.Rectangle, bool?> automatic, CancellationToken cancellationToken)
     {
         foreach (var (border, bounds) in visuals)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (border.Child is not TextBlock text || border.Tag is not int owner || !automatic(owner, bounds)
-                || border.Uid is "association-badge" or "caption-box" or "caption-rotated" or "caption-stack"
-                || border.Background is SolidColorBrush { Color.A: > 0 } or ImageBrush || text.Foreground is not SolidColorBrush current) continue;
+            if (border.Child is not TextBlock text || border.Tag is not int owner || border.Uid == "association-badge"
+                || border.Background is ImageBrush || text.Foreground is not SolidColorBrush current
+                || automatic(owner, bounds) is not { } free) continue;
+            static double Luma(Color c) => 0.299 * c.R + 0.587 * c.G + 0.114 * c.B;
+            double ink = Luma(current.Color);
+            // Source colours are copied from the lettering, but the caption may sit on other ground: on its own plate,
+            // in its balloon or in a box, a fill that vanishes into the ground becomes black or white with the opposite
+            // outline (no white-on-white, no black-on-black).
+            bool plate = border.Background is SolidColorBrush { Color.A: > 0 };
+            if (plate || !free || border.Uid is "caption-box" or "caption-rotated" or "caption-stack")
+            {
+                double ground;
+                if (border.Background is SolidColorBrush { Color: { A: > 0 } fill }) ground = Luma(fill);
+                else
+                {
+                    var paper = Drawing.Rectangle.Intersect(bounds, capture);
+                    if (paper.Width < 4 || paper.Height < 4) continue;
+                    ground = ReadablePlacement.Underlay(Patched(visuals, pixels, capture, paper, border), paper.Width, paper.Height,
+                        new Drawing.Rectangle(0, 0, paper.Width, paper.Height)).Mean;
+                }
+                // Only a fill that vanishes is replaced; dark lettering on mid-grey paper is the source style and stays.
+                if (Math.Abs(ink - ground) >= 60) continue;
+                bool darkGround = ground < 128;
+                text.Foreground = darkGround ? Brushes.White : Brushes.Black;
+                if (plate) text.Effect = null;
+                else
+                {
+                    var edge = new DropShadowEffect { Color = darkGround ? Colors.Black : Colors.White, BlurRadius = 4, ShadowDepth = 0, Opacity = 1 };
+                    edge.Freeze();
+                    text.Effect = edge;
+                }
+                continue;
+            }
             var area = Drawing.Rectangle.Intersect(bounds, capture);
             if (area.Width < 4 || area.Height < 4) continue;
             int w = area.Width, h = area.Height;
             var under = Patched(visuals, pixels, capture, area, border);
             var (mean, unevenness) = ReadablePlacement.Underlay(under, w, h, new Drawing.Rectangle(0, 0, w, h));
-            var color = current.Color;
-            double ink = 0.299 * color.R + 0.587 * color.G + 0.114 * color.B;
             if (unevenness > 40)
             {
                 bool dark = mean < 110;

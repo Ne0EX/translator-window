@@ -36,18 +36,27 @@ internal static class ThaiPassageDistribution
 
     // ICU opportunities are legal layout proposals. Clause/phrase naturalness and names
     // still require independent Thai review; this helper cannot establish semantic quality.
-    internal static ImmutableArray<CanonicalTextSpan>[] Propose(string canonical, int blocks, CancellationToken token, IReadOnlyList<string>? protectedUnits = null)
+    internal static ImmutableArray<CanonicalTextSpan>[] Propose(string canonical, int blocks, CancellationToken token, IReadOnlyList<string>? protectedUnits = null,
+        IReadOnlyList<string>? lobes = null)
     {
+        // With the lobes' source text, the Thai is one utterance to share out: word breaks are allowed, and each lobe
+        // takes about its source share of the text.
+        bool words = lobes is not null;
+        if (lobes is not null && lobes.Count != blocks) throw new ArgumentException("One source text per lobe is required.");
+        double total = lobes?.Sum(lobe => Math.Max(1, lobe.Trim().Length)) ?? blocks;
+        var shares = Enumerable.Range(0, blocks).Select(index => lobes is null ? 1.0 / blocks : Math.Max(1, lobes[index].Trim().Length) / total).ToArray();
         if (blocks < 1 || blocks > 16 || string.IsNullOrWhiteSpace(canonical))
             throw new ArgumentException("Canonical text and one to sixteen visual blocks are required.");
         var graphemes = StringInfo.ParseCombiningCharacters(canonical).ToHashSet();
-        var words = SubtitleOverlay.ThaiWords(canonical, protectedUnits);
-        if (string.Concat(words) != canonical) throw new InvalidOperationException("Thai segmentation changed canonical text.");
+        // ICU glues punctuation or a space to the next Thai word (~~~…ไม่, …·… แล้ว); a pause there is a boundary of its own.
+        var tokens = SubtitleOverlay.ThaiWords(canonical, protectedUnits)
+            .SelectMany(word => System.Text.RegularExpressions.Regex.Split(word, @"(?<=[\p{P}\p{S}\s])(?=\p{L})")).ToArray();
+        if (string.Concat(tokens) != canonical) throw new InvalidOperationException("Thai segmentation changed canonical text.");
         int position = 0;
         var cuts = new List<(int Position, int Rank)>();
-        foreach (string word in words.Take(words.Length - 1))
+        for (int at = 0; at < tokens.Length - 1; at++)
         {
-            position += word.Length;
+            position += tokens[at].Length;
             if (!graphemes.Contains(position) || BoundUnit(canonical, position)) continue;
             string previous = canonical[..position].TrimEnd();
             // The model keeps source line breaks between lobes, so a break it emitted is the strongest boundary.
@@ -55,10 +64,15 @@ internal static class ThaiPassageDistribution
                 : previous.Length > 0 && ".!?;。！？…".Contains(previous[^1]) ? 0
                 : char.IsWhiteSpace(canonical[position - 1]) ? 1 : 2;
             string following = canonical[position..].TrimStart();
-            bool clause = new[] { "แต่", "เพราะ", "ดังนั้น", "แล้ว", "จึง", "เมื่อ", "ถ้า" }
+            bool clause = new[] { "แต่", "เพราะ", "ดังนั้น", "แล้ว", "จึง", "เมื่อ", "ถ้า", "หรือ", "และ" }
                 .Any(start => following.StartsWith(start, StringComparison.Ordinal));
             // Thai separates phrases and clauses with spaces, so a space is a natural boundary like a clause start.
+            // One utterance split across lobes may also break between words, never off a particle or a linking word.
             if (rank < 2 || clause) cuts.Add((position, Math.Min(rank, 1)));
+            // ICU breaks unknown names into one- or two-letter fragments (ซา|รา|เมะ); a cut beside one is a last resort.
+            // A possessive binds to the noun before it, so it never opens a lobe (ความรักของซาราเมะ).
+            else if (words && SubtitleLayout.BreakPenalty(tokens[at], tokens[at + 1]) < 1 && tokens[at + 1] is not ("ของ" or "แห่ง"))
+                cuts.Add((position, tokens[at].Trim().Length <= 2 || tokens[at + 1].Trim().Length <= 2 ? 3 : 2));
         }
         var ranked = cuts.OrderBy(cut => cut.Rank).ThenBy(cut => cut.Position).ToArray();
         var results = new List<ImmutableArray<CanonicalTextSpan>>();
@@ -86,8 +100,22 @@ internal static class ThaiPassageDistribution
         if (cuts.Count < blocks - 1) return Array.Empty<ImmutableArray<CanonicalTextSpan>>();
         Search(0);
         var rankAt = cuts.ToDictionary(cut => cut.Position, cut => cut.Rank);
+        // The fewest weak boundaries first (the model's own punctuation and spaces mark its pauses, even after a short
+        // interjection like อ้อ), then the closest fit to each lobe's share.
         return results.OrderBy(spans => spans.Skip(1).Sum(span => rankAt[span.Start]))
-            .ThenBy(spans => spans.Max(span => span.Length) - spans.Min(span => span.Length)).ToArray();
+            .ThenBy(spans => spans.Select((span, index) => Math.Abs(span.Length - shares[index] * canonical.Length)).Sum()).ToArray();
+    }
+
+    // A connected passage arrives as one whole translation; each lobe gets its share as its own phrase, so it is placed
+    // like any balloon. Without a usable break the passage keeps the measured group distribution.
+    internal static CanonicalPassageResult Lobes(CanonicalPassageResult passage, CancellationToken token = default)
+    {
+        var source = passage.Translation.Source.Blocks;
+        if (source.Length < 2 || !passage.BlockTexts.IsDefault || string.IsNullOrWhiteSpace(passage.Translation.Text)) return passage;
+        var spans = Propose(passage.Translation.Text, source.Length, token,
+            passage.ProtectedTargetUnits.IsDefault ? null : passage.ProtectedTargetUnits, source).FirstOrDefault();
+        return spans.IsDefault ? passage
+            : passage with { BlockTexts = ImmutableArray.CreateRange(spans.Select(span => LayoutText(span.Slice(passage.Translation.Text)))) };
     }
 
     // Defined layout separator: whitespace around a model line break displays as one space; spans stay exact.
@@ -111,7 +139,8 @@ internal static class ThaiPassageDistribution
         out int measured, CanonicalDistribution? previous = null, IReadOnlyList<string>? protectedUnits = null) where T : class
     {
         accepted = null; measured = 0;
-        var proposals = Propose(canonical.Text, canonical.Source.Blocks.Length, token, protectedUnits);
+        // A connected passage is one utterance translated whole, so a balanced word break beats one lobe holding it all.
+        var proposals = Propose(canonical.Text, canonical.Source.Blocks.Length, token, protectedUnits, canonical.Source.Blocks);
         if (previous is not null && previous.Translation == canonical)
         {
             previous.Validate();
