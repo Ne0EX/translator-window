@@ -143,6 +143,13 @@ The full three-manga read on `60cc3df` (2026-10-16), and what the user said whil
 - comic-days screen 01: the colour cover's big title was erased into glitchy colour streaks with no Thai.
 - Association badges (side text) still appear for readable narration (cd 03, ty 10, ty 21).
 
+Live re-read on `ac14f1b` (2026-10-17 00:00, `qa/sen-video4`, `cd-video4`, `ty-video4`, videos sent to the user; spot-checked, not fully scored):
+- Balloons now carry plain Thai on their own paper across all three manga; no glass or box plates inside balloons on the screens checked.
+- comic-days サウナと… / さすがにもう… now splits one clause per lobe live.
+- Still open: ty 09/17/21/25 merged lobes, cd 13 repeated clause, dark-panel narration (sen 10) still a dark glass plate with blur residue beside it, red emphasis drawn black (sen 31).
+- Side effect to confirm with the user: senmanga's chapter title (screen 02) now takes the borderless frosted plate instead of the bordered rectangle box the user asked for after the 8.5 video.
+- Timings: senmanga first caption 4.0 s median, all shown about 4.6 s; comic-days and tameshiyo about 5 s first, 10 to 11 s all.
+
 **Balloons keep their own shape (built 2026-10-16).** The balloon test in `Box` compared the cover with the OCR box, but the cover is the lettering footprint a few pixels inside it, so it never fired; balloons whose contour flood failed (tail gaps, cloud edges, colour lettering) took white or glass boxes. Now:
 - `ReadablePlacement.OnPaper` decides that lettering sits on paper inside drawn lines: the four sides read pale paper, 7 of 8 rays cross at least 4 px of it, 4 end at a sharp edge (outlines are anti-aliased grey at display scale; a soft gradient has no sharp edge), and the oval inscribed in the measured interior holds at most 3% ink apart from the lettering (real balloons measured 0 to 2.3%; speed lines, art and tree rules 6% and up).
 - Such lettering never takes a box or glass: its Thai is set plain (`caption-paper`, transparent, black) over the erased lettering, inside the measured interior, with a box edge that meets no ink outside the lettering, and it may shrink to 12 px. Without a qualified cover it keeps the earlier fit.
