@@ -1072,7 +1072,7 @@ def recognition_crops(image, region):
     return [crop for crop, _ in recognition_parts(image, region)]
 
 
-def visual_regions(image, regions, _depth=0, _paper_clip=None):
+def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
     """Keep recognition cuts as visual blocks only inside an observed joined contour."""
     result = []
     for region in regions:
@@ -1160,7 +1160,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None):
                     tx, ty, tw, th = cv2.boundingRect(np.uint8(part_ink))
                     ink_boxes.append((bx+tx, by+ty, tw, th))
             diagonal = any(b[0]+b[2] <= a[0] for a, b in zip(ink_boxes, ink_boxes[1:]))
-        if diagonal:
+        if diagonal or _corners:
             # Find a unique lettering partition; ordinary speech tails add concavities too.
             contour = max(contours, key=cv2.contourArea)
             hull = cv2.convexHull(contour, returnPoints=False)
@@ -1210,14 +1210,24 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None):
                     for side in sides:
                         tx, ty, tw, th = cv2.boundingRect(np.uint8(side))
                         lettering.append((x+tx, y+ty, tw, th))
-                    lettering.sort(key=lambda box: -box[0])
-                    if (len(lettering) == 2 and lettering[0][1] < lettering[1][1]
-                            and lettering[1][0]+lettering[1][2] <= lettering[0][0]):
-                        shortest_clear = min(shortest_clear, length)
-                        if lettering not in candidates:
-                            candidates.append(lettering)
-                            positive_first = cv2.boundingRect(np.uint8(sides[0]))[0] > cv2.boundingRect(np.uint8(sides[1]))[0]
-                            candidate_lines.append((a, b, positive_first))
+                    positive, negative = lettering
+                    # Reading order: the right lobe first when the lobes sit side by side; the upper box first when
+                    # stepped narration boxes stack.
+                    if negative[0]+negative[2] <= positive[0]:
+                        positive_first = True
+                    elif positive[0]+positive[2] <= negative[0]:
+                        positive_first = False
+                    elif positive[1]+positive[3] <= negative[1]:
+                        positive_first = True
+                    elif negative[1]+negative[3] <= positive[1]:
+                        positive_first = False
+                    else:
+                        continue
+                    lettering = [positive, negative] if positive_first else [negative, positive]
+                    shortest_clear = min(shortest_clear, length)
+                    if lettering not in candidates:
+                        candidates.append(lettering)
+                        candidate_lines.append((a, b, positive_first))
             # Neutral paper touching the viewport proves no continuation. Only an
             # observed lettering-partition neck makes an open association unresolved.
             if open_support and shortest_clear < float('inf'):
@@ -1262,6 +1272,10 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None):
                 continue
             rows = np.flatnonzero(band == band.min())+lo
             cut = int(np.median(rows))+y0
+            # A neck is narrower than the paper on both sides; a balloon that only tapers toward one end is not.
+            above, below = widths[lo:cut-y0], widths[cut-y0+1:hi]
+            if not len(above) or not len(below) or band.min() >= .85*min(above.max(), below.max()):
+                continue
             # A lobe neck may have border ink at its sides, never lettering across its center. The narrowest row can
             # graze the last glyph of a lobe; any clear row within the narrow part of the neck marks the same cut.
             def clear(row):
@@ -1302,6 +1316,11 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None):
             tx, ty, tw, th = cv2.boundingRect(np.uint8(ink))
             lettering.append((bx+tx, by+ty, tw, th))
         if len(boxes) < 2 or len(boxes) > 16 or len(lettering) != len(boxes):
+            if not diagonal and not _corners and len(parts) >= 2:
+                # Stepped narration boxes overlap into one paper shape that widens where they meet, so no row pinches;
+                # their concave corners can still show the neck.
+                result.extend(visual_regions(image, [region], _depth, _paper_clip, _corners=True))
+                continue
             result.append(region)
             continue
         passage = f'joined:{x}:{y}'

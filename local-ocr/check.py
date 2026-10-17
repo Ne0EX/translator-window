@@ -454,6 +454,18 @@ def check_visual_blocks():
         image[top:top+90, left:left+9] = 0
     joined = worker.visual_regions(image, [dict(x=135, y=135, width=200, height=110)])
     assert len(joined) == 2 and joined[0]['x'] > joined[1]['x'], 'Lobes joined along a wide, shallow notch are two balloons.'
+    stepped = np.full((420, 460, 3), 100, np.uint8)
+    for x0, y0, x1, y1 in [(200, 40, 340, 210), (140, 190, 290, 380)]:
+        stepped[y0:y1, x0:x1] = 0
+    for x0, y0, x1, y1 in [(200, 40, 340, 210), (140, 190, 290, 380)]:
+        stepped[y0+3:y1-3, x0+3:x1-3] = 255
+    for left, tops in [(300, range(60, 170, 22)), (270, range(60, 170, 22)), (240, range(60, 170, 22)),
+                       (230, range(220, 340, 22)), (200, range(220, 340, 22))]:
+        for top in tops:
+            stepped[top:top+14, left:left+11] = 0
+    boxes = worker.visual_regions(stepped, [dict(x=200, y=60, width=111, height=278)])
+    assert [(b['x'], b['y'], b['passageOrder']) for b in boxes] == [(240, 60, 0), (200, 220, 1)], \
+        'Stepped narration boxes that overlap into one shape are two blocks, the upper box first.'
     from unittest.mock import patch
     with patch.object(worker.cv2, 'convexityDefects', side_effect=cv2.error('non-monotonic hull')):
         assert worker.visual_regions(original, [region]) == [region], 'Invalid contours must preserve the unsplit source region.'
