@@ -997,6 +997,7 @@ internal static class Program
         Console.WriteLine("PASS: progressive/final/non-manga dispatch distinguishes missing/blank/unknown/clipped source from complete text in clipped borders.");
         await CheckInvalidPassageMembership();
         await CheckPassageSourceChange();
+        await CheckMergedProgressiveReads();
         await CheckVerifiedClippedPassage();
         await CheckFreshZoomPassage();
         await CheckAtomicPublication();
@@ -1172,6 +1173,30 @@ internal static class Program
             }
         }
         Console.WriteLine("PASS: over16 blocks and duplicate order fail at the session boundary without partial captions.");
+    }
+
+    static async Task CheckMergedProgressiveReads()
+    {
+        var overlay = new SubtitleOverlay();
+        var statuses = new List<string>();
+        using var cancellation = new CancellationTokenSource();
+        ScreenCapture.Marker = 23;
+        var running = new LiveTranslationSession(new LocalTranslator(), overlay, statuses.Add)
+            .RunAsync(() => new Rectangle(80, 60, 600, 300), "ja-comic", "th", SubtitleStyle.Overwrite, 6,
+                cancellation.Token, hideOriginals: true);
+        try
+        {
+            await Until(() => statuses.Any(status => status.Contains("2 translated blocks")), running);
+            Require(!running.IsFaulted, "A duplicate read merged after progress must not end the session.");
+        }
+        finally
+        {
+            cancellation.Cancel();
+            try { await running; } catch (OperationCanceledException) { }
+            overlay.Close();
+            ScreenCapture.Marker = 1;
+        }
+        Console.WriteLine("PASS: a duplicate read merged after progressive OCR is translated from the final regions.");
     }
 
     static async Task CheckPassageSourceChange()
@@ -1558,6 +1583,15 @@ namespace Translumo.Local
             Func<IReadOnlyList<TextRegion>, Task> progress)
         {
             LastBitmap = bitmap;
+            if (ScreenCapture.Marker == 23)
+            {
+                // One column read twice: progress reports both reads, the final result merges them into one.
+                TextRegion Read(string text, int x) => new(text, new Rectangle(x, 100, 85, 45), TextCompleteness: SourceCompleteness.Complete,
+                    MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed);
+                var reads = new[] { Read("7-A", 30), Read("7-B", 160), Read("7-B2", 170) };
+                await progress(reads);
+                return (reads.Take(2).ToArray(), true);
+            }
             if (ScreenCapture.Marker is >= 10 and <= 20)
             {
                 var incomplete = Regions(bitmap);

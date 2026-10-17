@@ -941,6 +941,14 @@ public sealed class LiveTranslationSession
         var ocrResult = progressiveOcr
             ? await _ocr.RecognizeFrameProgressiveAsync(bitmap, source, token, knownRegions, RecognizedProgressAsync)
             : await _ocr.RecognizeFrameAsync(bitmap, source, token, knownRegions);
+        // Reads of one column merged after progress (duplicates) shorten the final list: its indices no longer match the
+        // progressive ones, so the final regions are translated afresh (the translator's cache makes repeats cheap).
+        if (progressiveRegions is not null && progressiveRegions.Length != ocrResult.Regions.Count)
+        {
+            await _overlay.Dispatcher.InvokeAsync(() => canonicalPassages.Clear());
+            progressiveRegions = null;
+            progressiveTranslations = null;
+        }
         IReadOnlyList<TextRegion> regions = progressiveRegions ?? ocrResult.Regions;
         if (progressiveRegions is not null)
             for (int index = 0; index < progressiveRegions.Length; index++)
