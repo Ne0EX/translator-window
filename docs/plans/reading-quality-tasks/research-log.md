@@ -207,6 +207,19 @@ Related records, which hold the detail this log only points to:
   - Joining lobes with no separator lost vocatives (オタケイ).
 - **Open.** Not live-verified yet. Next is the resolution plan's order: overlapping OCR boxes sent to side badges; the cd 21 empty spread (a scan never retried after a restore); stepped narration merged by OCR; 12–13 px comic-days Thai; syllable-stacked balloons; mid-word wraps; dark narration plates; titles.
 
+**2026-10-17, live comic-days read on `f1b9430` (`qa/cd-video5`, video sent).**
+- **Live result.** Connected bubbles split per lobe in Thai order, and the screen-13 repeat is gone. Screen 21 (the spread after カリカリ) still shows no Thai.
+- **User said.** One translation never appeared (the stepped narration 大学入った… / 夢も諦めて…, which went to badges 6/7). One balloon's two clauses sat side by side at the top. One balloon got a grey plate and was not split.
+- **Built** (`f86473c`):
+  - The OCR paper mask is opened 3x3, so screentone dot gaps no longer join a balloon to the panel.
+  - A neck must leave 15% of the lettering on each side, so a corner-to-tail line that clips one glyph no longer vetoes the real neck.
+  - Each connected lobe's Thai is fitted around its own lettering.
+  - The balloon flood treats a one-pixel channel between tone pixels as tone, not paper.
+  - The eraser and the flat cover refuse a box that is mostly lighter than its ring.
+  - One column read twice keeps its larger read.
+- **Measured.** The 4 live frames replay clean. On the 20 comic-days connected views, small captions went 12→9 and margin captions 13→11. Art hidden rose 77k→99k px because one display line is now in a source-size paper box. check-all 14 of 14.
+- **Open.** The cd 21 empty spread; tameshiyo merged lobes (a different shape); text lettered outside a balloon, like さけがマズくなる, stays in Japanese (styled text, part of the auto-styling feature); 12–13 px comic-days Thai.
+
 ## Open, by harm to reading (2026-10-17)
 
 1. Connected bubbles and caption contrast: built and replay-verified, not yet live-verified.
