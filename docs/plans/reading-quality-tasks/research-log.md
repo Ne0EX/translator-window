@@ -220,6 +220,19 @@ Related records, which hold the detail this log only points to:
 - **Measured.** The 4 live frames replay clean. On the 20 comic-days connected views, small captions went 12→9 and margin captions 13→11. Art hidden rose 77k→99k px because one display line is now in a source-size paper box. check-all 14 of 14.
 - **Open.** The cd 21 empty spread; tameshiyo merged lobes (a different shape); text lettered outside a balloon, like さけがマズくなる, stays in Japanese (styled text, part of the auto-styling feature); 12–13 px comic-days Thai.
 
+**2026-10-17, all-bubble local audit** (commits `07139e0`, `139c097`, `7d0aee2`, user request: "rerun all bubble in local first").
+- **Ran.** A real-model replay of every saved view: 196 views, made up of comic-days live frames from cd-video5/6 (49), cd-survey (53), ty-survey (23), sen-survey (39) and sen-live (32). `scratchpad/lobe_audit.py` lists every connected passage with its Japanese and Thai per lobe. It flags lobes without on-page Thai, margin badges, one lobe holding everything, and repeats. It also flags single regions whose columns step down like merged lobes, and makes contact sheets for review by eye.
+- **Fixed along the way.**
+  - Stepped narration boxes now split, including a narrow box stacked on a wider one.
+  - Small lobes are kept (そうそう, a column of dots): the 15% ink rule now only applies to the veto.
+  - Tapering balloons are no longer cut.
+  - Balloons whose paper runs into white art are no longer left untranslated as "unresolved".
+  - Marks-only lobes (……, ?, ~~~…) show their own marks.
+  - Thai is never cut off right after a leading "…".
+  - Lobe shares count letters only, and common two-letter words are not name fragments.
+- **Result.** 178 connected passages: 177 split one clause per lobe. The remaining one is the source's own はあっ。/ はあっ。, which is correct. No lobe falls to margin badges or is left empty. Single-region suspects were checked by eye and are genuine single balloons (open tameshiyo balloons with two sentences, coloured display lines). The only replay check failure left is ty-survey view 22, which also fails on the baseline.
+- **Open.** Not yet live-verified. Cramped narrow-lobe text (ty 13). The まずい→ไม่อร่อย kind of model slips.
+
 ## Open, by harm to reading (2026-10-17)
 
 1. Connected bubbles and caption contrast: built and replay-verified, not yet live-verified.
