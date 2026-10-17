@@ -241,6 +241,18 @@ Related records, which hold the detail this log only points to:
 - **Measured.** Cramped captions: comic-days 31→26, tameshiyo 32→27, senmanga unchanged. Connected passages still all split. check-all 14 of 14.
 - **Open.** Open, sketchy balloons (tameshiyo view 8) still wrap narrow, because their paper fill cannot close and so the fitter only sees the lettering footprint.
 
+**2026-10-18, quality round before the next live read** (`238762f`; user: "continue fixing first until reaching proper quality").
+- **Built.**
+  - Open, sketchy balloon lobes may use their measured interior, while keeping atomic publication.
+  - Chapter headings get a ruled rectangle box at 1.5x the body size at most.
+  - Line wraps avoid bad breaks, counting one as an extra line, and never split a word beside an ICU fragment.
+  - Light narration on fairly dark ground is set bare with an outline.
+  - The grammar now also forbids Hangul and CJK punctuation.
+  - Term sheet: 椿月実 → สึบากิ มิโนริ, 椿月 → สึบากิ, オタケイ → โอตาเคย์.
+- **Tried and dropped.** Thai at 1.3x the measured lettering size. Small captions went 17→44, cramped 22→49, and dense pages hit "not enough space". The real limit is room: Thai is longer than the Japanese, so a bigger font needs a wider area, not a bigger number.
+- **Measured.** Every connected passage still splits per lobe in all five sets. Comic-days cramped captions 22→23; small and margin unchanged. check-all 14 of 14.
+- **Open.** Balloon Thai is still about half the source glyph size. Sound-effect plates (カアア) belong to the auto-styling feature. The cd 21 empty spread only reproduces live.
+
 ## Open, by harm to reading (2026-10-17)
 
 1. Connected bubbles and caption contrast: built and replay-verified, not yet live-verified.
