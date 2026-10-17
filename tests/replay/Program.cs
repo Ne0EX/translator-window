@@ -1899,9 +1899,9 @@ internal static partial class Program
         _processingMeasurement?.Record("renderer-result", new { captionCount = result.Items.Count(item => item.Kind == "caption"), fonts = result.Items.Where(item => item.Kind == "caption").Select(item => new { item.Typeface, item.FontWeight, item.FontSize }).Distinct().ToArray() });
         if (diagnostics is not null) WriteDiagnostics(diagnostics, fixture, frame, result, "complete-processing");
         // Joined passage members carry no per-region text; their captions together must show the whole passage.
-        // A lobe of only dots shows its own "…", so ellipsis marks are not counted as passage text.
+        // A lobe of only marks (……, ?) shows its own marks, so punctuation is not counted as passage text; words are.
         string Squash(string text) => string.Concat(text.Where(character => !char.IsWhiteSpace(character)
-            && character is not ('…' or '.' or '・' or '·' or '･')));
+            && !char.IsPunctuation(character) && character is not ('~' or '〜' or '･')));
         var joined = canonical.Where(passage => passage.RegionIndices.Length > 1).ToArray();
         foreach (var passage in joined)
         {
