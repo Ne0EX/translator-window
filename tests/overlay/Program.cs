@@ -989,7 +989,8 @@ internal static class Program
         foreach (var (name, expected) in new[] {
                      ("นากาดาโนอิราสุเมะ", "นา|กา|ดา|โน|อิ|รา|สุ|เมะ"), ("ดานิชิ", "ดา|นิ|ชิ"), ("อาริคโบเค", "อา|ริค|โบ|เค"),
                      ("กูยุค", "กู|ยุค"), ("มองเค", "มอง|เค"), ("กษัตริย์แห่งดานิชิ", "กษัต|ริย์|แห่ง|ดา|นิ|ชิ"),
-                     ("ราชแห่งวันลีขาว", "ราช|แห่ง|วัน|ลี|ขาว"), ("คนดี", "คน|ดี"), ("ท่านโอโฮ", "ท่าน|โอ|โฮ") })
+                     ("ราชแห่งวันลีขาว", "ราช|แห่ง|วัน|ลี|ขาว"), ("คนดี", "คน|ดี"), ("ท่านโอโฮ", "ท่าน|โอ|โฮ"),
+                     ("ใจชอบ", "ใจ|ชอบ"), ("ไม่มี", "ไม่|มี"), ("ทำตาม", "ทำ|ตาม") })
             Require(string.Join("|", SubtitleOverlay.ThaiSyllables(name)) == expected,
                 $"{name} must split into spoken syllables {expected}, got {string.Join("|", SubtitleOverlay.ThaiSyllables(name))}.");
         const int width = 900, height = 600;

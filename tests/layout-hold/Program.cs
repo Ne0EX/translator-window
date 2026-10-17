@@ -50,6 +50,12 @@ internal static class Program
                 && !stillHash.AsSpan().SequenceEqual(changedHash)
                 && NegativeStrideFingerprintMatches(),
                 "Row hashing must preserve positive-stride digests, changed pixels, and logical negative-stride rows.");
+            // 100 and 144 changed pixels of 10,000: under a tenth, so a still page restores; a turned page does not.
+            using var turned = (Bitmap)still.Clone();
+            using (var page = Graphics.FromImage(turned)) page.FillRectangle(Brushes.White, 0, 0, 40, 40);
+            Require(LiveTranslationSession.PageReplaced(still, turned, 0) && !LiveTranslationSession.PageReplaced(still, turned, 24)
+                && !LiveTranslationSession.PageReplaced(still, changed, 0),
+                "A turned page under unmoved held text must rescan; a scroll or a small change must still restore.");
         }
         using (var regionBitmap = new Bitmap(1200, 800, PixelFormat.Format32bppArgb))
         {

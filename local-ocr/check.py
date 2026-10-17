@@ -214,12 +214,34 @@ def check_chart_split():
     assert [item["x"] for item in output[:3]] == sorted(item["x"] for item in output[:3])
     assert np.array_equal(image, before), "Chart refinement modified source pixels"
     assert worker.split_chart_regions(image, [dialogue]) == [dialogue]
+    # Stepped narration: a text column with no connector inside the same region must not be dropped by a partial split.
+    stepped = image.copy()
+    for index, top in enumerate(range(150, 250, 8)):
+        cv2.rectangle(stepped, (420 + (index % 2) * 8, top), (428 + (index % 2) * 8, top + 6), (0, 0, 0), -1)
+    wide = {"x": 125, "y": 125, "width": 330, "height": 130, "vertical": True}
+    assert worker.split_chart_regions(stepped, [wide]) == [wide], worker.split_chart_regions(stepped, [wide])
     # A nearby stem in the gap must not attach to both adjacent text columns.
     stem, bar = [(1516, 786, 2, 18, 31)], [(1306, 785, 509, 6, 3052)]
     assert worker._chart_connector_bars((1463, 803, 41, 82, 368), stem, bar, 1) == []
     assert worker._chart_connector_bars((1505, 803, 38, 82, 425), stem, bar, 1) == []
     assert worker._chart_connector_bars((1505, 803, 38, 82, 425), stem, [(1306, 785, 509, 2, 1018)], 1) == [0]
     print("PASS: thin chart connectors split labels; gap stems and thick panel borders cannot attach narration columns.")
+
+
+def check_line_parts():
+    import numpy as np
+    import worker
+
+    # A web title over its small date line (28 px, 18 px gap, 16 px) is recognized line by line; one line stays whole.
+    image = np.full((120, 560, 3), 255, np.uint8)
+    image[20:48, 40:480] = 0
+    image[66:82, 40:200] = 0
+    region = {"x": 30, "y": 15, "width": 500, "height": 75}
+    parts = [bounds for _, bounds in worker.recognition_parts(image, region)]
+    assert len(parts) == 2 and parts[0][3] + parts[1][3] == 75 and 48 <= parts[1][1] <= 66, parts
+    image[66:82] = 255
+    assert len(worker.recognition_parts(image, region)) == 1
+    print("PASS: a wide block's lines of different sizes are recognized one line at a time.")
 
 
 def check_joined_crops():
@@ -781,6 +803,7 @@ def main():
         check_progress_protocol()
         check_passage_evidence()
         check_chart_split()
+        check_line_parts()
         check_joined_crops()
         check_long_column_glyph_gap()
         check_open_balloon_independent()

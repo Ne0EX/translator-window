@@ -731,7 +731,7 @@ def split_chart_regions(image, regions):
                 context_boxes = [(left + bx, top + by, bw, bh, count)
                                  for bx, by, bw, bh, count in _chart_text_boxes(
                                      context, context_h | context_v, scale)]
-                best = (attached, context_boxes, verticals, horizontals, scale)
+                best = (attached, context_boxes, verticals, horizontals, scale, global_boxes)
         if best is not None:
             seeds.append((index, region, *best))
     if not seeds:
@@ -739,7 +739,7 @@ def split_chart_regions(image, regions):
 
     seed_indexes = {seed[0] for seed in seeds}
     replacements = {}
-    for index, region, attached, context_boxes, verticals, horizontals, scale in seeds:
+    for index, region, attached, context_boxes, verticals, horizontals, scale, seed_boxes in seeds:
         labels = list(attached)
         if len(attached) <= 3:
             labels.extend(box for box in context_boxes if _chart_has_stem(box, verticals, scale))
@@ -773,7 +773,11 @@ def split_chart_regions(image, regions):
             {"x": bx, "y": by, "width": bw, "height": bh, "vertical": True}
             for bx, by, bw, bh, _ in sorted(accepted, key=lambda item: (item[1], item[0]))
         ]
-        if len(recovered) >= 2:
+        # Stepped narration boxes can pass as chart bars and attach only some columns; a split that leaves a column of
+        # the region's own text outside every label would erase that text unread, so keep the region instead.
+        covered = all(sum(overlap(box, (label["x"], label["y"], label["width"], label["height"])) for label in recovered)
+                      >= .5 * box[2] * box[3] for box in seed_boxes)
+        if len(recovered) >= 2 and covered:
             replacements[index] = recovered
 
     output = []
@@ -1061,6 +1065,16 @@ def recognition_parts(image, region, all_separators=False):
                     cut = int(rows[np.argmin(np.abs(rows - cut))])
                 if cut-cuts[-2] >= width/2 and height-cut >= width/2:
                     cuts.insert(-1, cut)
+    elif width >= height * 3 and height >= 24:
+        # A wide block of horizontal lines (a web title over its small date line): recognize each line on its own, so
+        # the small line is not misread at the large line's scale. A cut needs a clear gap of half the shorter line.
+        ink_rows = np.any(cv2.cvtColor(image[y:y + height, x:x + width], cv2.COLOR_BGR2GRAY) < 160, axis=1)
+        edges = np.flatnonzero(np.diff(np.r_[0, ink_rows.astype(np.int8), 0]))
+        lines = list(zip(edges[::2], edges[1::2]))
+        for (top, bottom), (next_top, next_bottom) in zip(lines, lines[1:]):
+            if next_top - bottom >= max(6, min(bottom - top, next_bottom - next_top) / 2) \
+                    and min(bottom - top, next_bottom - next_top) >= 8:
+                cuts.insert(-1, int((bottom + next_top) // 2))
     return [(image[max(0, y + start - (8 if start == 0 else 0)):
                   min(image.shape[0], y + stop + (8 if stop == height else 0)),
                   max(0, x - 8):min(image.shape[1], x + width + 8)],
@@ -1183,6 +1197,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
             total_ink = np.count_nonzero(ink)
             candidates = []
             candidate_lines = []
+            candidate_pinch = []
             shortest_neck = shortest_clear = float("inf")
             for index, a in enumerate(corners):
                 for b in corners[index+1:]:
@@ -1203,10 +1218,11 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
                     shortest_neck = min(shortest_neck, length)
                     # A neck pinches: each lobe is wider along the cut than the cut itself. Two columns of one
                     # balloon (a thought cloud's scallops give it concave corners) only have a full-height gap.
-                    # Lobes joined along a wide, shallow notch pinch less: 1.33x the cut suffices.
+                    # Lobes joined along a wide, shallow notch pinch less: 1.33x the cut suffices (a scalloped cloud reaches 1.30).
                     across = ((paper_x-a[0])*dy - (paper_y-a[1])*dx)/length
                     along = ((paper_x-a[0])*dx + (paper_y-a[1])*dy)/length
-                    if any(np.ptp(along[side]) * .75 < length for side in (across > 0, across < 0) if np.any(side)):
+                    spans = [np.ptp(along[side]) for side in (across > 0, across < 0) if np.any(side)]
+                    if any(span * .75 < length for span in spans):
                         continue
                     lettering = []
                     for side in sides:
@@ -1230,21 +1246,25 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
                     if lettering not in candidates:
                         candidates.append(lettering)
                         candidate_lines.append((a, b, positive_first))
+                        candidate_pinch.append(min(spans) / length)
             # Neutral paper touching the viewport proves no continuation. Only an
             # observed lettering-partition neck makes an open association unresolved.
             if open_support and shortest_clear < float('inf'):
                 region = dict(region, containerCompleteness='Incomplete' if clipped_view else 'Unknown',
                               membershipEvidence='Unknown', membershipConfidence='Unknown')
             # A wider tail cut cannot bypass lettering across the actual narrower neck.
-            if len(candidates) != 1 or shortest_clear != shortest_neck:
+            if not candidates or shortest_clear != shortest_neck:
                 result.append(region)
                 continue
-            lettering = candidates[0]
+            # Several clear cuts (a three-lobe balloon, or a neck plus a tail): take the deepest pinch; the recursion
+            # below finds any further neck inside each lobe.
+            best = max(range(len(candidates)), key=lambda index: candidate_pinch[index])
+            lettering = candidates[best]
             # Revisit only source-verified children, bounded by the passage budget.
             # A nested neck may expose a third lobe; recognition cuts alone cannot.
             if _depth < 4:
                 children = []
-                a, b, positive_first = candidate_lines[0]
+                a, b, positive_first = candidate_lines[best]
                 yy_support, xx_support = np.indices(silhouette.shape)
                 distance_support = (xx_support-a[0])*(b[1]-a[1]) - (yy_support-a[1])*(b[0]-a[0])
                 for child_index, box in enumerate(lettering):

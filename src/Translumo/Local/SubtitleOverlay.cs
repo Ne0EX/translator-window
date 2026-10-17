@@ -1003,7 +1003,8 @@ public sealed class SubtitleOverlay : Window
             seed.Intersect(new Drawing.Rectangle(0, 0, width, height));
             if (rotate && (rule is null || seed.Height < 3 * seed.Width || value.Contains('\n') || Glyphs(value) > 12)) return null;
             var syllables = stack ? ThaiSyllables(value) : [];
-            if (stack && (syllables.Length is < 2 or > 10 || value.Contains('\n'))) return null;
+            // Like a rotation, a syllable stack is for a label in a ruled frame; in a balloon it reads as scraps (ทำ/ตาม/ใจช).
+            if (stack && (rule is null || syllables.Length is < 2 or > 10 || value.Contains('\n'))) return null;
             // The page size, or for display lettering outside the body sizes, the source's own glyph scale.
             double target = plannedSizes.TryGetValue(index, out var planned) ? planned
                 : letterHeights.TryGetValue(index, out var measured) ? measured : Math.Min(source.Width, source.Height) * scaleY * 0.8;
@@ -2374,6 +2375,8 @@ public sealed class SubtitleOverlay : Window
         static bool Following(char c) => c is 'ะ' or 'า' or 'ำ' or 'ๅ';
         static bool Mark(char c) => c is 'ั' or >= 'ิ' and <= 'ฺ' or >= '็' and <= '๎';
         static bool Vowel(char c) => Leading(c) || Following(c) || c is 'ั' or >= 'ิ' and <= 'ู' or '็';
+        // ใ, ไ and ำ syllables carry their own final sound: the next consonant opens a new syllable (ใจ|ชอบ, not ใจช|อบ).
+        static bool Closed(string unit) => unit.Any(c => c is 'ใ' or 'ไ' or 'ำ');
         var units = new List<string>();
         for (int at = 0; at < value.Length;)
         {
@@ -2400,9 +2403,9 @@ public sealed class SubtitleOverlay : Window
             }
             else if (vowel && !Leading(unit[0]) && syllables.Count > 0 && syllables[^1].Bare)
             {
-                var last = syllables[^1]; syllables[^1] = (last.Text + unit, true, false, false);
+                var last = syllables[^1]; syllables[^1] = (last.Text + unit, true, Closed(unit), false);
             }
-            else syllables.Add((unit, vowel, false, !vowel));
+            else syllables.Add((unit, vowel, Closed(unit), !vowel));
         }
         return syllables.Select(syllable => syllable.Text).ToArray();
     }

@@ -292,11 +292,16 @@ public sealed class LiveTranslationSession
                                 var analysis = await AnalyzeScrollAsync(motionFrame, bitmap, candidate.Regions,
                                     candidate.OcrProofs, checkEquivalent: false, token, tryExactShift: true);
                                 token.ThrowIfCancellationRequested();
+                                bool pageReplaced = false;
+                                if (analysis is { Shift: 0 })
+                                    using (var before = BitmapFromSnapshot(motionFrame))
+                                        pageReplaced = PageReplaced(before, bitmap, 0);
                                 if (_navigation is { } navigationAfterRestoreAnalysis
                                     && (navigationAfterRestoreAnalysis.Generation != navigationGeneration
                                         || navigationAfterRestoreAnalysis.IsActive)) continue;
                                 if (expectedVersion == _version && ReferenceEquals(motionTranslation, candidate)
                                     && candidate.Bounds == bounds.Value && analysis is not null
+                                    && !pageReplaced
                                     && TryApplyScroll(candidate, analysis, out var restored)
                                     && HasCompleteOcrProofs(bitmap, restored))
                                 {
@@ -1075,6 +1080,11 @@ public sealed class LiveTranslationSession
         }
         finally { bitmap.UnlockBits(data); ArrayPool<byte>.Shared.Return(bytes); }
     }
+
+    // A page turn leaves the held regions (web text around the reader) in place but swaps the page: a restore with no
+    // scroll while over a tenth of the frame changed is a new page and needs a fresh scan.
+    internal static bool PageReplaced(Bitmap before, Bitmap after, int shift) => shift == 0 && before.Size == after.Size
+        && MeaningfullyDifferent(before, after, after.Width * after.Height / 10);
 
     // ponytail: Ignore fewer than 128 visibly changed pixels; lower this if tiny readable glyph edits are missed.
     internal static bool MeaningfullyDifferent(Bitmap first, Bitmap second, int threshold = 128)

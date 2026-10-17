@@ -212,6 +212,78 @@ Open:
 
 ## Next moves, in order
 
+### Quality improvement loop, round 1 (2026-10-18, in progress, UNCOMMITTED)
+
+The user asked for a repeating loop and named it the **quality improvement loop**: fix, then local QA, then a live read, with a QA subagent grading each batch and a resolving subagent ranking fixes. The playbook is `.agents/skills/quality-improvement-loop/SKILL.md` in the main checkout (also uncommitted there). Running the loop is the user's go for one live read per round.
+
+- **Batch graded.** Live comic-days read `qa/cd-video7` (build `238762f`). The QA subagent scored it **7.29/10**:
+
+  | Dimension | Mean |
+  |---|---|
+  | coverage | 8.42 |
+  | translation | 5.81 |
+  | fit | 7.23 |
+  | legibility | 8.27 |
+  | styling | 6.81 |
+  | cleanliness | 7.23 |
+
+  - Timings: median first caption 4.93 s, median all shown 10.32 s.
+  - The scorecard is `qa/cd-video7/run/judge/scorecard.md`.
+  - The 26 captures are now the replay set `qa/cd-live7`, with views v00..v25 = screens 01..26. Its baseline output is `out-base`.
+- **Fixes in the working tree** (product worktree, not committed):
+  1. **Screen 21 empty spread (live-only).** It was a session bug, not OCR: a zero-shift restore after a page turn kept the old web-text captions.
+     - Fix: `LiveTranslationSession.PageReplaced` rejects the restore when the scroll shift is 0 and more than 10% of the frame changed.
+     - Test: `tests/layout-hold` (PageReplaced cases).
+  2. **Screen 3 stepped narration erased.** `split_chart_regions` replaced a stepped box with only the chart-attached labels.
+     - Fix: it now keeps the region unless the labels cover every seed text box.
+     - Test: `local-ocr/check.py` check_chart_split, stepped case.
+  3. **Screen 22, and the …ん? merge on screen 3.** `visual_regions` gave up when it found more than one clear cut.
+     - Fix: it now takes the cut with the deepest pinch (`candidate_pinch`).
+     - Test: no unit case yet; it is covered by the `cd-live7` lobe audit.
+  4. **Screen 15 syllable-scrap column.**
+     - Fix: syllable stacks are now allowed only inside a ruled frame (`rule is null` returns null), and ใ, ไ and ำ syllables count as closed (ใจ|ชอบ).
+     - Test: `tests/overlay` CheckForcedLabels.
+  5. **Web title box swallowing the date line.**
+     - Fix: `recognition_parts` cuts a wide block at clear row gaps of at least half the shorter line, so each line is recognized on its own.
+     - Test: `check_line_parts`.
+  - **Rejected:** relaxing the neck pinch from 1.33x to 1.25x for screen 6's top balloon. A scalloped thought cloud reaches 1.295 and the cloud assert fails, so the ratio stays at `.75`. Screen 6's bottom three-lobe balloon is deferred too: a diagonal between notches of two necks vetoes the clean cut.
+- **Verified.** All 15 `local-ocr/check.py` checks pass, and the app builds (Release, 0 errors).
+- **Was running at handoff.** `bash ../qa/tools/round.sh r12 "cd-live7=base cd-survey=r11 cd-live-all=r10 ty-survey=r10 sen-survey=r10 sen-live=r10"`, followed by `check-all`.
+  - Results land in `qa/<set>/out-r12/` (`audit.txt`, `lobes.png` and `suspects.png` from `qa/tools/lobe_audit.py`) and `qa/metrics-r12.txt`.
+  - If they are missing, rerun the same command. It rebuilds the replay tool into `qa/replay-build`; the old scratchpad `replay-out` was stale and lacked Tesseract.
+- **r12 results (finished after the handoff was first written).**
+  - All 14 check-all steps pass.
+  - The lobe audits are all OK:
+    - cd-live7 40/40, with v21 fixed (only v05 is still flagged);
+    - cd-survey 58/58;
+    - cd-live-all 71/71;
+    - sen-survey 18/18;
+    - sen-live 16/16;
+    - ty-survey 20/21, where the other is the source's own repeated clause.
+  - The ty-survey view-22 "did not reach a caption" failure is the known baseline failure.
+  - Metrics, r12 against the baseline:
+    - **ruled rose by 1** on cd-live7 (1 → 2) and on cd-live-all (2 → 3);
+    - sen-live margin 3 → 4, but small 12 → 8;
+    - ty-survey small 20 → 19;
+    - cd-survey art 437k → 471k.
+  - The added ruled caption is the recovered screen 3 narration (cd-live7 trial-03, "และก็ยอมแพ้ต่อความฝัน…" at 12 px). The three stepped boxes are now read, but as one region, so the Thai runs across the box rules.
+  - Before committing, either split that region per box (stepped-box lobe split in `visual_regions`) or accept it as better than the old blank erase. The user decides.
+  - A Codex delegation (`codex exec -s workspace-write`) died with "Failed to create unified exec process: helper_unknown_error". It changed nothing.
+- **Next steps.**
+  1. Check r12:
+     - every connected passage is OK in each `audit.txt`;
+     - the cd-live7 suspects for v05 and v21 are fixed;
+     - v02 now reads 大学入った… / そのあとは… / 就職もせず;
+     - no failure count rises in `metrics-r12.txt`;
+     - all 14 check-all steps pass.
+  2. Commit the round (`git commit -F <file>`). Don't push.
+  3. Rebuild the app. Run a live comic-days read with `live-read-qa` step 1, using `-Window "コミックDAYS - Comet" -Flow "goto:https://comic-days.com/episode/12207421983488249751,wait:10,flow:26:left"`. Make the frames and video, send the video, then grade and resolve the batch as the next round.
+  4. Still open, ranked by the QA subagent:
+     - translation slips (ネーム, 0点, ジョーダン, まずい, ナマ; คุณ/ค่ะ register; name drift สึบากิ/ชูบากิ);
+     - SFX and logo plates (deferred to the auto-styling feature);
+     - stray hallucinated captions on art (สินเชื่อ on screen 10);
+     - screen 6 lobes.
+
 Updated 2026-10-17. Connected bubbles are now translated whole and split per lobe, and captions that vanish into their ground flip (`f3a9b97`, `f1b9430`); see the research log. **Work from `.cache/implement-spec/qa/resolution-plan.md`**, which ranks the remaining defects from `qa/experience-audit.md` by harm per effort, with file:line and how to verify each offline. Its items 2 (overlapping OCR boxes sent to side badges), 4 (cd 21 empty spread), 5 (stepped narration), 6 (comic-days 12–13 px Thai) and 7 (syllable-stacked balloons) come next. The older items below remain for history.
 
 0. **Connected lobes merged by OCR** (see the three-manga read under QA scores). The user flagged this as the main remaining error on 2026-10-16.
