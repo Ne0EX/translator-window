@@ -37,12 +37,22 @@ internal static class SubtitleLayout
     private static readonly HashSet<string> Proclitics = new(StringComparer.Ordinal) {
         "ที่", "ของ", "การ", "ความ", "ผู้", "น่า", "แห่ง", "ซึ่ง", "ไม่", "อย่า" };
 
-    // Fraction of a full line's squared slack that breaking between these two tokens costs.
+    // Common two-letter words are words; any other one- or two-letter Thai token is likely a piece of a word ICU does not
+    // know (a transliterated name: ซา|รา|เมะ, โอ|ตา|เคย์), and breaking beside it splits that word.
+    private static readonly HashSet<string> ShortWords = new(StringComparer.Ordinal) {
+        "ก็", "จะ", "มา", "ไป", "ดี", "ใน", "นะ", "คะ", "ใช่", "ไม่", "ได้", "ที่", "ว่า", "แต่", "และ", "กับ", "ให้", "แล้ว" };
+    internal static bool Fragment(string token)
+    {
+        string word = token.Trim();
+        return word.Length is > 0 and <= 2 && word.All(character => character is >= '\u0e00' and <= '\u0e7f') && !ShortWords.Contains(word);
+    }
+
+    // Fraction of a full line's squared slack that breaking between these two tokens costs; 1 is a bad break.
     internal static double BreakPenalty(string before, string after)
     {
         if (before.Length == 0 || after.Length == 0 || char.IsWhiteSpace(before[^1]) || char.IsWhiteSpace(after[0])
             || char.IsPunctuation(before[^1]) || char.IsPunctuation(after[0])) return 0;
-        return Enclitics.Contains(after.Trim()) || Proclitics.Contains(before.Trim()) ? 1 : .05;
+        return Enclitics.Contains(after.Trim()) || Proclitics.Contains(before.Trim()) || Fragment(before) || Fragment(after) ? 1 : .05;
     }
 
     internal static T[]? PlanGroup<T>(IReadOnlyList<int> blocks, double baseline,

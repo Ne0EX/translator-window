@@ -74,7 +74,7 @@ internal static class ThaiPassageDistribution
             // ICU breaks unknown names into one- or two-letter fragments (ซา|รา|เมะ); a cut beside one is a last resort.
             // A possessive binds to the noun before it, so it never opens a lobe (ความรักของซาราเมะ).
             else if (words && SubtitleLayout.BreakPenalty(tokens[at], tokens[at + 1]) < 1 && tokens[at + 1] is not ("ของ" or "แห่ง"))
-                cuts.Add((position, Fragment(tokens[at]) || Fragment(tokens[at + 1]) ? 3 : 2));
+                cuts.Add((position, SubtitleLayout.Fragment(tokens[at]) || SubtitleLayout.Fragment(tokens[at + 1]) ? 3 : 2));
         }
         var ranked = cuts.OrderBy(cut => cut.Rank).ThenBy(cut => cut.Position).ToArray();
         var results = new List<ImmutableArray<CanonicalTextSpan>>();
@@ -156,10 +156,6 @@ internal static class ThaiPassageDistribution
         return passage with { BlockTexts = ImmutableArray.CreateRange(texts) };
     }
 
-    // Common two-letter words are words; any other one- or two-letter token is likely a piece of an unknown name.
-    private static readonly HashSet<string> ShortWords = new(StringComparer.Ordinal) {
-        "ก็", "จะ", "มา", "ไป", "ดี", "ใน", "นะ", "คะ", "ใช่", "ไม่", "ได้", "ที่", "ว่า", "แต่", "และ", "กับ", "ให้", "แล้ว" };
-    private static bool Fragment(string token) => token.Trim().Length <= 2 && !ShortWords.Contains(token.Trim());
 
     // Defined layout separator: whitespace around a model line break displays as one space; spans stay exact.
     internal static string LayoutText(string value)

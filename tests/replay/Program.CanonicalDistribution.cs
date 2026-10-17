@@ -69,6 +69,12 @@ internal static partial class Program
             "ja", "th", "recorded-fixture-v1", "not-used", "not-used", "fixture-reference", "~~~…ไม่เป็นไรหรอก"), ImmutableArray.Create(0, 1),
             ImmutableArray.Create(0, 1), null));
         Require(waved.BlockTexts.SequenceEqual(new[] { "~~~…", "ไม่เป็นไรหรอก" }), "A marks-only lobe keeps its own marks, and they are not repeated in the Thai.");
+        Require(SubtitleLayout.BreakPenalty("ซา", "รา") >= 1 && SubtitleLayout.BreakPenalty("มาร", "บก") >= 1
+            && SubtitleLayout.BreakPenalty("ก็", "ไป") < 1 && SubtitleLayout.BreakPenalty("ห้องเรียน", "ใหญ่") < 1,
+            "A line never breaks beside a fragment of an unknown word; common two-letter words break freely.");
+        Require(new[] { "第1話「あいかわらず好きなんだ」", "第十二章", "「第3回」", "その一", "3話「甘くないあの頃と」" }.All(SubtitleOverlay.ChapterHeading.IsMatch)
+            && !new[] { "第一印象", "その話", "次の話", "3話目まで読んだ" }.Any(SubtitleOverlay.ChapterHeading.IsMatch),
+            "Chapter headings are recognized by their numbered form; ordinary words starting with 第 or その are not.");
         const string lobes = "ช้าเกินไปแล้ว!! เอได ออกมาเลย!!  \nเมื่อเสร็จแล้ว ก็ต้องตรวจความเข้ากันได้ของเลือด!!";
         var first = ThaiPassageDistribution.Propose(lobes, 2, default)[0];
         Require(ThaiPassageDistribution.LayoutText(first[0].Slice(lobes)) == "ช้าเกินไปแล้ว!! เอได ออกมาเลย!!"

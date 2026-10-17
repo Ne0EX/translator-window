@@ -566,6 +566,7 @@ public sealed class SubtitleOverlay : Window
             deferredAuto.UnionWith(unavailableAuto);
         }
         var passageFollowers = new HashSet<int>();
+        var lobeChoices = new Dictionary<int, PlannedCaption?>();
         var stickerPatches = new Dictionary<int, (Border Border, Drawing.Rectangle Bounds)>();
         foreach (var passage in canonicalByRegion.Values.Distinct())
         {
@@ -947,7 +948,7 @@ public sealed class SubtitleOverlay : Window
         // top to bottom, only inside a tall rectangular frame. Never for balloons, including ones whose flood failed.
         bool[]? offPage = null;
         (PlannedCaption Caption, (Border Border, Drawing.Rectangle Bounds)? Patch, double Cost)? Box(int index, string value,
-            bool rotate = false, bool stack = false)
+            bool rotate = false, bool stack = false, bool fitted = true)
         {
             var source = sources[index];
             if (backgroundPixels is null || string.IsNullOrWhiteSpace(value) || value.Length > MaxCaptionLength
@@ -960,10 +961,21 @@ public sealed class SubtitleOverlay : Window
             // lettering) keeps its own path; a wide open area around the lettering (a white shirt, sky) is free space.
             var seed = local;
             (int Thickness, Color Color, Drawing.Rectangle Outer)? rule = null;
+            // A balloon keeps its own fit, unless its paper reaches well beyond the cover the flood found: an open, sketchy
+            // outline stops the flood near the lettering, and that fit wraps the Thai a few letters a line. A balloon with no
+            // fit at all (its passage's group plan failed) sets plain Thai within the interior its flood measured.
+            Drawing.Rectangle? balloonInterior = null;
             if (sourceCovers[index] is { Plan: { Classification: SourceCoverClass.Plain } } cover && cover.Bounds.Contains(source)
                 && (rule = ReadablePlacement.RectangleFrame(backgroundPixels, width, height,
                     new Drawing.Rectangle(cover.Bounds.X - captureBounds.X, cover.Bounds.Y - captureBounds.Y, cover.Bounds.Width, cover.Bounds.Height))) is null
-                && Balloon(cover.Bounds, source)) return null;
+                && Balloon(cover.Bounds, source)
+                && !(ReadablePlacement.OnPaper(backgroundPixels, width, height, local, out _, out var reach)
+                     && (long)reach.Width * reach.Height >= 2L * cover.Bounds.Width * cover.Bounds.Height))
+            {
+                if (fitted) return null;
+                balloonInterior = new Drawing.Rectangle(cover.Bounds.X - captureBounds.X, cover.Bounds.Y - captureBounds.Y,
+                    cover.Bounds.Width, cover.Bounds.Height);
+            }
             if (rule is { } framed) seed = Drawing.Rectangle.Inflate(framed.Outer, 1, 1);
             // Free lettering may still sit in a drawn frame the cover flood did not qualify (a thin note box).
             else
@@ -979,7 +991,15 @@ public sealed class SubtitleOverlay : Window
             // its Thai is set plain over the erased lettering, growing only within the paper around it.
             int paper = 0;
             var interior = Drawing.Rectangle.Empty;
-            bool onPaper = rule is null && ReadablePlacement.OnPaper(backgroundPixels, width, height, local, out paper, out interior);
+            // A chapter heading (第3話, 第二章, その一) is set in a plain ruled rectangle box, as the reader asked.
+            bool heading = !rotate && !stack && ChapterHeading.IsMatch(regions[index].Text);
+            bool onPaper = !heading && rule is null && ReadablePlacement.OnPaper(backgroundPixels, width, height, local, out paper, out interior);
+            if (!onPaper && !heading && balloonInterior is { } flooded && sourceCovers[index]?.Background is { A: 255 } balloonPaper)
+            {
+                onPaper = true;
+                interior = flooded;
+                paper = (int)Math.Round(0.299 * balloonPaper.R + 0.587 * balloonPaper.G + 0.114 * balloonPaper.B);
+            }
             seed.Intersect(new Drawing.Rectangle(0, 0, width, height));
             if (rotate && (rule is null || seed.Height < 3 * seed.Width || value.Contains('\n') || Glyphs(value) > 12)) return null;
             var syllables = stack ? ThaiSyllables(value) : [];
@@ -989,7 +1009,9 @@ public sealed class SubtitleOverlay : Window
                 : letterHeights.TryGetValue(index, out var measured) ? measured : Math.Min(source.Width, source.Height) * scaleY * 0.8;
             // Unmeasured lettering never outgrows the page's body text by much: a box is a reading aid, not a headline.
             double body = plannedSizes.Count > 0 ? plannedSizes.Values.Order().ElementAt(plannedSizes.Count / 2) : 18;
-            if (!plannedSizes.ContainsKey(index)) target = Math.Min(target, body * 1.25);
+            // A heading is set larger than the body, from its own glyph scale, but stays a readable heading, not a poster.
+            if (heading) target = Math.Min(Math.Min(source.Width, source.Height) * scaleY * 0.8, body * 1.5);
+            else if (!plannedSizes.ContainsKey(index)) target = Math.Min(target, body * 1.25);
             target = Math.Clamp(Math.Round(target), 12, 40);
             // Plain text inside a balloon may shrink to the smallest size: its interior still beats the lettering footprint.
             int floor = onPaper ? 12 : (int)Math.Max(12, Math.Ceiling(target * .8));
@@ -1066,7 +1088,7 @@ public sealed class SubtitleOverlay : Window
                             var under = ReadablePlacement.Underlay(patched, box.Width, box.Height, new Drawing.Rectangle(0, 0, box.Width, box.Height));
                             // Free lettering outside a frame always takes the frosted plate, so a panel's free lines match;
                             // explicit user colors stay as chosen, so their box is plain paper rather than glass.
-                            bool glass = (detail > .08 || rule is null) && automaticStyle && !onPaper;
+                            bool glass = (detail > .08 || rule is null) && automaticStyle && !onPaper && !heading;
                             double area = (double)box.Width * box.Height - (double)seed.Width * seed.Height;
                             double covered = Math.Max(0, area) / Math.Max(1, (double)seed.Width * seed.Height);
                             int lines = text.Text.Split('\n').Length;
@@ -1078,7 +1100,12 @@ public sealed class SubtitleOverlay : Window
                             double cost = .4 + shared + (onPaper ? 0 : Math.Min(3, covered * (0.05 + detail * (glass ? .5 : 1))));
                             // Bare text: on even dark ground, white Thai with a black outline needs no box at all once the
                             // source lettering is erased. It hides no art, so it wins wherever it reads.
-                            bool bare = automaticStyle && erased && rule is null && under.Unevenness <= 40 && under.Mean < 70 && .3 + shared < cost;
+                            // Light source lettering on fairly dark ground (white narration over a dark or toned panel)
+                            // is lettered the same way even when the ground is uneven: no dark plate, no smudge.
+                            bool lightLettering = regionStyles[index] is { SourceForegroundQualified: true, Foreground: var sourceInk }
+                                && 0.299 * sourceInk.R + 0.587 * sourceInk.G + 0.114 * sourceInk.B > 170;
+                            bool bare = automaticStyle && erased && rule is null
+                                && (under.Unevenness <= 40 && under.Mean < 70 || lightLettering && under.Mean < 110) && .3 + shared < cost;
                             if (bare) cost = .3 + shared;
                             if (best is { } current && cost >= current.Cost) continue;
                             best = (box, size, text, glass, glass && under.Mean < 110, cost, bare);
@@ -1120,7 +1147,8 @@ public sealed class SubtitleOverlay : Window
             won.Text.VerticalAlignment = VerticalAlignment.Center;
             var caption = new Border { Tag = index, Uid = rotate ? "caption-rotated" : stack ? "caption-stack" : "caption-box", Background = fill, BorderBrush = ink,
                 // A rule only where the source had a frame; free lettering's frosted plate is borderless and softly rounded.
-                BorderThickness = new Thickness(rule is not null ? rulePixels * scaleX : 0), CornerRadius = new CornerRadius(rule is null ? 3 : 0),
+                BorderThickness = new Thickness(rule is not null || heading ? rulePixels * scaleX : 0),
+                CornerRadius = new CornerRadius(rule is null && !heading ? 3 : 0),
                 Child = won.Text };
             // The redrawn frame is smaller than the old one: paper over the old frame and its rule first.
             (Border, Drawing.Rectangle)? patch = rule is not null && !won.Box.Contains(seed)
@@ -1182,6 +1210,11 @@ public sealed class SubtitleOverlay : Window
                 && Balloon(own.Bounds, source) && Shape(fitted) < .4) return fitted;
             var candidates = new List<(PlannedCaption Caption, (Border Border, Drawing.Rectangle Bounds)? Patch, double Cost)>();
             stickerPatches.Remove(index);
+            if (ChapterHeading.IsMatch(regions[index].Text) && Box(index, value, fitted: false) is { } titled)
+            {
+                if (titled.Patch is { } titledPatch) stickerPatches[index] = titledPatch;
+                return titled.Caption;
+            }
             // A drawn rule through the text area, or text off the page, costs more than any box: the box wins wherever
             // one fits, and the old placement remains only when nothing else keeps the caption on the page. The source
             // lettering is excluded from the rule test: a column of kanji can align like a rule.
@@ -1208,7 +1241,7 @@ public sealed class SubtitleOverlay : Window
             }
             // A box costs at least .4, so a good fit never pays for measuring one.
             if (candidates.Count == 0 || candidates[0].Cost >= .4)
-                if (Box(index, value) is { } box) candidates.Add(box);
+                if (Box(index, value, fitted: fitted is not null) is { } box) candidates.Add(box);
             // A short label from a vertical column reads as up to three horizontal lines. When no such fit keeps 80% of
             // the page size clear of rules and the page edge, it is set as a syllable stack within the column's height,
             // or failing that turned 90° inside its frame.
@@ -1443,10 +1476,27 @@ public sealed class SubtitleOverlay : Window
             if (deferredAuto.Contains(i)) continue;
             if (autoPlans.TryGetValue(i, out var planned))
             {
-                // A member of a connected passage whose group plan failed keeps the established sticker path; the box
-                // treatment applies to independent blocks and to members already placed with their passage.
+                // A lobe whose group plan failed is placed like any block (its sticker competes with the paper or box treatment
+                // inside its own lobe, so an open balloon is not wrapped to the width of the Japanese column), but only when
+                // every lobe of its passage is placed that way; otherwise all keep the sticker path (atomic publication).
                 if (!canonicalByRegion.ContainsKey(i))
-                    planned = planned is null && regions[i].PassageCount > 1 ? Sticker(i, translation) : Choose(i, translation, planned);
+                {
+                    if (planned is null && regions[i].PassageCount > 1)
+                    {
+                        if (!lobeChoices.ContainsKey(i))
+                        {
+                            var members = Enumerable.Range(0, regions.Count).Where(other => regions[other].PassageId == regions[i].PassageId
+                                && autoPlans.TryGetValue(other, out var memberPlan) && memberPlan is null).ToArray();
+                            var chosen = members.Select(other => Choose(other, canonicalValues.TryGetValue(other, out var memberText) ? memberText
+                                : japaneseToThai && style == SubtitleStyle.Overwrite ? SafeThaiTranslation(translations[other]) : translations[other],
+                                null)).ToArray();
+                            bool all = members.Length == regions[i].PassageCount && chosen.All(choice => choice is not null);
+                            for (int at = 0; at < members.Length; at++) lobeChoices[members[at]] = all ? chosen[at] : null;
+                        }
+                        planned = lobeChoices[i] ?? Sticker(i, translation);
+                    }
+                    else planned = Choose(i, translation, planned);
+                }
                 if (planned is null) marginIndices.Add(i);
                 else
                 {
@@ -1689,6 +1739,17 @@ public sealed class SubtitleOverlay : Window
                     displayText = text.Text;
                 }
                 if (caption is not null) break;
+            }
+            // A fit broken into a narrow column (an open balloon whose flood stopped near the lettering) competes with the
+            // other treatments, like an auto fit; a roomy fit stays as it is.
+            if (caption is not null && position is { } fitBounds && style == SubtitleStyle.Overwrite && thai
+                && !canonicalByRegion.ContainsKey(i) && Narrow(displayText) > 0
+                && sourceCovers[i] is { Plan.Classification: SourceCoverClass.Plain } fitCover && Balloon(fitCover.Bounds, source)
+                && Choose(i, translation, new PlannedCaption(caption, fitBounds, selectedFontSize, displayText)) is { } better
+                && !ReferenceEquals(better.Caption, caption))
+            {
+                caption = better.Caption; position = better.Bounds; selectedFontSize = better.FontSize; displayText = better.Text;
+                stickered = true;
             }
             if ((caption is null || position is null) && style == SubtitleStyle.Overwrite
                 && !canonicalByRegion.ContainsKey(i) && Choose(i, translation, null) is { } sticker)
@@ -2074,6 +2135,11 @@ public sealed class SubtitleOverlay : Window
     // shows through.
     // Horizontal Thai reads as a block at least as wide as tall; copying the shape of vertical Japanese columns squeezed
     // it into two or three letters a line. A wide source keeps its own shape.
+    // Japanese chapter headings: 第3話, 第十二章, 第2回, 第1巻, その一, or a bare 3話 followed by its title quote
+    // (3話「甘くないあの頃と」); an opening quote or space may precede them. 3話目 in dialogue is not one.
+    internal static readonly System.Text.RegularExpressions.Regex ChapterHeading = new(
+        @"^[\s「『【]*(第\s*[0-9０-９一二三四五六七八九十百]+\s*[話章回巻部幕]|[0-9０-９]+\s*[話章回]\s*(?=[「『\s]|$)|その[一二三四五六七八九十壱弐参]+)");
+
     private static double TargetRatio(Drawing.Rectangle source) => Math.Max(1, (double)source.Width / Math.Max(1, source.Height));
 
     private static void EnsureReadable(List<(Border Border, Drawing.Rectangle Bounds)> visuals, byte[] pixels,
@@ -2375,9 +2441,11 @@ public sealed class SubtitleOverlay : Window
                 double remaining = width - measured;
                 if (remaining < 0) break;
                 if (counts[end + 1] == int.MaxValue) continue;
-                int count = counts[end + 1] + 1;
-                double cost = remaining * remaining + costs[end + 1]
-                    + (end + 1 < words.Count ? SubtitleLayout.BreakPenalty(words[end], words[end + 1]) * width * width : 0);
+                // A bad break (a particle opening a line, a linking word closing one, a word split in two) counts as an
+                // extra line, so one more line is preferred over breaking a word.
+                double penalty = end + 1 < words.Count ? SubtitleLayout.BreakPenalty(words[end], words[end + 1]) : 0;
+                int count = counts[end + 1] + 1 + (penalty >= 1 ? 1 : 0);
+                double cost = remaining * remaining + costs[end + 1] + penalty * width * width;
                 if (count < counts[start] || count == counts[start] && cost < costs[start])
                 {
                     counts[start] = count;
