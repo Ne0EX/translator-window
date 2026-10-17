@@ -233,6 +233,14 @@ Related records, which hold the detail this log only points to:
 - **Result.** 178 connected passages: 177 split one clause per lobe. The remaining one is the source's own はあっ。/ はあっ。, which is correct. No lobe falls to margin badges or is left empty. Single-region suspects were checked by eye and are genuine single balloons (open tameshiyo balloons with two sentences, coloured display lines). The only replay check failure left is ty-survey view 22, which also fails on the baseline.
 - **Open.** Not yet live-verified. Cramped narrow-lobe text (ty 13). The まずい→ไม่อร่อย kind of model slips.
 
+**2026-10-18, lobe amounts and Thai block shape** (`7b0eff9`).
+- **User said.** Mostly good, but one bubble manages the text amount badly: tameshiyo さすがは… / さ、ぜひ御酒を。 put a scrap in the long lobe and squeezed the rest into the short one.
+- **Built.**
+  - The lobe split uses one cost: kind of cut plus half the distance from each lobe's share.
+  - The fitters target a Thai block at least as wide as tall instead of copying vertical Japanese columns.
+- **Measured.** Cramped captions: comic-days 31→26, tameshiyo 32→27, senmanga unchanged. Connected passages still all split. check-all 14 of 14.
+- **Open.** Open, sketchy balloons (tameshiyo view 8) still wrap narrow, because their paper fill cannot close and so the fitter only sees the lettering footprint.
+
 ## Open, by harm to reading (2026-10-17)
 
 1. Connected bubbles and caption contrast: built and replay-verified, not yet live-verified.
