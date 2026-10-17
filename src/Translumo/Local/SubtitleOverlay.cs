@@ -1396,8 +1396,7 @@ public sealed class SubtitleOverlay : Window
                 if (position is null) continue;
                 double dx = position.Value.Left + dimensions.Width / 2d - (area.Left + area.Width / 2d);
                 double dy = position.Value.Top + dimensions.Height / 2d - (area.Top + area.Height / 2d);
-                double score = dx * dx + dy * dy + Math.Abs((double)dimensions.Width / dimensions.Height
-                    - (double)source.Width / source.Height) * 100;
+                double score = dx * dx + dy * dy + Math.Abs((double)dimensions.Width / dimensions.Height - TargetRatio(source)) * 100;
                 if (score >= bestScore) continue;
                 bestScore = score;
                 best = new(new Border { Tag = index, Background = CaptionBacking(regionStyles[index], background),
@@ -1669,7 +1668,7 @@ public sealed class SubtitleOverlay : Window
                         backgroundRejected = true;
                     if (candidatePosition is null) continue;
 
-                    double sourceRatio = (double)source.Width / Math.Max(1, source.Height);
+                    double sourceRatio = TargetRatio(source);
                     double candidateRatio = (double)width / Math.Max(1, height);
                     double centerX = candidatePosition.Value.Left + candidatePosition.Value.Width / 2d
                         - (placementArea.Left + placementArea.Width / 2d);
@@ -2073,6 +2072,10 @@ public sealed class SubtitleOverlay : Window
     // what does not read. Dark, even ground: white text with a black outline. Light ground: dark text with a paper halo.
     // Busy art or a steep gradient: frosted glass behind the text, built from the patched pixels so no source lettering
     // shows through.
+    // Horizontal Thai reads as a block at least as wide as tall; copying the shape of vertical Japanese columns squeezed
+    // it into two or three letters a line. A wide source keeps its own shape.
+    private static double TargetRatio(Drawing.Rectangle source) => Math.Max(1, (double)source.Width / Math.Max(1, source.Height));
+
     private static void EnsureReadable(List<(Border Border, Drawing.Rectangle Bounds)> visuals, byte[] pixels,
         Drawing.Rectangle capture, Func<int, Drawing.Rectangle, bool?> automatic, CancellationToken cancellationToken)
     {

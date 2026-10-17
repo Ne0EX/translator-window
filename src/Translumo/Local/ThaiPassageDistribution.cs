@@ -64,11 +64,13 @@ internal static class ThaiPassageDistribution
                 : previous.Length > 0 && ".!?;。！？…".Contains(previous[^1]) ? 0
                 : char.IsWhiteSpace(canonical[position - 1]) ? 1 : 2;
             string following = canonical[position..].TrimStart();
-            bool clause = new[] { "แต่", "เพราะ", "ดังนั้น", "แล้ว", "จึง", "เมื่อ", "ถ้า", "หรือ", "และ" }
+            bool clause = new[] { "แต่", "เพราะ", "ดังนั้น", "แล้ว", "จึง", "เมื่อ", "ถ้า", "หรือ", "และ", "เอาล่ะ" }
                 .Any(start => following.StartsWith(start, StringComparison.Ordinal));
-            // Thai separates phrases and clauses with spaces, so a space is a natural boundary like a clause start.
+            // Thai separates phrases and clauses with spaces, so a space is a natural boundary like a clause start; a space
+            // that opens a clause is as strong as punctuation.
             // One utterance split across lobes may also break between words, never off a particle or a linking word.
-            if (rank < 2 || clause) cuts.Add((position, Math.Min(rank, 1)));
+            if (rank == 1 && clause) cuts.Add((position, 0));
+            else if (rank < 2 || clause) cuts.Add((position, Math.Min(rank, 1)));
             // ICU breaks unknown names into one- or two-letter fragments (ซา|รา|เมะ); a cut beside one is a last resort.
             // A possessive binds to the noun before it, so it never opens a lobe (ความรักของซาราเมะ).
             else if (words && SubtitleLayout.BreakPenalty(tokens[at], tokens[at + 1]) < 1 && tokens[at + 1] is not ("ของ" or "แห่ง"))
@@ -100,13 +102,21 @@ internal static class ThaiPassageDistribution
         if (cuts.Count < blocks - 1) return Array.Empty<ImmutableArray<CanonicalTextSpan>>();
         Search(0);
         var rankAt = cuts.ToDictionary(cut => cut.Position, cut => cut.Rank);
-        // The fewest weak boundaries first (the model's own punctuation and spaces mark its pauses, even after a short
-        // interjection like อ้อ), then the closest fit to each lobe's share.
-        // A lobe that speaks words never takes a piece without Thai letters (a leading "…" cut off on its own).
-        return results.OrderBy(spans => lobes is not null && spans.Where((span, index) => lobes[index].Any(char.IsLetter)
+        // Without lobes: the fewest weak boundaries first, then the most even pieces.
+        if (lobes is null)
+            return results.OrderBy(spans => spans.Skip(1).Sum(span => rankAt[span.Start]))
+                .ThenBy(spans => spans.Max(span => span.Length) - spans.Min(span => span.Length)).ToArray();
+        // One utterance shared across lobes: each cut costs by its kind (the model's punctuation and spaces mark its pauses,
+        // even after a short interjection like อ้อ; a bare word break is a last resort), plus how far each piece is from its
+        // lobe's share at half weight (Thai and Japanese lengths only roughly agree), so a long lobe never gets a scrap
+        // because a pause came early. A lobe that speaks words never takes
+        // a piece without Thai letters (a leading "…" cut off on its own).
+        double Cost(int rank) => rank switch { <= 0 => 0, 1 => .1, 2 => .8, _ => 1.5 };
+        return results.OrderBy(spans => spans.Where((span, index) => lobes[index].Any(char.IsLetter)
                 && !span.Slice(canonical).Any(char.IsLetter)).Any())
-            .ThenBy(spans => spans.Skip(1).Sum(span => rankAt[span.Start]))
-            .ThenBy(spans => spans.Select((span, index) => Math.Abs(span.Length - shares[index] * canonical.Length)).Sum()).ToArray();
+            .ThenBy(spans => spans.Skip(1).Sum(span => Cost(rankAt[span.Start]))
+                + .5 * spans.Select((span, index) => Math.Abs(span.Length - shares[index] * canonical.Length)).Sum() / canonical.Length)
+            .ToArray();
     }
 
     // A connected passage arrives as one whole translation; each lobe gets its share as its own phrase, so it is placed
