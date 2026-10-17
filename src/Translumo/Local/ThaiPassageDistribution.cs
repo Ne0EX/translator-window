@@ -43,8 +43,8 @@ internal static class ThaiPassageDistribution
         // takes about its source share of the text.
         bool words = lobes is not null;
         if (lobes is not null && lobes.Count != blocks) throw new ArgumentException("One source text per lobe is required.");
-        double total = lobes?.Sum(lobe => Math.Max(1, lobe.Trim().Length)) ?? blocks;
-        var shares = Enumerable.Range(0, blocks).Select(index => lobes is null ? 1.0 / blocks : Math.Max(1, lobes[index].Trim().Length) / total).ToArray();
+        double total = lobes?.Sum(lobe => Math.Max(1, lobe.Count(char.IsLetter))) ?? blocks;
+        var shares = Enumerable.Range(0, blocks).Select(index => lobes is null ? 1.0 / blocks : Math.Max(1, lobes[index].Count(char.IsLetter)) / total).ToArray();
         if (blocks < 1 || blocks > 16 || string.IsNullOrWhiteSpace(canonical))
             throw new ArgumentException("Canonical text and one to sixteen visual blocks are required.");
         var graphemes = StringInfo.ParseCombiningCharacters(canonical).ToHashSet();
@@ -72,7 +72,7 @@ internal static class ThaiPassageDistribution
             // ICU breaks unknown names into one- or two-letter fragments (ซา|รา|เมะ); a cut beside one is a last resort.
             // A possessive binds to the noun before it, so it never opens a lobe (ความรักของซาราเมะ).
             else if (words && SubtitleLayout.BreakPenalty(tokens[at], tokens[at + 1]) < 1 && tokens[at + 1] is not ("ของ" or "แห่ง"))
-                cuts.Add((position, tokens[at].Trim().Length <= 2 || tokens[at + 1].Trim().Length <= 2 ? 3 : 2));
+                cuts.Add((position, Fragment(tokens[at]) || Fragment(tokens[at + 1]) ? 3 : 2));
         }
         var ranked = cuts.OrderBy(cut => cut.Rank).ThenBy(cut => cut.Position).ToArray();
         var results = new List<ImmutableArray<CanonicalTextSpan>>();
@@ -102,7 +102,10 @@ internal static class ThaiPassageDistribution
         var rankAt = cuts.ToDictionary(cut => cut.Position, cut => cut.Rank);
         // The fewest weak boundaries first (the model's own punctuation and spaces mark its pauses, even after a short
         // interjection like อ้อ), then the closest fit to each lobe's share.
-        return results.OrderBy(spans => spans.Skip(1).Sum(span => rankAt[span.Start]))
+        // A lobe that speaks words never takes a piece without Thai letters (a leading "…" cut off on its own).
+        return results.OrderBy(spans => lobes is not null && spans.Where((span, index) => lobes[index].Any(char.IsLetter)
+                && !span.Slice(canonical).Any(char.IsLetter)).Any())
+            .ThenBy(spans => spans.Skip(1).Sum(span => rankAt[span.Start]))
             .ThenBy(spans => spans.Select((span, index) => Math.Abs(span.Length - shares[index] * canonical.Length)).Sum()).ToArray();
     }
 
@@ -112,11 +115,25 @@ internal static class ThaiPassageDistribution
     {
         var source = passage.Translation.Source.Blocks;
         if (source.Length < 2 || !passage.BlockTexts.IsDefault || string.IsNullOrWhiteSpace(passage.Translation.Text)) return passage;
-        var spans = Propose(passage.Translation.Text, source.Length, token,
-            passage.ProtectedTargetUnits.IsDefault ? null : passage.ProtectedTargetUnits, source).FirstOrDefault();
-        return spans.IsDefault ? passage
-            : passage with { BlockTexts = ImmutableArray.CreateRange(spans.Select(span => LayoutText(span.Slice(passage.Translation.Text)))) };
+        // A lobe of only dots (……, ・・) keeps its dots; the Thai is shared among the lobes that speak words.
+        var spoken = Enumerable.Range(0, source.Length).Where(index => source[index].Any(char.IsLetter)).ToArray();
+        if (spoken.Length == 0) return passage;
+        var texts = source.Select(block => "…").ToArray();
+        if (spoken.Length == 1) texts[spoken[0]] = LayoutText(passage.Translation.Text);
+        else
+        {
+            var spans = Propose(passage.Translation.Text, spoken.Length, token,
+                passage.ProtectedTargetUnits.IsDefault ? null : passage.ProtectedTargetUnits, spoken.Select(index => source[index]).ToArray()).FirstOrDefault();
+            if (spans.IsDefault) return passage;
+            for (int at = 0; at < spoken.Length; at++) texts[spoken[at]] = LayoutText(spans[at].Slice(passage.Translation.Text));
+        }
+        return passage with { BlockTexts = ImmutableArray.CreateRange(texts) };
     }
+
+    // Common two-letter words are words; any other one- or two-letter token is likely a piece of an unknown name.
+    private static readonly HashSet<string> ShortWords = new(StringComparer.Ordinal) {
+        "ก็", "จะ", "มา", "ไป", "ดี", "ใน", "นะ", "คะ", "ใช่", "ไม่", "ได้", "ที่", "ว่า", "แต่", "และ", "กับ", "ให้", "แล้ว" };
+    private static bool Fragment(string token) => token.Trim().Length <= 2 && !ShortWords.Contains(token.Trim());
 
     // Defined layout separator: whitespace around a model line break displays as one space; spans stay exact.
     internal static string LayoutText(string value)

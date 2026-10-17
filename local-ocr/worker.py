@@ -1192,13 +1192,15 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
                         continue
                     distance = ((xx+x-x0-a[0])*dy - (yy+y-y0-a[1])*dx)/length
                     sides = (ink & (distance > 0), ink & (distance < 0))
-                    # A neck divides the lettering into lobes; a line that only clips a column's last glyph runs
-                    # from a corner to a tail and is no neck at all.
-                    if any(np.count_nonzero(side) < max(16, total_ink*.15) for side in sides):
+                    if any(np.count_nonzero(side) < 16 for side in sides):
+                        continue
+                    if np.any(ink & (abs(distance) <= max(2, length*.04))):
+                        # A line through lettering is a narrower neck that vetoes a wider clear cut only when it
+                        # divides the lettering; one that clips a column's last glyph runs from a corner to a tail.
+                        if all(np.count_nonzero(side) >= total_ink*.15 for side in sides):
+                            shortest_neck = min(shortest_neck, length)
                         continue
                     shortest_neck = min(shortest_neck, length)
-                    if np.any(ink & (abs(distance) <= max(2, length*.04))):
-                        continue
                     # A neck pinches: each lobe is wider along the cut than the cut itself. Two columns of one
                     # balloon (a thought cloud's scallops give it concave corners) only have a full-height gap.
                     # Lobes joined along a wide, shallow notch pinch less: 1.33x the cut suffices.
@@ -1255,10 +1257,12 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
                     result.append(region)
                     continue
                 lettering = children
+            # Paper that runs on into the art (a balloon touching white areas) is still a whole, visible balloon; only a
+            # balloon cut by the view edge may continue out of sight and stays unresolved.
             for order, box in enumerate(lettering):
                 result.append(dict(zip(('x', 'y', 'width', 'height'), map(int, box)), vertical=True,
                                    passageId=f'joined:{x}:{y}', passageOrder=order, passageCount=len(lettering),
-                                   membershipEvidence='Unknown' if open_support else 'ObservedContainerConnection', membershipConfidence='Unknown' if open_support else 'Confirmed',
+                                   membershipEvidence='Unknown' if open_support and clipped_view else 'ObservedContainerConnection', membershipConfidence='Unknown' if open_support and clipped_view else 'Confirmed',
                                    containerCompleteness=('Incomplete' if clipped_view else 'Unknown') if open_support else 'Complete', sourceEvidenceBounds=list(map(int, [x0+sx, y0+sy, sw, sh]))))
             continue
         widths = silhouette.sum(axis=1)
@@ -1272,9 +1276,15 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
                 continue
             rows = np.flatnonzero(band == band.min())+lo
             cut = int(np.median(rows))+y0
-            # A neck is narrower than the paper on both sides; a balloon that only tapers toward one end is not.
-            above, below = widths[lo:cut-y0], widths[cut-y0+1:hi]
-            if not len(above) or not len(below) or band.min() >= .85*min(above.max(), below.max()):
+            # A neck is narrower than the paper on both sides, or the paper steps abruptly there (stacked narration
+            # boxes of different widths); a balloon that only tapers toward one end is neither.
+            above, below = widths[y-y0:cut-y0], widths[cut-y0+1:y+height-y0]
+            near = widths[max(0, cut-y0-width):cut-y0+width+1].astype(int)
+            # A box edge: a jump between two runs of near-constant width (a tail or a slanted outline is not flat).
+            step = any(abs(near[j+3]-near[j]) >= .12*band.max() and len(near[max(0, j-8):j+1]) >= 6
+                       and len(near[j+4:j+10]) >= 6 and np.ptp(near[max(0, j-8):j+1]) <= 4 and np.ptp(near[j+4:j+10]) <= 4
+                       for j in range(len(near)-3))
+            if not step and (not len(above) or not len(below) or band.min() >= .93*min(above.max(), below.max())):
                 continue
             # A lobe neck may have border ink at its sides, never lettering across its center. The narrowest row can
             # graze the last glyph of a lobe; any clear row within the narrow part of the neck marks the same cut.
@@ -1315,6 +1325,9 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
                 break
             tx, ty, tw, th = cv2.boundingRect(np.uint8(ink))
             lettering.append((bx+tx, by+ty, tw, th))
+        # Every lobe holds at least one full glyph; a piece holding only a dot (・) is punctuation inside one balloon.
+        if lettering and any(box[3] < .6*max(other[2] for other in lettering) for box in lettering):
+            lettering = []
         if len(boxes) < 2 or len(boxes) > 16 or len(lettering) != len(boxes):
             if not diagonal and not _corners and len(parts) >= 2:
                 # Stepped narration boxes overlap into one paper shape that widens where they meet, so no row pinches;
@@ -1327,7 +1340,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
         for order, box in enumerate(lettering):
             result.append(dict(zip(('x', 'y', 'width', 'height'), map(int, box)), vertical=True,
                                passageId=passage, passageOrder=order, passageCount=len(boxes),
-                               membershipEvidence='Unknown' if open_support else 'ObservedContainerConnection', membershipConfidence='Unknown' if open_support else 'Confirmed',
+                               membershipEvidence='Unknown' if open_support and clipped_view else 'ObservedContainerConnection', membershipConfidence='Unknown' if open_support and clipped_view else 'Confirmed',
                                containerCompleteness=('Incomplete' if clipped_view else 'Unknown') if open_support else 'Complete', sourceEvidenceBounds=list(map(int, [x0+sx, y0+sy, sw, sh]))))
     return result
 

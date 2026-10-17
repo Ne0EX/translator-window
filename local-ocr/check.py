@@ -466,6 +466,17 @@ def check_visual_blocks():
     boxes = worker.visual_regions(stepped, [dict(x=200, y=60, width=111, height=278)])
     assert [(b['x'], b['y'], b['passageOrder']) for b in boxes] == [(240, 60, 0), (200, 220, 1)], \
         'Stepped narration boxes that overlap into one shape are two blocks, the upper box first.'
+    stacked = np.full((460, 360, 3), 100, np.uint8)
+    for x0, y0, x1, y1 in [(150, 40, 250, 206), (140, 196, 290, 420)]:
+        stacked[y0:y1, x0:x1] = 0
+    for x0, y0, x1, y1 in [(150, 40, 250, 206), (140, 196, 290, 420)]:
+        stacked[y0+3:y1-3, x0+3:x1-3] = 255
+    for left, tops in [(190, range(60, 150, 22)), (240, range(230, 360, 22)), (210, range(230, 360, 22))]:
+        for top in tops:
+            stacked[top:top+14, left:left+11] = 0
+    boxes = worker.visual_regions(stacked, [dict(x=190, y=60, width=61, height=294)])
+    assert [(b['x'], b['y'], b['passageOrder']) for b in boxes] == [(190, 60, 0), (210, 230, 1)], \
+        'A narrow box stacked on a wider one steps at its edge: two blocks, not a taper.'
     from unittest.mock import patch
     with patch.object(worker.cv2, 'convexityDefects', side_effect=cv2.error('non-monotonic hull')):
         assert worker.visual_regions(original, [region]) == [region], 'Invalid contours must preserve the unsplit source region.'

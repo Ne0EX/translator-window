@@ -49,14 +49,19 @@ internal static partial class Program
             ("~~~…ไม่เป็นไรหรอก", new[] { "~~~...", "いいだろ別にっ" }, "~~~…"),
             ("คุณชอบสิ่งที่แข็งหรือสิ่งที่นุ่มฟูมากกว่ากัน?", new[] { "硬い物とふわふわの物", "どっちが好き?" }, "คุณชอบสิ่งที่แข็ง"),
             ("อ้อ วันพรุ่งนี้ก่อนเข้าแถวตอนเช้า ที่หลังอาคารเรียนนะ", new[] { "そうそう", "明日朝礼前校舎裏ね" }, "อ้อ "),
-            ("…·… แล้วเป็นอย่างไรบ้าง?", new[] { "...・・", "...どう?" }, "…·… ") })
+            ("…·… แล้วเป็นอย่างไรบ้าง?", new[] { "...・・", "...どう?" }, "…·… "),
+            ("…แต่ก็ไม่เป็นอย่างที่หวังไว้เลย", new[] { "...けど", "うまくいかなくて" }, "…แต่ก็") })
         {
             var split = ThaiPassageDistribution.Propose(whole, 2, default, null, sources);
             Require(split.Length > 0 && split[0][0].Slice(whole) == opening,
                 "A connected utterance splits at the model's pause or a clause start: " + whole + " -> "
                 + (split.Length == 0 ? "none" : string.Join(" / ", split[0].Select(span => span.Slice(whole))))
-                + " | " + string.Join("|", SubtitleOverlay.ThaiWords(whole)));
+                + " | " + string.Join("|", SubtitleOverlay.ThaiWords(whole).Select(token => string.Join(" ", token.Select(c => ((int)c).ToString("X"))))));
         }
+        var dotted = ThaiPassageDistribution.Lobes(new CanonicalPassageResult(new(new(ImmutableArray.Create("いやっ", "......"), "joined:2"),
+            "ja", "th", "recorded-fixture-v1", "not-used", "not-used", "fixture-reference", "ไม่เอาเลย..."), ImmutableArray.Create(0, 1),
+            ImmutableArray.Create(0, 1), null));
+        Require(dotted.BlockTexts.SequenceEqual(new[] { "ไม่เอาเลย...", "…" }), "A lobe of only dots keeps its dots; the words go to the lobe that speaks.");
         const string lobes = "ช้าเกินไปแล้ว!! เอได ออกมาเลย!!  \nเมื่อเสร็จแล้ว ก็ต้องตรวจความเข้ากันได้ของเลือด!!";
         var first = ThaiPassageDistribution.Propose(lobes, 2, default)[0];
         Require(ThaiPassageDistribution.LayoutText(first[0].Slice(lobes)) == "ช้าเกินไปแล้ว!! เอได ออกมาเลย!!"
