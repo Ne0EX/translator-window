@@ -62,6 +62,10 @@ internal static partial class Program
             "ja", "th", "recorded-fixture-v1", "not-used", "not-used", "fixture-reference", "ไม่เอาเลย..."), ImmutableArray.Create(0, 1),
             ImmutableArray.Create(0, 1), null));
         Require(dotted.BlockTexts.SequenceEqual(new[] { "ไม่เอาเลย...", "…" }), "A lobe of only dots keeps its dots; the words go to the lobe that speaks.");
+        var waved = ThaiPassageDistribution.Lobes(new CanonicalPassageResult(new(new(ImmutableArray.Create("~~~...", "いいだろ別にっ"), "joined:2"),
+            "ja", "th", "recorded-fixture-v1", "not-used", "not-used", "fixture-reference", "~~~…ไม่เป็นไรหรอก"), ImmutableArray.Create(0, 1),
+            ImmutableArray.Create(0, 1), null));
+        Require(waved.BlockTexts.SequenceEqual(new[] { "~~~…", "ไม่เป็นไรหรอก" }), "A marks-only lobe keeps its own marks, and they are not repeated in the Thai.");
         const string lobes = "ช้าเกินไปแล้ว!! เอได ออกมาเลย!!  \nเมื่อเสร็จแล้ว ก็ต้องตรวจความเข้ากันได้ของเลือด!!";
         var first = ThaiPassageDistribution.Propose(lobes, 2, default)[0];
         Require(ThaiPassageDistribution.LayoutText(first[0].Slice(lobes)) == "ช้าเกินไปแล้ว!! เอได ออกมาเลย!!"

@@ -118,14 +118,30 @@ internal static class ThaiPassageDistribution
         // A lobe of only dots (……, ・・) keeps its dots; the Thai is shared among the lobes that speak words.
         var spoken = Enumerable.Range(0, source.Length).Where(index => source[index].Any(char.IsLetter)).ToArray();
         if (spoken.Length == 0) return passage;
-        var texts = source.Select(block => "…").ToArray();
-        if (spoken.Length == 1) texts[spoken[0]] = LayoutText(passage.Translation.Text);
+        // Its own marks (~~~…), with source dots written as one ellipsis; the model usually repeats them at the edge of
+        // the Thai, where they are taken off so they are not shown twice.
+        static string Marks(string block)
+        {
+            string marks = System.Text.RegularExpressions.Regex.Replace(block.Trim(), @"[.・･·…]+", "…");
+            return marks.Length == 0 ? "…" : marks;
+        }
+        var texts = source.Select(Marks).ToArray();
+        string spokenText = passage.Translation.Text.Trim();
+        for (int index = 0; index < spoken[0]; index++)
+        {
+            string mark = texts[index], core = mark.Replace("…", "");
+            if (spokenText.StartsWith(mark, StringComparison.Ordinal)) spokenText = spokenText[mark.Length..].TrimStart();
+            else if (core.Length > 0 && spokenText.StartsWith(core, StringComparison.Ordinal))
+                spokenText = spokenText[core.Length..].TrimStart('…', '.', ' ');
+        }
+        if (string.IsNullOrWhiteSpace(spokenText)) spokenText = passage.Translation.Text.Trim();
+        if (spoken.Length == 1) texts[spoken[0]] = LayoutText(spokenText);
         else
         {
-            var spans = Propose(passage.Translation.Text, spoken.Length, token,
+            var spans = Propose(spokenText, spoken.Length, token,
                 passage.ProtectedTargetUnits.IsDefault ? null : passage.ProtectedTargetUnits, spoken.Select(index => source[index]).ToArray()).FirstOrDefault();
             if (spans.IsDefault) return passage;
-            for (int at = 0; at < spoken.Length; at++) texts[spoken[at]] = LayoutText(spans[at].Slice(passage.Translation.Text));
+            for (int at = 0; at < spoken.Length; at++) texts[spoken[at]] = LayoutText(spans[at].Slice(spokenText));
         }
         return passage with { BlockTexts = ImmutableArray.CreateRange(texts) };
     }
