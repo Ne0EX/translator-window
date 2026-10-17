@@ -107,6 +107,17 @@ internal static class LetteringEraser
                 inkCount++;
             }
         }
+        // A box that is mostly lighter than its ring overlaps a balloon (merged lobes and a sound effect on screentone);
+        // that is not light lettering, and rebuilding it from the ring would bury the balloon in tone.
+        // Light tone is close to white paper, so this counts every pixel clearly lighter than the rebuilt ground.
+        int lighter = 0;
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+            {
+                int at = At(bounds.Left + x, bounds.Top + y), bg = (y * w + x) * 3;
+                if (Luma(pixels[at], pixels[at + 1], pixels[at + 2]) > Luma(background[bg], background[bg + 1], background[bg + 2]) + 15) lighter++;
+            }
+        if (lighter * 20 > w * h * 9) return null;
         int InkInsideText()
         {
             int count = 0;

@@ -73,6 +73,12 @@ internal static partial class Program
         Require(fragments.Count == 2 && fragments[0].Text == "好みだとか良いとかそういう言葉ほど出てこなくて余計なことばかり言ってしまう"
             && fragments[0].Bounds == new Drawing.Rectangle(1251, 1179, 468, 272) && fragments[1].Text == "あの時から",
             "Overlapping fragments of one narration join at their shared column; separate text stays separate.");
+        var reread = SpatialOcr.WithoutContainedDuplicates(new[] {
+            new TextRegion("夢も諦めてメックニュー", new Drawing.Rectangle(2344, 1003, 41, 119)),
+            new TextRegion("夢も諦めてみじめに出戻り", new Drawing.Rectangle(2318, 1004, 53, 156)),
+            new TextRegion("夢を見た", new Drawing.Rectangle(2200, 1004, 40, 120)) });
+        Require(reread.Count == 2 && reread.Any(region => region.Text == "夢も諦めてみじめに出戻り") && reread.Any(region => region.Text == "夢を見た"),
+            "One column read twice keeps its larger read; a separate column with a similar opening stays.");
         string seriesFile = System.IO.Path.Combine(AppContext.BaseDirectory, "../../../../../local-model/series.json");
         foreach (var dir in new[] { Environment.CurrentDirectory, AppContext.BaseDirectory })
             for (var at = new System.IO.DirectoryInfo(dir); at is not null; at = at.Parent)

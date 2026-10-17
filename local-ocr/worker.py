@@ -1112,7 +1112,9 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None):
             result.append(region)
             continue
         while True:
-            paper = np.uint8(image[y0:y1, x0:x1].min(axis=2) >= 232)
+            # Light screentone leaves white gaps between its dots that chain a balloon to the whole panel; an opening
+            # keeps solid paper only.
+            paper = cv2.morphologyEx(np.uint8(image[y0:y1, x0:x1].min(axis=2) >= 232), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
             if _paper_clip is not None:
                 cx, cy, clipped = _paper_clip
                 support = np.zeros_like(paper)
@@ -1178,6 +1180,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None):
                    & (silhouette[y-y0:y-y0+height, x-x0:x-x0+width] != 0))
             yy, xx = np.indices(ink.shape)
             paper_y, paper_x = np.nonzero(silhouette)
+            total_ink = np.count_nonzero(ink)
             candidates = []
             candidate_lines = []
             shortest_neck = shortest_clear = float("inf")
@@ -1189,7 +1192,9 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None):
                         continue
                     distance = ((xx+x-x0-a[0])*dy - (yy+y-y0-a[1])*dx)/length
                     sides = (ink & (distance > 0), ink & (distance < 0))
-                    if any(np.count_nonzero(side) < 16 for side in sides):
+                    # A neck divides the lettering into lobes; a line that only clips a column's last glyph runs
+                    # from a corner to a tail and is no neck at all.
+                    if any(np.count_nonzero(side) < max(16, total_ink*.15) for side in sides):
                         continue
                     shortest_neck = min(shortest_neck, length)
                     if np.any(ink & (abs(distance) <= max(2, length*.04))):

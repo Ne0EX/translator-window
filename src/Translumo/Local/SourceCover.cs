@@ -565,6 +565,12 @@ public static class SourceCover
             if (inside[index] || panelCut.Contains(x, y)) return;
             int offset = y * stride + x * 4;
             if (!MatchesFill(pixels[offset], pixels[offset + 1], pixels[offset + 2])) return;
+            // Light screentone is a one-pixel checker whose paper-white pixels chain a balloon into the tone, where nearby
+            // lettering (a line written outside the balloon) would be erased as its own. A one-pixel channel between grey
+            // pixels is tone, not paper; faint shading inside a balloon leaves wider gaps and still floods.
+            bool Tone(int at) => !MatchesFill(pixels[at], pixels[at + 1], pixels[at + 2]) && pixels[at] + pixels[at + 1] + pixels[at + 2] > 3 * 96;
+            if (x > 0 && x + 1 < width && y > 0 && y + 1 < height
+                && (Tone(offset - 4) && Tone(offset + 4) || Tone(offset - stride) && Tone(offset + stride))) return;
             if ((pixels[offset] < fill.B - 12 || pixels[offset + 1] < fill.G - 12 || pixels[offset + 2] < fill.R - 12)
                 && (Ridge(x, y, 3, 0) || Ridge(x, y, 0, 3))) return;
             inside[index] = true;

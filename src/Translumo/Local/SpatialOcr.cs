@@ -123,6 +123,15 @@ public sealed class SpatialOcr : IDisposable
                     {
                         list.RemoveAt(b); changed = true; continue;
                     }
+                    // One column read twice, once misread (夢も諦めてメックニュー / 夢も諦めてみじめに出戻り): the boxes
+                    // overlap by half and open with the same words. Two captions would block each other into the margin.
+                    string theirs = Letters(first.Text);
+                    int prefix = 0;
+                    while (prefix < Math.Min(theirs.Length, own.Length) && theirs[prefix] == own[prefix]) prefix++;
+                    if (prefix >= 3 && overlap * 2 >= smaller && Area(first.Bounds) >= Area(second.Bounds))
+                    {
+                        list.RemoveAt(b); changed = true; continue;
+                    }
                     int shared = SharedBoundary(first.Text, second.Text);
                     if (shared == 0) continue;
                     var bounds = System.Drawing.Rectangle.Union(first.Bounds, second.Bounds);

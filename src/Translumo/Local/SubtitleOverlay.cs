@@ -1344,11 +1344,18 @@ public sealed class SubtitleOverlay : Window
                 TextWrapping = thai ? TextWrapping.NoWrap : TextWrapping.Wrap, TextAlignment = TextAlignment.Center };
             if (container && words is not null && plan is not null)
             {
-                var text = Text();
-                if (FitBubbleLines(text, words, area, captureBounds, plan, neighbors, blockers, scaleX, scaleY,
-                        widths, workBudget, cancellationToken, out var bounds,
-                        contiguousFirst: neighbors.Length == 0 && regions[index].PassageCount == 1))
-                    return new(new Border { Tag = index, Background = CaptionBacking(regionStyles[index], Brushes.Transparent), Child = text }, bounds, size, text.Text);
+                // A connected lobe centres on its own lettering, not on the whole joined balloon: the source steps down
+                // lobe by lobe, and two lobes centred on the balloon read as one line side by side.
+                var lobe = regions[index].PassageCount > 1 ? Drawing.Rectangle.Intersect(area, Drawing.Rectangle.FromLTRB(area.Left,
+                    source.Top - source.Height / 2, area.Right, source.Bottom + source.Height / 2)) : area;
+                foreach (var fitArea in lobe == area || lobe.IsEmpty ? new[] { area } : new[] { lobe, area })
+                {
+                    var text = Text();
+                    if (FitBubbleLines(text, words, fitArea, captureBounds, plan, neighbors, blockers, scaleX, scaleY,
+                            widths, workBudget, cancellationToken, out var bounds,
+                            contiguousFirst: neighbors.Length == 0 && regions[index].PassageCount == 1))
+                        return new(new Border { Tag = index, Background = CaptionBacking(regionStyles[index], Brushes.Transparent), Child = text }, bounds, size, text.Text);
+                }
             }
             double maxWidth = container ? area.Width * scaleX : Math.Min(320, Math.Max(80, source.Width * scaleX * 2.5));
             PlannedCaption? best = null;
@@ -2925,7 +2932,21 @@ public sealed class SubtitleOverlay : Window
                 samples++;
             }
         }
-        return samples >= 4 && max - min <= 32;
+        if (samples < 4 || max - min > 32) return false;
+        // The fill comes from the ring, so the ground inside must be the ring's too. Mostly lighter ground inside is a
+        // balloon the box overlaps (lobes merged with a sound effect on screentone); a flat ring-grey slab buries it.
+        var inside = Drawing.Rectangle.Intersect(source, capture);
+        long lighter = 0, total = 0;
+        for (int y = inside.Top; y < inside.Bottom; y += 2)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            for (int x = inside.Left; x < inside.Right; x += 2, total++)
+            {
+                int offset = ((y - capture.Top) * capture.Width + x - capture.Left) * 4;
+                if ((pixels[offset] + pixels[offset + 1] + pixels[offset + 2]) / 3 > max + 24) lighter++;
+            }
+        }
+        return lighter * 5 <= total * 2;
     }
 
     internal static Brush MaskBrush(Drawing.Rectangle mask, Drawing.Rectangle capture, byte[]? pixels,
