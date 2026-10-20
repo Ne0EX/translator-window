@@ -488,6 +488,21 @@ def check_visual_blocks():
     boxes = worker.visual_regions(stepped, [dict(x=200, y=60, width=111, height=278)])
     assert [(b['x'], b['y'], b['passageOrder']) for b in boxes] == [(240, 60, 0), (200, 220, 1)], \
         'Stepped narration boxes that overlap into one shape are two blocks, the upper box first.'
+    # A staircase of four narration boxes (one stepped outline): each box steps where its lettering starts and ends
+    # offset from the next; column spacing inside one box is no step.
+    staircase = np.full((330, 480, 3), 100, np.uint8)
+    rects = [(50, 110, 156, 290), (150, 52, 221, 205), (215, 52, 346, 250), (340, 52, 440, 225)]
+    for x0, y0, x1, y1 in rects:
+        staircase[y0:y1, x0:x1] = 0
+    for x0, y0, x1, y1 in rects:
+        staircase[y0+3:y1-3, x0+3:x1-3] = 255
+    for lefts, tops in [((410, 385, 360), range(75, 170, 22)), ((300, 270, 240), range(100, 200, 22)),
+                        ((175,), range(70, 160, 22)), ((120, 90), range(135, 270, 22))]:
+        for left in lefts:
+            for top in tops:
+                staircase[top:top+14, left:left+11] = 0
+    boxes = worker.visual_regions(staircase, [dict(x=90, y=70, width=332, height=212)])
+    assert [(b['x'], b['passageOrder'], b['passageCount']) for b in boxes] == [(360, 0, 4), (240, 1, 4), (175, 2, 4), (90, 3, 4)],         'A staircase of narration boxes is one block per box, right to left.'
     stacked = np.full((460, 360, 3), 100, np.uint8)
     for x0, y0, x1, y1 in [(150, 40, 250, 206), (140, 196, 290, 420)]:
         stacked[y0:y1, x0:x1] = 0

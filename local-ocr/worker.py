@@ -1186,10 +1186,6 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
                 continue
             corners = [] if defects is None else [contour[far, 0] for _, _, far, depth in defects[:, 0]
                                                   if depth/256 >= min(sw, sh)*.08]
-            # ponytail: at most 16 concavities; use a contour graph if complex outlines need splitting.
-            if not 2 <= len(corners) <= 16:
-                result.append(region)
-                continue
             ink = ((image[y:y+height, x:x+width].min(axis=2) < 220)
                    & (silhouette[y-y0:y-y0+height, x-x0:x-x0+width] != 0))
             yy, xx = np.indices(ink.shape)
@@ -1199,54 +1195,95 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
             candidate_lines = []
             candidate_pinch = []
             shortest_neck = shortest_clear = float("inf")
-            for index, a in enumerate(corners):
-                for b in corners[index+1:]:
-                    dx, dy = b-a
-                    length = float(np.hypot(dx, dy))
-                    if not min(sw, sh)*.15 <= length <= max(sw, sh)*.7:
-                        continue
-                    distance = ((xx+x-x0-a[0])*dy - (yy+y-y0-a[1])*dx)/length
-                    sides = (ink & (distance > 0), ink & (distance < 0))
-                    if any(np.count_nonzero(side) < 16 for side in sides):
-                        continue
-                    if np.any(ink & (abs(distance) <= max(2, length*.04))):
-                        # A line through lettering is a narrower neck that vetoes a wider clear cut only when it
-                        # divides the lettering; one that clips a column's last glyph runs from a corner to a tail.
-                        if all(np.count_nonzero(side) >= total_ink*.15 for side in sides):
-                            shortest_neck = min(shortest_neck, length)
-                        continue
-                    shortest_neck = min(shortest_neck, length)
-                    # A neck pinches: each lobe is wider along the cut than the cut itself. Two columns of one
-                    # balloon (a thought cloud's scallops give it concave corners) only have a full-height gap.
-                    # Lobes joined along a wide, shallow notch pinch less: 1.33x the cut suffices (a scalloped cloud reaches 1.30).
-                    across = ((paper_x-a[0])*dy - (paper_y-a[1])*dx)/length
-                    along = ((paper_x-a[0])*dx + (paper_y-a[1])*dy)/length
-                    spans = [np.ptp(along[side]) for side in (across > 0, across < 0) if np.any(side)]
-                    if any(span * .75 < length for span in spans):
-                        continue
-                    lettering = []
-                    for side in sides:
-                        tx, ty, tw, th = cv2.boundingRect(np.uint8(side))
-                        lettering.append((x+tx, y+ty, tw, th))
-                    positive, negative = lettering
-                    # Reading order: the right lobe first when the lobes sit side by side; the upper box first when
-                    # stepped narration boxes stack.
-                    if negative[0]+negative[2] <= positive[0]:
-                        positive_first = True
-                    elif positive[0]+positive[2] <= negative[0]:
-                        positive_first = False
-                    elif positive[1]+positive[3] <= negative[1]:
-                        positive_first = True
-                    elif negative[1]+negative[3] <= positive[1]:
-                        positive_first = False
-                    else:
-                        continue
-                    lettering = [positive, negative] if positive_first else [negative, positive]
-                    shortest_clear = min(shortest_clear, length)
-                    if lettering not in candidates:
-                        candidates.append(lettering)
-                        candidate_lines.append((a, b, positive_first))
-                        candidate_pinch.append(min(spans) / length)
+            steps = []
+            poly = cv2.approxPolyDP(contour, 3, True)[:, 0]
+            edges = np.roll(poly, -1, axis=0) - poly
+            lengths = np.hypot(*edges.T)
+            # Only a closed outline: web cards and page chrome are rectilinear paper that runs on into the page.
+            if not open_support and lengths[np.abs(edges).min(axis=1) <= 2].sum() >= .9*lengths.sum():
+                # Stepped narration boxes (a rectilinear outline): a box ends where its edge steps at a gap between
+                # lettering columns or rows; a gap with no step beside it is spacing inside one box.
+                # Every inward corner of the outline: hull defects report only the deepest one of a staircase.
+                after = np.roll(edges, -1, axis=0)
+                turns = edges[:, 0]*after[:, 1] - edges[:, 1]*after[:, 0]
+                area = np.sum(poly[:, 0]*np.roll(poly[:, 1], -1) - poly[:, 1]*np.roll(poly[:, 0], -1))
+                inward = np.roll(poly, -1, axis=0)[(turns*area < 0) & (lengths >= 8) & (np.roll(lengths, -1) >= 8)]
+                def line(lines, at, step):
+                    # The lettering line (column or row) next to a gap, and where its glyphs start and end.
+                    end = at
+                    while 0 <= end+step < lines.shape[1] and solid[end+step]:
+                        end += step
+                    lo, hi = sorted((at, end))
+                    along = np.flatnonzero(lines[:, lo:hi+1].any(axis=1))
+                    return hi-lo+1, along[0], along[-1]
+                for axis in (0, 1):
+                    offset = (x-x0, y-y0)[axis]
+                    lines = ink if axis == 0 else ink.T
+                    solid = np.count_nonzero(lines, axis=0) >= 3  # a stray ink pixel is no lettering line
+                    filled = np.flatnonzero(solid)
+                    for start, stop in zip(filled, filled[1:]):
+                        if stop-start < 4 or not any(start-4 <= corner[axis]-offset <= stop+4 for corner in inward):
+                            continue
+                        # Lines of one box start and end together; the next box's lettering is offset at both ends.
+                        (thick_a, first_a, last_a), (thick_b, first_b, last_b) = line(lines, start, -1), line(lines, stop, 1)
+                        if min(abs(first_a-first_b), abs(last_a-last_b)) >= .5*min(thick_a, thick_b) >= 4:
+                            cut = (start+stop)//2+offset
+                            steps.append((np.array([cut, 0]), np.array([cut, 1])) if axis == 0
+                                         else (np.array([0, cut]), np.array([1, cut])))
+            # ponytail: at most 16 concavities; use a contour graph if complex outlines need splitting. A staircase piece
+            # can keep one step but only one hull concavity.
+            if not steps and not 2 <= len(corners) <= 16:
+                result.append(region)
+                continue
+            for a, b in steps or [(a, b) for index, a in enumerate(corners) for b in corners[index+1:]]:
+                dx, dy = b-a
+                length = float(np.hypot(dx, dy))
+                if not steps and not min(sw, sh)*.15 <= length <= max(sw, sh)*.7:
+                    continue
+                distance = ((xx+x-x0-a[0])*dy - (yy+y-y0-a[1])*dx)/length
+                sides = (ink & (distance > 0), ink & (distance < 0))
+                if any(np.count_nonzero(side) < 16 for side in sides):
+                    continue
+                if np.any(ink & (abs(distance) <= (2 if steps else max(2, length*.04)))):
+                    # A line through lettering is a narrower neck that vetoes a wider clear cut only when it
+                    # divides the lettering; one that clips a column's last glyph runs from a corner to a tail.
+                    if all(np.count_nonzero(side) >= total_ink*.15 for side in sides):
+                        shortest_neck = min(shortest_neck, length)
+                    continue
+                shortest_neck = min(shortest_neck, length)
+                # A neck pinches: each lobe is wider along the cut than the cut itself. Two columns of one
+                # balloon (a thought cloud's scallops give it concave corners) only have a full-height gap.
+                # Lobes joined along a wide, shallow notch pinch less: 1.33x the cut suffices (a scalloped cloud reaches 1.30).
+                across = ((paper_x-a[0])*dy - (paper_y-a[1])*dx)/length
+                along = ((paper_x-a[0])*dx + (paper_y-a[1])*dy)/length
+                spans = [np.ptp(along[side]) for side in (across > 0, across < 0) if np.any(side)]
+                if not steps and any(span * .75 < length for span in spans):
+                    continue
+                lettering = []
+                for side in sides:
+                    tx, ty, tw, th = cv2.boundingRect(np.uint8(side))
+                    lettering.append((x+tx, y+ty, tw, th))
+                positive, negative = lettering
+                # Reading order: the right lobe first when the lobes sit side by side; the upper box first when
+                # stepped narration boxes stack.
+                if negative[0]+negative[2] <= positive[0]:
+                    positive_first = True
+                elif positive[0]+positive[2] <= negative[0]:
+                    positive_first = False
+                elif positive[1]+positive[3] <= negative[1]:
+                    positive_first = True
+                elif negative[1]+negative[3] <= positive[1]:
+                    positive_first = False
+                else:
+                    continue
+                lettering = [positive, negative] if positive_first else [negative, positive]
+                shortest_clear = min(shortest_clear, length)
+                if lettering not in candidates:
+                    candidates.append(lettering)
+                    candidate_lines.append((a, b, positive_first))
+                    # A step cut that leaves box-shaped pieces beats one that leaves an L.
+                    candidate_pinch.append(sum(np.count_nonzero(side) / (np.ptp(paper_x[side])+1) / (np.ptp(paper_y[side])+1)
+                                               for side in (across > 0, across < 0)) if steps else min(spans) / length)
             # Neutral paper touching the viewport proves no continuation. Only an
             # observed lettering-partition neck makes an open association unresolved.
             if open_support and shortest_clear < float('inf'):
