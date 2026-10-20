@@ -15,7 +15,10 @@ internal static partial class Program
         Path.Combine(root, ".venv", "Scripts", "python.exe"), Path.Combine(root, "local-ocr", "worker.py"),
         Path.Combine(root, "models", "comic-text-detector", "comictextdetector.onnx"));
     private static LocalTranslator CreateProcessingTranslator(string root) => new(Path.Combine(root, ".venv", "Scripts", "python.exe"),
-        Path.Combine(root, "local-model", "worker.py"), Path.Combine(root, "models", "hy-mt2"));
+        // REPLAY_WORKER swaps in a protocol-compatible worker (e.g. a QA-only API model) for one QA round.
+        Environment.GetEnvironmentVariable("REPLAY_WORKER") ?? Path.Combine(root, "local-model", "worker.py"),
+        // REPLAY_MODEL_DIR swaps the translation model for benchmarks (e.g. another GGUF) without touching models/.
+        Environment.GetEnvironmentVariable("REPLAY_MODEL_DIR") ?? Path.Combine(root, "models", "hy-mt2"));
 
     private static ProcessingInput ReadProcessingInput(string path)
     {
