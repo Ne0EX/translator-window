@@ -117,6 +117,8 @@ public sealed class LocalWindow : Window
             args.Cancel = true; closing = true;
             cancellation?.Cancel();
             if (running is not null) await running;
+            // A finished session completes the await synchronously; Close() inside this Closing handler would throw.
+            await Task.Yield();
             translator?.Dispose(); overlay.Close(); SaveSettings(); Close();
         };
     }
