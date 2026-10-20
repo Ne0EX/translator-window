@@ -69,6 +69,10 @@ internal static partial class Program
             "ja", "th", "recorded-fixture-v1", "not-used", "not-used", "fixture-reference", "~~~…ไม่เป็นไรหรอก"), ImmutableArray.Create(0, 1),
             ImmutableArray.Create(0, 1), null));
         Require(waved.BlockTexts.SequenceEqual(new[] { "~~~…", "ไม่เป็นไรหรอก" }), "A marks-only lobe keeps its own marks, and they are not repeated in the Thai.");
+        var lined = ThaiPassageDistribution.Lobes(new CanonicalPassageResult(new(new(ImmutableArray.Create("教室というのは", "社会の縮図だ"), "joined:2"),
+            "ja", "th", "recorded-fixture-v1", "not-used", "not-used", "fixture-reference", "ห้องเรียนก็คือ\nสังคมย่อส่วน"), ImmutableArray.Create(0, 1),
+            ImmutableArray.Create(0, 1), null));
+        Require(lined.BlockTexts.SequenceEqual(new[] { "ห้องเรียนก็คือ", "สังคมย่อส่วน" }), "One model line per balloon is the split as written.");
         Require(SubtitleLayout.BreakPenalty("ซา", "รา") >= 1 && SubtitleLayout.BreakPenalty("มาร", "บก") >= 1
             && SubtitleLayout.BreakPenalty("ก็", "ไป") < 1 && SubtitleLayout.BreakPenalty("ห้องเรียน", "ใหญ่") < 1,
             "A line never breaks beside a fragment of an unknown word; common two-letter words break freely.");

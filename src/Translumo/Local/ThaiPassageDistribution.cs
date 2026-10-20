@@ -125,6 +125,9 @@ internal static class ThaiPassageDistribution
     {
         var source = passage.Translation.Source.Blocks;
         if (source.Length < 2 || !passage.BlockTexts.IsDefault || string.IsNullOrWhiteSpace(passage.Translation.Text)) return passage;
+        // A model that wrote one line per balloon already chose where each lobe's phrase ends; its lines are the split.
+        var lines = passage.Translation.Text.Trim().Split('\n').Select(LayoutText).ToArray();
+        if (lines.Length == source.Length && lines.All(line => line.Length > 0)) return passage with { BlockTexts = ImmutableArray.Create(lines) };
         // A lobe of only dots (……, ・・) keeps its dots; the Thai is shared among the lobes that speak words.
         var spoken = Enumerable.Range(0, source.Length).Where(index => source[index].Any(char.IsLetter)).ToArray();
         if (spoken.Length == 0) return passage;
