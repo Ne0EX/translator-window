@@ -1343,7 +1343,8 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
                     if np.count_nonzero(part) >= max(16, total_ink * .1):
                         tx, ty, tw, th = cv2.boundingRect(np.uint8(part))
                         groups.append((left + tx, y + ty, tw, th))
-                if cuts and len(groups) == len(cuts) + 1:
+                # Two groups in one oval are usually two sentences of one balloon; a cloud of lobes holds three or more.
+                if len(cuts) >= 2 and len(groups) == len(cuts) + 1:
                     for order, box in enumerate(reversed(groups)):
                         result.append(dict(zip(('x', 'y', 'width', 'height'), map(int, box)), vertical=True,
                                            passageId=f'joined:{x}:{y}', passageOrder=order, passageCount=len(groups),

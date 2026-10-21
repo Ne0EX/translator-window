@@ -818,7 +818,9 @@ public sealed class SubtitleOverlay : Window
             var appearance = CaptionAppearance(regionStyles[index], sourceCovers[index]?.Background);
             bool thai = value.Any(character => character is >= '฀' and <= '๿');
             var words = thai ? ThaiWords(value) : value.Split(' ').Select((word, at) => at == 0 ? word : " " + word).ToArray();
-            var others = sources.Where((_, other) => other != index).Concat(placed).ToArray();
+            // Captions planned for the other blocks (a passage's other lobes) are obstacles too, not only placed ones.
+            var others = sources.Where((_, other) => other != index).Concat(placed)
+                .Concat(autoPlans.Where(plan => plan.Key != index && plan.Value is not null).Select(plan => plan.Value!.Bounds)).ToArray();
             // Unmeasured print still sizes its own fallback from its glyphs; the box alone overstates column text.
             double? glyphs = plannedSizes.ContainsKey(index) || letterHeights.ContainsKey(index) || backgroundPixels is null
                 || !PrintLike(source, Colors.White) ? null : SourceCover.EstimateLetterHeight(backgroundPixels, captureBounds.Width,
@@ -1487,9 +1489,18 @@ public sealed class SubtitleOverlay : Window
                         {
                             var members = Enumerable.Range(0, regions.Count).Where(other => regions[other].PassageId == regions[i].PassageId
                                 && autoPlans.TryGetValue(other, out var memberPlan) && memberPlan is null).ToArray();
-                            var chosen = members.Select(other => Choose(other, canonicalValues.TryGetValue(other, out var memberText) ? memberText
-                                : japaneseToThai && style == SubtitleStyle.Overwrite ? SafeThaiTranslation(translations[other]) : translations[other],
-                                null)).ToArray();
+                            // Each lobe's choice is an obstacle for the next, so two lobes never take the same paper.
+                            int reservedFrom = placed.Count;
+                            var chosen = new PlannedCaption?[members.Length];
+                            for (int at = 0; at < members.Length; at++)
+                            {
+                                int other = members[at];
+                                chosen[at] = Choose(other, canonicalValues.TryGetValue(other, out var memberText) ? memberText
+                                    : japaneseToThai && style == SubtitleStyle.Overwrite ? SafeThaiTranslation(translations[other]) : translations[other],
+                                    null);
+                                if (chosen[at] is { } choice) placed.Add(choice.Bounds);
+                            }
+                            placed.RemoveRange(reservedFrom, placed.Count - reservedFrom);
                             bool all = members.Length == regions[i].PassageCount && chosen.All(choice => choice is not null);
                             for (int at = 0; at < members.Length; at++) lobeChoices[members[at]] = all ? chosen[at] : null;
                         }
@@ -2961,8 +2972,9 @@ public sealed class SubtitleOverlay : Window
         // block far from the balloon's shape (a long line across a round balloon) 3 per unit past the tolerance; each
         // line between the block's centre and the contour's centre of area 2; each extra line of text 4; a break between words
         // without a space 1, before a particle or inside a name 20; an empty line (a gap across a neck) 5. Stagger only
-        // stands in when nothing aligns. Extra lines must not leave a scrap of under four glyphs, unless the whole text
-        // is that short (ไป มา parted across a neck).
+        // stands in when nothing aligns. Extra lines must neither leave a scrap of under four glyphs nor average under
+        // seven glyphs a line (a small balloon keeps two full lines, not a stack), unless the whole text is that short
+        // (ไป มา parted across a neck).
         (string[] Lines, double[] Centers, Drawing.Rectangle Box, double Cost)? best = null;
         int maxCount = Math.Min(16, (bubble.Height - 4) / lineHeight);
         int step = Math.Max(1, lineHeight / 3);
@@ -2983,7 +2995,7 @@ public sealed class SubtitleOverlay : Window
                 int occupied = fit.Lines.Count(row => row.Length > 0);
                 // Moving off the bounds' centre must buy room: a cramped block there waits for a smaller size instead.
                 if (occupied > minimumLines + 2 || occupied > minimumLines && Glyphs(text.Text) >= 8
-                    && fit.Lines.Any(row => row.Length > 0 && Glyphs(row) < 4)
+                    && (fit.Lines.Any(row => row.Length > 0 && Glyphs(row) < 4) || Glyphs(text.Text) < 7 * occupied)
                     || allowGaps && top != centered && fit.Clearance < enough / 2) continue;
                 double blockWidth = fit.Lines.Max(row => row.Length > 0 ? widths[row] : 0) / scaleX;
                 double shape = Math.Max(0, Math.Abs(Math.Log(blockWidth / (occupied * lineHeight)
