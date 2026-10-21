@@ -2321,6 +2321,9 @@ public sealed class SubtitleOverlay : Window
             if (iterator == 0 || status > 0) return [value];
 
             var breakPositions = StringInfo.ParseCombiningCharacters(value).ToHashSet();
+            // ICU and Uniscribe both split compounds into their parts (เผย|แพร่, ตัว|เอง, ครอง|ราชย์, เหมาะ|สม); Windows' own
+            // Thai dictionary keeps them whole, so no line break falls inside one of its words.
+            var glued = WindowsThaiWords(value).SelectMany(word => Enumerable.Range(word.Start + 1, word.End - word.Start - 1)).ToHashSet();
             // ICU's Thai dictionary sometimes cuts inside a syllable (แล้วก|ลับ, วา|ดมัง). Its break stands where Uniscribe's
             // dictionary or the spelling's own syllables agree (ความ|สามารถ, ซา|รา|เมะ), never where both reject it.
             var agreed = UniscribeSoftBreaks(value);
@@ -2367,13 +2370,13 @@ public sealed class SubtitleOverlay : Window
             {
                 if (previous < 0 || end <= previous || end > value.Length) return [value];
                 if (IcuBreakRuleStatus(iterator) < IcuWordStatusMinimum) continue;
-                if (sawWord && previous > 0 && breakPositions.Contains(previous)) starts.Add(previous);
+                if (sawWord && previous > 0 && breakPositions.Contains(previous)) { if (!glued.Contains(previous)) starts.Add(previous); }
                 else if (sawWord && previous > 0) dropped.Add(previous);
                 sawWord = true;
             }
             // The Uniscribe breaks that replace a misread one; never one that leaves a lone letter (แฮ่|ก).
             foreach (int at in dropped.SelectMany(icu => agreed?.Where(word => Math.Abs(word - icu) is > 0 and <= 2) ?? []).Distinct())
-                if (at > 1 && at < value.Length - 1 && !starts.Contains(at) && breakPositions.Contains(at)
+                if (at > 1 && at < value.Length - 1 && !starts.Contains(at) && breakPositions.Contains(at) && !glued.Contains(at)
                     && Enumerable.Range(at - 2, 4).All(near => value[near] is >= '\u0e01' and <= '\u0e5b')
                     && !starts.Any(start => Math.Abs(start - at) <= 1)
                     && (agreed!.Where(next => next > at).DefaultIfEmpty(value.Length).Min() - at > 1))
@@ -2392,6 +2395,27 @@ public sealed class SubtitleOverlay : Window
             if (iterator != 0) IcuBreakClose(iterator);
             if (pinned.IsAllocated) pinned.Free();
         }
+    }
+
+    // Windows.Data.Text needs the optional Thai language feature; without it ThaiWords keeps ICU's and Uniscribe's breaks.
+    private static readonly Lazy<Windows.Data.Text.WordsSegmenter?> ThaiDictionary = new(() =>
+    {
+        try
+        {
+            var segmenter = new Windows.Data.Text.WordsSegmenter("th");
+            return segmenter.ResolvedLanguage == "und" ? null : segmenter;
+        }
+        catch (Exception exception) when (exception is COMException or TypeLoadException or PlatformNotSupportedException) { return null; }
+    });
+
+    // The all-Thai words of Windows' Thai dictionary as [start, end) spans, or none when it is unavailable.
+    private static IEnumerable<(int Start, int End)> WindowsThaiWords(string value)
+    {
+        IReadOnlyList<Windows.Data.Text.WordSegment> tokens;
+        try { tokens = ThaiDictionary.Value?.GetTokens(value) ?? []; }
+        catch (COMException) { return []; }
+        return tokens.Where(token => token.Text.All(character => character is >= 'ก' and <= '๎')).Select(token =>
+            ((int)token.SourceTextSegment.StartPosition, (int)(token.SourceTextSegment.StartPosition + token.SourceTextSegment.Length)));
     }
 
     // Uniscribe's soft-break positions (where a line may start), or null when Uniscribe is unavailable.

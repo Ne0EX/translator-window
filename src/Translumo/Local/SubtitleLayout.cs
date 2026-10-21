@@ -33,9 +33,19 @@ internal static class SubtitleLayout
     // words that lean on the next never close one (ที่|…, การ|…). A space or punctuation is the natural break.
     private static readonly HashSet<string> Enclitics = new(StringComparer.Ordinal) {
         "นี้", "นั้น", "โน้น", "ล่ะ", "ละ", "นะ", "น่ะ", "สิ", "ซิ", "ก็", "จ้ะ", "จ้า", "ครับ", "ค่ะ", "คะ",
-        "เถอะ", "หรอก", "เลย", "ไหม", "มั้ย", "เหรอ", "ไง", "กัน", "ๆ" };
+        "เถอะ", "หรอก", "เลย", "ไหม", "มั้ย", "เหรอ", "ไง", "กัน", "ๆ", "เนี่ย", "แหละ", "โว้ย", "ขอรับ", "เจ้าค่ะ", "เจ้าคะ",
+        "เปล่า" };
+    // พระ and นัก are prefixes that make a word (พระ|นาม, นัก|วาด), never the end of a line.
     private static readonly HashSet<string> Proclitics = new(StringComparer.Ordinal) {
-        "ที่", "ของ", "การ", "ความ", "ผู้", "น่า", "แห่ง", "ซึ่ง", "ไม่", "อย่า" };
+        "ที่", "ของ", "การ", "ความ", "ผู้", "น่า", "แห่ง", "ซึ่ง", "ไม่", "อย่า", "พระ", "นัก" };
+
+    // ICU glues trailing punctuation to a particle (นะ!?, เหรอ?) and keeps stacked particles as one word (สินะ, นะคะ).
+    private static bool Enclitic(string token)
+    {
+        string word = string.Concat(token.TrimStart().TakeWhile(character => character is >= '\u0e01' and <= '\u0e4e'));
+        return Enclitics.Contains(word) || Enclitics.Any(first => word.StartsWith(first, StringComparison.Ordinal)
+            && Enclitics.Contains(word[first.Length..]));
+    }
 
     // Common two-letter words are words; any other one- or two-letter Thai token is likely a piece of a word ICU does not
     // know (a transliterated name: ซา|รา|เมะ, โอ|ตา|เคย์), and breaking beside it splits that word.
@@ -60,7 +70,7 @@ internal static class SubtitleLayout
     {
         if (before.Length == 0 || after.Length == 0 || char.IsWhiteSpace(before[^1]) || char.IsWhiteSpace(after[0])
             || char.IsPunctuation(before[^1]) || char.IsPunctuation(after[0])) return 0;
-        return Enclitics.Contains(after.Trim()) || Proclitics.Contains(before.Trim()) || Fragment(before) || Fragment(after)
+        return Enclitic(after) || Proclitics.Contains(before.Trim()) || Fragment(before) || Fragment(after)
             || NameEnd(after) ? 1 : .05;
     }
 

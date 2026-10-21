@@ -42,15 +42,29 @@ internal static class Program
         Require(SubtitleOverlay.ThaiWords("เตรียมตัวดังนั้นเตรียมใจ").Any(word => word.Contains("ดังนั้น")),
             "Contextual ICU segmentation must keep the conjunction ดังนั้น on one line.");
         // ICU alone cuts these inside words (แล้วก|ลับ, วา|ดมัง|งะ); a line must never start mid-word.
-        Require(SubtitleOverlay.ThaiWords("ตั้งแต่เลิกเป็นนักวาดมังงะแล้วกลับมาบ้าน").Contains("แล้วกลับ")
+        Require(SubtitleOverlay.ThaiWords("ตั้งแต่เลิกเป็นนักวาดมังงะแล้วกลับมาบ้าน").Any(word => word.Contains("แล้วกลับ"))
             && SubtitleOverlay.ThaiWords("ตั้งแต่เลิกเป็นนักวาดมังงะแล้วกลับมาบ้าน").All(word => !word.StartsWith("ลับ") && !word.StartsWith("ดมัง")),
             "Thai segmentation must not break inside แล้วกลับ or วาด.");
         Require(SubtitleOverlay.ThaiWords("ดีใจออกมาตรง ๆ หน่อยสิ").All(word => !word.StartsWith('ๆ')),
             "The repeat mark ๆ must never start a line.");
         Require(SubtitleOverlay.ThaiWords("แล้วต่อไปจะเกิดอะไรขึ้น").Any(word => word.Contains("ต่อไป")),
             "A line must not break inside ต่อไป.");
-        Require(SubtitleOverlay.ThaiWords("ดูเหมือนว่าเรนก็เปลี่ยนไป").Take(4).SequenceEqual(new[] { "ดู", "เหมือน", "ว่า", "เรน" }),
+        // Windows' Thai dictionary may keep เหมือนว่า whole; either way the name stays its own word.
+        var misreadName = SubtitleOverlay.ThaiWords("ดูเหมือนว่าเรนก็เปลี่ยนไป");
+        Require(string.Join("|", misreadName).StartsWith("ดู|เหมือน", StringComparison.Ordinal) && misreadName.Contains("เรน"),
             "A name ICU misreads must not break the word before it (ดูเหมือ|นว่า).");
+        if (segmenters[0].Value.ResolvedLanguage != "und")
+            foreach (var (sentence, compound) in new[] { ("จะมีการเผยแพร่ฉบับนี้", "เผยแพร่"), ("เอาแต่รักตัวเองจนมองข้าม", "ตัวเอง"),
+                ("หาคนที่เหมาะสมมาให้", "เหมาะสม"), ("ขึ้นครองราชย์แล้ว", "ครองราชย์") })
+                Require(SubtitleOverlay.ThaiWords(sentence).Any(word => word.Contains(compound)),
+                    $"A compound ICU and Uniscribe both split ({compound}) must not break across lines.");
+        else Console.WriteLine("Windows Thai dictionary unavailable; compound gluing not checked.");
+        Require(SubtitleLayout.BreakPenalty("อะไร", "นะ!?") >= 1 && SubtitleLayout.BreakPenalty("แบบนี้", "สินะ ") >= 1
+            && SubtitleLayout.BreakPenalty("กัน", "เนี่ย?") >= 1 && SubtitleLayout.BreakPenalty("แล้ว", "เหรอ!?") >= 1,
+            "A particle carrying punctuation or another particle (นะ!?, สินะ) must not open a line.");
+        Require(SubtitleLayout.BreakPenalty("พระ", "นาม") >= 1 && SubtitleLayout.BreakPenalty("นัก", "วาด") >= 1
+            && SubtitleLayout.BreakPenalty("เป็น", "นักวาด") < 1,
+            "A word-making prefix (พระ, นัก) must not close a line.");
         Require(SubtitleOverlay.ThaiWords("แฮ่ก~~~...").SequenceEqual(new[] { "แฮ่ก", "~~~..." }),
             "A drawn-out tail must be able to wrap onto its own line.");
         var words = SubtitleOverlay.ThaiWords(caption);
