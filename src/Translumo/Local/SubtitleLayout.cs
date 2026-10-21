@@ -65,6 +65,18 @@ internal static class SubtitleLayout
         return word.Length == 3 && word[^1] == '\u0e30' && word[0] is >= '\u0e40' and <= '\u0e44' && !ShortWords.Contains(word);
     }
 
+    // The reader's rule: the Thai centres on the source. Among a balloon's line fits, a block centred there wins while it
+    // keeps half the margin (enough / 2), or as much as any fit has; moving off it, or a wider block that cannot centre,
+    // only buys room it lacks. Returns the index of the chosen fit.
+    internal static int CentredFit(IReadOnlyList<(bool Centred, int Clearance, double Cost)> fits, int enough)
+    {
+        int room = Math.Min(enough / 2, fits.Max(fit => fit.Clearance)), best = -1;
+        bool held = fits.Any(fit => fit.Centred && fit.Clearance >= room);
+        for (int i = 0; i < fits.Count; i++)
+            if ((!held || fits[i].Centred && fits[i].Clearance >= room) && (best < 0 || fits[i].Cost < fits[best].Cost)) best = i;
+        return best;
+    }
+
     // Fraction of a full line's squared slack that breaking between these two tokens costs; 1 is a bad break.
     internal static double BreakPenalty(string before, string after)
     {
@@ -277,6 +289,12 @@ internal static class SubtitleLayout
 
     internal static void SelfCheck()
     {
+        Require(CentredFit(new[] { (false, 13, 22.2), (true, 9, 33.0) }, 13) == 1,
+            "A block centred on the source with half the margin stays there over a cheaper shifted one.");
+        Require(CentredFit(new[] { (false, 13, 22.0), (true, 2, 30.0) }, 13) == 0,
+            "A centred block touching the outline moves to where it has room.");
+        Require(CentredFit(new[] { (false, 0, 51.0), (true, 0, 56.0) }, 16) == 1,
+            "Where no fit has room, the centred block wins over a wider off-centre one.");
         var groupFit = PlanGroup(new[] { 0, 1 }, 30,
             (int index, double size) => index == 1 && size > 27 ? null : size.ToString());
         Require(groupFit is not null && groupFit.All(value => value == "27"),

@@ -126,6 +126,7 @@ internal static class ReadablePlacement
         if (paper < 200 || Math.Min(Math.Min(sides[0], sides[1]), Math.Min(sides[2], sides[3])) < paper - 30) return false;
         int reach = Math.Max(lettering.Width, lettering.Height) * 3 / 4 + 30, margin = 0, edged = 0;
         var runs = new int[4];
+        var closed = new bool[4];
         int direction = 0;
         foreach (var (dx, dy) in new[] { (1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1) })
         {
@@ -138,7 +139,7 @@ internal static class ReadablePlacement
                 if (x < 0 || y < 0 || x >= width || y >= height) break;
                 int value = Luma(pixels, (y * width + x) * 4);
                 if (value >= paper - 40) { run++; before = last; last = value; continue; }
-                if (run >= 4 && before - value >= 25) edged++;
+                if (run >= 4 && before - value >= 25) { edged++; if (direction < 4) closed[direction] = true; }
                 break;
             }
             if (run >= 4) margin++;
@@ -149,13 +150,19 @@ internal static class ReadablePlacement
             lettering.Right + 1 + runs[0], lettering.Bottom + 1 + runs[2]);
         if (margin < 7 || edged < 4) return false;
         // A balloon's paper is clean: within the oval the interior inscribes, almost nothing but the lettering is inked.
-        // Speed lines or a tree's rules that the rays slipped between leave several percent.
+        // Speed lines or a tree's rules that the rays slipped between leave several percent. A straight ray out through
+        // an opening (a balloon cut off at a panel edge) reaches the art beyond, so for this test it takes the run of the
+        // opposite side where that one ends at the outline.
+        for (int side = 0; side < 4; side++)
+            if (!closed[side] && closed[side ^ 1]) runs[side] = Math.Min(runs[side], runs[side ^ 1]);
+        var clean = Rectangle.FromLTRB(lettering.Left - 1 - runs[1], lettering.Top - 1 - runs[3],
+            lettering.Right + 1 + runs[0], lettering.Bottom + 1 + runs[2]);
         var letters = Rectangle.Inflate(lettering, 3, 3);
-        double halfWidth = Math.Max(1, interior.Width / 2d - 3), halfHeight = Math.Max(1, interior.Height / 2d - 3);
-        double centerX = interior.Left + interior.Width / 2d, centerY = interior.Top + interior.Height / 2d;
+        double halfWidth = Math.Max(1, clean.Width / 2d - 3), halfHeight = Math.Max(1, clean.Height / 2d - 3);
+        double centerX = clean.Left + clean.Width / 2d, centerY = clean.Top + clean.Height / 2d;
         int sampled = 0, inked = 0;
-        for (int y = interior.Top; y < interior.Bottom; y += 2)
-            for (int x = interior.Left; x < interior.Right; x += 2)
+        for (int y = clean.Top; y < clean.Bottom; y += 2)
+            for (int x = clean.Left; x < clean.Right; x += 2)
             {
                 double ex = (x - centerX) / halfWidth, ey = (y - centerY) / halfHeight;
                 if (ex * ex + ey * ey > 0.8 || letters.Contains(x, y) || x < 0 || y < 0 || x >= width || y >= height) continue;
@@ -174,6 +181,23 @@ internal static class ReadablePlacement
             if (Ink(x, area.Top) || Ink(x, area.Bottom - 1)) return false;
         for (int y = area.Top; y < area.Bottom; y++)
             if (Ink(area.Left, y) || Ink(area.Right - 1, y)) return false;
+        return true;
+    }
+
+    // Centred lines leave a block's corners empty: in an oval balloon each line, with the box's padding around it, must
+    // keep to paper, not the whole rectangle. The first and last lines take the box's top and bottom padding.
+    internal static bool PaperLines(byte[] pixels, int width, int height, Rectangle box, int pad,
+        IReadOnlyList<double> lineWidths, Rectangle lettering, int paper)
+    {
+        double lineHeight = (box.Height - 2d * pad) / lineWidths.Count, middle = box.Left + box.Width / 2d;
+        for (int line = 0; line < lineWidths.Count; line++)
+        {
+            var area = Rectangle.FromLTRB((int)Math.Floor(middle - lineWidths[line] / 2 - pad),
+                line == 0 ? box.Top : (int)Math.Floor(box.Top + pad + line * lineHeight),
+                (int)Math.Ceiling(middle + lineWidths[line] / 2 + pad),
+                line == lineWidths.Count - 1 ? box.Bottom : (int)Math.Ceiling(box.Top + pad + (line + 1) * lineHeight));
+            if (!PaperEdge(pixels, width, height, area, lettering, paper)) return false;
+        }
         return true;
     }
 
@@ -327,12 +351,20 @@ internal static class ReadablePlacement
         }
         Require(OnPaper(balloon, width, height, Rectangle.FromLTRB(52, 40, 68, 80), out int paper, out var interior) && paper == 255
             && interior.Left > 30 && interior.Right < 91 && interior.Top > 15 && interior.Bottom < 106, "Lettering ringed by an oval outline is in a balloon.");
+        var open = (byte[])balloon.Clone();
+        for (int y = 100; y < 110; y++) for (int x = 52; x < 69; x++) { int at = (y * width + x) * 4; open[at] = open[at + 1] = open[at + 2] = 255; }
+        for (int y = 110; y < height; y++) for (int x = 1; x < width; x += 2) { int at = (y * width + x) * 4; open[at] = open[at + 1] = open[at + 2] = 0; }
+        Require(OnPaper(open, width, height, Rectangle.FromLTRB(52, 40, 68, 80), out _, out _),
+            "A balloon open at the bottom onto art (cut off by a panel edge) is still a balloon.");
         for (int y = 50; y < 70; y++) for (int x = 55; x < 65; x++) Dot(x, y);
         var letters = Rectangle.FromLTRB(54, 48, 66, 72);
         Require(interior.Contains(new Rectangle(45, 30, 30, 60)) && PaperEdge(balloon, width, height, new Rectangle(45, 60, 30, 30), letters, paper),
             "A box well inside the oval fits its interior on paper, its edge crossing only the erased lettering.");
         Require(!PaperEdge(balloon, width, height, new Rectangle(32, 18, 56, 84), letters, paper), "A box reaching the oval's corners crosses its outline.");
         Require(!interior.Contains(new Rectangle(20, 10, 80, 100)), "A box around the whole oval is outside its interior.");
+        Require(!PaperEdge(balloon, width, height, new Rectangle(34, 30, 52, 60), letters, paper)
+            && PaperLines(balloon, width, height, new Rectangle(34, 30, 52, 60), 2, new[] { 20d, 44, 20 }, letters, paper),
+            "Centred short-long-short lines fit an oval whose outline cuts their block's corners.");
         Require(!OnPaper(page, width, height, Rectangle.FromLTRB(80, 40, 96, 80), out _, out _), "Lettering on open paper is not in a balloon.");
         Require(!OnPaper(gray, width, height, Rectangle.FromLTRB(52, 40, 68, 80), out _, out _), "Lettering on gray art is not in a balloon.");
         var lined = (byte[])balloon.Clone();

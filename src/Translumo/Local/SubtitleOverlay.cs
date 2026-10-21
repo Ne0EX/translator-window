@@ -1077,6 +1077,7 @@ public sealed class SubtitleOverlay : Window
                     if (stack && boxHeight > Math.Max(seed.Height, local.Height + pad * 2) * 1.2) continue;
                     // A stacked or turned name keeps its own frame's width, leaving the neighbouring frames of a tree free.
                     if ((stack || rotate) && rule is not null && boxWidth > seed.Width) continue;
+                    double[]? rowWidths = null;
                     foreach (int left in new[] { seed.Left, seed.Right - boxWidth, seed.Left + (seed.Width - boxWidth) / 2 }.Distinct())
                         foreach (int top in Enumerable.Range(0, 7).Select(step => seed.Top + (seed.Height - boxHeight) * step / 6).Distinct())
                         {
@@ -1096,7 +1097,11 @@ public sealed class SubtitleOverlay : Window
                             if (CrossesFrameLine(screen, seedScreen, Colors.White) || RuleThroughOutside(box, seed)) continue;
                             double detail = ReadablePlacement.Detail(backgroundPixels, width, height, box, seed);
                             var patched = Patched(visuals, backgroundPixels, captureBounds, screen);
-                            if (onPaper && (!ReadablePlacement.PaperEdge(backgroundPixels, width, height, box, Drawing.Rectangle.Inflate(local, 3, 3), paper))) continue;
+                            if (onPaper && (!ReadablePlacement.PaperLines(backgroundPixels, width, height, box, pad,
+                                    rowWidths ??= text.Text.Split('\n').Select(row => new FormattedText(row, text.Language.GetEquivalentCulture(),
+                                        text.FlowDirection, new Typeface(text.FontFamily, text.FontStyle, text.FontWeight, text.FontStretch),
+                                        size, Brushes.Black, VisualTreeHelper.GetDpi(text).PixelsPerDip).WidthIncludingTrailingWhitespace / scaleX).ToArray(),
+                                    Drawing.Rectangle.Inflate(local, 3, 3), paper))) continue;
                             var under = ReadablePlacement.Underlay(patched, box.Width, box.Height, new Drawing.Rectangle(0, 0, box.Width, box.Height));
                             // Free lettering outside a frame (over art, speed lines) takes a plain white box sized to its text, as
                             // the reader asked; a redrawn frame over detailed art is frosted; explicit user colors stay paper.
@@ -3005,17 +3010,17 @@ public sealed class SubtitleOverlay : Window
         // stands in when nothing aligns. Extra lines must neither leave a scrap of under four glyphs nor, past two lines, average under
         // seven glyphs a line (a small balloon keeps two full lines, not a stack), unless the whole text is that short
         // (ไป มา parted across a neck).
-        (string[] Lines, double[] Centers, Drawing.Rectangle Box, double Cost)? best = null;
         int maxCount = Math.Min(16, (bubble.Height - 4) / lineHeight);
         int step = Math.Max(1, lineHeight / 3);
         int enough = Math.Clamp(Math.Min(bubble.Width, bubble.Height) / 10, 3, Math.Max(3, lineHeight / 2));
+        var fits = new List<(bool Centred, int Clearance, string[] Lines, double[] Centers, Drawing.Rectangle Box, double Cost)>();
         for (int count = minimumLines; count <= maxCount; count++)
         {
             // The bounds' centre, positions around the contour's centre of area (the body of a lobe, not its neck), and
             // for a block that must not straddle a gap, the top and bottom.
             int centered = bubble.Top + (bubble.Height - count * lineHeight) / 2;
-            var tops = new List<int> { centered };
-            if (anchor is { } anchorAt) tops.Add((int)Math.Round(anchorAt.Y - count * lineHeight / 2d));
+            int anchored = anchor is { } anchorAt ? (int)Math.Round(anchorAt.Y - count * lineHeight / 2d) : centered;
+            var tops = new List<int> { centered, anchored };
             if (!allowGaps) tops.AddRange(new[] { bubble.Bottom - count * lineHeight - 2, bubble.Top + 2 });
             int reach = Math.Max(lineHeight, bubble.Height * 15 / 100);
             for (int top = bubble.Top + 2; top <= bubble.Bottom - count * lineHeight - 2; top += step)
@@ -3027,17 +3032,21 @@ public sealed class SubtitleOverlay : Window
                 // Moving off the bounds' centre must buy room: a cramped block there waits for a smaller size instead.
                 if (occupied > minimumLines + 2 || occupied > minimumLines && Glyphs(text.Text) >= 8
                     && (fit.Lines.Any(row => row.Length > 0 && Glyphs(row) < 4) || occupied > 2 && Glyphs(text.Text) < 7 * occupied)
-                    || allowGaps && top != centered && fit.Clearance < enough / 2) continue;
+                    || allowGaps && top != centered && !(top == anchored && occupied == count) && fit.Clearance < enough / 2) continue;
                 double blockWidth = fit.Lines.Max(row => row.Length > 0 ? widths[row] : 0) / scaleX;
                 double shape = Math.Max(0, Math.Abs(Math.Log(blockWidth / (occupied * lineHeight)
                     / (1.4 * bubble.Width / bubble.Height))) - .7);
                 double cost = 3 * Math.Max(0, enough - fit.Clearance) + 3 * shape
                     + 2 * Math.Abs(top + count * lineHeight / 2d - centroid) / lineHeight + 4 * (occupied - minimumLines)
                     + 20 * fit.Breaks + (occupied < count ? 5 : 0) + (fit.Aligned ? 0 : 1000 + fit.Spread);
-                if (best is null || cost < best.Value.Cost) best = (fit.Lines, fit.Centers, fit.Box, cost);
+                // Centred: every line set, aligned, within a few pixels of the source's centre.
+                bool centred = anchor is { } source && top == anchored && occupied == count && fit.Aligned
+                    && Math.Abs(bubble.Left + fit.Centers[0] - source.X) <= 4;
+                fits.Add((centred, fit.Clearance, fit.Lines, fit.Centers, fit.Box, cost));
             }
         }
-        if (best is not { } chosen) return false;
+        if (fits.Count == 0) return false;
+        var chosen = fits[SubtitleLayout.CentredFit(fits.ConvertAll(fit => (fit.Centred, fit.Clearance, fit.Cost)), enough)];
         var chosenLines = chosen.Lines;
         var chosenCenters = chosen.Centers;
         text.Text = string.Join("\n", chosenLines);
