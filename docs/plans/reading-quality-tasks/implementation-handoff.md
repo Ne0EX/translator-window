@@ -121,6 +121,27 @@ Spec status against `T01.md` to `T17.md`. "Done" means the code is integrated an
 
 ## QA scores and metrics
 
+### Round 18 (2026-10-22), specialist graders
+
+Commits f449add..1f7be40. Graded per manga by three Opus specialists (Japanese source, Thai language, visual layout) with the user's colour legend; files are `qa/<set>/judge18/{ja,th,layout}.json`. r18 = Hy-MT2, s18 = Sonnet; detection and OCR are identical across runs.
+
+| Manga | Run | JA meaning | JA split | TH naturalness | TH line breaks | Layout centring | Layout fit |
+|---|---|---|---|---|---|---|---|
+| comic-days | r18 | 5.92 | 9.77 | 4.19 | 5.81 | 7.85 | 6.65 |
+| comic-days | s18 | 8.27 | 9.77 | 7.50 | 6.35 | 8.04 | 6.88 |
+| senmanga | r18 | 5.81 | 9.12 | 4.62 | 7.59 | 7.75 | 7.22 |
+| senmanga | s18 | 9.09 | 9.12 | 7.59 | 8.47 | 7.75 | 7.28 |
+| tameshiyo | r18 | 3.00 | 8.41 | 3.59 | 6.11 | 8.30 | 7.15 |
+| tameshiyo | s18 | 7.19 | 8.41 | 6.96 | 6.04 | 8.04 | 7.19 |
+
+Open after round 18:
+- Character names drift in every manga and run (Akagi ×3, 大長谷 ×5, Fudo ×3). A per-manga name glossary is the top translation fix.
+- Thai line breaks inside compounds the dictionaries split (เพื่อนร่วม|ชั้น, นิด|หน่อย).
+- RED: 12–14 px text in tall balloons, 17 per run on senmanga.
+- GRAY: free text over art without a white box, on senmanga screen 28.
+- JA merges: senmanga screens 15 and 18; tameshiyo 12, 13, 17 and 23; comic-days 22. Garbage OCR regions over tameshiyo poems and trees (17, 20).
+- comic-days: about 12–17 web-UI false regions per screen; side notes go to left-edge plates.
+
 Scored with the `live-read-qa` skill. Six dimensions from 0 to 10; overall is their mean. Times are measured from the scroll or page turn. Per-screen notes are in each run's `judge/scorecard.md`.
 
 **Round 13 (2026-10-21, `f38e618`): split phase final, replay, Hy-MT2 vs Sonnet 5.5.** Same overlay; only the translator differs (`qa/tools/sonnet_worker.py` via `REPLAY_WORKER`, QA-only). Scores by a QA subagent from `<set>/judge13/scores.json` (sheets source | r13 | s13). 85 screens (cd-live7 26, sen-live 32, ty-live 27), screen-weighted means:
