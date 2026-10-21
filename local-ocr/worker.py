@@ -1399,9 +1399,15 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
                 # A speech tail leaves two corners close together at its base; a cloud's notches stand apart.
                 notches = [corner for corner in corners if all(np.hypot(*(corner - other)) >= .15 * min(sw, sh)
                                                                for other in corners if other is not corner)]
-                cuts = [x + (start + stop) // 2 for start, stop in gaps if usual and 3 <= len(notches) <= 6
-                        and stop - start >= max(12, 2.4 * usual)
-                        and any(abs(corner[0] + x0 - x - (start + stop) / 2) <= (stop - start) / 2 + 12 for corner in notches)]
+                def aligned(start, stop):
+                    return [corner for corner in notches if abs(corner[0] + x0 - x - (start + stop) / 2) <= (stop - start) / 2 + 12]
+
+                def waist(start, stop):
+                    # A notch above the lettering and one below it, in line with the gap: two lobes pinched together.
+                    ys = [corner[1] + y0 for corner in aligned(start, stop)]
+                    return any(cy < y + .25 * height for cy in ys) and any(cy > y + .75 * height for cy in ys)
+                cuts = [x + (start + stop) // 2 for start, stop in gaps if usual and stop - start >= max(12, 2.4 * usual)
+                        and aligned(start, stop) and (3 <= len(notches) <= 6 or waist(start, stop))]
                 groups = []
                 for left, right in zip([x, *cuts], [*cuts, x + width]):
                     part = ink[:, left - x:right - x]
@@ -1413,7 +1419,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
                 # (two groups, no cloud of lobes) needs a gap of one and a half columns: the line breaks of one sentence
                 # (もしかして… / 生徒の…) are closer.
                 runs = [stop - start for start, stop in zip([0, *(stop for _, stop in gaps)], [start for start, _ in gaps] + [width])]
-                lone = len(cuts) == 1 and not any(stop - start >= 1.5 * max(runs) for start, stop in gaps
+                lone = len(cuts) == 1 and not any(stop - start >= 1.5 * max(runs) or waist(start, stop) for start, stop in gaps
                                                   if x + (start + stop) // 2 == cuts[0])
                 if cuts and not lone and len(groups) == len(cuts) + 1:
                     for order, box in enumerate(reversed(groups)):
