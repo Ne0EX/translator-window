@@ -2983,7 +2983,7 @@ public sealed class SubtitleOverlay : Window
         // block far from the balloon's shape (a long line across a round balloon) 3 per unit past the tolerance; each
         // line between the block's centre and the contour's centre of area 2; each extra line of text 4; a break between words
         // without a space 1, before a particle or inside a name 20; an empty line (a gap across a neck) 5. Stagger only
-        // stands in when nothing aligns. Extra lines must neither leave a scrap of under four glyphs nor average under
+        // stands in when nothing aligns. Extra lines must neither leave a scrap of under four glyphs nor, past two lines, average under
         // seven glyphs a line (a small balloon keeps two full lines, not a stack), unless the whole text is that short
         // (ไป มา parted across a neck).
         (string[] Lines, double[] Centers, Drawing.Rectangle Box, double Cost)? best = null;
@@ -3007,7 +3007,7 @@ public sealed class SubtitleOverlay : Window
                 int occupied = fit.Lines.Count(row => row.Length > 0);
                 // Moving off the bounds' centre must buy room: a cramped block there waits for a smaller size instead.
                 if (occupied > minimumLines + 2 || occupied > minimumLines && Glyphs(text.Text) >= 8
-                    && (fit.Lines.Any(row => row.Length > 0 && Glyphs(row) < 4) || Glyphs(text.Text) < 7 * occupied)
+                    && (fit.Lines.Any(row => row.Length > 0 && Glyphs(row) < 4) || occupied > 2 && Glyphs(text.Text) < 7 * occupied)
                     || allowGaps && top != centered && fit.Clearance < enough / 2) continue;
                 double blockWidth = fit.Lines.Max(row => row.Length > 0 ? widths[row] : 0) / scaleX;
                 double shape = Math.Max(0, Math.Abs(Math.Log(blockWidth / (occupied * lineHeight)

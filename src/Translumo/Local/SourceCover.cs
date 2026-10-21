@@ -356,9 +356,10 @@ public static class SourceCover
     internal static SourceCoverPlan? TryCreateBubble(byte[] pixels, int width, int height,
         Rectangle text, Rectangle search, SourceCoverPlan? footprint, IReadOnlyList<Rectangle> letteringAreas,
         Func<int, bool> reserveFlood,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool sealGaps = false)
     {
         if (!IsWithinBudget(search) || !search.Contains(text)) return null;
+        var originalSearch = search;
         // ponytail: bounded closed bubbles with nearly uniform fill; open borders and stronger textures use the footprint fallback.
         int stride = width * 4;
         // Sample around the text: one fixed seed can land on a glyph or furigana.
@@ -447,7 +448,8 @@ public static class SourceCover
                 Visit(index - search.Width, x, y - 1); Visit(index + search.Width, x, y + 1);
             }
             if (escaped is null) break;
-            if (attempt == 3 || enlargements >= 2 || !panelCut.IsEmpty) return null;
+            if (sealGaps) return null;
+            if (attempt == 3 || enlargements >= 2 || !panelCut.IsEmpty) return Sealed();
 
             // Matching exterior paper can win the seed tie; retry once outside that escaped component.
             selected = -1;
@@ -481,7 +483,7 @@ public static class SourceCover
             }
             var edge = escaped.Value;
             // Reaching the captured image edge cannot be repaired by enlarging the search.
-            if (edge.X == 0 || edge.X == width - 1 || edge.Y == 0 || edge.Y == height - 1) return null;
+            if (edge.X == 0 || edge.X == width - 1 || edge.Y == 0 || edge.Y == height - 1) return Sealed();
             int extraX = edge.X == search.Left || edge.X == search.Right - 1
                 ? Math.Max(text.Left - search.Left, search.Right - text.Right) : 0;
             int extraY = edge.Y == search.Top || edge.Y == search.Bottom - 1
@@ -493,11 +495,11 @@ public static class SourceCover
                 enlarged.Inflate(extraX, extraY);
                 enlarged.Intersect(new Rectangle(0, 0, width, height));
                 if (IsWithinBudget(enlarged)) break;
-                if (enlargements == 0) return null;
+                if (enlargements == 0) return Sealed();
                 extraX /= 2;
                 extraY /= 2;
             } while (extraX > 0 || extraY > 0);
-            if (enlarged == search || !IsWithinBudget(enlarged)) return null;
+            if (enlarged == search || !IsWithinBudget(enlarged)) return Sealed();
             search = enlarged;
             count = search.Width * search.Height;
             enlargements++;
@@ -560,11 +562,20 @@ public static class SourceCover
         return new SourceCoverPlan(SourceCoverClass.Plain, new Rectangle(0, 0, width, height),
             search, bounds, inside, reconstruction, covered);
 
+        // A balloon outline can stop one pixel short of an effect or a neighbouring balloon. Retry once on the original
+        // search with every wall one pixel thicker; qualified lettering and the closed-contour checks still apply.
+        SourceCoverPlan? Sealed() => whitePaper && footprint?.Classification == SourceCoverClass.Plain
+            ? TryCreateBubble(pixels, width, height, text, originalSearch, footprint, letteringAreas, reserveFlood,
+                cancellationToken, sealGaps: true) : null;
+
         void Visit(int index, int x, int y)
         {
             if (inside[index] || panelCut.Contains(x, y)) return;
             int offset = y * stride + x * 4;
             if (!MatchesFill(pixels[offset], pixels[offset + 1], pixels[offset + 2])) return;
+            bool Fill(int at) => MatchesFill(pixels[at], pixels[at + 1], pixels[at + 2]);
+            if (sealGaps && x > 0 && x + 1 < width && y > 0 && y + 1 < height
+                && !(Fill(offset - 4) && Fill(offset + 4) && Fill(offset - stride) && Fill(offset + stride))) return;
             // Light screentone is a one-pixel checker whose paper-white pixels chain a balloon into the tone, where nearby
             // lettering (a line written outside the balloon) would be erased as its own. A one-pixel channel between grey
             // pixels is tone, not paper; faint shading inside a balloon leaves wider gaps and still floods.

@@ -30,6 +30,7 @@ internal static partial class Program
         {
             CheckPlainCover();
             CheckWhitePaperShading();
+            CheckSealedGapBubble();
             CheckBodyLetteringScale();
             CheckGradientCover();
             CheckOutlinedDarkCover();
@@ -143,6 +144,19 @@ internal static partial class Program
             new[] { TextRegion }, _ => true, CancellationToken.None);
         Require(guarded is null || !guarded.Covers(60, 32),
             "Admitting smooth paper shading must not erase a pale colored artwork component.");
+    }
+
+    private static void CheckSealedGapBubble()
+    {
+        // A box outline with a one-pixel opening onto white paper outside, like a balloon stopping short of an effect.
+        byte[] source = Frame((x, y) => x >= 12 && x < 68 && y >= 6 && y < 42 && (x < 14 || x >= 66 || y < 8 || y >= 40)
+            && !(x == 40 && y >= 40) ? DrawingColor.Black : DrawingColor.White);
+        DrawLettering(source, DrawingColor.Black);
+        var footprint = SourceCover.TryCreate(source, Width, Height, Stride, TextRegion, Rectangle.Inflate(TextRegion, 3, 3));
+        var plan = SourceCover.TryCreateBubble(source, Width, Height, TextRegion, new Rectangle(0, 0, Width, Height), footprint,
+            new[] { TextRegion }, _ => true, CancellationToken.None);
+        Require(plan is not null && plan.Covers(18, 10) && plan.Covers(62, 36) && !plan.Covers(2, 2) && !plan.Covers(40, 45),
+            "A balloon whose outline leaves a one-pixel gap must still measure its interior, not the paper outside.");
     }
 
     private static void CheckGradientCover()
