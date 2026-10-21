@@ -1103,8 +1103,8 @@ public sealed class SubtitleOverlay : Window
                                         size, Brushes.Black, VisualTreeHelper.GetDpi(text).PixelsPerDip).WidthIncludingTrailingWhitespace / scaleX).ToArray(),
                                     Drawing.Rectangle.Inflate(local, 3, 3), paper))) continue;
                             var under = ReadablePlacement.Underlay(patched, box.Width, box.Height, new Drawing.Rectangle(0, 0, box.Width, box.Height));
-                            // Free lettering outside a frame (over art, speed lines) takes a plain white box sized to its text, as
-                            // the reader asked; a redrawn frame over detailed art is frosted; explicit user colors stay paper.
+                            // Free lettering outside a frame (over art, speed lines) is set bare below; a redrawn frame over
+                            // detailed art is frosted; explicit user colors stay paper.
                             bool glass = detail > .08 && rule is not null && automaticStyle && !onPaper && !heading;
                             double area = (double)box.Width * box.Height - (double)seed.Width * seed.Height;
                             double covered = Math.Max(0, area) / Math.Max(1, (double)seed.Width * seed.Height);
@@ -1125,6 +1125,16 @@ public sealed class SubtitleOverlay : Window
                 won.Text.VerticalAlignment = VerticalAlignment.Center;
                 return (new PlannedCaption(new Border { Tag = index, Uid = "caption-paper", Background = Brushes.Transparent,
                     Child = won.Text }, bounds, won.Size, won.Text.Text), null, won.Cost);
+            }
+            // Free lettering over art, its source erased, is bare Thai in colours inverted to the ground: no plate (user decision).
+            if (rule is null && !heading && automaticStyle && erased)
+            {
+                var ground = ReadablePlacement.Underlay(Patched(visuals, backgroundPixels, captureBounds, bounds), bounds.Width, bounds.Height,
+                    new Drawing.Rectangle(0, 0, bounds.Width, bounds.Height));
+                var bare = new Border { Tag = index, Background = Brushes.Transparent, Child = won.Text };
+                won.Text.VerticalAlignment = VerticalAlignment.Center;
+                Bare(bare, won.Text, ground.Mean, ground.Unevenness);
+                return (new PlannedCaption(bare, bounds, won.Size, won.Text.Text), null, won.Cost);
             }
             Brush fill = Brushes.White;
             if (won.Glass)
@@ -2133,9 +2143,7 @@ public sealed class SubtitleOverlay : Window
     }
 
     // Whatever placed a see-through caption, the reader sees it over the page as patched: measure exactly that and fix
-    // what does not read. Dark, even ground: white text with a black outline. Light ground: dark text with a paper halo.
-    // Busy art or a steep gradient: frosted glass behind the text, built from the patched pixels so no source lettering
-    // shows through.
+    // what does not read: bare text inverted to the ground (see Bare), with a heavier outline on busy art or a steep gradient.
     // Horizontal Thai reads as a block at least as wide as tall; copying the shape of vertical Japanese columns squeezed
     // it into two or three letters a line. A wide source keeps its own shape.
     // Japanese chapter headings: 第3話, 第十二章, 第2回, 第1巻, その一, or a bare 3話 followed by its title quote
@@ -2152,7 +2160,7 @@ public sealed class SubtitleOverlay : Window
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (border.Child is not TextBlock text || border.Tag is not int owner || border.Uid == "association-badge"
-                || border.Background is ImageBrush || text.Foreground is not SolidColorBrush current
+                || border.Background is ImageBrush || border.Uid == "caption-outline" || text.Foreground is not SolidColorBrush current
                 || automatic(owner, bounds) is not { } free) continue;
             static double Luma(Color c) => 0.299 * c.R + 0.587 * c.G + 0.114 * c.B;
             double ink = Luma(current.Color);
@@ -2189,26 +2197,29 @@ public sealed class SubtitleOverlay : Window
             int w = area.Width, h = area.Height;
             var under = Patched(visuals, pixels, capture, area, border);
             var (mean, unevenness) = ReadablePlacement.Underlay(under, w, h, new Drawing.Rectangle(0, 0, w, h));
-            if (unevenness > 40)
-            {
-                bool dark = mean < 110;
-                var glass = new ImageBrush(ReadablePlacement.Glass(under, w, h, new Drawing.Rectangle(0, 0, w, h), dark)) { Stretch = Stretch.Fill };
-                glass.Freeze();
-                border.Background = glass;
-                border.CornerRadius = new CornerRadius(3);
-                border.Uid = "caption-glass";
-                text.Foreground = dark ? Brushes.White : Brushes.Black;
-                text.Effect = null;
-            }
-            else if (mean < 110 || Math.Abs(ink - mean) < 110)
-            {
-                bool dark = mean < 128;
-                var outline = new DropShadowEffect { Color = dark ? Colors.Black : Colors.White, BlurRadius = 4, ShadowDepth = 0, Opacity = 1 };
-                outline.Freeze();
-                text.Foreground = dark ? Brushes.White : Brushes.Black;
-                text.Effect = outline;
-                border.Uid = "caption-outline";
-            }
+            // Busy art, dark ground or a fill that vanishes: bare Thai inverted to the ground, never a plate (user decision).
+            if (unevenness > 40 || mean < 110 || Math.Abs(ink - mean) < 110) Bare(border, text, mean, unevenness);
+        }
+    }
+
+    // Bare lettering: the fill and outline ReadablePlacement.BareInk picks for the ground; on busy ground the border repeats
+    // the outline around the text's own, thickening it.
+    private static void Bare(Border border, TextBlock text, double mean, double unevenness)
+    {
+        var (fill, edge, heavy) = ReadablePlacement.BareInk(mean, unevenness);
+        var ink = new SolidColorBrush(fill);
+        ink.Freeze();
+        text.Foreground = ink;
+        text.Effect = Outline(4);
+        border.Effect = heavy ? Outline(6) : null;
+        border.Background = Brushes.Transparent;
+        border.Uid = "caption-outline";
+
+        Effect Outline(double blur)
+        {
+            var outline = new DropShadowEffect { Color = edge, BlurRadius = blur, ShadowDepth = 0, Opacity = 1 };
+            outline.Freeze();
+            return outline;
         }
     }
 

@@ -308,8 +308,18 @@ internal static class ReadablePlacement
             + Math.Pow(caption.Top + caption.Height / 2d - source.Top - source.Height / 2d, 2))
            / Math.Max(1, Math.Sqrt((double)source.Width * source.Width + (double)source.Height * source.Height));
 
+    // Bare Thai over art, inverted to its ground as the reader asked: near-black ink with a white outline on light, even
+    // ground; white ink with a black outline on dark, mid or busy ground, where a heavy outline does the reading.
+    internal static (Color Fill, Color Outline, bool Heavy) BareInk(double mean, double unevenness)
+        => mean >= 150 && unevenness <= 40 ? (Color.FromRgb(20, 20, 20), Colors.White, false)
+            : (Colors.White, Colors.Black, unevenness > 40);
+
     internal static void SelfCheck()
     {
+        Require(BareInk(240, 5) == (Color.FromRgb(20, 20, 20), Colors.White, false), "Light, even ground takes dark ink with a light outline.");
+        Require(BareInk(40, 10) == (Colors.White, Colors.Black, false), "Dark ground takes white ink with a dark outline.");
+        Require(BareInk(130, 10).Fill == Colors.White, "Mid ground takes white ink.");
+        Require(BareInk(200, 70) == (Colors.White, Colors.Black, true), "Busy ground takes white ink with a heavy dark outline.");
         const int width = 120, height = 120;
         var page = new byte[width * height * 4];
         Array.Fill(page, (byte)255);
