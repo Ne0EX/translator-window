@@ -953,7 +953,7 @@ public sealed class SubtitleOverlay : Window
         // top to bottom, only inside a tall rectangular frame. Never for balloons, including ones whose flood failed.
         bool[]? offPage = null;
         (PlannedCaption Caption, (Border Border, Drawing.Rectangle Bounds)? Patch, double Cost)? Box(int index, string value,
-            bool rotate = false, bool stack = false, bool fitted = true)
+            bool rotate = false, bool stack = false, bool fitted = true, double? fittedSize = null)
         {
             var source = sources[index];
             if (backgroundPixels is null || string.IsNullOrWhiteSpace(value) || value.Length > MaxCaptionLength
@@ -1011,8 +1011,9 @@ public sealed class SubtitleOverlay : Window
             // Like a rotation, a syllable stack is for a label in a ruled frame; in a balloon it reads as scraps (ทำ/ตาม/ใจช).
             if (stack && (rule is null || syllables.Length is < 2 or > 10 || value.Contains('\n'))) return null;
             // The page size, or for display lettering outside the body sizes, the source's own glyph scale.
-            double target = plannedSizes.TryGetValue(index, out var planned) ? planned
-                : letterHeights.TryGetValue(index, out var measured) ? measured : Math.Min(source.Width, source.Height) * scaleY * 0.8;
+            // A box replacing a fit keeps the fit's size: a centred box is no excuse to set its block larger.
+            double target = plannedSizes.TryGetValue(index, out var planned) ? planned : fittedSize
+                ?? (letterHeights.TryGetValue(index, out var measured) ? measured : Math.Min(source.Width, source.Height) * scaleY * 0.8);
             // Unmeasured lettering never outgrows the page's body text by much: a box is a reading aid, not a headline.
             double body = plannedSizes.Count > 0 ? plannedSizes.Values.Order().ElementAt(plannedSizes.Count / 2) : 18;
             // A heading is set larger than the body, from its own glyph scale, but stays a readable heading, not a poster.
@@ -1044,10 +1045,10 @@ public sealed class SubtitleOverlay : Window
             int rulePixels = rule?.Thickness ?? Math.Max(1, (int)Math.Round(1.5 / scaleX));
             // The Thai centres where the source lettering centred, as the reader asked: a column read from its top left the
             // translation high in its balloon.
-            double anchorTop(int boxHeight) => seed.Top + (seed.Height - boxHeight) / 2d;
-            double seedDiagonal = Math.Sqrt((double)seed.Width * seed.Width + (double)seed.Height * seed.Height);
-            (Drawing.Rectangle Box, int Size, TextBlock Text, bool Glass, bool Dark, double Cost, bool Bare)? best = null;
-            for (int size = (int)target; size >= floor && best is null; size--)
+            (Drawing.Rectangle Box, int Size, TextBlock Text, bool Glass, bool Dark, double Cost)? best = null;
+            // An off-centre box may give way to a centred one up to two sizes smaller; the cost weighs size against centring.
+            int? fitSize = null;
+            for (int size = (int)target; size >= floor && (best is null || ReadablePlacement.OffCentre(best.Value.Box, seed) > .1 && size >= fitSize - 2); size--)
             {
                 foreach (double measure in rotate || stack ? new[] { double.PositiveInfinity }
                              : new[] { 5.0, 7.0, 9.0, 12.0, 16.0 }.Select(glyphs => size * glyphs * 0.62)
@@ -1087,50 +1088,31 @@ public sealed class SubtitleOverlay : Window
                             if (!lettering.IsEmpty && !box.Contains(lettering) || box.Left < 0 || box.Top < 0 || box.Right > width || box.Bottom > height
                                 || otherSources.Any(other => other.IntersectsWith(box)) || otherPlaced.Any(other => other.IntersectsWith(box))
                                 || ReadablePlacement.CoversOffPage(offPage, box)) continue;
+                            double shared = 4 * (target - size) / target + ReadablePlacement.OffCentre(box, seed)
+                                + (stack ? 0 : Narrow(text.Text)) + (rotate ? 1 : 0);
+                            // Every box costs at least .4 + shared: one that cannot win skips the pixel work.
+                            if (best is { } leader && .4 + shared >= leader.Cost || onPaper && !interior.Contains(box)) continue;
                             var screen = box; screen.Offset(captureBounds.Location);
                             if (CrossesFrameLine(screen, seedScreen, Colors.White) || RuleThroughOutside(box, seed)) continue;
                             double detail = ReadablePlacement.Detail(backgroundPixels, width, height, box, seed);
                             var patched = Patched(visuals, backgroundPixels, captureBounds, screen);
-                            if (onPaper && (!interior.Contains(box) || !ReadablePlacement.PaperEdge(backgroundPixels, width, height, box, Drawing.Rectangle.Inflate(local, 3, 3), paper))) continue;
+                            if (onPaper && (!ReadablePlacement.PaperEdge(backgroundPixels, width, height, box, Drawing.Rectangle.Inflate(local, 3, 3), paper))) continue;
                             var under = ReadablePlacement.Underlay(patched, box.Width, box.Height, new Drawing.Rectangle(0, 0, box.Width, box.Height));
-                            // Free lettering outside a frame always takes the frosted plate, so a panel's free lines match;
-                            // explicit user colors stay as chosen, so their box is plain paper rather than glass.
-                            bool glass = (detail > .08 || rule is null) && automaticStyle && !onPaper && !heading;
+                            // Free lettering outside a frame (over art, speed lines) takes a plain white box sized to its text, as
+                            // the reader asked; a redrawn frame over detailed art is frosted; explicit user colors stay paper.
+                            bool glass = detail > .08 && rule is not null && automaticStyle && !onPaper && !heading;
                             double area = (double)box.Width * box.Height - (double)seed.Width * seed.Height;
                             double covered = Math.Max(0, area) / Math.Max(1, (double)seed.Width * seed.Height);
-                            int lines = text.Text.Split('\n').Length;
-                            double shared = 4 * (target - size) / target
-                                + .3 * (Math.Abs(box.Left + box.Width / 2d - seed.Left - seed.Width / 2d)
-                                    + Math.Abs(box.Top - anchorTop(box.Height))) / Math.Max(1, seedDiagonal)
-                                + (stack ? 0 : Narrow(text.Text)) + (rotate ? 1 : 0);
                             // Plain text on paper hides nothing.
                             double cost = .4 + shared + (onPaper ? 0 : Math.Min(3, covered * (0.05 + detail * (glass ? .5 : 1))));
-                            // Bare text: on even dark ground, white Thai with a black outline needs no box at all once the
-                            // source lettering is erased. It hides no art, so it wins wherever it reads.
-                            // Light source lettering on fairly dark ground (white narration over a dark or toned panel)
-                            // is lettered the same way even when the ground is uneven: no dark plate, no smudge.
-                            bool lightLettering = regionStyles[index] is { SourceForegroundQualified: true, Foreground: var sourceInk }
-                                && 0.299 * sourceInk.R + 0.587 * sourceInk.G + 0.114 * sourceInk.B > 170;
-                            bool bare = automaticStyle && erased && rule is null
-                                && (under.Unevenness <= 40 && under.Mean < 70 || lightLettering && under.Mean < 110) && .3 + shared < cost;
-                            if (bare) cost = .3 + shared;
                             if (best is { } current && cost >= current.Cost) continue;
-                            best = (box, size, text, glass, glass && under.Mean < 110, cost, bare);
+                            best = (box, size, text, glass, glass && under.Mean < 110, cost);
+                            fitSize ??= size;
                         }
                 }
             }
             if (best is not { } won) return null;
             var bounds = won.Box; bounds.Offset(captureBounds.Location);
-            if (won.Bare)
-            {
-                var outline = new DropShadowEffect { Color = Colors.Black, BlurRadius = 4, ShadowDepth = 0, Opacity = 1 };
-                outline.Freeze();
-                won.Text.Foreground = Brushes.White;
-                won.Text.Effect = outline;
-                won.Text.VerticalAlignment = VerticalAlignment.Top;
-                return (new PlannedCaption(new Border { Tag = index, Uid = "caption-outline", Background = Brushes.Transparent,
-                    Child = won.Text }, bounds, won.Size, won.Text.Text), null, won.Cost);
-            }
             if (onPaper)
             {
                 won.Text.Foreground = automaticStyle ? Brushes.Black : appearance.Foreground;
@@ -1230,7 +1212,7 @@ public sealed class SubtitleOverlay : Window
                 return RuleThroughOutside(area, own) || ReadablePlacement.CoversOffPage(offPage, area);
             }
             const double RuledCost = 3;
-            if (fitted is not null) candidates.Add((fitted, null, Shape(fitted) + (Ruled(fitted) ? RuledCost : 0)));
+            if (fitted is not null) candidates.Add((fitted, null, Shape(fitted) + ReadablePlacement.OffCentre(fitted.Bounds, source) + (Ruled(fitted) ? RuledCost : 0)));
             else if (Sticker(index, value) is { } sticker)
             {
                 (Border, Drawing.Rectangle)? patch = stickerPatches.TryGetValue(index, out var made) ? made : null;
@@ -1244,7 +1226,7 @@ public sealed class SubtitleOverlay : Window
             }
             // A box costs at least .4, so a good fit never pays for measuring one.
             if (candidates.Count == 0 || candidates[0].Cost >= .4)
-                if (Box(index, value, fitted: fitted is not null) is { } box) candidates.Add(box);
+                if (Box(index, value, fitted: fitted is not null, fittedSize: fitted is null ? null : target) is { } box) candidates.Add(box);
             // A short label from a vertical column reads as up to three horizontal lines. When no such fit keeps 80% of
             // the page size clear of rules and the page edge, it is set as a syllable stack within the column's height,
             // or failing that turned 90° inside its frame.

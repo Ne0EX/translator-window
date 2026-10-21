@@ -277,6 +277,13 @@ internal static class ReadablePlacement
         for (int i = 0; i < count; i++) plane[start + i * stride] = line[i];
     }
 
+    // The reader's rule: the Thai's centre sits on the source's centre. Each source diagonal of offset costs 2, so a box
+    // or fit 300 px off a column costs more than most art a centred box hides.
+    internal static double OffCentre(Rectangle caption, Rectangle source)
+        => 2 * Math.Sqrt(Math.Pow(caption.Left + caption.Width / 2d - source.Left - source.Width / 2d, 2)
+            + Math.Pow(caption.Top + caption.Height / 2d - source.Top - source.Height / 2d, 2))
+           / Math.Max(1, Math.Sqrt((double)source.Width * source.Width + (double)source.Height * source.Height));
+
     internal static void SelfCheck()
     {
         const int width = 120, height = 120;
@@ -285,6 +292,9 @@ internal static class ReadablePlacement
         void Ink(int x, int y) { int at = (y * width + x) * 4; page[at] = page[at + 1] = page[at + 2] = 0; }
         for (int x = 20; x <= 60; x++) { Ink(x, 20); Ink(x, 21); Ink(x, 100); Ink(x, 101); }
         for (int y = 20; y <= 101; y++) { Ink(20, y); Ink(21, y); Ink(59, y); Ink(60, y); }
+        Require(OffCentre(new Rectangle(10, 10, 60, 80), new Rectangle(30, 20, 20, 60)) == 0
+            && Math.Abs(OffCentre(new Rectangle(60, 80, 60, 80), new Rectangle(0, 0, 60, 80)) - 2) < 1e-9,
+            "A caption on its source's centre costs nothing; one a source diagonal away costs 2.");
         var frame = RectangleFrame(page, width, height, Rectangle.FromLTRB(22, 22, 59, 100));
         Require(frame is { Thickness: 2 }, "A two-pixel rule around a box is a rectangular frame.");
         Require(frame?.Outer == Rectangle.FromLTRB(20, 20, 61, 102), "The frame's outer edge includes its rule.");
