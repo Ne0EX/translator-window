@@ -348,6 +348,13 @@ def outlined_regions(image, regions):
             slope = angle if slope is None else (slope + angle) / 2
         if len(group) < 3:
             continue
+        # A window lattice or tiled wall repeats its holes in rows above or below; lettering is one row.
+        stacked = sum(any(0 < abs(other[0][1] - letters[member][0][1]) < 1.6 * letters[member][2]
+                          and abs(other[0][0] - letters[member][0][0]) < .3 * letters[member][2]
+                          and .8 < letters[member][1] / other[1] < 1.25 for member in group)
+                      for candidate, other in enumerate(letters) if candidate not in group)
+        if stacked >= len(group) / 2:
+            continue
         rect = cv2.minAreaRect(np.concatenate([letters[index][3] for index in group]))
         corners = sorted(cv2.boxPoints(rect), key=lambda point: point[0])
         left, right = sorted(corners[:2], key=lambda point: point[1]), sorted(corners[2:], key=lambda point: point[1])
@@ -1086,6 +1093,22 @@ def recognition_crops(image, region):
     return [crop for crop, _ in recognition_parts(image, region)]
 
 
+def column_gaps(ink, axis=0):
+    """Blank runs between lettering columns (axis 0) or rows (axis 1); a line needs 3 ink pixels, not a stray dot."""
+    solid = np.count_nonzero(ink, axis=axis) >= 3
+    filled = np.flatnonzero(solid)
+    return [(int(start), int(stop)) for start, stop in zip(filled, filled[1:]) if stop - start > 1]
+
+
+def wide_gap(gaps):
+    """A gap between groups of columns: at least 12 pixels and 2.5 times the usual spacing between columns."""
+    sizes = sorted(stop - start for start, stop in gaps)
+    return len(sizes) >= 2 and sizes[-1] >= max(12, 2.5 * sizes[len(sizes) // 2 - (len(sizes) % 2 == 0)])
+
+
+assert wide_gap([(0, 8), (20, 27), (40, 72), (90, 97)]) and not wide_gap([(0, 8), (20, 28), (40, 47)])
+
+
 def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
     """Keep recognition cuts as visual blocks only inside an observed joined contour."""
     result = []
@@ -1257,7 +1280,16 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
                 across = ((paper_x-a[0])*dy - (paper_y-a[1])*dx)/length
                 along = ((paper_x-a[0])*dx + (paper_y-a[1])*dy)/length
                 spans = [np.ptp(along[side]) for side in (across > 0, across < 0) if np.any(side)]
-                if not steps and any(span * .75 < length for span in spans):
+                # Two speakers' sentences in one balloon of two shallow lobes: the cut also runs through a lettering
+                # gap far wider than the spacing between columns, so 1.1x the cut suffices. A thought cloud's even
+                # scallops (more than six notches) never count.
+                vertical_cut = abs(dx) < abs(dy)
+                clear_gap = np.min(distance[sides[0]]) - np.max(distance[sides[1]])
+                gaps = column_gaps(ink, 0 if vertical_cut else 1)
+                spacing = sorted(stop - start for start, stop in gaps)
+                grouped = (len(corners) <= 6 and wide_gap(gaps)
+                           and clear_gap >= max(12, 2.5 * spacing[len(spacing) // 2 - (len(spacing) % 2 == 0)]))
+                if not steps and any(span * (.9 if grouped else .75) < length for span in spans):
                     continue
                 lettering = []
                 for side in sides:
@@ -1289,6 +1321,35 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
             if open_support and shortest_clear < float('inf'):
                 region = dict(region, containerCompleteness='Incomplete' if clipped_view else 'Unknown',
                               membershipEvidence='Unknown', membershipConfidence='Unknown')
+            # When no clean neck cut stands: a closed cloud or bumpy balloon (not a rectangular box) has no straight neck
+            # between notches, but each of its sentences is a column group set apart by a gap 2.4 times the usual
+            # spacing, with a notch of the outline in line with it (a cloud of lobes has three to six, tails aside;
+            # a thought cloud's even scallops are more).
+            rectilinear = lengths[np.abs(edges).min(axis=1) <= 2].sum() >= .9*lengths.sum()
+            if not steps and not open_support and not rectilinear and (not candidates or shortest_clear != shortest_neck):
+                gaps = column_gaps(ink)
+                spacing = sorted(stop - start for start, stop in gaps)
+                usual = spacing[len(spacing) // 2 - (len(spacing) % 2 == 0)] if len(spacing) >= 3 else 0
+                # A speech tail leaves two corners close together at its base; a cloud's notches stand apart.
+                notches = [corner for corner in corners if all(np.hypot(*(corner - other)) >= .15 * min(sw, sh)
+                                                               for other in corners if other is not corner)]
+                cuts = [x + (start + stop) // 2 for start, stop in gaps if usual and 3 <= len(notches) <= 6
+                        and stop - start >= max(12, 2.4 * usual)
+                        and any(abs(corner[0] + x0 - x - (start + stop) / 2) <= (stop - start) / 2 + 12 for corner in notches)]
+                groups = []
+                for left, right in zip([x, *cuts], [*cuts, x + width]):
+                    part = ink[:, left - x:right - x]
+                    # Each group is a sentence, not a stray mark or a ruby glyph: a tenth of the lettering at least.
+                    if np.count_nonzero(part) >= max(16, total_ink * .1):
+                        tx, ty, tw, th = cv2.boundingRect(np.uint8(part))
+                        groups.append((left + tx, y + ty, tw, th))
+                if cuts and len(groups) == len(cuts) + 1:
+                    for order, box in enumerate(reversed(groups)):
+                        result.append(dict(zip(('x', 'y', 'width', 'height'), map(int, box)), vertical=True,
+                                           passageId=f'joined:{x}:{y}', passageOrder=order, passageCount=len(groups),
+                                           membershipEvidence='Unknown' if open_support and clipped_view else 'ObservedContainerConnection', membershipConfidence='Unknown' if open_support and clipped_view else 'Confirmed',
+                                           containerCompleteness=('Incomplete' if clipped_view else 'Unknown') if open_support else 'Complete', sourceEvidenceBounds=list(map(int, [x0+sx, y0+sy, sw, sh]))))
+                    continue
             # A wider tail cut cannot bypass lettering across the actual narrower neck.
             if not candidates or shortest_clear != shortest_neck:
                 result.append(region)
@@ -1386,7 +1447,9 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
         if lettering and any(box[3] < .6*max(other[2] for other in lettering) for box in lettering):
             lettering = []
         if len(boxes) < 2 or len(boxes) > 16 or len(lettering) != len(boxes):
-            if not diagonal and not _corners and len(parts) >= 2:
+            # Column groups set apart by a wide gap may be lobes whose notches no row pinch can see.
+            if not diagonal and not _corners and (len(parts) >= 2 or wide_gap(column_gaps(
+                    image[y:y+height, x:x+width].min(axis=2) < 220))):
                 # Stepped narration boxes overlap into one paper shape that widens where they meet, so no row pinches;
                 # their concave corners can still show the neck.
                 result.extend(visual_regions(image, [region], _depth, _paper_clip, _corners=True))

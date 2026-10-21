@@ -750,6 +750,35 @@ def check_angled_crop():
     print('PASS: tilted vertical corners, unsupported end stroke and source pixels survive rectification; upright lines remain unchanged.')
 
 
+def check_grouped_lobes():
+    import cv2
+    import numpy as np
+    import worker
+
+    def balloon(gap):
+        # Two lobes overlapping so deeply that they pinch less than a neck, three glyph columns in each.
+        image = np.full((420, 560, 3), 200, np.uint8)
+        for cx in (190, 310):
+            cv2.ellipse(image, (cx, 210), (110, 140), 0, 0, 360, (0, 0, 0), 4)
+        for cx in (190, 310):
+            cv2.ellipse(image, (cx, 210), (106, 136), 0, 0, 360, (255, 255, 255), -1)
+        left = 250 - gap / 2
+        for start in (left - 3*27 + 8, left + gap):
+            for column in range(3):
+                for glyph in range(6):
+                    x, y = int(start + column*27), 130 + glyph*28
+                    cv2.rectangle(image, (x, y), (x+19, y+19), (0, 0, 0), -1)
+        ink = np.argwhere(image.min(axis=2) < 50)
+        return image, dict(x=int(ink[:, 1].min()), y=125, width=int(np.ptp(ink[:, 1]) + 1), height=180, vertical=True)
+
+    image, region = balloon(34)
+    parts = worker.visual_regions(image, [region])
+    assert len(parts) == 2 and parts[0]['x'] > parts[1]['x'] and parts[0]['passageId'] == parts[1]['passageId'], parts
+    image, region = balloon(8)
+    assert len(worker.visual_regions(image, [region])) == 1, 'Evenly spaced columns are one balloon.'
+    print('PASS: column groups apart by a wide gap split at a shallow pinch into one joined passage; even columns stay whole.')
+
+
 def check_outlined_heading():
     import cv2
     import numpy as np
@@ -767,7 +796,12 @@ def check_outlined_heading():
     assert np.array_equal(image, before) and not worker.outlined_regions(image, regions)
     image[110:175, 205:280] = 255
     assert not worker.outlined_regions(image, []), 'Two isolated outline shapes are insufficient.'
-    print('PASS: repeated slanted outline interiors rectify once without changing the source; isolated pairs stay excluded.')
+    lattice = np.full((300, 360, 3), 255, np.uint8)
+    for row in range(3):
+        for x, y in ((50, 160), (130, 140), (210, 120)):
+            cv2.rectangle(lattice, (x, y - 50 * row), (x+60, y+40 - 50 * row), (0, 0, 0), 3)
+    assert not worker.outlined_regions(lattice, []), 'A window lattice is rows of holes, not outlined lettering.'
+    print('PASS: repeated slanted outline interiors rectify once without changing the source; isolated pairs and lattices stay excluded.')
 
 
 def check_block_graph(source, image_path):
@@ -828,6 +862,7 @@ def main():
         check_narrow_container()
         check_angled_crop()
         check_outlined_heading()
+        check_grouped_lobes()
         return
     if not args.model or not args.image:
         parser.error("--model and --image are required unless --device-self-check is used")
