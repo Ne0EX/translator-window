@@ -1042,8 +1042,9 @@ public sealed class SubtitleOverlay : Window
                 && visuals.Any(visual => visual.Border.Child is null && Equals(visual.Border.Tag, index)))) return null;
             if (onPaper) erased = true;
             int rulePixels = rule?.Thickness ?? Math.Max(1, (int)Math.Round(1.5 / scaleX));
-            // Text starts where the source does: a tall column reads from its top, other lettering from its middle.
-            double anchorTop(int boxHeight) => seed.Height > seed.Width * 2 ? seed.Top : seed.Top + (seed.Height - boxHeight) / 2d;
+            // The Thai centres where the source lettering centred, as the reader asked: a column read from its top left the
+            // translation high in its balloon.
+            double anchorTop(int boxHeight) => seed.Top + (seed.Height - boxHeight) / 2d;
             double seedDiagonal = Math.Sqrt((double)seed.Width * seed.Width + (double)seed.Height * seed.Height);
             (Drawing.Rectangle Box, int Size, TextBlock Text, bool Glass, bool Dark, double Cost, bool Bare)? best = null;
             for (int size = (int)target; size >= floor && best is null; size--)
@@ -1388,7 +1389,8 @@ public sealed class SubtitleOverlay : Window
                     var text = Text();
                     if (FitBubbleLines(text, words, fitArea, captureBounds, plan, neighbors, blockers, scaleX, scaleY,
                             widths, workBudget, cancellationToken, out var bounds,
-                            contiguousFirst: neighbors.Length == 0 && regions[index].PassageCount == 1))
+                            contiguousFirst: neighbors.Length == 0 && regions[index].PassageCount == 1,
+                            anchor: new(source.Left + source.Width / 2, source.Top + source.Height / 2)))
                         return new(new Border { Tag = index, Background = CaptionBacking(regionStyles[index], Brushes.Transparent), Child = text }, bounds, size, text.Text);
                 }
             }
@@ -1429,9 +1431,11 @@ public sealed class SubtitleOverlay : Window
                     return background is not null;
                 });
                 if (position is null) continue;
-                double dx = position.Value.Left + dimensions.Width / 2d - (area.Left + area.Width / 2d);
-                double dy = position.Value.Top + dimensions.Height / 2d - (area.Top + area.Height / 2d);
-                double score = dx * dx + dy * dy + Math.Abs((double)dimensions.Width / dimensions.Height - TargetRatio(source)) * 100;
+                double dx = position.Value.Left + dimensions.Width / 2d - (source.Left + source.Width / 2d);
+                double dy = position.Value.Top + dimensions.Height / 2d - (source.Top + source.Height / 2d);
+                double score = dx * dx + dy * dy + Math.Abs((double)dimensions.Width / dimensions.Height - TargetRatio(source)) * 100
+                    // A short line (a name, a cry) stays whole wherever it fits: พี่ลิ / ซ่า! reads as two scraps.
+                    + (Glyphs(value) < 8 && text.Text.Contains('\n') ? 1000 : 0);
                 if (score >= bestScore) continue;
                 bestScore = score;
                 best = new(new Border { Tag = index, Background = CaptionBacking(regionStyles[index], background),
@@ -1645,7 +1649,8 @@ public sealed class SubtitleOverlay : Window
                     };
                     if (FitBubbleLines(bubbleText, words, placementArea, captureBounds, bubblePlan, neighborCovers, blockers,
                             scaleX, scaleY, lineWidths, workBudget, cancellationToken, out var bubbleBounds,
-                            contiguousFirst: neighborCovers.Length == 0 && regions[i].PassageCount == 1))
+                            contiguousFirst: neighborCovers.Length == 0 && regions[i].PassageCount == 1,
+                            anchor: new(source.Left + source.Width / 2, source.Top + source.Height / 2)))
                     {
                         caption = new Border { Tag = i, Background = CaptionBacking(regionStyles[i], Brushes.Transparent), Child = bubbleText };
                         position = bubbleBounds;
@@ -2378,6 +2383,10 @@ public sealed class SubtitleOverlay : Window
                 if (sawWord && previous > 0 && breakPositions.Contains(previous)) starts.Add(previous);
                 sawWord = true;
             }
+            // A long drawn-out tail (แฮ่ก~~~...) may wrap onto its own line; ICU counts it as no word and glues it on.
+            foreach (Match tail in Regex.Matches(value, @"(?<=[\u0e01-\u0e4c])[~\uff5e\u301c.\u2026]{3,}"))
+                if (!starts.Contains(tail.Index)) starts.Add(tail.Index);
+            starts.Sort();
             return starts.Select((start, index) => value[start..(index + 1 < starts.Count
                 ? starts[index + 1] : value.Length)]).ToArray();
         }
@@ -2786,7 +2795,7 @@ public sealed class SubtitleOverlay : Window
         Drawing.Rectangle capture, SourceCoverPlan plan, SourceCoverPlan[] neighbors,
         Drawing.Rectangle[] blockers, double scaleX, double scaleY,
         Dictionary<string, double> widths, RenderWorkBudget budget, CancellationToken cancellationToken,
-        out Drawing.Rectangle bounds, bool allowGaps = true, bool contiguousFirst = false)
+        out Drawing.Rectangle bounds, bool allowGaps = true, bool contiguousFirst = false, Drawing.Point? anchor = null)
     {
         if (contiguousFirst)
         {
@@ -2794,7 +2803,7 @@ public sealed class SubtitleOverlay : Window
             // of a box) is replaced by a contiguous top- or bottom-anchored fit when one exists; a narrow waist keeps it.
             string original = text.Text;
             if (!FitBubbleLines(text, words, bubble, capture, plan, neighbors, blockers, scaleX, scaleY, widths, budget,
-                    cancellationToken, out bounds)) return false;
+                    cancellationToken, out bounds, anchor: anchor)) return false;
             var fitted = text.Text.Split('\n');
             int first = Array.FindIndex(fitted, row => row.Length > 0), last = Array.FindLastIndex(fitted, row => row.Length > 0);
             if (first < 0 || !fitted[first..last].Any(row => row.Length == 0)) return true;
@@ -2803,7 +2812,7 @@ public sealed class SubtitleOverlay : Window
             text.Text = original;
             text.TextEffects = null;
             if (FitBubbleLines(text, words, bubble, capture, plan, neighbors, blockers, scaleX, scaleY, widths, budget,
-                    cancellationToken, out bounds, allowGaps: false)) return true;
+                    cancellationToken, out bounds, allowGaps: false, anchor: anchor)) return true;
             (text.Text, text.TextEffects, bounds, text.LineHeight, text.LineStackingStrategy) = split;
             return true;
         }
@@ -2876,6 +2885,8 @@ public sealed class SubtitleOverlay : Window
             area += covered;
         }
         centroid = area > 0 ? centroid / area : bubble.Top + bubble.Height / 2d;
+        // The reader's rule: the Thai centres on the source lettering's centre wherever the contour admits it.
+        if (anchor is { } target) centroid = target.Y;
 
         (string[] Lines, double[] Centers, Drawing.Rectangle Box, bool Aligned, double Spread, int Clearance, double Breaks)? Fit(int count, int top)
         {
@@ -2938,7 +2949,7 @@ public sealed class SubtitleOverlay : Window
             }
             // Align the paragraph when every occupied strip admits the same center at this font.
             if (sharedLeft <= sharedRight)
-                Array.Fill(centers, (sharedLeft + sharedRight) / 2);
+                Array.Fill(centers, anchor is { } target ? Math.Clamp(target.X - bubble.Left, sharedLeft, sharedRight) : (sharedLeft + sharedRight) / 2);
             else
                 for (int line = 0; line < lines.Length; line++)
                 {
@@ -2985,6 +2996,7 @@ public sealed class SubtitleOverlay : Window
             // for a block that must not straddle a gap, the top and bottom.
             int centered = bubble.Top + (bubble.Height - count * lineHeight) / 2;
             var tops = new List<int> { centered };
+            if (anchor is { } anchorAt) tops.Add((int)Math.Round(anchorAt.Y - count * lineHeight / 2d));
             if (!allowGaps) tops.AddRange(new[] { bubble.Bottom - count * lineHeight - 2, bubble.Top + 2 });
             int reach = Math.Max(lineHeight, bubble.Height * 15 / 100);
             for (int top = bubble.Top + 2; top <= bubble.Bottom - count * lineHeight - 2; top += step)

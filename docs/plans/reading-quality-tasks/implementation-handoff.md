@@ -132,6 +132,10 @@ Scored with the `live-read-qa` skill. Six dimensions from 0 to 10; overall is th
 
 The user judged Sonnet "great in emotional words" and Haiku 5.5 "acceptable" (staircase pages only). Styling (5.59) is now the lowest shared dimension; next phase is auto styling. Shared overlay defects: titles/logos/ads flattened to small plain text on plates, SFX untranslated, Thai line breaks inside words, inconsistent caption sizes, plate smudges, web chrome captioned, family-tree side lists.
 
+Auto-styling cases the user flagged in the round 16 grading (2026-10-21; the full grading notes are in `qa/grade-r16-user.md`):
+- sen-live view-13, 褒め言葉 → "คำชม": slanted display lettering on art gets dialogue-size text in a big white box ("inefficient white space"). It should be display-styled and fill its region.
+- sen-live view-30, banner text on a red ribbon: the Thai should be yellow like the source, not black.
+
 | Run | Build | Screens judged | User | Claude | Coverage | Translation | Fit | Legibility | Styling | Cleanliness | Cold start | First caption (median) | All shown (median) |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | senmanga, 2026-10-15, `qa/sen-video` | `af0b52a` | 32 | 8.5 | 7.80 | 9.38 | 6.56 | 7.97 | 7.88 | 7.25 | 7.78 | 9.0 s | 3.91 s | 4.46 s |

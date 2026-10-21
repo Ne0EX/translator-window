@@ -354,7 +354,9 @@ def check_visual_blocks():
         for index, block in enumerate(blocks):
             assert block['x'] <= 205 and block['x']+block['width'] >= 236
             assert block['y'] <= 95+index*190 and block['y']+block['height'] >= 158+index*190
-        assert worker.visual_regions(disconnected, [region]) == [region]
+        # Separate balloons under one detector box are one independent region each, not a passage.
+        separate = worker.visual_regions(disconnected, [region])
+        assert len(separate) == count and not any('passageId' in block for block in separate), separate
         folded = dict(region, foldColumn=True)
         assert worker.visual_regions(image, [folded]) == [folded]
         # A narration box can have the same recognition gaps without a lobe neck.
@@ -779,6 +781,25 @@ def check_grouped_lobes():
     print('PASS: column groups apart by a wide gap split at a shallow pinch into one joined passage; even columns stay whole.')
 
 
+def check_separate_balloons():
+    import cv2
+    import numpy as np
+    import worker
+
+    # One detector column over a line in a tall balloon and a short reply in a small balloon below-left of it.
+    image = np.full((420, 360, 3), 150, np.uint8)
+    for (cx, cy), (ax, ay) in (((220, 140), (60, 120)), ((120, 330), (45, 60))):
+        cv2.ellipse(image, (cx, cy), (ax, ay), 0, 0, 360, (0, 0, 0), 3)
+        cv2.ellipse(image, (cx, cy), (ax-3, ay-3), 0, 0, 360, (255, 255, 255), -1)
+    for y in range(60, 200, 30):
+        cv2.rectangle(image, (225, y), (245, y+20), (0, 0, 0), -1)
+    for y in (300, 330):
+        cv2.rectangle(image, (112, y), (128, y+16), (0, 0, 0), -1)
+    parts = worker.visual_regions(image, [dict(x=112, y=60, width=134, height=286, vertical=True)])
+    assert len(parts) == 2 and parts[0]['x'] >= 225 and parts[1]['x'] <= 112 and 'passageId' not in parts[0], parts
+    print('PASS: one column box over two separate balloons becomes one region per balloon.')
+
+
 def check_outlined_heading():
     import cv2
     import numpy as np
@@ -863,6 +884,7 @@ def main():
         check_angled_crop()
         check_outlined_heading()
         check_grouped_lobes()
+        check_separate_balloons()
         return
     if not args.model or not args.image:
         parser.error("--model and --image are required unless --device-self-check is used")

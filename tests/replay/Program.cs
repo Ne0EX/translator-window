@@ -1700,8 +1700,8 @@ internal static partial class Program
                                   where whiteOffsetPixels[(y * fixture.Width + x) * 4] >= 240
                                       && centeredOffsetPixels[(y * fixture.Width + x) * 4] < 128
                                   select x).ToArray();
-                Require(lowerInkXs.Length > 0 && Math.Abs((lowerInkXs.Min() + lowerInkXs.Max()) / 2d - 285) <= 3,
-                    $"The lower caption must center on its independently drawn lobe, not the joined contour's bounding box; ink center={(lowerInkXs.Length == 0 ? -1 : (lowerInkXs.Min() + lowerInkXs.Max()) / 2d)}.");
+                Require(lowerInkXs.Length > 0 && Math.Abs((lowerInkXs.Min() + lowerInkXs.Max()) / 2d - 279) <= 3,
+                    $"The lower caption must center on its own source lettering (the reader's rule), not the joined contour's bounding box; ink center={(lowerInkXs.Length == 0 ? -1 : (lowerInkXs.Min() + lowerInkXs.Max()) / 2d)}.");
                 var qualifiedOffset = offsetChain with { Id = "auto-qualified-offset-passage", Regions = new[] {
                     offsetChain.Regions[0] with { Bounds = new Box(312, 124, 20, 24) }, offsetChain.Regions[1] } };
                 Require(SourceCover.TryCreate(whiteOffsetPixels, fixture.Width, fixture.Height, fixture.Width * 4,

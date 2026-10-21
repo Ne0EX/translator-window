@@ -1109,6 +1109,59 @@ def wide_gap(gaps):
 assert wide_gap([(0, 8), (20, 27), (40, 72), (90, 97)]) and not wide_gap([(0, 8), (20, 28), (40, 47)])
 
 
+def paper_pieces(image, region, labels, x0, y0):
+    """One column box over two balloons (a short reply below a line, in its own balloon): each glyph belongs to the paper
+    around it, so lettering split between separate balloons is separate regions. None when it is one balloon, or when the
+    "paper" is not balloons at all (white inside glyphs on screentone, logos, buttons)."""
+    x, y, width, height = (region[key] for key in ('x', 'y', 'width', 'height'))
+    _, _, blob_stats, _ = cv2.connectedComponentsWithStats(np.uint8(image[y:y+height, x:x+width].min(axis=2) < 220))
+    owners, glyph_ink = {}, 0
+    for bx, by, bw, bh, area in blob_stats[1:]:
+        if max(bw, bh) > .6*min(width, height) or area < 4:
+            continue  # balloon outlines and art lines, not glyphs
+        around = labels[max(0, y-y0+by-3):y-y0+by+bh+3, max(0, x-x0+bx-3):x-x0+bx+bw+3].ravel()
+        papered = around[around > 0]
+        # A glyph sits in one piece of paper all round; an outline or art stroke has ink, tone or another piece of
+        # paper (inside and outside a balloon) on one side.
+        if len(papered) >= .3*len(around):
+            glyph_ink += area  # lettering on paper; tone dots and art have none around them
+            shares = np.bincount(papered)
+            if shares.max() >= .9*len(papered):
+                owners.setdefault(int(shares.argmax()), []).append((x+bx, y+by, x+bx+bw, y+by+bh, area))
+    total = sum(blob[4] for group in owners.values() for blob in group)
+    groups = {label: group for label, group in owners.items() if sum(blob[4] for blob in group) >= max(16, total*.1)}
+    if len(groups) < 2:
+        return None
+    # A small mark beside a balloon (an SFX on the clothes by it) is set apart from the lettering by more than a glyph's
+    # spacing: keep the clusters of glyphs that hold a real share of the balloon's ink.
+    glyph = max(max(blob[2]-blob[0], blob[3]-blob[1]) for group in groups.values() for blob in group)
+    reach = max(12, int(.6*glyph))
+    for label, group in groups.items():
+        clusters = []
+        for blob in sorted(group, key=lambda blob: (blob[1], blob[0])):
+            near = [c for c in clusters if any(blob[0] <= o[2]+reach and o[0] <= blob[2]+reach
+                                               and blob[1] <= o[3]+reach and o[1] <= blob[3]+reach for o in c)]
+            clusters = [c for c in clusters if c not in near] + [[blob] + [o for c in near for o in c]]
+        largest = max(sum(blob[4] for blob in c) for c in clusters)
+        groups[label] = [blob for c in clusters if sum(blob[4] for blob in c) >= .25*largest for blob in c]
+    # Only balloons count: each piece of paper is closed (it does not run off the searched area) and far larger than its
+    # lettering, each piece holds at least a glyph's extent, and together they hold most of the lettering.
+    border = set(np.unique(np.concatenate([labels[0], labels[-1], labels[:, 0], labels[:, -1]])).tolist())
+    boxes = []
+    for label, group in groups.items():
+        left, top = min(b[0] for b in group), min(b[1] for b in group)
+        right, bottom = max(b[2] for b in group), max(b[3] for b in group)
+        if (min(right-left, bottom-top) < .6*glyph or label in border
+                or np.count_nonzero(labels == label) < 3*(right-left)*(bottom-top)):
+            return None
+        boxes.append((left, top, right, bottom))
+    if sum(blob[4] for group in groups.values() for blob in group) < .7*glyph_ink:
+        return None
+    # Reading order: right to left, then top to bottom.
+    return [dict(region, x=int(left), y=int(top), width=int(right-left), height=int(bottom-top))
+            for left, top, right, bottom in sorted(boxes, key=lambda box: (-box[2], box[1]))]
+
+
 def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
     """Keep recognition cuts as visual blocks only inside an observed joined contour."""
     result = []
@@ -1128,6 +1181,12 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
             if (x1-x0)*(y1-y0) <= 2_000_000:
                 rotated = cv2.rotate(image[y0:y1, x0:x1], cv2.ROTATE_90_CLOCKWISE)
                 children = visual_regions(rotated, [dict(x=y1-y-height, y=x-x0, width=height, height=width)])
+                if len(children) > 1 and 'passageId' not in children[0]:
+                    # Separate balloons along a horizontal box: independent regions, in reading order.
+                    for child in children:
+                        result.append(dict(region, x=x0+child['y'], y=y1-child['x']-child['width'],
+                                           width=child['height'], height=child['width']))
+                    continue
                 if len(children) > 1:
                     cx, cy, cw, ch = children[0]['sourceEvidenceBounds']
                     evidence = list(map(int, [x0+cy, y1-cx-cw, ch, cw]))
@@ -1180,7 +1239,14 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
             pad *= 2
             x0, y0, x1, y1 = grown
         if not label or len(set(selected)) != 1:
+            # One detector box over lettering in separate balloons (no paper joins them): one region per balloon.
+            if _paper_clip is None and (pieces := paper_pieces(image, region, labels, x0, y0)):
+                result.extend(pieces)
+                continue
             result.append(region)
+            continue
+        if diagonal and _paper_clip is None and (pieces := paper_pieces(image, region, labels, x0, y0)):
+            result.extend(pieces)
             continue
         clipped_view = x0+sx == 0 or y0+sy == 0 or x0+sx+sw == image.shape[1] or y0+sy+sh == image.shape[0]
         silhouette = np.uint8(labels == label)
@@ -1343,8 +1409,13 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
                     if np.count_nonzero(part) >= max(16, total_ink * .1):
                         tx, ty, tw, th = cv2.boundingRect(np.uint8(part))
                         groups.append((left + tx, y + ty, tw, th))
-                # Two groups in one oval are usually two sentences of one balloon; a cloud of lobes holds three or more.
-                if len(cuts) >= 2 and len(groups) == len(cuts) + 1:
+                # Each group is a sentence; the reader wants two sentences of one oval as two captions too. A lone cut
+                # (two groups, no cloud of lobes) needs a gap of one and a half columns: the line breaks of one sentence
+                # (もしかして… / 生徒の…) are closer.
+                runs = [stop - start for start, stop in zip([0, *(stop for _, stop in gaps)], [start for start, _ in gaps] + [width])]
+                lone = len(cuts) == 1 and not any(stop - start >= 1.5 * max(runs) for start, stop in gaps
+                                                  if x + (start + stop) // 2 == cuts[0])
+                if cuts and not lone and len(groups) == len(cuts) + 1:
                     for order, box in enumerate(reversed(groups)):
                         result.append(dict(zip(('x', 'y', 'width', 'height'), map(int, box)), vertical=True,
                                            passageId=f'joined:{x}:{y}', passageOrder=order, passageCount=len(groups),

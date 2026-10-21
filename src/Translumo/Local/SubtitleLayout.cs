@@ -234,7 +234,8 @@ internal static class SubtitleLayout
         int centerY = source.Top + (source.Height - size.Height) / 2;
         var candidates = new List<Point>();
         if (!beside)
-            foreach (int x in new[] { 0, -1, 1, -2, 2 })
+            // Wider sideways: a column often sits off the middle of its balloon, and one line beside it beats two.
+            foreach (int x in new[] { 0, -1, 1, -2, 2, -3, 3, -4, 4, -6, 6 })
                 foreach (int y in new[] { 0, -1, 1, -2, 2 })
                     candidates.Add(new Point(centerX + x * Math.Max(4, gap), centerY + y * Math.Max(4, gap)));
         AddEdges(source);
