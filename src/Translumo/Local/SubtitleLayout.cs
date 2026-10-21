@@ -80,11 +80,17 @@ internal static class SubtitleLayout
     // Fraction of a full line's squared slack that breaking between these two tokens costs; 1 is a bad break.
     internal static double BreakPenalty(string before, string after)
     {
+        // An opening quote or bracket never ends a line and a closing one never starts one (เช่น "|ชาติตระกูล, ( |จักรพรรดิ).
+        if (Opening(before.TrimEnd()) || after.TrimStart() is [var close, ..] && close is '”' or '’' or ')' or '」' or '』' or ']') return 1;
         if (before.Length == 0 || after.Length == 0 || char.IsWhiteSpace(before[^1]) || char.IsWhiteSpace(after[0])
             || char.IsPunctuation(before[^1]) || char.IsPunctuation(after[0])) return 0;
         return Enclitic(after) || Proclitics.Contains(before.Trim()) || Fragment(before) || Fragment(after)
             || NameEnd(after) ? 1 : .05;
     }
+
+    // A straight quote opens when it follows a space or starts the text, or is the odd one of the text so far.
+    private static bool Opening(string text) => text is [.., var last] && (last is '“' or '‘' or '(' or '「' or '『' or '['
+        || last == '"' && (text.Length == 1 || char.IsWhiteSpace(text[^2]) || text.Count(character => character == '"') % 2 == 1));
 
     internal static T[]? PlanGroup<T>(IReadOnlyList<int> blocks, double baseline,
         Func<int, double, T?> fit, CancellationToken cancellationToken = default) where T : class

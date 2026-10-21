@@ -62,6 +62,9 @@ internal static class Program
         Require(SubtitleLayout.BreakPenalty("อะไร", "นะ!?") >= 1 && SubtitleLayout.BreakPenalty("แบบนี้", "สินะ ") >= 1
             && SubtitleLayout.BreakPenalty("กัน", "เนี่ย?") >= 1 && SubtitleLayout.BreakPenalty("แล้ว", "เหรอ!?") >= 1,
             "A particle carrying punctuation or another particle (นะ!?, สินะ) must not open a line.");
+        Require(SubtitleLayout.BreakPenalty("เช่น \"", "ชาติ") >= 1 && SubtitleLayout.BreakPenalty("( ", "จักรพรรดิ") >= 1
+            && SubtitleLayout.BreakPenalty("เค็นโซ", ")") >= 1 && SubtitleLayout.BreakPenalty("\"ดี\" ", "แล้ว") < 1,
+            "An opening quote or bracket must not end a line, nor a closing one start it.");
         Require(SubtitleLayout.BreakPenalty("พระ", "นาม") >= 1 && SubtitleLayout.BreakPenalty("นัก", "วาด") >= 1
             && SubtitleLayout.BreakPenalty("เป็น", "นักวาด") < 1,
             "A word-making prefix (พระ, นัก) must not close a line.");
