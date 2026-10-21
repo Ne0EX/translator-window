@@ -49,6 +49,8 @@ internal static class Program
             "The repeat mark ๆ must never start a line.");
         Require(SubtitleOverlay.ThaiWords("แล้วต่อไปจะเกิดอะไรขึ้น").Any(word => word.Contains("ต่อไป")),
             "A line must not break inside ต่อไป.");
+        Require(SubtitleOverlay.ThaiWords("ดูเหมือนว่าเรนก็เปลี่ยนไป").Take(4).SequenceEqual(new[] { "ดู", "เหมือน", "ว่า", "เรน" }),
+            "A name ICU misreads must not break the word before it (ดูเหมือ|นว่า).");
         Require(SubtitleOverlay.ThaiWords("แฮ่ก~~~...").SequenceEqual(new[] { "แฮ่ก", "~~~..." }),
             "A drawn-out tail must be able to wrap onto its own line.");
         var words = SubtitleOverlay.ThaiWords(caption);

@@ -2341,7 +2341,8 @@ public sealed class SubtitleOverlay : Window
             var breakPositions = StringInfo.ParseCombiningCharacters(value).ToHashSet();
             // ICU's Thai dictionary sometimes cuts inside a syllable (แล้วก|ลับ, วา|ดมัง). Its break stands where Uniscribe's
             // dictionary or the spelling's own syllables agree (ความ|สามารถ, ซา|รา|เมะ), never where both reject it.
-            if (UniscribeSoftBreaks(value) is { } agreed)
+            var agreed = UniscribeSoftBreaks(value);
+            if (agreed is not null)
             {
                 var syllables = new HashSet<int>();
                 int cursor = 0;
@@ -2352,7 +2353,10 @@ public sealed class SubtitleOverlay : Window
                     syllables.Add(at);
                     syllables.Add(cursor = at + syllable.Length);
                 }
-                breakPositions.RemoveWhere(at => !agreed.Contains(at) && !syllables.Contains(at));
+                // A syllable break a letter or two from Uniscribe's word break is ICU misreading a name (ดูเหมือ|นว่าเร|นก็);
+                // Uniscribe's break replaces it (below, once ICU's own breaks are known).
+                breakPositions.RemoveWhere(at => !agreed.Contains(at)
+                    && (!syllables.Contains(at) || agreed.Any(word => word != 0 && Math.Abs(word - at) <= 2)));
             }
             // The repeat mark ๆ belongs to the word before it, even after a space (ตรง ๆ).
             breakPositions.RemoveWhere(at => at < value.Length && value[at] == 'ๆ');
@@ -2376,13 +2380,22 @@ public sealed class SubtitleOverlay : Window
             var starts = new List<int> { 0 };
             int previous = IcuBreakFirst(iterator);
             bool sawWord = false;
+            var dropped = new List<int>();
             for (int end; (end = IcuBreakNext(iterator)) != IcuBreakDone; previous = end)
             {
                 if (previous < 0 || end <= previous || end > value.Length) return [value];
                 if (IcuBreakRuleStatus(iterator) < IcuWordStatusMinimum) continue;
                 if (sawWord && previous > 0 && breakPositions.Contains(previous)) starts.Add(previous);
+                else if (sawWord && previous > 0) dropped.Add(previous);
                 sawWord = true;
             }
+            // The Uniscribe breaks that replace a misread one; never one that leaves a lone letter (แฮ่|ก).
+            foreach (int at in dropped.SelectMany(icu => agreed?.Where(word => Math.Abs(word - icu) is > 0 and <= 2) ?? []).Distinct())
+                if (at > 1 && at < value.Length - 1 && !starts.Contains(at) && breakPositions.Contains(at)
+                    && Enumerable.Range(at - 2, 4).All(near => value[near] is >= '\u0e01' and <= '\u0e5b')
+                    && !starts.Any(start => Math.Abs(start - at) <= 1)
+                    && (agreed!.Where(next => next > at).DefaultIfEmpty(value.Length).Min() - at > 1))
+                    starts.Add(at);
             // A long drawn-out tail (แฮ่ก~~~...) may wrap onto its own line; ICU counts it as no word and glues it on.
             foreach (Match tail in Regex.Matches(value, @"(?<=[\u0e01-\u0e4c])[~\uff5e\u301c.\u2026]{3,}"))
                 if (!starts.Contains(tail.Index)) starts.Add(tail.Index);
