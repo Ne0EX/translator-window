@@ -57,6 +57,9 @@ public sealed class SubtitleOverlay : Window
 
         public bool TryBubble(int pixels) => (bubblePixels += pixels) <= maxBubblePixels;
 
+        // Contour rows sampled for caption fitting, shared by every size, lobe and distribution tried in this render.
+        public Dictionary<(SourceCoverPlan Plan, int Neighbors, int Left, int Width, int Y), bool[]> ContourRows { get; } = new();
+
         public void CheckPlacement()
         {
             if (++placementChecks > MaxPlacementChecks) throw new SubtitleLayoutException();
@@ -1178,10 +1181,6 @@ public sealed class SubtitleOverlay : Window
             if (lines.Length < 3) return 0;
             return Math.Clamp((10 - lines.Average(Glyphs)) / 4, 0, 1.5);
         }
-
-        // Visible glyphs; Thai vowel and tone marks do not count.
-        static int Glyphs(string line) => line.Count(character => !char.IsWhiteSpace(character)
-            && character is not ('\u0e31' or >= '\u0e34' and <= '\u0e3a' or >= '\u0e47' and <= '\u0e4e'));
 
         // A container not much larger than its lettering, around a column or a compact block, is a balloon.
         static bool Balloon(Drawing.Rectangle container, Drawing.Rectangle lettering)
@@ -2324,8 +2323,25 @@ public sealed class SubtitleOverlay : Window
             if (iterator == 0 || status > 0) return [value];
 
             var breakPositions = StringInfo.ParseCombiningCharacters(value).ToHashSet();
-            // ponytail: protect observed common-word splits; other dictionary gaps remain.
-            foreach (string particle in new[] { "เหรอ", "ดังนั้น" })
+            // ICU's Thai dictionary sometimes cuts inside a syllable (แล้วก|ลับ, วา|ดมัง). Its break stands where Uniscribe's
+            // dictionary or the spelling's own syllables agree (ความ|สามารถ, ซา|รา|เมะ), never where both reject it.
+            if (UniscribeSoftBreaks(value) is { } agreed)
+            {
+                var syllables = new HashSet<int>();
+                int cursor = 0;
+                foreach (string syllable in ThaiSyllables(value))
+                {
+                    int at = value.IndexOf(syllable, cursor, StringComparison.Ordinal);
+                    if (at < 0) break;
+                    syllables.Add(at);
+                    syllables.Add(cursor = at + syllable.Length);
+                }
+                breakPositions.RemoveWhere(at => !agreed.Contains(at) && !syllables.Contains(at));
+            }
+            // The repeat mark ๆ belongs to the word before it, even after a space (ตรง ๆ).
+            breakPositions.RemoveWhere(at => at < value.Length && value[at] == 'ๆ');
+            // ponytail: protect observed common-word splits (both dictionaries cut ต่อ|ไป, มัง|งะ); other gaps remain.
+            foreach (string particle in new[] { "เหรอ", "ดังนั้น", "ต่อไป", "มังงะ", "โอตาคุ", "มัธยมปลาย", "ตามตรง" })
             for (int at = value.IndexOf(particle, StringComparison.Ordinal); at >= 0;
                  at = value.IndexOf(particle, at + particle.Length, StringComparison.Ordinal))
             {
@@ -2362,6 +2378,38 @@ public sealed class SubtitleOverlay : Window
             if (pinned.IsAllocated) pinned.Free();
         }
     }
+
+    // Uniscribe's soft-break positions (where a line may start), or null when Uniscribe is unavailable.
+    private static HashSet<int>? UniscribeSoftBreaks(string value)
+    {
+        try
+        {
+            var items = new ScriptItem[value.Length + 2];
+            if (ScriptItemize(value, value.Length, items.Length - 1, 0, 0, items, out int count) != 0) return null;
+            var breaks = new HashSet<int>();
+            for (int item = 0; item < count; item++)
+            {
+                int start = items[item].CharPosition, length = items[item + 1].CharPosition - start;
+                var attributes = new byte[length];
+                var analysis = items[item].Analysis;
+                if (ScriptBreak(value.Substring(start, length), length, ref analysis, attributes) != 0) return null;
+                for (int at = 0; at < length; at++)
+                    if ((attributes[at] & 1) != 0) breaks.Add(start + at);  // fSoftBreak
+            }
+            return breaks;
+        }
+        catch (DllNotFoundException) { return null; }
+        catch (EntryPointNotFoundException) { return null; }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ScriptItem { public int CharPosition; public uint Analysis; }
+
+    [DllImport("usp10.dll", CharSet = CharSet.Unicode)]
+    private static extern int ScriptItemize(string text, int length, int maxItems, nint control, nint state,
+        [Out] ScriptItem[] items, out int count);
+    [DllImport("usp10.dll", CharSet = CharSet.Unicode)]
+    private static extern int ScriptBreak(string text, int length, ref uint analysis, [Out] byte[] attributes);
 
     // Spoken syllables of a Thai label (a transliterated name the dictionary does not know), for a stack of one syllable
     // per line: นา/กา/ดา/โน, อา/ริค/โบ/เค. A unit is a consonant with its marks; a leading vowel opens a unit, a
@@ -2719,6 +2767,10 @@ public sealed class SubtitleOverlay : Window
         }
     }
 
+    // Visible glyphs; Thai vowel and tone marks do not count.
+    private static int Glyphs(string line) => line.Count(character => !char.IsWhiteSpace(character)
+        && character is not ('\u0e31' or >= '\u0e34' and <= '\u0e3a' or >= '\u0e47' and <= '\u0e4e'));
+
     private static bool FitBubbleLines(TextBlock text, string[] words, Drawing.Rectangle bubble,
         Drawing.Rectangle capture, SourceCoverPlan plan, SourceCoverPlan[] neighbors,
         Drawing.Rectangle[] blockers, double scaleX, double scaleY,
@@ -2754,169 +2806,225 @@ public sealed class SubtitleOverlay : Window
         int minimumLines = text.Text.Count(character => character == '\n') + 1;
         text.Text = originalText;
         var typeface = new Typeface(text.FontFamily, text.FontStyle, text.FontWeight, text.FontStretch);
-        var strips = new Dictionary<int, (double Width, double Center)>();
-        // Each pixel row of the contour is sampled once; every anchor and line count reuses it.
-        var rows = new Dictionary<int, bool[]>();
+        double Width(string value)
+        {
+            if (!widths.TryGetValue(value, out double width))
+                widths[value] = width = new FormattedText(value, text.Language.GetEquivalentCulture(),
+                    text.FlowDirection, typeface, text.FontSize, text.Foreground,
+                    VisualTreeHelper.GetDpi(text).PixelsPerDip).WidthIncludingTrailingWhitespace;
+            return width;
+        }
+        // Each pixel row of the contour is sampled once per render; every position, line count and size reuses it.
+        int neighborKey = neighbors.Aggregate(17, (hash, neighbor) => hash * 31 + System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(neighbor));
         bool[] Row(int y)
         {
-            if (rows.TryGetValue(y, out var row)) return row;
+            var key = (plan, neighborKey, bubble.Left, bubble.Width, y);
+            if (budget.ContourRows.TryGetValue(key, out var row)) return row;
             budget.SampleBackgroundRow(bubble.Width);
             row = new bool[bubble.Width];
             for (int x = 0; x < row.Length; x++)
                 row[x] = CoveredForCaption(bubble.Left + x - capture.X, y - capture.Y, plan, neighbors, budget);
-            return rows[y] = row;
+            return budget.ContourRows[key] = row;
         }
         // Each line uses a contiguous strip contained by the contour throughout its full height.
-        for (int count = minimumLines; count <= Math.Min(16, (bubble.Height - 4) / lineHeight); count++)
+        var strips = new Dictionary<int, (double Width, double Center)>();
+        (double Width, double Center) Strip(int rowTop)
         {
-            (string Text, TextEffectCollection Effects, Drawing.Rectangle Bounds, double Spread)? unaligned = null;
-            // A staggered joined-bubble fit, or a single block whose centered rows cross artwork, tries the top and bottom.
-            for (int anchor = 0; anchor < (unaligned is null && allowGaps ? 1 : 3); anchor++)
+            if (strips.TryGetValue(rowTop, out var strip)) return strip;
+            var common = new bool[bubble.Width];
+            Array.Fill(common, true);
+            for (int y = rowTop; y < rowTop + lineHeight; y++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                budget.CheckPlacement();
-                int top = anchor == 0 ? bubble.Top + (bubble.Height - count * lineHeight) / 2
-                    : anchor == 1 ? bubble.Bottom - count * lineHeight - 2 : bubble.Top + 2;
-                var candidateBounds = new Drawing.Rectangle(bubble.Left, top, bubble.Width, count * lineHeight);
-                if (!bubble.Contains(candidateBounds)) continue;
-                if (blockers.Any(other => other.IntersectsWith(candidateBounds))) continue;
-                var available = new double[count];
-                var centers = new double[count];
-                for (int line = 0; line < count; line++)
+                var row = Row(y);
+                for (int x = 0; x < common.Length; x++) common[x] &= row[x];
+            }
+            int bestLeft = 0, bestWidth = 0;
+            for (int x = 0, start = 0; x <= common.Length; x++)
+            {
+                if (x < common.Length && common[x]) continue;
+                if (x - start > bestWidth) { bestLeft = start; bestWidth = x - start; }
+                start = x + 1;
+            }
+            return strips[rowTop] = (Math.Max(0, bestWidth - 4) * scaleX, bestLeft + bestWidth / 2d);
+        }
+        // Covered pixels in a straight run from (x, y), up to the cap: how far the outline is in that direction.
+        int Run(int x, int y, int dx, int dy, int cap)
+        {
+            int run = 0;
+            for (x += dx, y += dy; run < cap && x >= 0 && x < bubble.Width && y >= bubble.Top && y < bubble.Bottom && Row(y)[x];
+                 x += dx, y += dy) run++;
+            return run;
+        }
+        // The contour's centre of area, where a letterer sets the text: the body of a lobe, not the neck to its neighbour.
+        double centroid = 0, area = 0;
+        for (int y = bubble.Top; y < bubble.Bottom; y += 4)
+        {
+            int covered = Row(y).Count(inside => inside);
+            centroid += (double)covered * y;
+            area += covered;
+        }
+        centroid = area > 0 ? centroid / area : bubble.Top + bubble.Height / 2d;
+
+        (string[] Lines, double[] Centers, Drawing.Rectangle Box, bool Aligned, double Spread, int Clearance, double Breaks)? Fit(int count, int top)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            budget.CheckPlacement();
+            var candidateBounds = new Drawing.Rectangle(bubble.Left, top, bubble.Width, count * lineHeight);
+            if (!bubble.Contains(candidateBounds) || blockers.Any(other => other.IntersectsWith(candidateBounds))) return null;
+            var available = new double[count];
+            var centers = new double[count];
+            for (int line = 0; line < count; line++)
+                (available[line], centers[line]) = Strip(top + line * lineHeight);
+            var costs = new double[count + 1, words.Length + 1];
+            var breaks = new int[count, words.Length];
+            for (int line = 0; line <= count; line++)
+            for (int start = 0; start <= words.Length; start++) costs[line, start] = double.PositiveInfinity;
+            costs[count, words.Length] = 0;
+            for (int line = count - 1; line >= 0; line--)
+            for (int start = words.Length - 1; start >= 0; start--)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                // A narrow neck can remain empty while complete words use the adjoining lobes. One block's own
+                // words never straddle artwork with an empty line between them; empty rows above them only skip a
+                // narrow top of the contour.
+                costs[line, start] = allowGaps || start == 0
+                    ? available[line] * available[line] + costs[line + 1, start] : double.PositiveInfinity;
+                breaks[line, start] = start;
+                string value = "";
+                for (int end = start; end < words.Length; end++)
                 {
-                    int rowTop = top + line * lineHeight;
-                    // Row-count candidates revisit the same strips; line height and the cover are fixed for this call.
-                    if (strips.TryGetValue(rowTop, out var strip))
-                    {
-                        available[line] = strip.Width;
-                        centers[line] = strip.Center;
-                        continue;
-                    }
-                    var common = new bool[bubble.Width];
-                    Array.Fill(common, true);
-                    for (int y = rowTop; y < rowTop + lineHeight; y++)
-                    {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        var row = Row(y);
-                        for (int x = 0; x < common.Length; x++) common[x] &= row[x];
-                    }
-                    int bestLeft = 0, bestWidth = 0;
-                    for (int x = 0, start = 0; x <= common.Length; x++)
-                    {
-                        if (x < common.Length && common[x]) continue;
-                        if (x - start > bestWidth) { bestLeft = start; bestWidth = x - start; }
-                        start = x + 1;
-                    }
-                    available[line] = Math.Max(0, bestWidth - 4) * scaleX;
-                    centers[line] = bestLeft + bestWidth / 2d;
-                    strips[rowTop] = (available[line], centers[line]);
+                    value += words[end];
+                    double width = Width(value);
+                    if (width > available[line]) break;
+                    double remaining = available[line] - width;
+                    // A line of one or two glyphs (ก็, ๆ) is a scrap beside its neighbours.
+                    double cost = remaining * remaining + costs[line + 1, end + 1]
+                        + (count > 1 && Glyphs(value) <= 2 ? available[line] * available[line] : 0) + (end + 1 < words.Length
+                        ? SubtitleLayout.BreakPenalty(words[end], words[end + 1]) * available[line] * available[line] : 0);
+                    if (cost >= costs[line, start]) continue;
+                    costs[line, start] = cost;
+                    breaks[line, start] = end + 1;
                 }
-                var costs = new double[count + 1, words.Length + 1];
-                var breaks = new int[count, words.Length];
-                for (int line = 0; line <= count; line++)
-                for (int start = 0; start <= words.Length; start++) costs[line, start] = double.PositiveInfinity;
-                costs[count, words.Length] = 0;
-                for (int line = count - 1; line >= 0; line--)
-                for (int start = words.Length - 1; start >= 0; start--)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    // A narrow neck can remain empty while complete words use the adjoining lobes. One block's own
-                    // words never straddle artwork with an empty line between them; empty rows above them only skip a
-                    // narrow top of the contour.
-                    costs[line, start] = allowGaps || start == 0
-                        ? available[line] * available[line] + costs[line + 1, start] : double.PositiveInfinity;
-                    breaks[line, start] = start;
-                    string value = "";
-                    for (int end = start; end < words.Length; end++)
-                    {
-                        value += words[end];
-                        if (!widths.TryGetValue(value, out double width))
-                            widths[value] = width = new FormattedText(value, text.Language.GetEquivalentCulture(),
-                                text.FlowDirection, typeface, text.FontSize, text.Foreground,
-                                VisualTreeHelper.GetDpi(text).PixelsPerDip).WidthIncludingTrailingWhitespace;
-                        if (width > available[line]) break;
-                        double remaining = available[line] - width;
-                        double cost = remaining * remaining + costs[line + 1, end + 1] + (end + 1 < words.Length
-                            ? SubtitleLayout.BreakPenalty(words[end], words[end + 1]) * available[line] * available[line] : 0);
-                        if (cost >= costs[line, start]) continue;
-                        costs[line, start] = cost;
-                        breaks[line, start] = end + 1;
-                    }
-                }
-                if (double.IsPositiveInfinity(costs[0, 0])) continue;
-                var lines = new string[count];
-                for (int line = 0, start = 0; line < count; line++)
-                {
-                    int end = breaks[line, start];
-                    lines[line] = string.Concat(words.Skip(start).Take(end - start));
-                    start = end;
-                }
-                text.Text = string.Join("\n", lines);
-                text.LineStackingStrategy = LineStackingStrategy.BlockLineHeight;
-                text.LineHeight = lineHeight * scaleY;
-                double sharedLeft = double.NegativeInfinity, sharedRight = double.PositiveInfinity;
+            }
+            if (double.IsPositiveInfinity(costs[0, 0])) return null;
+            var lines = new string[count];
+            double breakCost = 0;
+            for (int line = 0, start = 0; line < count; line++)
+            {
+                int end = breaks[line, start];
+                lines[line] = string.Concat(words.Skip(start).Take(end - start));
+                if (end > start && end < words.Length) breakCost += SubtitleLayout.BreakPenalty(words[end - 1], words[end]);
+                start = end;
+            }
+            double sharedLeft = double.NegativeInfinity, sharedRight = double.PositiveInfinity;
+            for (int line = 0; line < lines.Length; line++)
+            {
+                if (lines[line].Length == 0) continue;
+                double slack = Math.Max(0, available[line] - widths[lines[line]]) / (2 * scaleX);
+                sharedLeft = Math.Max(sharedLeft, centers[line] - slack);
+                sharedRight = Math.Min(sharedRight, centers[line] + slack);
+            }
+            // Align the paragraph when every occupied strip admits the same center at this font.
+            if (sharedLeft <= sharedRight)
+                Array.Fill(centers, (sharedLeft + sharedRight) / 2);
+            else
                 for (int line = 0; line < lines.Length; line++)
                 {
                     if (lines[line].Length == 0) continue;
                     double slack = Math.Max(0, available[line] - widths[lines[line]]) / (2 * scaleX);
-                    sharedLeft = Math.Max(sharedLeft, centers[line] - slack);
-                    sharedRight = Math.Min(sharedRight, centers[line] + slack);
+                    // Use remaining space to minimize stagger without leaving any row's safe strip.
+                    centers[line] = Math.Clamp((sharedLeft + sharedRight) / 2, centers[line] - slack, centers[line] + slack);
                 }
-                // Align the paragraph when every occupied strip admits the same center at this font.
-                if (sharedLeft <= sharedRight)
-                    Array.Fill(centers, (sharedLeft + sharedRight) / 2);
-                else
-                    for (int line = 0; line < lines.Length; line++)
-                    {
-                        if (lines[line].Length == 0) continue;
-                        double slack = Math.Max(0, available[line] - widths[lines[line]]) / (2 * scaleX);
-                        // Use remaining space to minimize stagger without leaving any row's safe strip.
-                        centers[line] = Math.Clamp((sharedLeft + sharedRight) / 2,
-                            centers[line] - slack, centers[line] + slack);
-                    }
-                // Allocate only the occupied line extents; an empty contour strip is not caption area.
-                double occupiedLeft = double.PositiveInfinity, occupiedRight = double.NegativeInfinity;
-                for (int line = 0; line < lines.Length; line++)
-                {
-                    if (lines[line].Length == 0) continue;
-                    var ink = new FormattedText(lines[line], text.Language.GetEquivalentCulture(), text.FlowDirection,
-                        typeface, text.FontSize, text.Foreground, VisualTreeHelper.GetDpi(text).PixelsPerDip);
-                    double lineLeft = centers[line] - ink.WidthIncludingTrailingWhitespace / (2 * scaleX);
-                    // Thai marks can paint outside the advance width.
-                    occupiedLeft = Math.Min(occupiedLeft, lineLeft + Math.Min(0, ink.OverhangLeading) / scaleX);
-                    occupiedRight = Math.Max(occupiedRight, lineLeft
-                        + Math.Max(ink.WidthIncludingTrailingWhitespace, ink.Width - ink.OverhangTrailing) / scaleX);
-                }
-                int boxLeft = Math.Max(0, (int)Math.Floor(occupiedLeft) - 2);
-                int boxRight = Math.Min(bubble.Width, (int)Math.Ceiling(occupiedRight) + 2);
-                double boxCenter = (boxLeft + boxRight) / 2d;
-                var effects = new TextEffectCollection();
-                for (int line = 0, start = 0; line < lines.Length; start += lines[line++].Length + 1)
-                    if (lines[line].Length > 0 && centers[line] != boxCenter)
-                        effects.Add(new TextEffect { PositionStart = start, PositionCount = lines[line].Length,
-                            Transform = new TranslateTransform((centers[line] - boxCenter) * scaleX, 0) });
-                effects.Freeze();
-                text.TextEffects = effects;
-                candidateBounds = new Drawing.Rectangle(bubble.Left + boxLeft, top, boxRight - boxLeft, candidateBounds.Height);
-                bounds = candidateBounds;
-                if (neighbors.Length > 0 && sharedLeft > sharedRight)
-                {
-                    double spread = sharedLeft - sharedRight;
-                    if (unaligned is null || spread < unaligned.Value.Spread)
-                        unaligned = (text.Text, effects, candidateBounds, spread);
-                    continue;
-                }
-                return true;
-            }
-            if (unaligned is { } fallback)
+            // Clearance: the nearest outline from either end of every line, across and up or down, capped at a line.
+            int clearance = lineHeight;
+            for (int line = 0; line < lines.Length; line++)
             {
-                text.Text = fallback.Text;
-                text.TextEffects = fallback.Effects;
-                bounds = fallback.Bounds;
-                return true;
+                if (lines[line].Length == 0) continue;
+                int half = (int)Math.Ceiling(widths[lines[line]] / (2 * scaleX));
+                int middle = top + line * lineHeight + lineHeight / 2;
+                // Measured from this line's own edges: a wider line under a narrower one is not near the outline.
+                int above = lineHeight / 2, below = lineHeight / 2;
+                foreach (int end in new[] { (int)Math.Floor(centers[line]) - half, (int)Math.Ceiling(centers[line]) + half })
+                {
+                    int x = Math.Clamp(end, 0, bubble.Width - 1), outward = end < centers[line] ? -1 : 1;
+                    clearance = Math.Min(clearance, Math.Min(Run(x, middle, outward, 0, lineHeight),
+                        Math.Min(Run(x, middle, 0, -1, above + lineHeight) - above, Run(x, middle, 0, 1, below + lineHeight) - below)));
+                }
+            }
+            return (lines, centers, candidateBounds, sharedLeft <= sharedRight, sharedLeft - sharedRight, clearance, breakCost);
+        }
+
+        // Positions near the centre are tried for every line count holding the fewest lines of text and up to two more
+        // (further rows are empty, across a neck), and the cheapest fit kept. Costs, in
+        // pixels: each pixel of margin short of enough (a tenth of the contour's smaller side, at most half a line) 3; a
+        // block far from the balloon's shape (a long line across a round balloon) 3 per unit past the tolerance; each
+        // line between the block's centre and the contour's centre of area 2; each extra line of text 4; a break between words
+        // without a space 1, before a particle or inside a name 20; an empty line (a gap across a neck) 5. Stagger only
+        // stands in when nothing aligns. Extra lines must not leave a scrap of under four glyphs, unless the whole text
+        // is that short (ไป มา parted across a neck).
+        (string[] Lines, double[] Centers, Drawing.Rectangle Box, double Cost)? best = null;
+        int maxCount = Math.Min(16, (bubble.Height - 4) / lineHeight);
+        int step = Math.Max(1, lineHeight / 3);
+        int enough = Math.Clamp(Math.Min(bubble.Width, bubble.Height) / 10, 3, Math.Max(3, lineHeight / 2));
+        for (int count = minimumLines; count <= maxCount; count++)
+        {
+            // The bounds' centre, positions around the contour's centre of area (the body of a lobe, not its neck), and
+            // for a block that must not straddle a gap, the top and bottom.
+            int centered = bubble.Top + (bubble.Height - count * lineHeight) / 2;
+            var tops = new List<int> { centered };
+            if (!allowGaps) tops.AddRange(new[] { bubble.Bottom - count * lineHeight - 2, bubble.Top + 2 });
+            int reach = Math.Max(lineHeight, bubble.Height * 15 / 100);
+            for (int top = bubble.Top + 2; top <= bubble.Bottom - count * lineHeight - 2; top += step)
+                if (Math.Abs(top + count * lineHeight / 2d - centroid) <= reach) tops.Add(top);
+            foreach (int top in tops.Distinct())
+            {
+                if (Fit(count, top) is not { } fit) continue;
+                int occupied = fit.Lines.Count(row => row.Length > 0);
+                // Moving off the bounds' centre must buy room: a cramped block there waits for a smaller size instead.
+                if (occupied > minimumLines + 2 || occupied > minimumLines && Glyphs(text.Text) >= 8
+                    && fit.Lines.Any(row => row.Length > 0 && Glyphs(row) < 4)
+                    || allowGaps && top != centered && fit.Clearance < enough / 2) continue;
+                double blockWidth = fit.Lines.Max(row => row.Length > 0 ? widths[row] : 0) / scaleX;
+                double shape = Math.Max(0, Math.Abs(Math.Log(blockWidth / (occupied * lineHeight)
+                    / (1.4 * bubble.Width / bubble.Height))) - .7);
+                double cost = 3 * Math.Max(0, enough - fit.Clearance) + 3 * shape
+                    + 2 * Math.Abs(top + count * lineHeight / 2d - centroid) / lineHeight + 4 * (occupied - minimumLines)
+                    + 20 * fit.Breaks + (occupied < count ? 5 : 0) + (fit.Aligned ? 0 : 1000 + fit.Spread);
+                if (best is null || cost < best.Value.Cost) best = (fit.Lines, fit.Centers, fit.Box, cost);
             }
         }
-        return false;
+        if (best is not { } chosen) return false;
+        var chosenLines = chosen.Lines;
+        var chosenCenters = chosen.Centers;
+        text.Text = string.Join("\n", chosenLines);
+        text.LineStackingStrategy = LineStackingStrategy.BlockLineHeight;
+        text.LineHeight = lineHeight * scaleY;
+        // Allocate only the occupied line extents; an empty contour strip is not caption area.
+        double occupiedLeft = double.PositiveInfinity, occupiedRight = double.NegativeInfinity;
+        for (int line = 0; line < chosenLines.Length; line++)
+        {
+            if (chosenLines[line].Length == 0) continue;
+            var ink = new FormattedText(chosenLines[line], text.Language.GetEquivalentCulture(), text.FlowDirection,
+                typeface, text.FontSize, text.Foreground, VisualTreeHelper.GetDpi(text).PixelsPerDip);
+            double lineLeft = chosenCenters[line] - ink.WidthIncludingTrailingWhitespace / (2 * scaleX);
+            // Thai marks can paint outside the advance width.
+            occupiedLeft = Math.Min(occupiedLeft, lineLeft + Math.Min(0, ink.OverhangLeading) / scaleX);
+            occupiedRight = Math.Max(occupiedRight, lineLeft
+                + Math.Max(ink.WidthIncludingTrailingWhitespace, ink.Width - ink.OverhangTrailing) / scaleX);
+        }
+        int boxLeft = Math.Max(0, (int)Math.Floor(occupiedLeft) - 2);
+        int boxRight = Math.Min(bubble.Width, (int)Math.Ceiling(occupiedRight) + 2);
+        double boxCenter = (boxLeft + boxRight) / 2d;
+        var effects = new TextEffectCollection();
+        for (int line = 0, start = 0; line < chosenLines.Length; start += chosenLines[line++].Length + 1)
+            if (chosenLines[line].Length > 0 && chosenCenters[line] != boxCenter)
+                effects.Add(new TextEffect { PositionStart = start, PositionCount = chosenLines[line].Length,
+                    Transform = new TranslateTransform((chosenCenters[line] - boxCenter) * scaleX, 0) });
+        effects.Freeze();
+        text.TextEffects = effects;
+        bounds = new Drawing.Rectangle(bubble.Left + boxLeft, chosen.Box.Top, boxRight - boxLeft, chosen.Box.Height);
+        return true;
     }
 
     private static bool LinesFitCover(TextBlock text, Drawing.Rectangle bounds, Drawing.Rectangle capture,

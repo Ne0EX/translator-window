@@ -47,12 +47,21 @@ internal static class SubtitleLayout
         return word.Length is > 0 and <= 2 && word.All(character => character is >= '\u0e00' and <= '\u0e7f') && !ShortWords.Contains(word);
     }
 
+    // A leading vowel, a consonant and ะ (เมะ, เคะ) more often closes a transliterated name than starts a word: never
+    // break before it (ซารา|เมะ).
+    private static bool NameEnd(string token)
+    {
+        string word = token.Trim();
+        return word.Length == 3 && word[^1] == '\u0e30' && word[0] is >= '\u0e40' and <= '\u0e44' && !ShortWords.Contains(word);
+    }
+
     // Fraction of a full line's squared slack that breaking between these two tokens costs; 1 is a bad break.
     internal static double BreakPenalty(string before, string after)
     {
         if (before.Length == 0 || after.Length == 0 || char.IsWhiteSpace(before[^1]) || char.IsWhiteSpace(after[0])
             || char.IsPunctuation(before[^1]) || char.IsPunctuation(after[0])) return 0;
-        return Enclitics.Contains(after.Trim()) || Proclitics.Contains(before.Trim()) || Fragment(before) || Fragment(after) ? 1 : .05;
+        return Enclitics.Contains(after.Trim()) || Proclitics.Contains(before.Trim()) || Fragment(before) || Fragment(after)
+            || NameEnd(after) ? 1 : .05;
     }
 
     internal static T[]? PlanGroup<T>(IReadOnlyList<int> blocks, double baseline,

@@ -1151,7 +1151,8 @@ internal static partial class Program
                 if (diagnostics is not null) WriteDiagnostics(diagnostics, grayCapFixture,
                     grayCapFrame, grayCapResult, "fixed-text");
                 Require(grayCapResult.Items.Single(item => item.Kind == "caption").FontSize >= 28,
-                    "A gray cap above detected lettering must use coherent white bubble paper and readable complete local text.");
+                    "A gray cap above detected lettering must use coherent white bubble paper and readable complete local text: "
+                    + string.Join(", ", grayCapResult.Items.Where(item => item.Kind == "caption").Select(item => $"{item.FontSize} {item.Bounds.Drawing}")));
                 var grayCapRendered = Pixels(grayCapResult.Rendered);
                 for (int y = 0; y < fixture.Height; y++)
                 for (int x = 0; x < fixture.Width; x++)
@@ -2203,7 +2204,7 @@ internal static partial class Program
             {
                 int offset = (point.Y * fixture.Width + point.X) * 4;
                 Require(pixels[offset] == 255 && pixels[offset + 1] == 255 && pixels[offset + 2] == 255,
-                    "Enclosed bubble: source lettering outside the detection must be covered with white paper.");
+                    $"Enclosed bubble {fixture.Id}: source lettering outside the detection must be covered with white paper ({point}: {pixels[offset]},{pixels[offset + 1]},{pixels[offset + 2]}).");
             }
             var source = Pixels(BuildFrame(fixture));
             for (int y = 0; y < fixture.Height; y++)

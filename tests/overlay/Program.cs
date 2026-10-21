@@ -41,6 +41,14 @@ internal static class Program
         const string caption = "ดังนั้นซาตโต";
         Require(SubtitleOverlay.ThaiWords("เตรียมตัวดังนั้นเตรียมใจ").Any(word => word.Contains("ดังนั้น")),
             "Contextual ICU segmentation must keep the conjunction ดังนั้น on one line.");
+        // ICU alone cuts these inside words (แล้วก|ลับ, วา|ดมัง|งะ); a line must never start mid-word.
+        Require(SubtitleOverlay.ThaiWords("ตั้งแต่เลิกเป็นนักวาดมังงะแล้วกลับมาบ้าน").Contains("แล้วกลับ")
+            && SubtitleOverlay.ThaiWords("ตั้งแต่เลิกเป็นนักวาดมังงะแล้วกลับมาบ้าน").All(word => !word.StartsWith("ลับ") && !word.StartsWith("ดมัง")),
+            "Thai segmentation must not break inside แล้วกลับ or วาด.");
+        Require(SubtitleOverlay.ThaiWords("ดีใจออกมาตรง ๆ หน่อยสิ").All(word => !word.StartsWith('ๆ')),
+            "The repeat mark ๆ must never start a line.");
+        Require(SubtitleOverlay.ThaiWords("แล้วต่อไปจะเกิดอะไรขึ้น").Any(word => word.Contains("ต่อไป")),
+            "A line must not break inside ต่อไป.");
         var words = SubtitleOverlay.ThaiWords(caption);
         Require(string.Concat(words) == caption, "Thai segmentation must preserve the original characters.");
         Require(SubtitleOverlay.WrapWords(text, words, 70), "A short Thai caption must fit on two lines.");
