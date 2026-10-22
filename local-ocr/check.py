@@ -752,6 +752,105 @@ def check_angled_crop():
     print('PASS: tilted vertical corners, unsupported end stroke and source pixels survive rectification; upright lines remain unchanged.')
 
 
+def check_visual_paragraphs():
+    from types import SimpleNamespace
+    import cv2
+    import numpy as np
+    import worker
+
+    def balloon(columns, rows):
+        image = np.full((420, 400, 3), 100, np.uint8)
+        cv2.ellipse(image, (200, 210), (175, 185), 0, 0, 360, (0, 0, 0), -1)
+        cv2.ellipse(image, (200, 210), (172, 182), 0, 0, 360, (255, 255, 255), -1)
+        for left in columns:
+            for top in rows:
+                image[top:top+20, left:left+20] = 0
+        return image
+
+    region = dict(x=65, y=90, width=245, height=190)
+    image = balloon((70, 100, 130, 220, 250, 280), range(100, 250, 28))
+    original = image.copy()
+    expected = [(220, 100, 80, 160), (70, 100, 80, 160)]
+    blocks = worker.visual_regions(image, [region])
+    assert [tuple(b[key] for key in ('x', 'y', 'width', 'height')) for b in blocks] == expected, blocks
+    assert len({tuple(b['sourceEvidenceBounds']) for b in blocks}) == 1
+    assert all(b['membershipConfidence'] == 'Confirmed' and b['containerCompleteness'] == 'Complete' for b in blocks)
+    assigned = np.zeros(image.shape[:2], np.uint8)
+    for b in blocks:
+        assigned[b['y']:b['y']+b['height'], b['x']:b['x']+b['width']] += 1
+    for left in (70, 100, 130, 220, 250, 280):
+        for top in range(100, 250, 28):
+            assert np.all(assigned[top:top+20, left:left+20] == 1)
+    assert np.array_equal(image, original)
+    events = []
+    detector = SimpleNamespace(detect=lambda _: [region.copy()])
+    recognizer = SimpleNamespace(recognize=lambda crops: [f'paragraph-{index}' for index in range(len(crops))])
+    final = worker.process_image(image, 'ja', None, detector, lambda: recognizer, True, events.append)
+    assert [b['text'] for b in final['regions']] == ['paragraph-0', 'paragraph-1'], final
+    assert len({b['passageId'] for b in final['regions']}) == 1
+    assert [b['passageOrder'] for b in final['regions']] == [0, 1]
+    assert all(b['passageCount'] == 2 for b in final['regions'])
+    for detected, recognized in zip(events[0]['detected'], final['regions']):
+        assert worker.passage_metadata(detected) == worker.passage_metadata(recognized)
+        assert all(detected[key] == recognized[key] for key in ('x', 'y', 'width', 'height', 'sourceAssociationId'))
+
+    ruby = original.copy()
+    for top in range(105, 250, 14):
+        ruby[top:top+8, 155:163] = 0
+    ruby_blocks = worker.visual_regions(ruby, [region])
+    assert len(ruby_blocks) == 2 and ruby_blocks[1]['x']+ruby_blocks[1]['width'] == 163, ruby_blocks
+    for top in range(100, 250, 28):
+        ruby[top:top+20, 220:300] = 255
+    assert worker.visual_regions(ruby, [region]) == [region], 'Ruby beside one body group is not a paragraph.'
+
+    bridged = original.copy()
+    bridged[170:173, 140:230] = 0
+    assert worker.visual_regions(bridged, [region]) == [region], 'A paragraph separator cannot cross lettering.'
+    even = balloon(range(70, 300, 30), range(100, 250, 28))
+    assert worker.visual_regions(even, [region]) == [region], 'Ordinary column spacing is not a paragraph.'
+    punctuation = balloon((70, 100, 130), range(100, 250, 28))
+    punctuation[110:118, 220:228] = 0
+    punctuation[140:148, 220:228] = 0
+    assert worker.visual_regions(punctuation, [region]) == [region], 'A punctuation island is not a paragraph.'
+    for key, value in [('foldColumn', True), ('recognitionPerspective', np.eye(3).tolist()),
+                       ('recognitionAffine', [[1, 0, 0], [0, 1, 0]])]:
+        transformed = dict(region, **{key: value}, recognitionSize=[245, 190])
+        assert worker.visual_regions(original, [transformed]) == [transformed]
+    opened = original.copy()
+    opened[:105, 165:205] = 255
+    assert worker.visual_regions(opened, [region]) == [region], 'Open page paper cannot confirm paragraph membership.'
+    clipped = original[90:]
+    clipped_region = dict(region, y=0)
+    assert worker.visual_regions(clipped, [clipped_region]) == [clipped_region], 'A clipped container cannot confirm paragraphs.'
+
+    horizontal = balloon((), ())
+    for columns, rows in [((160, 190), (80, 108, 136)), ((130, 160), (220, 248, 276, 304))]:
+        for left in columns:
+            for top in rows:
+                horizontal[top:top+20, left:left+20] = 0
+    horizontal_region = dict(x=125, y=75, width=90, height=255)
+    blocks = worker.visual_regions(horizontal, [horizontal_region])
+    assert [tuple(b[key] for key in ('x', 'y', 'width', 'height')) for b in blocks] == [
+        (160, 80, 50, 76), (130, 220, 50, 104)], blocks
+    ordinary = balloon((130, 160, 190), range(80, 310, 28))
+    assert worker.visual_regions(ordinary, [horizontal_region]) == [horizontal_region]
+    single_column = balloon((160,), (80, 108, 136, 220, 248, 276, 304))
+    assert worker.visual_regions(single_column, [horizontal_region]) == [horizontal_region], 'A pause in one column is not a paragraph.'
+    stepped = np.full((420, 360, 3), 100, np.uint8)
+    containers = [(100, 30, 200, 190), (80, 180, 220, 380)]
+    for left, top, right, bottom in containers:
+        stepped[top:bottom, left:right] = 0
+    for left, top, right, bottom in containers:
+        stepped[top+3:bottom-3, left+3:right-3] = 255
+    for top in (60, 88, 116, 230, 258, 286, 314):
+        for left in (120, 150):
+            stepped[top:top+20, left:left+20] = 0
+    blocks = worker.visual_regions(stepped, [dict(x=115, y=55, width=60, height=285)])
+    assert [tuple(b[key] for key in ('x', 'y', 'width', 'height')) for b in blocks] == [
+        (120, 60, 50, 76), (120, 230, 50, 104)], 'Rejecting paragraph evidence must retain the vertical contour path.'
+    print('PASS: closed visual paragraphs retain ordered passage metadata and ruby; ordinary spacing, punctuation, crossed ink, transformed inputs and open containers stay unsplit.')
+
+
 def check_grouped_lobes():
     import cv2
     import numpy as np
@@ -883,6 +982,7 @@ def main():
         check_narrow_container()
         check_angled_crop()
         check_outlined_heading()
+        check_visual_paragraphs()
         check_grouped_lobes()
         check_separate_balloons()
         return

@@ -1109,6 +1109,55 @@ def wide_gap(gaps):
 assert wide_gap([(0, 8), (20, 27), (40, 72), (90, 97)]) and not wide_gap([(0, 8), (20, 28), (40, 47)])
 
 
+def _paragraph_bounds(ink):
+    def runs(mask):
+        edges = np.flatnonzero(np.diff(np.r_[False, mask, False]))
+        return list(zip(edges[::2], edges[1::2]))
+
+    columns = runs(ink.any(axis=0))
+    if len(columns) < 2:
+        return None
+    glyph = float(np.median([stop-start for start, stop in columns]))
+    if glyph < 8:
+        return None
+    body = [(start, stop) for start, stop in columns if stop-start >= .65*glyph]
+    if len(body) < 2:
+        return None
+    candidates = []
+    for axis in (0, 1):
+        bands = body if axis == 0 else runs(ink.any(axis=1))
+        gaps = [(stop, start) for (_, stop), (start, _) in zip(bands, bands[1:])]
+        if len(gaps) < 2:
+            continue
+        usual = float(np.median([stop-start for start, stop in gaps]))
+        for start, stop in gaps:
+            if stop-start < max(1.5*glyph, 2.5*usual):
+                continue
+            clear = np.flatnonzero(~ink.any(axis=axis)[start:stop])+start
+            if not len(clear):
+                continue
+            cut = int(clear[np.argmin(abs(clear-(start+stop)/2))])
+            pieces = (ink[:, cut:], ink[:, :cut]) if axis == 0 else (ink[:cut], ink[cut:])
+            bounds = []
+            for index, piece in enumerate(pieces):
+                if np.count_nonzero(piece) < max(16, np.count_nonzero(ink)*.1):
+                    break
+                left, top, width, height = cv2.boundingRect(np.uint8(piece))
+                substantial = [(a, b) for a, b in runs(piece.any(axis=0))
+                               if b-a >= .65*glyph and np.count_nonzero(piece[:, a:b].any(axis=1)) >= 2*glyph]
+                if len(substantial) < 2 or min(width, height) < 1.5*glyph:
+                    break
+                bounds.append((left+(cut if axis == 0 and index == 0 else 0),
+                               top+(cut if axis == 1 and index == 1 else 0), width, height))
+            if len(bounds) == 2:
+                first, second = bounds
+                cross = 1-axis
+                overlap = min(first[cross]+first[cross+2], second[cross]+second[cross+2])-max(first[cross], second[cross])
+                if overlap > 0 and (axis == 1 or overlap >= .5*min(first[3], second[3])):
+                    candidates.append(bounds)
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def paper_pieces(image, region, labels, x0, y0):
     """One column box over two balloons (a short reply below a line, in its own balloon): each glyph belongs to the paper
     around it, so lettering split between separate balloons is separate regions. None when it is one balloon, or when the
@@ -1163,7 +1212,6 @@ def paper_pieces(image, region, labels, x0, y0):
 
 
 def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
-    """Keep recognition cuts as visual blocks only inside an observed joined contour."""
     result = []
     for region in regions:
         x, y, width, height = (region[key] for key in ('x', 'y', 'width', 'height'))
@@ -1212,7 +1260,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
             # keeps solid paper only.
             paper = cv2.morphologyEx(np.uint8(image[y0:y1, x0:x1].min(axis=2) >= 232), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
             if _paper_clip is not None:
-                cx, cy, clipped = _paper_clip
+                cx, cy, clipped, _ = _paper_clip
                 support = np.zeros_like(paper)
                 left, top = max(x0, cx), max(y0, cy)
                 right, bottom = min(x1, cx+clipped.shape[1]), min(y1, cy+clipped.shape[0])
@@ -1252,6 +1300,10 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
         silhouette = np.uint8(labels == label)
         contours, _ = cv2.findContours(silhouette, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         cv2.drawContours(silhouette, contours, -1, 1, cv2.FILLED)
+        ink = ((image[y:y+height, x:x+width].min(axis=2) < 220)
+               & (silhouette[y-y0:y-y0+height, x-x0:x-x0+width] != 0))
+        source_closed = not open_support and (_paper_clip is None or _paper_clip[3])
+        paragraphs = _paragraph_bounds(ink) if source_closed else None
         if not diagonal:
             # Recognition separators can hide an offset neck inside one former child.
             # Use only actual lettering inside this observed connected contour.
@@ -1263,20 +1315,26 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
                     tx, ty, tw, th = cv2.boundingRect(np.uint8(part_ink))
                     ink_boxes.append((bx+tx, by+ty, tw, th))
             diagonal = any(b[0]+b[2] <= a[0] for a, b in zip(ink_boxes, ink_boxes[1:]))
-        if diagonal or _corners:
-            # Find a unique lettering partition; ordinary speech tails add concavities too.
+        if diagonal or _corners or paragraphs:
             contour = max(contours, key=cv2.contourArea)
             hull = cv2.convexHull(contour, returnPoints=False)
             try:
                 defects = cv2.convexityDefects(contour, hull) if len(hull) >= 3 else None
             except cv2.error:
                 # Self-touching paper contours can have non-monotonic hull indices.
-                result.append(region)
-                continue
+                if diagonal or _corners:
+                    result.append(region)
+                    continue
+                paragraphs = None
+                defects = None
             corners = [] if defects is None else [contour[far, 0] for _, _, far, depth in defects[:, 0]
                                                   if depth/256 >= min(sw, sh)*.08]
-            ink = ((image[y:y+height, x:x+width].min(axis=2) < 220)
-                   & (silhouette[y-y0:y-y0+height, x-x0:x-x0+width] != 0))
+            poly = cv2.approxPolyDP(contour, 3, True)[:, 0]
+            edges = np.roll(poly, -1, axis=0) - poly
+            lengths = np.hypot(*edges.T)
+            if lengths[np.abs(edges).min(axis=1) <= 2].sum() >= .9*lengths.sum() or len(corners) > 6:
+                paragraphs = None
+        if diagonal or _corners or paragraphs:
             yy, xx = np.indices(ink.shape)
             paper_y, paper_x = np.nonzero(silhouette)
             total_ink = np.count_nonzero(ink)
@@ -1285,9 +1343,6 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
             candidate_pinch = []
             shortest_neck = shortest_clear = float("inf")
             steps = []
-            poly = cv2.approxPolyDP(contour, 3, True)[:, 0]
-            edges = np.roll(poly, -1, axis=0) - poly
-            lengths = np.hypot(*edges.T)
             # Only a closed outline: web cards and page chrome are rectilinear paper that runs on into the page.
             if not open_support and lengths[np.abs(edges).min(axis=1) <= 2].sum() >= .9*lengths.sum():
                 # Stepped narration boxes (a rectilinear outline): a box ends where its edge steps at a gap between
@@ -1321,7 +1376,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
                                          else (np.array([0, cut]), np.array([1, cut])))
             # ponytail: at most 16 concavities; use a contour graph if complex outlines need splitting. A staircase piece
             # can keep one step but only one hull concavity.
-            if not steps and not 2 <= len(corners) <= 16:
+            if not paragraphs and not steps and not 2 <= len(corners) <= 16:
                 result.append(region)
                 continue
             for a, b in steps or [(a, b) for index, a in enumerate(corners) for b in corners[index+1:]]:
@@ -1430,15 +1485,18 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
                     continue
             # A wider tail cut cannot bypass lettering across the actual narrower neck.
             if not candidates or shortest_clear != shortest_neck:
-                result.append(region)
-                continue
+                if not paragraphs or shortest_clear != shortest_neck:
+                    result.append(region)
+                    continue
+                lettering = [(x+bx, y+by, bw, bh) for bx, by, bw, bh in paragraphs]
             # Several clear cuts (a three-lobe balloon, or a neck plus a tail): take the deepest pinch; the recursion
             # below finds any further neck inside each lobe.
-            best = max(range(len(candidates)), key=lambda index: candidate_pinch[index])
-            lettering = candidates[best]
+            else:
+                best = max(range(len(candidates)), key=lambda index: candidate_pinch[index])
+                lettering = candidates[best]
             # Revisit only source-verified children, bounded by the passage budget.
             # A nested neck may expose a third lobe; recognition cuts alone cannot.
-            if _depth < 4:
+            if candidates and shortest_clear == shortest_neck and _depth < 4:
                 children = []
                 a, b, positive_first = candidate_lines[best]
                 yy_support, xx_support = np.indices(silhouette.shape)
@@ -1447,7 +1505,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
                     child = dict(zip(('x', 'y', 'width', 'height'), map(int, box)))
                     positive = positive_first if child_index == 0 else not positive_first
                     partition = silhouette & np.uint8(distance_support > 0 if positive else distance_support < 0)
-                    parts = visual_regions(image, [child], _depth+1, (x0, y0, partition))
+                    parts = visual_regions(image, [child], _depth+1, (x0, y0, partition, source_closed))
                     children.extend((part['x'], part['y'], part['width'], part['height']) for part in parts)
                 if len(children) > 16:
                     result.append(region)
