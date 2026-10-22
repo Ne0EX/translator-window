@@ -672,6 +672,46 @@ internal static partial class Program
                                 .SequenceEqual(croppedScaleRendered.AsSpan((y * croppedScale.Width + x) * 4, 4)),
                                 "Cropped source-scale controls must preserve their border, paper and exterior artwork pixels.");
                 }
+                var roomyRegion = new RegionFixture("roomy", new Box(750, 220, 60, 160), "何が？", "อะไรเหรอ?");
+                var roomyScale = sourceScale with { Id = "auto-roomy-tall-balloon",
+                    Regions = sourceScale.Regions.Append(roomyRegion).ToArray(),
+                    TextContainers = sourceScale.TextContainers.Append(
+                        new ContainerFixture("roomy", new Box(690, 80, 180, 440), true)).ToArray() };
+                var roomyPixels = (byte[])sourceScalePixels.Clone();
+                Paint(roomyPixels, roomyScale.Width, roomyScale.Height, new Drawing.Rectangle(680, 0, 220, 600), (x, y) => {
+                    double radius = Math.Pow((x - 780d) / 90, 2) + Math.Pow((y - 300d) / 220, 2);
+                    return radius > 1 ? ((byte)90, (byte)120, (byte)150)
+                        : radius >= .94 ? ((byte)18, (byte)18, (byte)18)
+                        : ((byte)255, (byte)255, (byte)255);
+                });
+                for (int glyph = 0; glyph < 3; glyph++)
+                    Paint(roomyPixels, roomyScale.Width, roomyScale.Height,
+                        new Drawing.Rectangle(roomyRegion.Bounds.X + 5 + glyph * 9, roomyRegion.Bounds.Y + 20, 6, 18),
+                        (_, _) => ((byte)18, (byte)18, (byte)18));
+                var roomyFrame = BitmapSource.Create(roomyScale.Width, roomyScale.Height, roomyScale.Dpi,
+                    roomyScale.Dpi, PixelFormats.Bgra32, null, roomyPixels, roomyScale.Width * 4);
+                roomyFrame.Freeze();
+                var roomyResult = Replay(roomyScale, roomyFrame);
+                if (diagnostics is not null) WriteDiagnostics(diagnostics, roomyScale, roomyFrame, roomyResult, "fixed-text");
+                Verify(roomyScale, roomyResult);
+                var roomyCaption = roomyResult.Items.Single(item => item.Kind == "caption" && item.RegionId == "roomy");
+                Require(roomyCaption.FontSize == ordinarySize && roomyCaption.FontSize > 12
+                    && roomyResult.Items.Where(item => item.Kind == "caption" && item.RegionId != "roomy")
+                        .All(item => item.FontSize == scaleCaptions.Single(original => original.RegionId == item.RegionId).FontSize),
+                    "Small text in a roomy tall balloon must reach the body size without enlarging ordinary or emphasis lettering.");
+                var roomyProgress = Replay(roomyScale, roomyFrame, pendingRegionIndex: 1);
+                var beforeRoomyArrival = roomyProgress.PendingItems!.Single(item => item.Kind == "caption" && item.RegionId == "roomy");
+                Require(beforeRoomyArrival.FontSize == roomyCaption.FontSize && beforeRoomyArrival.Bounds == roomyCaption.Bounds
+                    && beforeRoomyArrival.Text == roomyCaption.Text && roomyProgress.RenderHash == roomyResult.RenderHash,
+                    "A grown caption must keep its size and placement when another passage finishes translating.");
+                var roomyRendered = Pixels(roomyResult.Rendered);
+                for (int y = 0; y < roomyScale.Height; y++)
+                for (int x = 0; x < roomyScale.Width; x++)
+                    if (!roomyScale.Regions.Any(region => region.Bounds.Drawing.Contains(x, y))
+                        && roomyPixels[(y * roomyScale.Width + x) * 4] != 255)
+                        Require(roomyPixels.AsSpan((y * roomyScale.Width + x) * 4, 4)
+                            .SequenceEqual(roomyRendered.AsSpan((y * roomyScale.Width + x) * 4, 4)),
+                            "Growing a roomy balloon caption must preserve its contour and surrounding artwork.");
                 var arrivingScale = sourceScale with { Id = "auto-source-baseline-progress" };
                 var arrivingPixels = (byte[])sourceScalePixels.Clone();
                 Paint(arrivingPixels, sourceScale.Width, sourceScale.Height, sourceScale.Regions[0].Bounds.Drawing,

@@ -733,6 +733,13 @@ public sealed class SubtitleOverlay : Window
                     ? SubtitleLayout.BodySize(indices.Select(index => clustered[index])) : baseline;
                 if (indices.All(clustered.ContainsKey)) foreach (int index in indices) plannedSizes[index] = groupSize;
                 var trial = new List<Drawing.Rectangle>();
+                PlannedCaption[]? GrowRoomy(PlannedCaption[]? plan, Func<int, double, PlannedCaption?> fit)
+                {
+                    // Roomy tall balloons can reach the page body size without creating a larger body tier.
+                    return plan is not null && plan[0].FontSize < baseline
+                        && plan.Select((caption, block) => Roomy(indices[block], caption)).All(roomy => roomy)
+                        ? SubtitleLayout.Grow(indices, plan[0].FontSize, baseline, fit, cancellationToken) ?? plan : plan;
+                }
                 if (canonicalByRegion.TryGetValue(indices[0], out var canonical))
                 {
                     if (!indices.SequenceEqual(canonical.RegionIndices)
@@ -770,6 +777,22 @@ public sealed class SubtitleOverlay : Window
                         }, cancellationToken);
                         if (canonicalPlan is not null) accepted = previous;
                     }
+                    if (measured < ThaiPassageDistribution.MaximumMeasuredDistributions)
+                    {
+                        canonicalPlan = GrowRoomy(canonicalPlan, (index, size) => {
+                            if (index == indices[0])
+                            {
+                                trial.Clear();
+                                if (measured == ThaiPassageDistribution.MaximumMeasuredDistributions) return null;
+                                measured++;
+                            }
+                            int order = canonical.SourceOrders[Array.IndexOf(indices, index)];
+                            var candidate = FitAutoBlock(index, size, reserved.Concat(trial).ToArray(),
+                                ThaiPassageDistribution.LayoutText(accepted!.Spans[order].Slice(canonical.Translation.Text)));
+                            if (candidate is not null) trial.Add(candidate.Bounds);
+                            return candidate;
+                        });
+                    }
                     for (int block = 0; block < indices.Length; block++)
                     {
                         int index = indices[block];
@@ -796,16 +819,26 @@ public sealed class SubtitleOverlay : Window
                         canonical.AssociationId));
                     continue;
                 }
-                var plan = SubtitleLayout.PlanGroup(indices, groupSize, (index, size) => {
+                PlannedCaption? Fit(int index, double size)
+                {
                     if (index == indices[0]) trial.Clear();
                     var candidate = FitAutoBlock(index, size, reserved.Concat(trial).ToArray());
                     if (candidate is not null) trial.Add(candidate.Bounds);
                     return candidate;
-                }, cancellationToken);
+                }
+                var plan = GrowRoomy(SubtitleLayout.PlanGroup(indices, groupSize, Fit, cancellationToken), Fit);
                 for (int block = 0; block < indices.Length; block++)
                     autoPlans[indices[block]] = plan?[block];
                 if (plan is not null) reserved.AddRange(plan.Select(caption => caption.Bounds));
             }
+        }
+
+        bool Roomy(int index, PlannedCaption caption)
+        {
+            if (sourceCovers[index] is not { Plan.Classification: SourceCoverClass.Plain } cover || !cover.Bounds.Contains(sources[index])) return false;
+            var area = SubtitleLayout.ContainerArea(sources[index], cover.Bounds, sources);
+            return area != sources[index] && area.Height > area.Width
+                && 4L * caption.Bounds.Width * caption.Bounds.Height < (long)area.Width * area.Height;
         }
 
         // Readable source keeps its translation on the page: an opaque paper-colored caption over the whole source

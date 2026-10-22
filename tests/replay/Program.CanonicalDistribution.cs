@@ -136,7 +136,7 @@ internal static partial class Program
                     new Box(300 + index * 190, 160, 175, index == 0 ? 185 : 170), true)).ToArray(),
                 Array.Empty<ProtectedFixture>(), Array.Empty<PassageFixture>(), AutoStyle: true);
 
-            BitmapSource Frame(ReplayCase fixture)
+            BitmapSource Frame(ReplayCase fixture, Func<RegionFixture, int>? letterHeight = null)
             {
                 var pixels = Pixels(BuildFrame(fixture));
                 foreach (var container in fixture.TextContainers)
@@ -147,9 +147,14 @@ internal static partial class Program
                     Paint(pixels, fixture.Width, fixture.Height, box, (_, _) => ((byte)255, (byte)255, (byte)255));
                 }
                 foreach (var region in fixture.Regions)
+                for (int glyph = 0; glyph < (letterHeight is null ? 1 : 3); glyph++)
+                {
+                    int height = letterHeight?.Invoke(region) ?? 12;
                     Paint(pixels, fixture.Width, fixture.Height,
-                        new Drawing.Rectangle(region.Bounds.X + 4, region.Bounds.Y + 5, 4, 12),
+                        new Drawing.Rectangle(region.Bounds.X + (letterHeight is null ? 4 : 3 + glyph * (height / 3 + 3)),
+                            region.Bounds.Y + 5, height / 3, height),
                         (_, _) => ((byte)18, (byte)18, (byte)18));
+                }
                 var frame = BitmapSource.Create(fixture.Width, fixture.Height, 96, 96, PixelFormats.Bgra32,
                     null, pixels, fixture.Width * 4);
                 frame.Freeze();
@@ -167,9 +172,9 @@ internal static partial class Program
                 regions.Select(region => region.PassageOrder).Order().ToImmutableArray(), "chain");
 
             ReplayResult Publish(ReplayCase fixture, BitmapSource frame, TextRegion[] regions, CanonicalPassageResult canonical,
-                Drawing.Rectangle? target = null, CancellationToken token = default)
+                Drawing.Rectangle? target = null, CancellationToken token = default, string[]? translations = null)
             {
-                overlay.Render(target ?? capture, regions, Enumerable.Repeat("", regions.Length).ToArray(),
+                overlay.Render(target ?? capture, regions, translations ?? Enumerable.Repeat("", regions.Length).ToArray(),
                     SubtitleStyle.Overwrite, 6, frame, japaneseToThai: true, allowMissingTranslations: true,
                     captionStyle: style, cancellationToken: token, canonicalPassages: new[] { canonical });
                 overlay.ConfirmRender();
@@ -199,6 +204,40 @@ internal static partial class Program
             var shifted = Publish(two, twoFrame, twoRegions, twoCanonical,
                 new Drawing.Rectangle(capture.X, capture.Y + 20, capture.Width, capture.Height));
             Require(overlay.CanonicalOutcomes.Single().Spans.SequenceEqual(spans), "Verified relocation must preserve cuts.");
+
+            var roomy = two with {
+                Id = "canonical-roomy-tall",
+                Regions = two.Regions.Select(region => region with { Bounds = region.Bounds with { Height = 160 } })
+                    .Concat(Enumerable.Range(0, 3).Select(index => new RegionFixture("body-" + index,
+                    new Box(80, 110 + index * 190, 40, 90), "body", "อ่าน"))).ToArray(),
+                TextContainers = two.TextContainers.Select(container => container with { Bounds = container.Bounds with { Height = 250 } })
+                    .Concat(Enumerable.Range(0, 3).Select(index => new ContainerFixture("body-" + index,
+                        new Box(40, 80 + index * 190, 150, 150), true))).ToArray()
+            };
+            var roomyRegions = Regions(roomy);
+            var roomyCanonical = Canonical(roomyRegions.Take(2).ToArray(), "ไป! กลับ!");
+            string[] bodyTranslations = { "", "", "อ่าน", "อ่าน", "อ่าน" };
+            int LetterHeight(RegionFixture region) => region.PassageId is null ? 30 : 12;
+            var grown = Publish(roomy, Frame(roomy, LetterHeight), roomyRegions, roomyCanonical, translations: bodyTranslations);
+            var grownCaptions = grown.Items.Where(item => item.Kind == "caption").ToDictionary(item => item.RegionId!);
+            double bodySize = grownCaptions["body-0"].FontSize;
+            Require(grownCaptions.Count == 5 && grownCaptions.Values.All(item => item.FontSize == bodySize)
+                && bodySize > 12 && overlay.CanonicalOutcomes.Single().MeasuredDistributions <= 64,
+                "Roomy canonical lobes must grow together to the page body size without creating a larger body tier.");
+            var grownSpans = overlay.CanonicalOutcomes.Single().Spans;
+            var constrained = roomy with {
+                Id = "canonical-roomy-constrained",
+                TextContainers = roomy.TextContainers.Select((container, index) => index == 1
+                    ? container with { Bounds = new Box(540, 160, 65, 250) } : container).ToArray()
+            };
+            var constrainedResult = Publish(constrained, Frame(constrained, LetterHeight), roomyRegions, roomyCanonical,
+                translations: bodyTranslations);
+            var constrainedCaptions = constrainedResult.Items.Where(item => item.Kind == "caption").ToDictionary(item => item.RegionId!);
+            Require(constrainedCaptions.Count == 5 && constrainedCaptions["lobe-0"].FontSize == constrainedCaptions["lobe-1"].FontSize
+                && constrainedCaptions["lobe-0"].FontSize < bodySize
+                && constrainedCaptions.Where(item => item.Key.StartsWith("body-", StringComparison.Ordinal)).All(item => item.Value.FontSize == bodySize)
+                && overlay.CanonicalOutcomes.Single().Spans.SequenceEqual(grownSpans),
+                "One constrained canonical lobe must limit shared growth while preserving accepted text and ordinary body sizes.");
 
             var three = Fixture(3);
             var threeFrame = Frame(three);
@@ -237,7 +276,7 @@ internal static partial class Program
             catch (OperationCanceledException) { }
             Require(((Canvas)overlay.Content).Children.OfType<Border>().Count(border => border.Uid == "association-badge") == 2,
                 "Canceled planning must not partially replace the previous caption layer.");
-            Console.WriteLine("PASS canonical-distribution: exact two/three-lobe spans, stable revisit/subset, unit guards, bounded work, failed-sibling source preservation, complete fallback/all badges, cancellation.");
+            Console.WriteLine("PASS canonical-distribution: exact two/three-lobe spans, stable revisit/subset, shared roomy growth/constrained sibling, unit guards, bounded work, failed-sibling source preservation, complete fallback/all badges, cancellation.");
         }
         finally { overlay.Close(); }
 

@@ -112,6 +112,21 @@ internal static class SubtitleLayout
         return null;
     }
 
+    // Reflow can fit at a larger size after a smaller trial fails; try the largest sizes first.
+    internal static T[]? Grow<T>(IReadOnlyList<int> blocks, double size, double ceiling,
+        Func<int, double, T?> fit, CancellationToken cancellationToken = default) where T : class
+    {
+        for (double candidate = Math.Floor(ceiling); candidate > size; candidate--)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var plan = new T[blocks.Count];
+            int block = 0;
+            while (block < blocks.Count && (plan[block] = fit(blocks[block], candidate)!) is not null) block++;
+            if (block == blocks.Count) return plan;
+        }
+        return null;
+    }
+
     internal static Rectangle ContainerArea(Rectangle source, Rectangle container, IReadOnlyList<Rectangle> sources)
     {
         int left = container.Left, top = container.Top, right = container.Right, bottom = container.Bottom;
@@ -311,6 +326,12 @@ internal static class SubtitleLayout
         Require(BreakPenalty("วัน", "นี้") == 1 && BreakPenalty("เอา", "ล่ะ ") == 1 && BreakPenalty("ที่", "บ้าน") == 1
             && BreakPenalty("ล่ะ ", "วัน") == 0 && BreakPenalty("บ้าง?", "คิด") == 0 && BreakPenalty("บ้าน", "หลัง") < .1,
             "Thai lines must not open on a particle or close on a linking word; spaces and punctuation break freely.");
+        var grown = Grow(new[] { 0, 1 }, 17, 22, (int index, double size) => index == 1 && size > 20 ? null : size.ToString());
+        Require(grown is not null && grown.All(value => value == "20") && Grow(new[] { 0 }, 17, 22,
+                (int index, double size) => size > 17 ? null : "17") is null,
+            "A roomy passage grows together to the largest size every block fits, and only when one exists.");
+        Require(Grow(new[] { 0 }, 17, 22, (int index, double size) => size is 19 or 21 ? size.ToString() : null)?[0] == "21",
+            "A failed fit between valid reflows must not hide the largest readable size.");
         Require(BodySize(Array.Empty<double>()) == 24 && BodySize(new[] { 24d, 30d, 35d }) == 30,
             "The body baseline must use reliable source lettering or the fixed fallback.");
         var blocks = new[] {
