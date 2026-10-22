@@ -1234,13 +1234,28 @@ public sealed class SubtitleOverlay : Window
         // Treatment choice for one caption. A fit inside the source's own container is the ideal and is kept. Otherwise
         // the near-source fit (or, without one, the over-art sticker) competes with the box on cost: shrinking below the
         // page size, a cramped or source-unlike line shape, busy art behind bare text, and art a box would cover.
+        // Source glyph pitch: the side of the square each recognized character occupies in its box.
+        double Pitch(int index)
+        {
+            int glyphs = regions[index].Text.Count(character => !char.IsWhiteSpace(character));
+            return glyphs == 0 ? 0 : Math.Sqrt((double)sources[index].Width * sources[index].Height / glyphs);
+        }
+        double PagePitch()
+        {
+            var pitches = Enumerable.Range(0, sources.Length).Select(Pitch).Where(pitch => pitch > 0).Order().ToArray();
+            return pitches.Length == 0 ? double.MaxValue : pitches[pitches.Length / 2];
+        }
+        double? pagePitch = null;
+
         PlannedCaption? Choose(int index, string value, PlannedCaption? fitted)
         {
             var source = sources[index];
             double target = plannedSizes.TryGetValue(index, out var planned) ? planned : fitted?.FontSize ?? 16;
-            // Free lettering outside any balloon keeps its own glyph scale, as the box sets it: a fit that shrank below it
-            // (a shout down a narrow column) pays for the shrink instead of defining the target.
-            if (planned == 0 && sourceCovers[index] is not { Plan.Classification: SourceCoverClass.Plain })
+            // Free lettering set clearly larger than the page's own text (glyph pitch 1.2x the page median) keeps that scale,
+            // as the box sets it: a fit that shrank below it pays for the shrink instead of defining the target. Lettering
+            // at the page's ordinary pitch keeps its fit.
+            if (planned == 0 && sourceCovers[index] is not { Plan.Classification: SourceCoverClass.Plain }
+                && Pitch(index) is > 0 and var pitch && pitch >= 1.2 * (pagePitch ??= PagePitch()))
             {
                 double body = plannedSizes.Count > 0 ? plannedSizes.Values.Order().ElementAt(plannedSizes.Count / 2) : 18;
                 double glyphs = letterHeights.TryGetValue(index, out var measured) ? measured : Math.Min(source.Width, source.Height) * scaleY * 0.8;
