@@ -1554,7 +1554,7 @@ namespace Translumo.Local
                     if (string.IsNullOrWhiteSpace(text)) return;
                     var binding = bindings[start + index];
                     var value = new CanonicalPassageResult(new CanonicalTranslation(binding.Source, source, target,
-                        "layout-hold", "canonical-passage-v4", "none", "stop", text),
+                        "layout-hold", "canonical-passage-v5", "none", "stop", text),
                         binding.RegionIndices, binding.SourceOrders, binding.AssociationId);
                     results[start + index] = value;
                     if (progress is not null) await Deliver(value, progress);

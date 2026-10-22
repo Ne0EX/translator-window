@@ -338,6 +338,22 @@ def main():
     import vocabulary
     names.self_check()
     vocabulary.self_check()
+    with mock.patch('names.available', return_value=True), mock.patch('names.glossary', return_value=[('赤城', 'อากากิ')]):
+        for prompt in (
+            Translator._canonical_prompt('ja', 'th', True, '赤城さん', series='mada-kimi-wo-miageteru'),
+            Translator._canonical_prompt('ja', 'th', True, '赤城さん\n元気?', series='mada-kimi-wo-miageteru', balloons=2),
+            Translator._prompt('ja', 'th', True, '赤城さん', context='赤城さん元気?', series='mada-kimi-wo-miageteru'),
+        ):
+            assert prompt.count('赤城 translates to ') == 1 and '赤城 translates to อาคากิ\n' in prompt, prompt
+        assert '赤城 translates to อากากิ\n' in Translator._canonical_prompt('ja', 'th', True, '赤城さん'), 'series overrides stay scoped'
+    for spelling in ('อากางิ', 'อากากิ'):
+        assert vocabulary.edit(spelling, '赤城', series='mada-kimi-wo-miageteru') == 'อาคากิ'
+        assert vocabulary.edit(spelling, '赤城') == spelling, 'series edits stay scoped'
+    for text in ('อากางิและอากากิ', 'อาคากิและอากางิ', 'อากางิและอากางิ'):
+        assert vocabulary.edit(text, '赤城と赤城', series='mada-kimi-wo-miageteru') == 'อาคากิและอาคากิ'
+        assert vocabulary.edit(text, '別の人', series='mada-kimi-wo-miageteru') == text, 'aliases need a matched source term'
+    with mock.patch('vocabulary._sheet', return_value=[('言語', 'ภาษาไทย', None, ['ไทย'])]):
+        assert vocabulary.edit('ภาษาไทยและไทย', '言語') == 'ภาษาไทยและภาษาไทย', 'existing preferred spelling is not replaced inside itself'
     if names.available():
         assert names.glossary('美咲は健太に赤い傘を貸した。日本の牛田さん') == [('美咲', 'มิซากิ'), ('健太', 'เคนตะ'), ('牛田', 'อุชิดะ')]
         assert names.glossary('妹が兄を助けたんだ。') == []

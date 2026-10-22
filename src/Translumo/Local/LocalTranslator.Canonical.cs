@@ -12,7 +12,7 @@ namespace Translumo.Local;
 
 public sealed partial class LocalTranslator
 {
-    private const string CanonicalPromptRevision = "canonical-passage-v4";
+    private const string CanonicalPromptRevision = "canonical-passage-v5";
     private readonly object _canonicalLock = new();
     private readonly Dictionary<string, CanonicalWork> _canonicalPending = new(StringComparer.Ordinal);
     private readonly Dictionary<string, CanonicalCached> _canonicalCache = new(StringComparer.Ordinal);

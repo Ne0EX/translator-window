@@ -26,7 +26,7 @@ for line in sys.stdin:
         for blocks, scope in zip(request['blocks'], request['scopes']):
             value = ''.join(f'{len(text.encode("utf-8"))}:{text}' for text in [scope, *blocks])
             proofs.append({'sourceRevision': hashlib.sha256(value.encode('utf-8')).hexdigest().upper(),
-                'configurationIdentity': 'A' * 64, 'promptRevision': 'canonical-passage-v4',
+                'configurationIdentity': 'A' * 64, 'promptRevision': 'canonical-passage-v5',
                 'glossaryIdentity': 'none', 'finishReason': 'stop',
                 'mangaMode': request['source'].endswith(('-comic', '-vert')),
                 'promptTokens': 40, 'outputTokenLimit': 128, 'contextTokenLimit': 2048})

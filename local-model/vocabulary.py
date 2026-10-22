@@ -88,12 +88,10 @@ def edit(thai, source='', context='', series=None):
     period, and space a ?/! before the next sentence."""
     wrongs = {term: (preferred, wrong) for term, preferred, _, wrong in _sheet(series)}
     for term, preferred in matches(source, context, series) if source else []:
-        if preferred in thai:
-            continue
-        for candidate in wrongs[term][1]:
-            if candidate in thai:
-                thai = thai.replace(candidate, preferred, 1)
-                break
+        aliases = wrongs[term][1]
+        if aliases:
+            alternatives = sorted({preferred, *aliases}, key=len, reverse=True)
+            thai = re.sub('|'.join(map(re.escape, alternatives)), lambda _: preferred, thai)
     # A male speaker's own words (俺, 僕, ぜ, だろ) never carry the female polite particles.
     male = bool(source) and re.search(r'俺|僕|だぜ|ぜ[!！?？]|だろ', source) is not None
     # ...and a female speaker's (あたし, わよ, かしら, のよ) never carry ครับ (ผม stays: it also means hair).

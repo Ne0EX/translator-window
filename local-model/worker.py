@@ -18,7 +18,7 @@ os.environ['HF_HUB_OFFLINE'] = '1'
 os.environ['TRANSFORMERS_OFFLINE'] = '1'
 os.environ['HF_HUB_DISABLE_TELEMETRY'] = '1'
 
-CANONICAL_PROMPT_REVISION = 'canonical-passage-v4'
+CANONICAL_PROMPT_REVISION = 'canonical-passage-v5'
 CANONICAL_CONTEXT_TOKENS = 2048
 
 LANGUAGES = {'ja': 'Japanese', 'ko': 'Korean', 'en': 'English', 'th': 'Thai'}
@@ -133,9 +133,9 @@ class Translator:
     def _prompt(source, target, comic, text, context='', series=None):
         if context:
             # Hy-MT2's documented contextual template: the passage informs the block, but only the block is translated.
-            pairs = (names.glossary(context) if source == 'ja' and names.available() else []) + (
-                vocabulary.matches(text, context, series) if source == 'ja' else [])
-            reference = ''.join(f'{name} translates to {thai}\n' for name, thai in pairs)
+            pairs = dict((names.glossary(context) if source == 'ja' and names.available() else []) + (
+                vocabulary.matches(text, context, series) if source == 'ja' else []))
+            reference = ''.join(f'{name} translates to {thai}\n' for name, thai in pairs.items())
             prefix = f'Reference the following translations:\n{reference}\n' if reference else ''
             return (f'{prefix}{context}\nReference the above information and translate the following text into '
                     f'{LANGUAGES[target]}. Do not translate the above information, and ONLY output the translated result '
@@ -204,9 +204,9 @@ class Translator:
     @staticmethod
     def _canonical_prompt(source, target, comic, text, series=None, balloons=1):
         # Hy-MT2's documented default and terminology templates; source-derived name readings use the latter.
-        pairs = (names.glossary(text) if source == 'ja' and names.available() else []) + (
-            vocabulary.matches(text, series=series) if source == 'ja' else [])
-        reference = ''.join(f'{name} translates to {thai}\n' for name, thai in pairs)
+        pairs = dict((names.glossary(text) if source == 'ja' and names.available() else []) + (
+            vocabulary.matches(text, series=series) if source == 'ja' else []))
+        reference = ''.join(f'{name} translates to {thai}\n' for name, thai in pairs.items())
         prefix = f'Reference the following translations:\n{reference}\n' if reference else ''
         if balloons > 1:
             # Connected balloons are one utterance: translated whole, so Thai word order is free; the caller splits it
