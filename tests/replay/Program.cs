@@ -2268,6 +2268,8 @@ internal static partial class Program
             Require(CaptionText(caption!.Text) == region.Translation,
                 $"{fixture.Id}/{region.Id}: rendered text was shortened or changed.");
             Require(caption.FontSize >= 12, $"{fixture.Id}/{region.Id}: normal Thai caption fell below 12 DIP.");
+            Require(caption.Lines.Length == 0 || !string.IsNullOrWhiteSpace(caption.Lines[0]) && !string.IsNullOrWhiteSpace(caption.Lines[^1]),
+                $"{fixture.Id}/{region.Id}: a caption must not open or close on a blank line.");
             if (fixture.LocalHeadings?.Contains(region.Id) == true)
                 Require(caption.FallbackReason is null && caption.Bounds.Drawing.IntersectsWith(region.Bounds.Drawing),
                     $"{fixture.Id}/{region.Id}: reference heading must be typeset at its source, not in a margin.");

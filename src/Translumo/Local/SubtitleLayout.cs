@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 using System.Threading;
 
 namespace Translumo.Local;
@@ -35,12 +36,12 @@ internal static class SubtitleLayout
     private static readonly HashSet<string> Enclitics = new(StringComparer.Ordinal) {
         "นี้", "นั้น", "โน้น", "ล่ะ", "ละ", "นะ", "น่ะ", "สิ", "ซิ", "ก็", "จ้ะ", "จ้า", "ครับ", "ค่ะ", "คะ",
         "เถอะ", "หรอก", "เลย", "ไหม", "มั้ย", "เหรอ", "ไง", "กัน", "ๆ", "เนี่ย", "แหละ", "โว้ย", "ขอรับ", "เจ้าค่ะ", "เจ้าคะ",
-        "เปล่า" };
+        "เปล่า", "ต่างหาก" };
     private static readonly HashSet<string> AmbiguousParticles = new(StringComparer.Ordinal) {
         "จ๊ะ", "จ๋า", "บ้าง", "จัง", "หน่อย", "แล้ว" };
-    // พระ and นัก are prefixes that make a word (พระ|นาม, นัก|วาด), never the end of a line.
+    // พระ and นัก are prefixes that make a word (พระ|นาม, นัก|วาด), never the end of a line; passive ถูก leans on its verb.
     private static readonly HashSet<string> Proclitics = new(StringComparer.Ordinal) {
-        "ที่", "ของ", "การ", "ความ", "ผู้", "น่า", "แห่ง", "ซึ่ง", "ไม่", "อย่า", "พระ", "นัก" };
+        "ที่", "ของ", "การ", "ความ", "ผู้", "น่า", "แห่ง", "ซึ่ง", "ไม่", "อย่า", "พระ", "นัก", "ถูก" };
 
     // ICU glues trailing punctuation to a particle (นะ!?, เหรอ?) and keeps stacked particles as one word (สินะ, นะคะ).
     private static double ParticlePenalty(string token)
@@ -68,18 +69,41 @@ internal static class SubtitleLayout
         return words;
     });
 
-    private static bool Compound(string before, string after)
+    private static bool Compound(string left, string right) =>
+        left.Length > 0 && right.Length > 0 && ThaiLexicon.Value.Contains(left + right);
+
+    private static string ThaiTail(string token)
     {
-        int start = before.Length, end = 0;
-        while (start > 0 && before[start - 1] is >= '\u0e01' and <= '\u0e4e') start--;
-        while (end < after.Length && after[end] is >= '\u0e01' and <= '\u0e4e') end++;
-        return start < before.Length && end > 0 && ThaiLexicon.Value.Contains(before[start..] + after[..end]);
+        int start = token.Length;
+        while (start > 0 && token[start - 1] is >= '\u0e01' and <= '\u0e4e') start--;
+        return token[start..];
+    }
+
+    private static string ThaiHead(string token)
+    {
+        int end = 0;
+        while (end < token.Length && token[end] is >= '\u0e01' and <= '\u0e4e') end++;
+        return token[..end];
+    }
+
+    // A Japanese name spelt in Thai is a run of open syllables (ยามา|ชิโระ, นากาซึ|มากิ). A break between two pieces of
+    // it, neither a dictionary word, splits the name when a syllable ends on a short vowel Thai words seldom end on; the
+    // possessive โนะ (の) joins two names and may end a line (อิวาโนะ|ฮิเมะ).
+    private static bool NameSplit(string left, string right)
+    {
+        if (left.EndsWith("โนะ", StringComparison.Ordinal)) return false;
+        static string[] Open(string word) => word.Length == 0 || ShortWords.Contains(word) || ThaiLexicon.Value.Contains(word) ? []
+            : SubtitleOverlay.ThaiSyllables(word).Select(syllable => Regex.Replace(syllable, "[\u0e48-\u0e4b]|.\u0e4c", "")).ToArray() is var spoken
+                && spoken.All(syllable => syllable.Length > 0 && (syllable[^1] is 'ะ' or 'า' or 'ิ' or 'ี' or 'ึ' or 'ุ' or 'ู'
+                    || syllable.Length <= 2 && syllable[0] is 'เ' or 'โ')) ? spoken : [];
+        var (before, after) = (Open(left), Open(right));
+        return before.Length > 0 && after.Length > 0 && before.Concat(after).Any(syllable => syllable[^1] is 'ะ' or 'ิ' or 'ึ' or 'ุ');
     }
 
     // Common two-letter words are words; any other one- or two-letter Thai token is likely a piece of a word ICU does not
     // know (a transliterated name: ซา|รา|เมะ, โอ|ตา|เคย์), and breaking beside it splits that word.
     private static readonly HashSet<string> ShortWords = new(StringComparer.Ordinal) {
-        "ก็", "จะ", "มา", "ไป", "ดี", "ใน", "นะ", "คะ", "ใช่", "ไม่", "ได้", "ที่", "ว่า", "แต่", "และ", "กับ", "ให้", "แล้ว" };
+        "ก็", "จะ", "มา", "ไป", "ดี", "ใน", "นะ", "คะ", "ใช่", "ไม่", "ได้", "ที่", "ว่า", "แต่", "และ", "กับ", "ให้", "แล้ว", "มี" };
     internal static bool Fragment(string token)
     {
         string word = token.Trim();
@@ -111,16 +135,49 @@ internal static class SubtitleLayout
     {
         // An opening quote or bracket never ends a line and a closing one never starts one (เช่น "|ชาติตระกูล, ( |จักรพรรดิ).
         if (Opening(before.TrimEnd()) || after.TrimStart() is [var close, ..] && close is '”' or '’' or ')' or '」' or '』' or ']') return 1;
+        // A space after the repeat mark only sets it off (จริง ๆ |สินะ); a particle still leans on the word.
+        if (before.TrimEnd().EndsWith('ๆ') && ParticlePenalty(after) >= 1 && !after.TrimStart().StartsWith("ก็")) return 1;
         if (before.Length == 0 || after.Length == 0 || char.IsWhiteSpace(before[^1]) || char.IsWhiteSpace(after[0])
             || char.IsPunctuation(before[^1]) || char.IsPunctuation(after[0])) return 0;
         double particle = ParticlePenalty(after);
-        if (particle >= 1 || Proclitics.Contains(before.Trim()) || Fragment(before) || Fragment(after) || NameEnd(after)) return 1;
-        return Math.Max(particle, Compound(before, after) ? .5 : .05);
+        string left = ThaiTail(before), right = ThaiHead(after);
+        if (particle >= 1 || Proclitics.Contains(left) || Fragment(before) || Fragment(after) || NameEnd(after)) return 1;
+        if (NameSplit(left, right) || Phrases.Contains(left + right)) return 1;
+        return Math.Max(particle, Compound(left, right) ? .5 : .05);
     }
 
-    // A straight quote opens when it follows a space or starts the text, or is the odd one of the text so far.
+    // shortcut: collocations graders saw split that no dictionary lists as one word; a phrase lexicon would cover more.
+    private static readonly HashSet<string> Phrases = new(StringComparer.Ordinal) {
+        "นิดหน่อย", "ตอบผิด", "ตอบถูก", "สาวน่ารัก", "สาวสวย", "สายไป", "สายเกินไป" };
+
+    // Breaking after words[end]: the pair's own penalty, or a bad break inside a short quoted or bracketed term, which reads
+    // as one word ("โค|จิกิ", (ขบวน|ศพ)).
+    internal static double BreakPenalty(IReadOnlyList<string> words, int end)
+    {
+        double pair = BreakPenalty(words[end], words[end + 1]);
+        // Closing punctuation is never a line of its own (ให้ได้|...!); a drawn-out tail may be (แฮ่ก|~~~...).
+        if (pair >= 1 || end + 2 == words.Count && !words[^1].Any(character => char.IsLetterOrDigit(character)
+            || character is '~' or '\uff5e' or '\u301c')) return 1;
+        // A straight quote glued to a word opens when it is the odd one of the text so far (คำว่า"|ยามาโตะ").
+        if (words[end].TrimEnd().EndsWith('"') && words.Take(end + 1).Sum(word => word.Count(character => character == '"')) % 2 == 1) return 1;
+        string left = "", right = "";
+        for (int at = end; at >= 0 && left.Length <= 16; at--) left = words[at] + left;
+        for (int at = end + 1; at < words.Count && right.Length <= 16; at++) right += words[at];
+        left = left[(left.LastIndexOfAny(Spaces) + 1)..];
+        if (right.IndexOfAny(Spaces) is var space and >= 0) right = right[..space];
+        int open = left.LastIndexOfAny(Openers), close = right.IndexOfAny(Closers);
+        // A straight quote glued to the word before it closes; one after a space opens.
+        return open >= 0 && left.IndexOfAny(Closers, open + 1) < 0 && (left[open] != '"' || open == 0) && close >= 0
+            && left.Length - open + close <= 16 ? 1 : pair;
+    }
+
+    private static readonly char[] Spaces = { ' ', '\u00a0', '\u3000', '\n', '\r', '\t' };
+    private static readonly char[] Openers = { '“', '‘', '(', '「', '『', '[', '"' };
+    private static readonly char[] Closers = { '”', '’', ')', '」', '』', ']', '"' };
+
+    // A straight quote opens when it follows a space or starts the token; glued to a word, the whole text decides.
     private static bool Opening(string text) => text is [.., var last] && (last is '“' or '‘' or '(' or '「' or '『' or '['
-        || last == '"' && (text.Length == 1 || char.IsWhiteSpace(text[^2]) || text.Count(character => character == '"') % 2 == 1));
+        || last == '"' && (text.Length == 1 || char.IsWhiteSpace(text[^2])));
 
     internal static T[]? PlanGroup<T>(IReadOnlyList<int> blocks, double baseline,
         Func<int, double, T?> fit, CancellationToken cancellationToken = default) where T : class

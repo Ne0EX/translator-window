@@ -83,6 +83,23 @@ internal static class Program
             && SubtitleLayout.BreakPenalty("เสร็จ ", "แล้ว") == 0
             && SubtitleLayout.BreakPenalty("เสร็จ", "แล้วเดิน") < 1,
             "Particle stacks lean on the preceding word without swallowing a following verb or explicit pause.");
+        Require(SubtitleLayout.BreakPenalty("จริง ๆ ", "สินะ...") >= 1 && SubtitleLayout.BreakPenalty("จู่ ๆ ", "ก็") < 1
+            && SubtitleLayout.BreakPenalty("ถูก", "สั่ง") >= 1 && SubtitleLayout.BreakPenalty("อีก", "ต่างหาก") >= 1
+            && SubtitleLayout.BreakPenalty("นิด", "หน่อย") >= 1 && SubtitleLayout.BreakPenalty("ตอบ", "ผิด") >= 1,
+            "A particle after a spaced repeat mark, a passive ถูก and a split collocation are bad line breaks.");
+        Require(SubtitleLayout.BreakPenalty("นากาซึ", "มากิ") >= 1 && SubtitleLayout.BreakPenalty("ชิโระ", "ฮิโกะ") >= 1
+            && SubtitleLayout.BreakPenalty("ภูเขา", "จิเซะ") < 1 && SubtitleLayout.BreakPenalty("อิวาโนะ", "ฮิเมะ") < 1,
+            "A line must not split a transliterated name, yet may break beside one or after its possessive โนะ.");
+        string[] quoted = { "ชื่อ ", "\"โค", "จิกิ\" ", "ซึ่ง" }, bracketed = { "ธง ", "(ขบวน", "ศพ) ", "ไว้" };
+        Require(SubtitleLayout.BreakPenalty(quoted, 1) >= 1 && SubtitleLayout.BreakPenalty(bracketed, 1) >= 1
+            && SubtitleLayout.BreakPenalty(quoted, 0) < 1 && SubtitleLayout.BreakPenalty(quoted, 2) < 1
+            && SubtitleLayout.BreakPenalty(new[] { "ให้", "ได้", "...!" }, 1) >= 1
+            && SubtitleLayout.BreakPenalty(new[] { "แฮ่ก", "~~~..." }, 0) < 1,
+            "A short quoted term reads as one word, and closing punctuation never takes a line of its own.");
+        Require(SubtitleOverlay.ThaiWords("คำว่า “ยามาโตะ” นั้น").Any(word => word.StartsWith('“'))
+            && SubtitleOverlay.ThaiWords("ซูซุมูชิ(จิ้งหรีด)").Any(word => word.StartsWith('('))
+            && SubtitleOverlay.ThaiWords("วันที่ 11 กันยายน 2016").Any(word => word.Contains("11 กันยายน")),
+            "An opening quote or bracket starts the term it opens, and a day stays with its month.");
         const string compoundCaption = "ฉันอยากพูดคุยกับเธอ";
         Require(SubtitleOverlay.WrapWords(text, SubtitleOverlay.ThaiWords(compoundCaption), 100)
             && text.Text.Replace("\r", "") == "ฉันอยาก\nพูดคุยกับเธอ",

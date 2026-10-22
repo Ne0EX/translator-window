@@ -2394,7 +2394,7 @@ public sealed class SubtitleOverlay : Window
             // The repeat mark ๆ belongs to the word before it, even after a space (ตรง ๆ).
             breakPositions.RemoveWhere(at => at < value.Length && value[at] == 'ๆ');
             // ponytail: protect observed common-word splits (both dictionaries cut ต่อ|ไป, มัง|งะ); other gaps remain.
-            foreach (string particle in new[] { "เหรอ", "ดังนั้น", "ต่อไป", "มังงะ", "โอตาคุ", "มัธยมปลาย", "ตามตรง" })
+            foreach (string particle in new[] { "เหรอ", "ดังนั้น", "ต่อไป", "มังงะ", "โอตาคุ", "มัธยมปลาย", "ตามตรง", "ฝ่าบาท" })
             for (int at = value.IndexOf(particle, StringComparison.Ordinal); at >= 0;
                  at = value.IndexOf(particle, at + particle.Length, StringComparison.Ordinal))
             {
@@ -2403,7 +2403,7 @@ public sealed class SubtitleOverlay : Window
                 for (int inside = at + 1; inside < end; inside++) breakPositions.Remove(inside);
             }
             const string numbers = @"(?:\p{Nd}+(?:[.,:/\-]\p{Nd}+)*|(?:ศูนย์|หนึ่ง|สอง|ยี่|สาม|สี่|ห้า|หก|เจ็ด|แปด|เก้า|สิบ|ร้อย|พัน|หมื่น|แสน|ล้าน|เอ็ด)+)";
-            const string units = @"(?:กิโลเมตร|เซนติเมตร|มิลลิเมตร|เมตร|กิโลกรัม|กรัม|บาท|ปี|เดือน|วัน|ชั่วโมง|นาที|วินาที|คน|ครั้ง|ชิ้น|เปอร์เซ็นต์|%)";
+            const string units = @"(?:กิโลเมตร|เซนติเมตร|มิลลิเมตร|เมตร|กิโลกรัม|กรัม|บาท|ปี|เดือน|วัน|ชั่วโมง|นาที|วินาที|คน|ครั้ง|ชิ้น|เปอร์เซ็นต์|%|มกราคม|กุมภาพันธ์|มีนาคม|เมษายน|พฤษภาคม|มิถุนายน|กรกฎาคม|สิงหาคม|กันยายน|ตุลาคม|พฤศจิกายน|ธันวาคม)";
             foreach (Match unit in Regex.Matches(value, @"(?:พี่|น้อง|ลูก|หลาน)(?:ชาย|สาว)|ตั้งแต่|[A-Za-z][A-Za-z0-9_-]*|" + numbers + @"(?:\s*" + units + @")?"))
                 breakPositions.RemoveWhere(at => at > unit.Index && at < unit.Index + unit.Length);
             foreach (string unit in protectedUnits ?? Array.Empty<string>())
@@ -2432,6 +2432,15 @@ public sealed class SubtitleOverlay : Window
             // A long drawn-out tail (แฮ่ก~~~...) may wrap onto its own line; ICU counts it as no word and glues it on.
             foreach (Match tail in Regex.Matches(value, @"(?<=[\u0e01-\u0e4c])[~\uff5e\u301c.\u2026]{3,}"))
                 if (!starts.Contains(tail.Index)) starts.Add(tail.Index);
+            // ICU glues an opening quote or bracket to the word before it (ว่า “|ยามาโตะ, ครองราชย์ (|); it starts the term it
+            // opens instead. A straight quote opens only after a space.
+            for (int at = 1; at < value.Length - 1; at++)
+                if ((value[at] is '“' or '‘' or '(' or '「' or '『' or '[' || value[at] == '"' && char.IsWhiteSpace(value[at - 1]))
+                    && !char.IsPunctuation(value[at - 1]) && !char.IsWhiteSpace(value[at + 1]))
+                {
+                    if (!starts.Contains(at)) starts.Add(at);
+                    starts.Remove(at + 1);
+                }
             starts.Sort();
             return starts.Select((start, index) => value[start..(index + 1 < starts.Count
                 ? starts[index + 1] : value.Length)]).ToArray();
@@ -2581,7 +2590,7 @@ public sealed class SubtitleOverlay : Window
                 if (counts[end + 1] == int.MaxValue) continue;
                 // A bad break (a particle opening a line, a linking word closing one, a word split in two) counts as an
                 // extra line, so one more line is preferred over breaking a word.
-                double penalty = end + 1 < words.Count ? SubtitleLayout.BreakPenalty(words[end], words[end + 1]) : 0;
+                double penalty = end + 1 < words.Count ? SubtitleLayout.BreakPenalty(words, end) : 0;
                 int count = counts[end + 1] + 1 + (penalty >= 1 ? 1 : 0);
                 double cost = remaining * remaining + costs[end + 1] + penalty * width * width;
                 if (count < counts[start] || count == counts[start] && cost < costs[start])
@@ -2990,7 +2999,7 @@ public sealed class SubtitleOverlay : Window
                     // A line of one or two glyphs (ก็, ๆ) is a scrap beside its neighbours.
                     double cost = remaining * remaining + costs[line + 1, end + 1]
                         + (count > 1 && Glyphs(value) <= 2 ? available[line] * available[line] : 0) + (end + 1 < words.Length
-                        ? SubtitleLayout.BreakPenalty(words[end], words[end + 1]) * available[line] * available[line] : 0);
+                        ? SubtitleLayout.BreakPenalty(words, end) * available[line] * available[line] : 0);
                     if (cost >= costs[line, start]) continue;
                     costs[line, start] = cost;
                     breaks[line, start] = end + 1;
@@ -3003,7 +3012,7 @@ public sealed class SubtitleOverlay : Window
             {
                 int end = breaks[line, start];
                 lines[line] = string.Concat(words.Skip(start).Take(end - start));
-                if (end > start && end < words.Length) breakCost += SubtitleLayout.BreakPenalty(words[end - 1], words[end]);
+                if (end > start && end < words.Length) breakCost += SubtitleLayout.BreakPenalty(words, end - 1);
                 start = end;
             }
             double sharedLeft = double.NegativeInfinity, sharedRight = double.PositiveInfinity;
@@ -3090,8 +3099,10 @@ public sealed class SubtitleOverlay : Window
         }
         if (fits.Count == 0) return false;
         var chosen = fits[SubtitleLayout.CentredFit(fits.ConvertAll(fit => (fit.Centred, fit.Clearance, fit.Cost)), enough)];
-        var chosenLines = chosen.Lines;
-        var chosenCenters = chosen.Centers;
+        // Empty rows that skip a narrow top of the contour are space above the block, not blank lines of the caption.
+        int lead = Array.FindIndex(chosen.Lines, row => row.Length > 0), trail = Array.FindLastIndex(chosen.Lines, row => row.Length > 0);
+        var chosenLines = chosen.Lines[lead..(trail + 1)];
+        var chosenCenters = chosen.Centers[lead..(trail + 1)];
         text.Text = string.Join("\n", chosenLines);
         text.LineStackingStrategy = LineStackingStrategy.BlockLineHeight;
         text.LineHeight = lineHeight * scaleY;
@@ -3118,7 +3129,7 @@ public sealed class SubtitleOverlay : Window
                     Transform = new TranslateTransform((chosenCenters[line] - boxCenter) * scaleX, 0) });
         effects.Freeze();
         text.TextEffects = effects;
-        bounds = new Drawing.Rectangle(bubble.Left + boxLeft, chosen.Box.Top, boxRight - boxLeft, chosen.Box.Height);
+        bounds = new Drawing.Rectangle(bubble.Left + boxLeft, chosen.Box.Top + lead * lineHeight, boxRight - boxLeft, chosenLines.Length * lineHeight);
         return true;
     }
 

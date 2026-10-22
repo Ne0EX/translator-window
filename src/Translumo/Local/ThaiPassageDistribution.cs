@@ -73,7 +73,7 @@ internal static class ThaiPassageDistribution
             else if (rank < 2 || clause) cuts.Add((position, Math.Min(rank, 1)));
             // ICU breaks unknown names into one- or two-letter fragments (ซา|รา|เมะ); a cut beside one is a last resort.
             // A possessive binds to the noun before it, so it never opens a lobe (ความรักของซาราเมะ).
-            else if (words && SubtitleLayout.BreakPenalty(tokens[at], tokens[at + 1]) < 1 && tokens[at + 1] is not ("ของ" or "แห่ง"))
+            else if (words && SubtitleLayout.BreakPenalty(tokens, at) < 1 && tokens[at + 1] is not ("ของ" or "แห่ง"))
                 cuts.Add((position, SubtitleLayout.Fragment(tokens[at]) || SubtitleLayout.Fragment(tokens[at + 1]) ? 3 : 2));
         }
         var ranked = cuts.OrderBy(cut => cut.Rank).ThenBy(cut => cut.Position).ToArray();
