@@ -750,6 +750,9 @@ def split_chart_regions(image, regions):
         labels = list(attached)
         if len(attached) <= 3:
             labels.extend(box for box in context_boxes if _chart_has_stem(box, verticals, scale))
+        else:
+            # A label hanging straight from the one above it has no shared bar; keep the region's own stemmed text.
+            labels.extend(box for box in seed_boxes if _chart_has_stem(box, verticals, scale))
         labels.sort(key=lambda item: (item[1], item[0]))
         unique = []
         for box in labels:
@@ -1489,15 +1492,18 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
                     result.append(region)
                     continue
                 lettering = [(x+bx, y+by, bw, bh) for bx, by, bw, bh in paragraphs]
+                # Recognition may rejoin a sentence that runs on across the gap; both groups name what to restore.
+                joins = [region, region]
             # Several clear cuts (a three-lobe balloon, or a neck plus a tail): take the deepest pinch; the recursion
             # below finds any further neck inside each lobe.
             else:
                 best = max(range(len(candidates)), key=lambda index: candidate_pinch[index])
                 lettering = candidates[best]
+                joins = [None]*len(lettering)
             # Revisit only source-verified children, bounded by the passage budget.
             # A nested neck may expose a third lobe; recognition cuts alone cannot.
             if candidates and shortest_clear == shortest_neck and _depth < 4:
-                children = []
+                children, joins = [], []
                 a, b, positive_first = candidate_lines[best]
                 yy_support, xx_support = np.indices(silhouette.shape)
                 distance_support = (xx_support-a[0])*(b[1]-a[1]) - (yy_support-a[1])*(b[0]-a[0])
@@ -1507,14 +1513,16 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
                     partition = silhouette & np.uint8(distance_support > 0 if positive else distance_support < 0)
                     parts = visual_regions(image, [child], _depth+1, (x0, y0, partition, source_closed))
                     children.extend((part['x'], part['y'], part['width'], part['height']) for part in parts)
+                    joins.extend(part.get('paragraphOf') for part in parts)
                 if len(children) > 16:
                     result.append(region)
                     continue
                 lettering = children
             # Paper that runs on into the art (a balloon touching white areas) is still a whole, visible balloon; only a
             # balloon cut by the view edge may continue out of sight and stays unresolved.
-            for order, box in enumerate(lettering):
+            for order, (box, join) in enumerate(zip(lettering, joins)):
                 result.append(dict(zip(('x', 'y', 'width', 'height'), map(int, box)), vertical=True,
+                                   **({'paragraphOf': join} if join is not None else {}),
                                    passageId=f'joined:{x}:{y}', passageOrder=order, passageCount=len(lettering),
                                    membershipEvidence='Unknown' if open_support and clipped_view else 'ObservedContainerConnection', membershipConfidence='Unknown' if open_support and clipped_view else 'Confirmed',
                                    containerCompleteness=('Incomplete' if clipped_view else 'Unknown') if open_support else 'Complete', sourceEvidenceBounds=list(map(int, [x0+sx, y0+sy, sw, sh]))))
@@ -1601,11 +1609,84 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
     return result
 
 
+def recognition_images(image, region):
+    from PIL import Image
+    group = []
+    for crop in recognition_crops(image, region):
+        paper = np.median(crop, axis=(0, 1))
+        grayscale = crop.min(axis=2)
+        # ponytail: crop median approximates neutral near-white paper;
+        # textured-background failures would need segmentation instead.
+        if np.median(grayscale) >= 232 and paper.max() - paper.min() <= 8:
+            # Normalize enclosed colored lettering, whose darkest-channel input
+            # is sensitive to tiny detector-margin changes. Color in the context
+            # border may be neighboring artwork; retain that crop unchanged.
+            colored = (crop.max(axis=2) - grayscale > 32) & (grayscale < 220)
+            x, y, width, height = cv2.boundingRect(np.uint8(colored))
+            if (width and height and x >= 8 and y >= 8
+                    and x + width <= crop.shape[1] - 8 and y + height <= crop.shape[0] - 8):
+                # ponytail: the existing paper cutoff cannot locate isolated faint
+                # lettering; a stronger text mask is needed for those crops.
+                x, y, width, height = cv2.boundingRect(np.uint8(grayscale < 220))
+                grayscale = grayscale[max(0, y - 8):min(grayscale.shape[0], y + height + 8),
+                                      max(0, x - 8):min(grayscale.shape[1], x + width + 8)]
+            group.append(Image.fromarray(grayscale))
+        else:
+            group.append(Image.fromarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)))
+    return group
+
+
+def runs_on(first, second):
+    """A paragraph gap is no sentence end when the first group stops on a comma, or on a plain or te form that a noun
+    opening the second group continues (評価5はくだらない|出来栄えだったぜ, 大きくなって|実の父を)."""
+    first, second = first.strip(), second.strip()
+    if not first or not second:
+        return False
+    head = '\u4e00' <= second[0] <= '\u9fff' or '\u30a1' <= second[0] <= '\u30fa'
+    return first[-1] in '、,，' or (first[-1] in 'いうくぐすつぬぶむるたてで' and head)
+
+
+assert all(runs_on(a, b) for a, b in [('ざっと〔成績表の〕評価5はくだらない', '出来栄えだったぜ☆'),
+    ('あの子が大きくなって', '実の父を殺したのが私だと知ったら...'), ('お前たちも踊れ、', 'さあ。')])
+assert not any(runs_on(a, b) for a, b in [('ザラメにしては意外っていうか', 'あ!変って事じゃなくて!'),
+    ('また描いてよ', '楽しみにしてるからさ'), ('大学卒業してこっち戻ってきたと思ったら', 'いつまでもダラダラ'),
+    ('天皇が殺されたのだ!', 'たとえ相手が子供でも'), ('誰もが納得する方に天皇になっていただかないと。', 'もめごとのもとになる。')])
+
+
+def rejoin_paragraphs(image, regions, get_recognizer):
+    """Restore the region a paragraph split cut mid-sentence; recognition is the only evidence of the sentence end."""
+    pairs = [index for index, (a, b) in enumerate(zip(regions, regions[1:]))
+             if a.get('paragraphOf') is not None and a['paragraphOf'] is b.get('paragraphOf')]
+    if pairs:
+        # shortcut: kept groups are recognized again later; cache texts if paragraph splits become common.
+        groups = [recognition_images(image, regions[index+offset]) for index in pairs for offset in (0, 1)]
+        crops = [crop for group in groups for crop in group]
+        texts = [text for offset in range(0, len(crops), 32) for text in get_recognizer().recognize(crops[offset:offset+32])]
+        if len(texts) != len(crops) or any(not isinstance(text, str) for text in texts):
+            raise ValueError("Local manga recognizer returned invalid text.")
+        cursor, joined = 0, []
+        for group in groups:
+            joined.append(''.join(texts[cursor:cursor+len(group)]))
+            cursor += len(group)
+        for index, first, second in reversed(list(zip(pairs, joined[::2], joined[1::2]))):
+            if not runs_on(first, second):
+                continue
+            source = regions[index]['paragraphOf']
+            if regions[index]['passageCount'] == 2:
+                regions[index:index+2] = [source]
+            else:
+                regions[index:index+2] = [dict(regions[index], **{key: source[key] for key in ('x', 'y', 'width', 'height')})]
+                members = [region for region in regions if region.get('passageId') == regions[index]['passageId']]
+                for order, member in enumerate(members):
+                    member.update(passageOrder=order, passageCount=len(members))
+    return [{key: value for key, value in region.items() if key != 'paragraphOf'} for region in regions]
+
+
 def process_image(image, language, known, detector, get_recognizer, progress=False, emit=None):
     regions = detector.detect(image)
     if language == "ja":
         regions = split_chart_regions(image, regions)
-        regions = visual_regions(image, regions)
+        regions = rejoin_paragraphs(image, visual_regions(image, regions), get_recognizer)
     height, width = image.shape[:2]
     regions = annotate_source_evidence(image, regions)
     regions, reused = reconcile_known_regions(regions, known, width, height)
@@ -1619,33 +1700,8 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
         pending = [(index, region) for index, region in enumerate(regions) if "text" not in region]
         if not pending:
             return {"regions": regions, "reused": reused}
-        from PIL import Image
         recognizer = get_recognizer()
-        crops = []
-        for _, region in pending:
-            group = []
-            for crop in recognition_crops(image, region):
-                paper = np.median(crop, axis=(0, 1))
-                grayscale = crop.min(axis=2)
-                # ponytail: crop median approximates neutral near-white paper;
-                # textured-background failures would need segmentation instead.
-                if np.median(grayscale) >= 232 and paper.max() - paper.min() <= 8:
-                    # Normalize enclosed colored lettering, whose darkest-channel input
-                    # is sensitive to tiny detector-margin changes. Color in the context
-                    # border may be neighboring artwork; retain that crop unchanged.
-                    colored = (crop.max(axis=2) - grayscale > 32) & (grayscale < 220)
-                    x, y, width, height = cv2.boundingRect(np.uint8(colored))
-                    if (width and height and x >= 8 and y >= 8
-                            and x + width <= crop.shape[1] - 8 and y + height <= crop.shape[0] - 8):
-                        # ponytail: the existing paper cutoff cannot locate isolated faint
-                        # lettering; a stronger text mask is needed for those crops.
-                        x, y, width, height = cv2.boundingRect(np.uint8(grayscale < 220))
-                        grayscale = grayscale[max(0, y - 8):min(grayscale.shape[0], y + height + 8),
-                                              max(0, x - 8):min(grayscale.shape[1], x + width + 8)]
-                    group.append(Image.fromarray(grayscale))
-                else:
-                    group.append(Image.fromarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)))
-            crops.append(group)
+        crops = [recognition_images(image, region) for _, region in pending]
         batch_size = 8 if progress else 32  # At most two crops per region; recognizer accepts 64.
         for offset in range(0, len(crops), batch_size):
             batch = pending[offset:offset + batch_size]

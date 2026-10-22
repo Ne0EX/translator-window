@@ -220,6 +220,17 @@ def check_chart_split():
         cv2.rectangle(stepped, (420 + (index % 2) * 8, top), (428 + (index % 2) * 8, top + 6), (0, 0, 0), -1)
     wide = {"x": 125, "y": 125, "width": 330, "height": 130, "vertical": True}
     assert worker.split_chart_regions(stepped, [wide]) == [wide], worker.split_chart_regions(stepped, [wide])
+    # A label hanging from the label above it (no shared bar) stays a label instead of blocking the whole split.
+    family = np.full((500, 600, 3), 255, np.uint8)
+    cv2.line(family, (100, 100), (500, 100), (0, 0, 0), 2)
+    for center, top_y, stem in [(150, 130, 100), (250, 130, 100), (350, 130, 100), (450, 130, 100), (150, 300, 240)]:
+        cv2.line(family, (center, stem), (center, top_y - 8), (0, 0, 0), 2)
+        for index, top in enumerate(range(top_y, top_y + 100, 8)):
+            left = center - 8 if index % 2 == 0 else center
+            cv2.rectangle(family, (left, top), (left + 8, top + 6), (0, 0, 0), -1)
+    tree = {"x": 125, "y": 125, "width": 350, "height": 290, "vertical": True}
+    labels = worker.split_chart_regions(family, [tree])
+    assert len(labels) == 5 and any(label["y"] >= 290 for label in labels), labels
     # A nearby stem in the gap must not attach to both adjacent text columns.
     stem, bar = [(1516, 786, 2, 18, 31)], [(1306, 785, 509, 6, 3052)]
     assert worker._chart_connector_bars((1463, 803, 41, 82, 368), stem, bar, 1) == []
@@ -793,6 +804,20 @@ def check_visual_paragraphs():
     for detected, recognized in zip(events[0]['detected'], final['regions']):
         assert worker.passage_metadata(detected) == worker.passage_metadata(recognized)
         assert all(detected[key] == recognized[key] for key in ('x', 'y', 'width', 'height', 'sourceAssociationId'))
+    # One sentence running on across the gap (評価5はくだらない|出来栄え) is restored to the detector region.
+    run_on = SimpleNamespace(recognize=lambda crops: ['くだらない'] * (len(crops) - 1) + ['出来栄え'])
+    events = []
+    rejoined = worker.process_image(image, 'ja', None, detector, lambda: run_on, True, events.append)['regions']
+    assert [tuple(b[key] for key in ('x', 'y', 'width', 'height')) for b in rejoined] == [(65, 90, 245, 190)], rejoined
+    assert 'passageId' not in rejoined[0] and 'paragraphOf' not in events[0]['detected'][0]
+    # Inside a larger passage the rejoined pair keeps the passage, renumbered.
+    lobe = dict(x=70, y=100, width=20, height=20, passageId='joined:0:0', passageOrder=0, passageCount=3)
+    source = dict(x=100, y=100, width=150, height=160)
+    pair = [dict(x=220, y=100, width=80, height=160, paragraphOf=source, passageId='joined:0:0', passageOrder=1, passageCount=3),
+            dict(x=100, y=100, width=50, height=160, paragraphOf=source, passageId='joined:0:0', passageOrder=2, passageCount=3)]
+    nested = worker.rejoin_paragraphs(image, [lobe, *pair], lambda: run_on)
+    assert [(b['x'], b['width'], b['passageOrder'], b['passageCount']) for b in nested] == [(70, 20, 0, 2), (100, 150, 1, 2)], nested
+    assert all('paragraphOf' not in b for b in nested)
 
     ruby = original.copy()
     for top in range(105, 250, 14):
@@ -848,7 +873,7 @@ def check_visual_paragraphs():
     blocks = worker.visual_regions(stepped, [dict(x=115, y=55, width=60, height=285)])
     assert [tuple(b[key] for key in ('x', 'y', 'width', 'height')) for b in blocks] == [
         (120, 60, 50, 76), (120, 230, 50, 104)], 'Rejecting paragraph evidence must retain the vertical contour path.'
-    print('PASS: closed visual paragraphs retain ordered passage metadata and ruby; ordinary spacing, punctuation, crossed ink, transformed inputs and open containers stay unsplit.')
+    print('PASS: closed visual paragraphs retain ordered passage metadata and ruby; a sentence running on across the gap is rejoined; ordinary spacing, punctuation, crossed ink, transformed inputs and open containers stay unsplit.')
 
 
 def check_grouped_lobes():
