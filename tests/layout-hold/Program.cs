@@ -1007,6 +1007,44 @@ internal static class Program
         await CheckVerifiedClippedPassage();
         await CheckFreshZoomPassage();
         await CheckAtomicPublication();
+        await CheckReadingScope();
+    }
+
+    sealed class FixedScope(Rectangle[] scope) : IReadingScopeProvider
+    {
+        public Task<Rectangle[]?> ScopeAsync(Rectangle captureBounds, CancellationToken token) => Task.FromResult<Rectangle[]?>(scope);
+    }
+
+    // Website text outside the reading scope never reaches translation or captions, on final and progressive OCR.
+    static async Task CheckReadingScope()
+    {
+        foreach (var (marker, source, kept) in new[] { (7, "ja", new[] { "7-0", "7-1" }), (9, "ja-comic", new[] { "9-A", "9-B" }) })
+        {
+            var overlay = new SubtitleOverlay();
+            var statuses = new List<string>();
+            using var cancellation = new CancellationTokenSource();
+            LocalTranslator.Requests.Clear();
+            ScreenCapture.Marker = marker;
+            var running = new LiveTranslationSession(new LocalTranslator(), overlay, statuses.Add)
+                { Scope = new FixedScope(new[] { new Rectangle(80, 60, 240, 300) }) }
+                .RunAsync(() => new Rectangle(80, 60, 600, 300), source, "th", SubtitleStyle.Overwrite, 6,
+                    cancellation.Token, hideOriginals: true);
+            try
+            {
+                await Until(() => statuses.Any(status => status.Contains(" translated blocks")), running);
+                Require(statuses.Any(status => status.StartsWith("2 translated blocks")) && LocalTranslator.Requests.Distinct().SequenceEqual(kept)
+                    && ((Canvas)overlay.Content).Children.OfType<Border>().Count(border => border.Child is TextBlock) == 2,
+                    $"Marker {marker}: only in-scope regions may be translated and captioned ({string.Join(", ", LocalTranslator.Requests)}).");
+            }
+            finally
+            {
+                cancellation.Cancel();
+                try { await running; } catch (OperationCanceledException) { }
+                overlay.Close();
+                ScreenCapture.Marker = 1;
+            }
+        }
+        Console.WriteLine("PASS: reading scope removes out-of-scope regions before translation and captions.");
     }
 
     sealed record PublishedVisual(int? Tag, string Uid, bool Cover, string? Text);

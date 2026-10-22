@@ -29,6 +29,8 @@ public sealed class LiveTranslationSession
     private readonly NavigationInputObserver? _navigation;
     private readonly string? _diagnosticsDirectory;
     private int _version;
+    /// <summary>Source content within each capture; text outside it is browser or website UI and is not translated.</summary>
+    internal IReadingScopeProvider? Scope { get; init; }
 
     public LiveTranslationSession(LocalTranslator translator, SubtitleOverlay overlay, Action<string> status, SpatialOcr? ocr = null)
         : this(translator, overlay, status, ocr, null) { }
@@ -819,6 +821,8 @@ public sealed class LiveTranslationSession
     {
         _status("Recognizing text on this computer\u2026");
         var ocrTimer = Stopwatch.StartNew();
+        // Read alongside OCR, after this capture: a later scroll changes the frame and rescans with a fresh scope.
+        var scope = Scope?.ScopeAsync(bounds, token) ?? Task.FromResult<Rectangle[]?>(null);
         bool progressiveManga = hideOriginals && style == SubtitleStyle.Overwrite;
         var knownRegions = progressiveManga && reusableTranslation is not null
             ? ScrollAlignment.ValidateOcrProofs(bitmap, reusableTranslation.Regions, reusableTranslation.OcrProofs)
@@ -900,6 +904,7 @@ public sealed class LiveTranslationSession
 
         async Task RecognizedProgressAsync(IReadOnlyList<TextRegion> currentRegions)
         {
+            currentRegions = ReadingScope.Keep(currentRegions, await scope, bounds);
             if (version != _version || token.IsCancellationRequested) return;
             string[]? translations = null;
             TextRegion[]? stableRegions = null;
@@ -946,6 +951,7 @@ public sealed class LiveTranslationSession
         var ocrResult = progressiveOcr
             ? await _ocr.RecognizeFrameProgressiveAsync(bitmap, source, token, knownRegions, RecognizedProgressAsync)
             : await _ocr.RecognizeFrameAsync(bitmap, source, token, knownRegions);
+        ocrResult = (ReadingScope.Keep(ocrResult.Regions, await scope, bounds), ocrResult.HasOcrInputProof);
         // Reads of one column merged after progress (duplicates) shorten the final list: its indices no longer match the
         // progressive ones, so the final regions are translated afresh (the translator's cache makes repeats cheap).
         if (progressiveRegions is not null && progressiveRegions.Length != ocrResult.Regions.Count)

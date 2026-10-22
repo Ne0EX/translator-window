@@ -222,3 +222,30 @@ cannot supply that qualification without changing its state.
 Status: cause, negative controls and geometry fallback verified; automatic content
 scope remains unqualified. No OCR/model/GPU jobs, holdouts, browser interaction or
 actual app launch/close occurred. The UIA probe read geometry only.
+
+## Implemented offline: UIA reading scope (not live-qualified)
+
+`ReadingScope.cs` adds `IReadingScopeProvider`, used by Window mode only. Per OCR
+scan, `UiaReadingScope` reads the selected window once, concurrently with OCR: one
+cached UIA request filtered to Document/Image nodes, 4,000-node cap, 400 ms budget,
+at most one read in flight. `ReadingScope.Resolve` picks the outermost visible
+Document mostly inside the capture. It returns all its images with a 200 px minimum
+side, clipped to the viewport, when any is page-sized (40% of viewport width or
+height). Otherwise, or after a truncated read, it returns the Document. With no
+Document, a timeout or an error, it returns nothing, so the whole capture is used.
+`LiveTranslationSession` drops regions with under a third of their area in the scope
+from progressive and final OCR, before translation or captions. A passage stays
+whole if any member is inside.
+
+`tests/reading-scope` (a `check-all` step) uses recorded-style trees and hand-labelled
+regions from cd-live7 v00/v04/v11. The image mask reduces false regions
+13→0, 15→0 and 14→0, and the Document fallback 13→8, 15→10 and 14→9, with no manga
+region lost. Across all 26 saved s18 views, 365 regions outside the spread fall to
+0 under the image mask and 243 under the Document fallback, with no spread region
+lost. Those labels are geometric, not hand-reviewed. `layout-hold` proves that
+filtering happens before translation and captions on both OCR paths.
+
+Open, live only: whether Comet/Chromium exposes comic-days pages as Image nodes, or as a
+canvas or nothing. Also open: the filtered-cache tree shape, physical-pixel bounds
+and the read time on a real page. A canvas story beside a page-sized promotion image
+would be dropped; only a live tree can show whether that happens.

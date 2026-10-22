@@ -204,7 +204,7 @@ public sealed class LocalWindow : Window
             using var navigation = new NavigationInputObserver(windowSource, getBounds, selectedWindow,
                 new WindowInteropHelper(this).Handle, overlayWindow);
             var session = new LiveTranslationSession(translator, overlay, text => status.Text = text, ocr, navigation,
-                Path.Combine(root, ".cache", "live-qa"));
+                Path.Combine(root, ".cache", "live-qa")) { Scope = selectedWindow == 0 ? null : new UiaReadingScope(selectedWindow) };
             await session.RunAsync(getBounds, sourceCode, (string)target.SelectedValue,
                 style.SelectedIndex == 0 ? SubtitleStyle.Overlay : SubtitleStyle.Overwrite, (int)padding.Value,
                 cancellation.Token, hideOriginals, SelectedCaptionStyle);
