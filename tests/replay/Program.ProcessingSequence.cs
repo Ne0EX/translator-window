@@ -14,11 +14,13 @@ internal static partial class Program
     private static SpatialOcr CreateProcessingOcr(string root) => new(Path.Combine(root, "models", "tessdata"),
         Path.Combine(root, ".venv", "Scripts", "python.exe"), Path.Combine(root, "local-ocr", "worker.py"),
         Path.Combine(root, "models", "comic-text-detector", "comictextdetector.onnx"));
+    private static string? _replaySeries;
+
     private static LocalTranslator CreateProcessingTranslator(string root) => new(Path.Combine(root, ".venv", "Scripts", "python.exe"),
         // REPLAY_WORKER swaps in a protocol-compatible worker (e.g. a QA-only API model) for one QA round.
         Environment.GetEnvironmentVariable("REPLAY_WORKER") ?? Path.Combine(root, "local-model", "worker.py"),
         // REPLAY_MODEL_DIR swaps the translation model for benchmarks (e.g. another GGUF) without touching models/.
-        Environment.GetEnvironmentVariable("REPLAY_MODEL_DIR") ?? Path.Combine(root, "models", "hy-mt2"));
+        Environment.GetEnvironmentVariable("REPLAY_MODEL_DIR") ?? Path.Combine(root, "models", "hy-mt2")) { Series = () => _replaySeries };
 
     private static ProcessingInput ReadProcessingInput(string path)
     {

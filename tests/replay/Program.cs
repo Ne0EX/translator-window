@@ -1855,6 +1855,8 @@ internal static partial class Program
         SpatialOcr? sharedOcr = null, LocalTranslator? sharedTranslator = null)
     {
         var input = ReadProcessingInput(manifestPath);
+        // The live window picks the series term sheet from its title; a recorded scene carries the title it was captured under.
+        _replaySeries = ReadingSeries.Resolve(input.WindowTitle, Path.Combine(root, "local-model", "series.json"));
         string viewPath = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(manifestPath))!, input.CapturedView));
         _processingMeasurement?.Record("source-input", new { input.Id, input.Dpi, input.Zoom, input.AutoStyle, input.SourceLanguage, input.TargetLanguage, image = ProcessingFileIdentity(viewPath), settingsSha256 = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(input, _jsonOptions))) });
         using var bitmap = new Drawing.Bitmap(viewPath);
@@ -2616,7 +2618,7 @@ internal static partial class Program
     private sealed record PassageFixture(string Id, string SourceText, string? RegionId, string ExpectedStage, Box? Bounds = null);
     private sealed record ProcessingInput(string Id, string CapturedView, double Dpi, double Zoom,
         string SourceLanguage, string TargetLanguage, PassageFixture[] IntendedPassages, ProtectedFixture[] ProtectedArtwork,
-        bool AutoStyle = false);
+        bool AutoStyle = false, string? WindowTitle = null);
     private sealed record Box(int X, int Y, int Width, int Height)
     {
         public Drawing.Rectangle Drawing => new(X, Y, Width, Height);
