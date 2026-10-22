@@ -310,8 +310,9 @@ internal static class ReadablePlacement
 
     // Bare Thai over art (user decision): fill and outline chosen from the ground under the text itself by WCAG contrast,
     // against its typical patch and its worst tenth (8 px blocks, so thin lines and tone dots do not count as ground).
-    // A worst patch below 4.5:1 thickens the outline; ground too mixed for either ink (below 2:1) takes the scanlators'
-    // black on a thick white stroke. Contrast is the chosen fill's worse ratio. Pixels are Bgra32.
+    // White ink is for near-black ground only; everywhere else the scanlators' black on a white stroke (user choice:
+    // it reads on light, mixed and striped art alike). A worst patch below 4.5:1 thickens the outline. Contrast is the
+    // chosen fill's worse ratio. Pixels are Bgra32.
     internal static (Color Fill, Color Outline, bool Heavy, double Contrast) BareInk(byte[] pixels, int width, int height,
         Rectangle text)
     {
@@ -338,7 +339,7 @@ internal static class ReadablePlacement
         var ink = Color.FromRgb(20, 20, 20);
         double white = Math.Min(Ratio(1, typical), Ratio(1, lightest)), dark = Math.Min(Ratio(Luminance(ink), typical), Ratio(Luminance(ink), darkest));
         double best = Math.Max(white, dark);
-        return dark > white || best < 2 ? (ink, Colors.White, best < 4.5, dark) : (Colors.White, Colors.Black, best < 4.5, white);
+        return typical < .05 && white > dark && best >= 2 ? (Colors.White, Colors.Black, best < 4.5, white) : (ink, Colors.White, best < 4.5, dark);
     }
 
     internal static void SelfCheck()
@@ -359,6 +360,9 @@ internal static class ReadablePlacement
         Require(BareInk(Ground(64, (x, y) => (byte)(x % 3 == 0 ? 0 : 235)), 64, 64, whole).Fill.R == 20, "Thin dark lines do not darken the ground.");
         Require(BareInk(Ground(64, (x, _) => (byte)(x < 32 ? 255 : 0)), 64, 64, whole) is { Fill.R: 20, Outline.R: 255, Heavy: true },
             "Ground half white, half black takes black ink on a thick white stroke.");
+        // Blinds: dark slats on light ground (sen 8 怖すぎて) once took white ink; the reader wants black on a white stroke.
+        Require(BareInk(Ground(64, (_, y) => (byte)(y % 16 < 7 ? 25 : 215)), 64, 64, whole) is { Fill.R: 20, Outline.R: 255 },
+            "Striped light and dark ground takes black ink on a white stroke.");
         Require(BareInk(Ground(64, (x, _) => (byte)(x < 32 ? 255 : 0)), 64, 64, new Rectangle(0, 0, 30, 64)).Fill.R == 20,
             "Only the ground under the text counts.");
         const int width = 120, height = 120;
