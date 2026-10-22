@@ -2674,6 +2674,7 @@ public sealed class SubtitleOverlay : Window
             ? qualifiedFootprint.Value : qualifiedSourceCover is not null ? mask : Drawing.Rectangle.Empty;
         int samples = 0, minR = 255, minG = 255, minB = 255, maxR = 0, maxG = 0, maxB = 0;
         long totalR = 0, totalG = 0, totalB = 0;
+        Color? target = transparentQualifiedCover ? qualifiedBackground : null;
         for (int y = caption.Top; y < caption.Bottom; y++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -2688,6 +2689,10 @@ public sealed class SubtitleOverlay : Window
                 maxR = Math.Max(maxR, r); maxG = Math.Max(maxG, g); maxB = Math.Max(maxB, b);
                 totalR += r; totalG += g; totalB += b; samples++;
                 if (maxR - minR > 32 || maxG - minG > 32 || maxB - minB > 32) return null;
+                // Pixels stay within 32 of each other, so one 80 from the reference puts the mean past the 48 allowed below:
+                // even ground of another colour (a dimmed panel) is rejected at once instead of after a full scan.
+                if (target is { } near && (Math.Abs(r - near.R) > 80 || Math.Abs(g - near.G) > 80 || Math.Abs(b - near.B) > 80))
+                    return null;
             }
         }
         if (samples == 0) return transparentQualifiedCover ? Brushes.Transparent : Brushes.White;
