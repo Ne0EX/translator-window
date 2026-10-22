@@ -1,6 +1,124 @@
 # Reading quality handoff
 
-Checkpoint 2026-10-15, Asia/Bangkok. Written for a cold-start agent (Claude Code or Codex) resuming under pstack's **session-pickup** playbook. It replaces the 2026-10-13 Codex handoff, which described six unmerged branches. All of those branches are now merged.
+Current context recovered and resumed 2026-10-22, Asia/Bangkok, from Claude's latest conversation, its subagent transcripts, saved artifacts and Git state. The continuation below takes precedence over the interrupted and historical checkpoints.
+
+QA practice is now indexed in [Reading QA practice](../../agents/reading-qa/README.md): workflow, replay/CLI commands, live recording, evidence, specialist grading and delegation. Use that guide for procedure and this handoff for current status and user decisions.
+
+## Current continuation: implemented fixes verified, acceptance gates open
+
+The user authorized continuing Claude's work after context recovery and the shared
+QA guide. They then invoked `poteto-mode` and supplied two explicit split examples.
+Current run plan and decision trail live in
+`../qa/r19-resume-20261022/{plan.md,decisions.tsv}` beside the product worktree.
+
+- Names are integrated as `3506cde`. Explicit glossary entries override automatic
+  readings. 赤城 uses อาคากิ, including mixed/repeated obsolete aliases. Canonical
+  prompt revision is v5 in Python and C#. Model-contract checks and the integrated
+  suite pass. The two-view native replay does not specifically qualify Akagi's
+  series glossary spelling; that fresh-model name check remains open.
+- Sizing is integrated as `854855e` from `dev-fit` commit `54cc802`. Growth is
+  capped at the existing body baseline in canonical and ordinary paths. Focused
+  overlay, layout-hold and replay checks passed. Saved v18 grows 12 to 17 DIP while
+  its neighbors remain 17. The saved-fixture converter could not reproduce canonical
+  passages in three further views; those views are not counted as passes.
+- Thai wrapping is integrated as `7acc315` from `dev-thai` commit `7dc8075`.
+  A pinned general CC0 lexicon supplies soft compound costs. Available legal
+  boundaries and text preservation remain unchanged. On 399 annotated captions at
+  four widths, 1,529 of 1,596 fit both before and after. Annotated bad breaks fell
+  220 to 165 on r17 and 244 to 195 on r18. One forced narrow wrap is newly flagged
+  by the r18 phrase proxy (13 to 14), so Thai semantic review remains open.
+- `web_ui_fix` preserved optional window-area code in `dev-ui`. The user explicitly
+  rejected repeated manual selection as the normal experience. Automatic reading-area
+  detection is the target. Both earlier pixel filters remain rejected because they
+  remove story text. Comet is minimized. Permission to restore it briefly for a
+  read-only accessibility-bounds inspection is pending, not granted by elapsed time.
+- Paragraph splitting is integrated as `36c75c5` from `dev-ja` commit `efeb8ba`.
+  Two architecture reviews chose a geometry-only paragraph helper within the
+  existing visual-region owner. Photo 1 is cd trial22. Its left
+  block must become `また描いてよ` and `楽しみにしてるからさ`, giving three blocks with
+  `漫画`. Photo 2 is sen trial15. Its one box must become two, with the correction
+  starting at `あ！`. The clean captures reproduce two versus three and one versus
+  two respectively. The candidate produces three and two at five resampled scales.
+  Real OCR recognizes the expected text in the new blocks. The native two-view
+  Hy-MT2 processing report passes with all requested captions placed locally.
+  It preserves one whole translation for blocks of a single utterance.
+- The native replay exposes a remaining Thai name break in sen view14 region0,
+  `ซารา|เมะ`. A fixed-text WPF diagnostic reproduces its exact bounds and lines.
+  None of four possible five-line partitions at the chosen position preserves
+  the name. Moving 13 pixels upward permits one intact-name partition, but the
+  existing source-centering and clearance rules reject it. Ignoring trailing
+  whitespace did not fix it and was reverted. No new layout policy was shipped.
+  Thai review must resolve this placement/readability tradeoff. The diagnostic is
+  `dev-thai/.cache/qa-thai-focused/diagnosis.md` beside the product worktree.
+- The name/parser and earlier Japanese investigation is in
+  [names-and-ocr-investigation.md](implementation-evidence/names-and-ocr-investigation.md).
+  The capture investigation is in
+  [web-ui-scope-investigation.md](implementation-evidence/web-ui-scope-investigation.md).
+  The new photo request authorizes the paragraph work described above. Other new
+  merge strategies remain proposals, including separate-speaker passage membership.
+
+The last behavior change is `36c75c5`. All 14 integrated checks passed for the names, sizing and
+Thai changes. After paragraph integration, the OCR contract suite passed again and
+the app/replay build succeeded. The integration project builds; its interactive
+fixture run remains gated. Logs and the successful two-view native replay are under
+`qa/r19-resume-20261022/`. The replay used the shared GPU lane after a resource
+preflight and left the pre-existing Translumo process untouched. No app
+launch/restart, browser navigation, push or release has run during this continuation.
+Full three-manga Hy-MT2/Sonnet comparison, live evidence and external acceptance
+gates remain open.
+
+The [round result and evidence index](../../../../qa/r19-resume-20261022/results.md)
+links the two image comparisons, source-only comparison video, exact replay command,
+binary identities, logs and remaining gates. The QA guide and this handoff are the
+entry points for future agents. Implementation completion applies to the integrated
+name, sizing, Thai boundary and paragraph changes. Automatic reading-area detection
+remains unfinished pending the visible-browser investigation. The preserved manual
+crop prototype is not a substitute for that requirement.
+
+## Recovered checkpoint: round 19 interrupted
+
+- **Product code:** `implement/reading-product`, worktree `.cache/implement-spec/product`, at `8605363`. It was clean before this handoff update. Main checkout is still `implement/reading-spec` at `121075c`; preserve its unrelated `AGENTS.md`, `skills-lock.json`, `.claude/` and untracked handoff changes. Nothing was pushed during this recovery.
+- **Current objective:** refine connected-balloon splitting, Thai phrase distribution, centring, line breaks and sizing to the user's reference quality before moving on to auto styling. Connected lobes are translated as one passage, then distributed per lobe. Do not return to independent lobe translation.
+- **Latest session:** `7e354b69-9d12-4f18-9bee-fc5b05e39650`, October 15–22. Final substantive user messages were October 22 at 05:29 and 05:32. The six-agent batch then stopped at 05:39–05:40 when Claude reached its session limit. A cross-agent CLI call during this recovery confirmed that limit (reported reset 10:10 Asia/Bangkok). Recover from saved records; do not describe the five interrupted agents as still running.
+- **Round 18:** all nine specialist graders finished. Their files are `../qa/{cd-live7,sen-live,ty-live}/judge18/{ja,th,layout}.json`. The rendered runs used assemblies identified as `369dfa0`, not the later product HEAD. Both comic-days runs rendered 26 views and both senmanga runs 32 successfully. Both tameshiyo runs rendered 27 views but failed the existing `view-26/7: translation did not reach a caption` gate, also present in round 17. Output completion is not a passing report. No completed round 19 was found.
+- **Checks for the integrated contrast change:** all 14 `check-all` steps passed in `dev-flood` at 05:36–05:38, logs `%TEMP%/check-all-dev-flood/`, build output `.cache/implement-spec/dev-flood-qa/check3/`. Commit `183d23f` was integrated as `8605363`; their source trees are identical. These checks cover that source tree, although they were not rerun in the product checkout. Older `%TEMP%/check-all-product/` logs at 05:17–05:19 predate the change. No checks were rerun for this documentation-only recovery.
+
+### Latest user decisions and boundaries
+
+- **Akagi = อาคากิ.** Investigate a pretrained Japanese parser/name recognizer, including part of speech, sentence role and reading, to test whether linguistic hints help Hy-MT2. An editable per-series glossary was the agent's proposed design, not a completed implementation or a final user-selected architecture.
+- **Free text over art: no white box.** Choose fill and outline colours that contrast with the background. This supersedes the earlier gray-mark white-box request. Framed narration remains framed. The contrast change is integrated, with residual eraser/placement problems listed below.
+- **Fix next:** Thai compound line breaks, inefficiently small text in tall balloons, comic-days web-UI false regions and left-edge side-note plates. The later web-UI request supersedes the older statement that window chrome translation is acceptable.
+- **Investigate first:** wrong Japanese merges (sen 15/18, ty 12/13/23, cd 22) and garbage OCR (ty 17/20). Return causes and options before implementing a new merge strategy.
+- **QA roles:** one Japanese-source, one Thai-language and one visual-layout reviewer per manga. Colour legend: blue = split, yellow = centring, green = line break, red = wasted space, orange = too large, gray = unreadable free text over art, black = wrong colour, pink = liked. See `../qa/grade-r16-user.md` and Claude memory `qgrade-specialist-agents.md`.
+- **Standing limits remain:** no training/fine-tuning/distillation; keep Hy-MT2 1.8B as the product model; do not access sealed holdouts, alter frozen expectations, introduce fixture-specific fixes, push, release or change the launcher. Ask before app launch/restart or driving Comet unless a newly invoked quality-loop run already supplies that authorization. Serialize model work through `tests/gpu-lane.ps1`, check free memory, and do not restart memory-killed jobs without the user's instruction.
+- **Earlier decisions retained:** the competitor comparison is complete (`.cache/competitors/bench/report-qwen.md`); the user chose to focus on the project's own refinement. Haiku was acceptable and Sonnet preferred for emotional wording; the user explicitly ended further Haiku testing. Sonnet remains a QA comparison path. BYOK is later, not a shipped feature.
+
+### All six latest background tasks
+
+Worktrees below are under `.cache/implement-spec/`. Except `dev-flood`, they remain based on `9ace8fd`; only `dev-fit` contains uncommitted production-code edits. All findings below are preserved work, not new experiments run during recovery.
+
+| Task / Claude agent ID | Saved state | Resume point |
+|---|---|---|
+| Names / `a5b5209634d55a183` | Interrupted; clean `dev-names`. Scratch GiNZA/UniDic experiments, an agent-created 80-name development gold list and 18 sentences across four Hy-MT2 prompt variants survive. No production integration. | Evaluate `scratchpad/names/variants.json` and `evalner.py` before selecting a design. Glossary hints helped some names but did not enforce exact spelling; role hints often leaked background instructions and retained subject errors. These are preliminary development observations, not an independent acceptance result. |
+| Thai compounds / `ad95ab3a4005c86fd` | Interrupted; clean `dev-thai`. Measurement corpus and probe only: 1,978 unique captions and 190 annotated bad breaks; no fix or fresh suite. | `dev-thai-qa/{r18-thai-lines.tsv,r18-thai-badbreaks.tsv,measure.py,base.txt}` and `scratchpad/tw/`. Preserve the baseline and implement a general word/phrase boundary fix. |
+| Tall-balloon sizing / `af52f487a1e42fb83` | Interrupted with uncommitted `SubtitleLayout.cs` and `SubtitleOverlay.cs` in `dev-fit`: `Grow` and a roomy-passage test. Six-view before/after replay finished. Full suite: 13 steps pass, replay fails. | Fix the source-size regression before integrating: `(253,253,253)` paper grows to 20 DIP instead of retaining the body baseline (`tests/replay/Program.cs:658`). Evidence: `%TEMP%/check-all-dev-fit/replay.log`, `dev-fit-qa/set19/{out-before,out-after}`, `sizes19.py`. Do not alter the frozen expectation. |
+| Free-text contrast / `a677121a455e30f61` | Completed `183d23f` on `dev-flood-r19`, integrated as `8605363`. All 14 checks pass; six cached-Sonnet views replayed. | Residual reported defects: exposed Japanese residue on sen28, eraser-created white rectangles on speed lines, a balloon edge crossing Thai on ty17, and white boxes on unerased lettering. Evidence: `dev-flood-qa/out-fix19/`. Comparison used existing r18/s18 renders rather than a fresh baseline replay. |
+| Japanese merges/OCR / `a357a9589ec401d41` | Interrupted investigation; clean `dev-ja`. Stage probes and crops survive, but no final recommendations. | `dev-ja-qa/`: ty23 separator candidates hit ink; ty20 recovers nine labels but its coverage guard rejects replacement; ty17 lacks a usable paper component and OCR hallucinates. Ruby removal had mixed results. Beam-score filtering did not distinguish garbage safely. Finish the investigation report and options, not a speculative fix. |
+| Web UI / `a2bcf43fc00ad9287` | Interrupted; clean `dev-ui`. Two scratch filters evaluated on 242 views / 3,681 regions. Neither is production-safe. | `scratchpad/pa_{data.json,eval.py,eval1.txt,eval2.py,eval2.txt,drops/}`. The first filter removes real manga; the second also drops real narration and chapter titles. Retain these negative results before trying a different approach. |
+
+Transcript directory: `~/.claude/projects/D--Codingspace-translater-window/7e354b69-9d12-4f18-9bee-fc5b05e39650/subagents/agent-<id>.jsonl`. Referenced task `.output` files were empty, so use the transcripts. Scratchpad paths above are under `%TEMP%/claude/D--Codingspace-translater-window/7e354b69-9d12-4f18-9bee-fc5b05e39650/scratchpad/`; the name-parser environment is `scratchpad/ginza-venv/`. Do not treat scratch dependencies as product dependencies.
+
+Older agents whose notifications said "waiting" have since finished: centre-off-source `a967bc6bf436324eb` produced `6fee945`, integrated as `06027fb`; font-fit `a923d3961e4b98d67` produced `357afcc`, adapted and integrated as `369dfa0`. They are not additional pending jobs. No matching model/replay processes were observed during recovery, but detailed process inspection was unavailable; verify actual resource state before new runs.
+
+### Next action after this context-only pickup
+
+Resume the saved work instead of launching replacement investigations from scratch. Repair the `dev-fit` regression; finish the Thai and web-UI fixes; assess the names experiment; return the Japanese investigation options. Integrate only verified changes, run all affected checks, then produce round 19 and specialist grading. Auto styling remains deferred until the refinement phase is accepted. The current user request was to get on the same page first, so none of those actions was started in this pickup.
+
+Implementation completion and acceptance remain separate. Human semantic/visual review, untouched holdouts, live navigation/flicker/compositor evidence, timing/resource budgets and T17 release acceptance stay open; recorded automated passes do not close them.
+
+## Historical checkpoints (October 15–22)
+
+The original October 15 checkpoint replaced the October 13 six-branch handoff; those earlier branches were merged. The historical capsule, machine state and round-1 next steps below are retained as context, not current instructions.
 
 Source sessions, in the main checkout's Claude Code transcript directory (`~/.claude/projects/D--Codingspace-translater-window/`):
 
@@ -8,7 +126,7 @@ Source sessions, in the main checkout's Claude Code transcript directory (`~/.cl
 - `36532996-6064-4989-890b-8d0b2bd242ac` covers the pstack and cross-agent setup.
 - The earlier Codex session is `codex resume 01a131a3-1e31-7082-9eda-40c3cad0d361`. It kept writing evidence documents instead of code. Do not repeat that pattern.
 
-## Capsule
+## Historical capsule (October 15)
 
 - **Product.** Japanese manga in a browser window gets live Thai captions typeset on the page: Windows WPF overlay, local manga OCR, local Hy-MT2 1.8B Q8 translator.
 - **Where the code is.** Everything is on branch `implement/reading-product` in worktree `.cache/implement-spec/product`. The head is `9f59bd3` plus this docs commit (readable placement `fccea0b`, recorder fix `9f59bd3`). It is 98 commits past `local-translator`. Nothing has been pushed, and no PR or release exists.
@@ -16,7 +134,7 @@ Source sessions, in the main checkout's Claude Code transcript directory (`~/.cl
 - **User rating.** 8/10 on 2026-10-14 13:05, then 8.2/10 on 2026-10-14 14:27 (build `b1ed6f2`). Then **8.5/10 on 2026-10-15** for the senmanga live-read video at `af0b52a`. Claude's own rubric scored the same run 7.80; see `qa/sen-video/run/judge/scorecard.md`.
 - **Next move.** Work the user's 8.5 feedback list under Next moves. Re-score each change with the `live-read-qa` skill (`.agents/skills/live-read-qa`), which handles recording, timings, judge frames and the scorecard.
 
-## Waiting on the user
+## Historical waiting items (October 15)
 
 1. **Reopen the app on the new build.** The user wants to be pinged before any live testing. The app is not running as of this checkpoint. Rebuild it with `.tools/dotnet/dotnet.exe build src/Translumo/Translumo.csproj -c Release` from the product worktree, then launch it only once the user says go.
 2. ~~QA data cleanup.~~ Done on 2026-10-15 at the user's request. `qa/` went from 8.6 GB to 2.3 GB. Kept: survey views with `out-base` and `out-tags`, `chapter*`, `corpus`, `tools`, `t05` and `reading-comparison.md`. Deleted: other replay outputs, `read-*` live reads and debug probes. In the main checkout, `.cache/live-qa` still holds about 3.4 GB of Codex-era audit folders, which were left untouched. Drive D is 95% full with 54 GB free.
@@ -32,7 +150,7 @@ These hold until the user changes them.
 - **Ping the user before live testing.** Live runs take focus, send keys to Comet and use the GPU. Never assume what the user is doing. A past assumption that they were gaming was wrong.
 - **No model training of any kind.** No fine-tuning or distillation of Hy-MT2 on any corpus, synthetic data included. Claude's terms forbid training on its outputs, and OpenAI's terms are a risk. Manga text, official or scanlation, belongs to its creators. The corpus is for internal evaluation only. Future "smarter" translation will be an opt-in translation API, not a trained model.
 - **Stay on Hy-MT2 1.8B.** The 7B does not fit next to OCR on the 6 GB GPU. Sending earlier bubbles as context was measured and rejected. It scored chrF 50.2 now, against 45.6 with context and 48.4 with a repeat guard.
-- **Window mode is acceptable.** Browser menus and tab text getting translated is acceptable in window mode, so it is off the list.
+- **Window mode is acceptable.** Browser menus and tab text were previously accepted; the October 22 request to fix web-UI false regions supersedes that exception.
 - **Keep the user's frame-similarity restore path.** It is the authority for keeping captions up through scrolls and page turns. Rescans are fine as long as captions stay up during them.
 - **Handoff rules from the Codex era.**
   - Never open, OCR, process or tune on the sealed holdouts in `local-manga/holdouts-v1.json`.
@@ -123,7 +241,7 @@ Spec status against `T01.md` to `T17.md`. "Done" means the code is integrated an
 
 ### Round 18 (2026-10-22), specialist graders
 
-Commits f449add..1f7be40. Graded per manga by three Opus specialists (Japanese source, Thai language, visual layout) with the user's colour legend; files are `qa/<set>/judge18/{ja,th,layout}.json`. r18 = Hy-MT2, s18 = Sonnet; detection and OCR are identical across runs.
+Rendered r18/s18 assemblies identify `369dfa0`; later changes through `1f7be40` are not all represented in those renders. Graded per manga by three Opus specialists (Japanese source, Thai language, visual layout) with the user's colour legend; files are `qa/<set>/judge18/{ja,th,layout}.json`. r18 = Hy-MT2, s18 = Sonnet; detection and OCR are identical across runs. The report's `identity.commit` points at the main checkout (`121075c`); use assembly informational versions for this run's build identity.
 
 | Manga | Run | JA meaning | JA split | TH naturalness | TH line breaks | Layout centring | Layout fit |
 |---|---|---|---|---|---|---|---|
@@ -138,7 +256,7 @@ Open after round 18:
 - Character names drift in every manga and run (Akagi ×3, 大長谷 ×5, Fudo ×3). A per-manga name glossary is the top translation fix.
 - Thai line breaks inside compounds the dictionaries split (เพื่อนร่วม|ชั้น, นิด|หน่อย).
 - RED: 12–14 px text in tall balloons, 17 per run on senmanga.
-- GRAY: free text over art without a white box, on senmanga screen 28.
+- GRAY: unreadable free text over art on senmanga screen 28. The later user decision rejects a white box and requires contrasting fill/outline; see the integrated contrast change and residual defects in the current checkpoint.
 - JA merges: senmanga screens 15 and 18; tameshiyo 12, 13, 17 and 23; comic-days 22. Garbage OCR regions over tameshiyo poems and trees (17, 20).
 - comic-days: about 12–17 web-UI false regions per screen; side notes go to left-edge plates.
 
@@ -244,9 +362,9 @@ Open:
 - Horizontal wraps still split unknown names mid-word (แห่งดา/นิชิ), because ICU does not know transliterated names.
 - No full-survey replay on this version, because memory was short.
 
-## Next moves, in order
+## Historical next moves (see current checkpoint first)
 
-### Quality improvement loop, round 1 (2026-10-18, in progress, UNCOMMITTED)
+### Quality improvement loop, round 1 (October 18 checkpoint; subsequently committed as 068cf67)
 
 The user asked for a repeating loop and named it the **quality improvement loop**: fix, then local QA, then a live read, with a QA subagent grading each batch and a resolving subagent ranking fixes. The playbook is `.agents/skills/quality-improvement-loop/SKILL.md` in the main checkout (also uncommitted there). Running the loop is the user's go for one live read per round.
 
@@ -338,31 +456,12 @@ Updated 2026-10-17. Connected bubbles are now translated whole and split per lob
 6. Name consistency across a chapter (ซารามะ/ลารามะ).
 7. Optional: the 30-page benchmark sheet, and a formal T02 stationary and navigation run.
 
-## How to run things
+## QA procedure
 
-Run these from `.cache/implement-spec/product`. `.tools`, `.venv` and `models` are junctions to the main checkout. Never delete them.
-
-- **Full suite.** Run `powershell -NoProfile -ExecutionPolicy Bypass -File tests/check-all.ps1 -Dotnet D:/Codingspace/translater-window/.tools/dotnet/dotnet.exe -Python D:/Codingspace/translater-window/.venv/Scripts/python.exe`. Add `-OutRoot <dir>` while the app is running. Logs are UTF-16 in `%TEMP%\check-all-product\<step>.log`.
-- **Real-model replay of a saved view.** Build with `.tools/dotnet/dotnet.exe build tests/replay -c Release "--property:OutDir=<dir>/"`. Then run `tests/gpu-lane.ps1 <dotnet> <dir>/ReplayCheck.dll --processing <scene.json> --root . --diagnostics <out>`. A warm multi-view run uses `--processing-sequence <sequence.json>`.
-- **Saved survey views.** These are under `.cache/implement-spec/qa/{sen,cd,ty}-survey/vNN/scene.json`: 39 senmanga, 53 comic-days and 23 tameshiyo views. Baseline and candidate outputs are in `out-*`.
-- **QA helpers.** These were moved out of the old temp scratchpad into `.cache/implement-spec/qa/tools/`:
-  - `narrow.py` scores cramped captions over a survey. Its `S` path still points at the old scratchpad's `replay-out`, so point it at your own replay build.
-  - `read.ps1` runs a real-time chapter read.
-  - `browse.ps1` and `close-dupes.ps1` handle Comet tabs.
-  - `survey.py` and `derive_scenes.py` build scenes.
-  - `trial.py` computes corpus chrF through the worker.
-  - `judge.py` and `review_sheet.py` support corpus judging.
-  - `warmtime.py` and `vram.ps1` take timing and VRAM measurements.
-- **Live QA.** Run `tests/live-qa.ps1 -Window "<title substring>" -Out <dir> -Steps "wait:20,left,wait:12,..." -Stationary 10`. Wrap it in `tests/gpu-lane.ps1`, and only run it after the user says go. The Comet tabs are:
-  - senmanga, titled "Sen Manga - Comet". Use `pgdn`, about 30 screens.
-  - comic-days, titled "コミックDAYS - Comet". Use `left`, 22 screens.
-  - tameshiyo, titled "小学館 - Comet". Use `left`, 27 screens.
-- **Live read QA (record, time, judge, score).** Follow the `live-read-qa` skill. Use `tests/record-read.ps1`, then `tests/read-scorecard.py frames|report`. `tests/live-metrics.py` now treats each flow scroll as a view and reports `all_shown_s`.
-- **Demo video of a live read.** Run `tests/record-read.ps1 -Out <dir> -Window "<title>" -Flow flow:40:7` inside `tests/gpu-lane.ps1`. It runs ffmpeg gdigrab while `live-qa.ps1` uses its `flow:<screens>:<notches>` step: wait for a complete caption export, hold 1 s, then wheel-scroll smoothly. On senmanga 7 notches is about one screen.
-  - Then `tests/composite-video.py <dir> x,y,w,h` lays each exported `*.layer.png` over the recording from its export time until the next scroll, crops and writes `video.mp4`.
-  - The overlay is excluded from capture, so the raw recording has no captions.
-  - The first senmanga video is `qa/sen-video/senmanga-live-thai.mp4`, sent to the user on 2026-10-15. The display is 3840x2160 physical at 150% scaling. gdigrab managed about 15 fps at 4K.
-- **Previous-build comparison.** The `baseline-check` worktree holds the pre-implementation build `121075c`, and it is already built. Pass it with `-AppRoot`.
+Use [Reading QA practice](../../agents/reading-qa/README.md) as the single procedure
+index. It links the build/replay/CLI recipes, live recording and video commands,
+evidence contracts, specialist grading and assignment template. Current results and
+unfinished tasks stay in this handoff; do not copy run recipes back here.
 
 ## Gotchas
 
@@ -374,7 +473,7 @@ Run these from `.cache/implement-spec/product`. `.tools`, `.venv` and `models` a
 - 4K-only replay controls report SKIP when the primary display is below 3840x2160. The user's display changed to 2560x1440 once during the last session.
 - Hy-MT2 output varies slightly between runs, likely from four parallel GPU slots. Treat differences of one or two captions as noise.
 
-## Machine state at checkpoint
+## Machine state at the October 15 checkpoint (historical)
 
 - No Translumo, OCR or llama-server process is running.
 - In the last session the agent closed 11 duplicate Comet tabs, stopped an orphaned llama-server and closed several apps at the user's request.

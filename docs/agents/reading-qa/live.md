@@ -1,0 +1,162 @@
+# Live recording, timing and video
+
+Read the [workflow and setup](README.md) first. This branch takes focus, drives an
+existing source window, launches a new app and uses the GPU. Check current live-run
+authorization before executing it. Re-judging existing evidence needs no live run.
+
+## Preflight and evidence preservation
+
+Use a fresh **absolute** recording directory. Verify the intended source window,
+chapter URL, capture dimensions, display scaling, language/model/comic settings and
+app build. The driver selects Window capture and overwrite but does not set every
+other option. Stop conflicting jobs through their owning harness; never kill unrelated
+user processes. `ffmpeg` and `ffprobe` must be on PATH.
+
+`live-qa.ps1` clears all top-level files in `<AppRoot>/.cache/live-qa` before its run.
+Preserve previous exports before allowing that cleanup:
+
+```powershell
+$record = Join-Path $evidence 'recording'
+New-Item -ItemType Directory -Path $record -ErrorAction Stop | Out-Null
+$exports = Join-Path $product '.cache/live-qa'
+if (Test-Path $exports) {
+    $previous = Join-Path $record 'previous-exports'
+    New-Item -ItemType Directory -Path $previous -ErrorAction Stop | Out-Null
+    Get-ChildItem -LiteralPath $exports -File | Copy-Item -Destination $previous
+}
+& $dotnet build src/Translumo/Translumo.csproj -c Release
+if ($LASTEXITCODE -ne 0) { throw 'App build failed' }
+```
+
+The build must be the one the driver launches from `bin/Release`. A check-suite
+`OutRoot` app is not automatically selected. Settings in
+`%LOCALAPPDATA%/TranslumoLocal/settings.json` are backed up/restored by the driver;
+concurrent live runs would collide. The `-Evidence` parameter only changes driver
+polling/cleanup; the app still exports to its hardcoded `.cache/live-qa`, so do not
+use it as an arbitrary output redirect.
+
+## Record a chapter
+
+Example for the existing comic-days chapter (verify the requested chapter first):
+
+```powershell
+& powershell -NoProfile -ExecutionPolicy Bypass -File tests/gpu-lane.ps1 powershell -NoProfile -ExecutionPolicy Bypass -File tests/record-read.ps1 -Out $record -Window 'コミックDAYS - Comet' -Flow 'goto:https://comic-days.com/episode/12207421983488249751,wait:10,flow:26:left'
+```
+
+For a scrolling source, the historical senmanga recipe is
+`-Window 'Sen Manga - Comet' -Flow 'flow:40:7'`. For paged sources, `left` turns the
+page; positive numeric values scroll that many wheel notches. Tameshiyo used
+`小学館 - Comet` and left turns. Window titles, counts and URLs are run inputs,
+not permanent chapter definitions.
+
+The flow waits up to 40 seconds for a new JSON export with `phase: complete`, holds
+one second, then navigates. A `restored` export does not advance it. Two consecutive
+misses end the flow without an exception. It navigates after the final requested view
+too. Count accepted unique views and check chapter end; requesting 26 steps does not
+prove that 26 pages were translated.
+
+`record-read.ps1` accepts only `Out`, `Window` and `Flow`. It records the desktop to
+`screen.mkv`, writes `ffmpeg.log`, and runs the driver into `recording/run/`. It asks
+for 30 fps; measure actual output rather than assuming that rate was sustained.
+The wrapper does not reliably propagate every driver/recorder failure. Inspect
+`driver.log`, exports and `ffmpeg.log` before calling the recording complete.
+
+For a specific baseline or stationary/navigation trial without recording, use the
+driver directly; these options are not forwarded by `record-read.ps1`:
+
+Verify the candidate's runtime root before launch. `-AppRoot` selects the executable
+and driver export folder, but `LocalWindow.FindRoot()` walks upward from the binary
+and then the working directory, looking for both `local-model/worker.py` and `.venv`.
+The existing `baseline-check` worktree lacked `.venv` at this audit and would resolve
+to the main checkout, loading its workers and exporting where the driver is not
+polling. Resolve that mismatch before using it as a baseline; `-AppRoot` alone is
+insufficient. Check the intended root's files and the actual binary's ancestor path.
+
+```powershell
+& powershell -NoProfile -ExecutionPolicy Bypass -File tests/gpu-lane.ps1 powershell -NoProfile -ExecutionPolicy Bypass -File tests/live-qa.ps1 -Window $sourceWindow -Out $liveOut -AppRoot $candidateRoot -Steps 'wait:25,pgdn,wait:12,pgup,wait:12' -Stationary 300
+```
+
+Set those three path/window variables first, preserve that AppRoot's evidence as
+above, and use the authorized trial's actual navigation sequence. On completion the
+driver copies evidence, closes the app it launched and restores settings/hidden
+windows. The source browser stays open. Inspect cleanup after interruption.
+
+## Evidence and timings
+
+`run/` should retain `driver.log`, resource `metrics.csv` when sampling works,
+flicker traces, and matching export stems:
+
+| Artifact | What it establishes |
+|---|---|
+| `.source.png` | Captured source pixels |
+| `.rendered.png` | Exported rendered result over the capture |
+| `.layer.png` | Caption layer positioned on the virtual desktop |
+| `.json` | Phase, capture/virtual-screen bounds, source identity, build identity, regions and captions |
+| `driver.log` and traces | Requested actions and recorded pipeline events |
+| `metrics.csv` | Sampled resources, subject to sampler availability and attribution limits |
+
+Verify matching source, accepted phase and build before judging a frame. An exported
+render is not proof that the desktop compositor displayed it correctly.
+
+```powershell
+$run = Join-Path $record 'run'
+& $python tests/live-metrics.py $run
+# Set this from the source image, in capture-local pixels.
+$captureCrop = '960,180,1920,1908'
+& $python tests/read-scorecard.py frames $run $captureCrop
+```
+
+The sample crop was used on the historical 3840×2160 maximized setup. Measure it for
+this run; it is not a resolution-independent constant. Frame extraction writes
+`judge/NN.png` (source | rendered) and `manifest.json`. It selects the first export
+in a navigation interval, without enforcing `phase: complete`. Check that choice;
+if it is restored, partial or from the wrong view, correct the evidence selection
+before grading and record the correction. Adjacent near-duplicates are marked
+`duplicate`; missing exports are `no-export`, not successful blank pages.
+
+`first_caption_s` is the first progressive/complete render after the action;
+`all_shown_s` is the first such event where nonzero region and translated counts
+match; `complete_s` is the completion event. They measure pipeline events, not correct
+translation or visible presentation. Report screen 00 separately as cold start and
+warm medians over the actual judged views. Account for goto/startup/final-scroll
+intervals and report missing coverage instead of silently dropping it.
+
+The generated scorecard labels its first **judged** row as cold start even when
+screen 00 is missing and that row follows a later navigation. It also includes that
+row in the warm median unless its ID is 00. Verify the real `started` interval and
+correct the reported attribution; do not repeat that label as a measured cold start.
+
+The timing helpers use time-of-day and the timezone offset at analysis time.
+Cross-midnight runs or changed timezone/DST need timestamp verification. Resource
+sampling depends on CIM and `nvidia-smi`; missing data is unknown, not zero. GPU
+samples are device-wide and OCR/translator RAM can include other matching workers.
+`live-metrics.py` can fail when GPU samples are absent; preserve raw evidence and
+report the unmeasured fields instead of fabricating a summary.
+
+## Composite and inspect the video
+
+```powershell
+# Measure separately: this crop is in desktop-recording coordinates.
+$desktopCrop = '960,180,1920,1908'
+& $python tests/composite-video.py $record $desktopCrop
+if ($LASTEXITCODE -ne 0) { throw 'Video composition failed' }
+& ffprobe -v error -show_entries format=duration:stream=codec_name,width,height,r_frame_rate -of json "$record/video.mp4"
+```
+
+The overlay is excluded from ordinary screen capture. The compositor helper overlays
+exported `.layer.png` images on `screen.mkv` from their export timestamps until the
+next **flow scroll**, then writes `video.mp4` at width 1080. Its default crop is the
+whole recording. Capture-local and desktop crops may differ when the window is moved
+or when multiple displays are involved.
+
+Inspect the start, a translated view, a navigation transition and the end. Check
+alignment, captions, legibility, duration and missing sections. Ordinary key actions
+are not used by this helper to hide layers; multiple layers may overlap until the
+next flow scroll. Label this as a **reconstructed live-read video**. It does not prove
+flicker, compositor visibility or precise on-screen caption lifetime; T17 requires
+direct observation or suitable capture for those claims.
+
+Finish grading/reporting using [review.md](review.md). Deliver a local clickable link
+or the current harness's supported file attachment (Claude used `SendUserFile`).
+Retain the source evidence even if a smaller phone video is generated. Do not depend
+on a Claude-only delivery tool being available to another agent.

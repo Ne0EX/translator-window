@@ -89,7 +89,15 @@ paper/glyph grouping deserves a negative control in any contour change.
    ordinary narration negatives. For poems, compare bounded column/ruby variants
    against clean dialogue and coloured lettering before choosing a recognizer path.
 
-These are options for review, not authorized new merge strategies in this round.
-Do not ship broader cuts, drop unreadable regions, or claim success by reducing
-caption counts. Keep all source text accounted for. No sealed holdouts, new model
-runs, live navigation or app launch were used for this investigation.
+The user subsequently authorized option 2 for the supplied sen15 and cd22 photos.
+It is integrated as `36c75c5`. Both sources produce the requested two and three
+ordered blocks at five resampled scales. A two-view native OCR/Hy-MT2 replay also
+recognized the exact expected Japanese groups and published every caption.
+Evidence is in `../qa/r19-resume-20261022/` and
+`../dev-ja/.cache/paragraph-evidence/`. Open narration such as sen17/18 remains
+outside this closed-container fix.
+
+Options 1 and 3 remain investigation proposals. Do not ship broader cuts, drop
+unreadable regions, or claim success by reducing caption counts. Keep all source
+text accounted for. No sealed holdouts, live navigation or app launch were used.
+The later native replay is separate from the historical investigation above.

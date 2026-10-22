@@ -1,7 +1,8 @@
 # Web UI inclusion: cause, rejected filters, and capture-scope options
 
-2026-10-22. Investigation in `dev-ui` at `9ace8fd`; no production change or new
-model run. Read with the current product handoff and shared reading-QA guide.
+2026-10-22. Original investigation in `dev-ui` at `9ace8fd`; no new model run.
+The later optional-area prototype remains uncommitted; see the current direction
+below. Read with the current product handoff and shared reading-QA guide.
 
 ## Finding
 
@@ -177,6 +178,47 @@ The extension only follows an explicitly selected rectangle. It does not identif
 the story after page layout changes, browser zoom, scrolling UI into that rectangle,
 or an ad rendered inside it. Those limits must be visible in the selection help.
 
-Status: root cause and two rejected prototypes verified; product fix awaits the
-capture-interaction choice. No production files changed. Census and JSON evidence
-were checked; no builds, new replay, model/GPU jobs, holdouts or live UI were run.
+## Current direction: automatic default, optional selection fallback
+
+The user subsequently rejected having to select a reading area on each website.
+Manual selection is a fallback, not the completed solution. The optional
+window-relative area prototype is preserved uncommitted. Its app build and
+`CaptureCheck --geometry-only` passed; default capture and integration execution
+remain unrun because they show topmost windows and the latter uses real models.
+
+A read-only Windows UI Automation probe inspected the existing Comet window
+without changing focus, restoring it, navigating, clicking, or retrieving page
+names/text. The window was minimized. A bounded ControlView walk returned 116
+nodes in 173 ms: one Document, zero Image/Custom controls. Its Document bounds
+were `[-31982,-31811,3826,1892]`, despite `IsOffscreen=false`. This is evidence that
+window state and physical intersection must gate UIA; it does not establish which
+reader-image controls an actively visible manga exposes. The sandbox hid browser
+process/window handles, so this narrowly scoped probe needed external read access.
+
+[Chromium's native UIA announcement](https://developer.chrome.com/blog/windows-uia-support-update)
+states that native support is enabled by default from Chromium 138.
+[Microsoft's Image control contract](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-supportimagecontroltype)
+defines image bounds and explains differences between control/content views;
+decorative or background images are not guaranteed as usable image nodes.
+Neither source promises that every canvas reader exposes a story boundary.
+
+The next viable automatic design should use the active Document to exclude
+browser chrome, then preserve all qualifying source-image rectangles rather than
+guessing the largest image is the story. A single rectangle enclosing multiple
+images also encloses the UI between them, so image-based scope would require a
+region mask. Promotions may remain, but choosing a large promotion must never
+exclude the actual manga. Missing/ambiguous image metadata must preserve source
+coverage through a Document or whole-window fallback, with optional explicit area
+selection. This is a design to validate, not a safe implemented classifier.
+
+Keep UIA work off the capture/UI thread under one bounded owner; do not create
+unbounded abandoned queries after timeouts. Bind snapshots to the selected window
+and physical frame and invalidate them on navigation/layout changes. A stale crop
+must not hide newly visible source. Before implementing image-based scope, obtain
+a visible, read-only metadata snapshot covering real page images, canvas readers,
+multiple pages and promotion/thumbnail controls. The current minimized browser
+cannot supply that qualification without changing its state.
+
+Status: cause, negative controls and geometry fallback verified; automatic content
+scope remains unqualified. No OCR/model/GPU jobs, holdouts, browser interaction or
+actual app launch/close occurred. The UIA probe read geometry only.

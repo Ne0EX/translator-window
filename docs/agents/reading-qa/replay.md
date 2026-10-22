@@ -1,0 +1,172 @@
+# Offline replay and automated checks
+
+Read the [workflow and setup](README.md) first. Commands below use its PowerShell
+variables and run from the product checkout. Keep baseline outputs immutable and use
+fresh candidate tags. The same captured views must appear in both sides of a comparison.
+
+## Build identity and output isolation
+
+```powershell
+$build = Join-Path $evidence 'replay-build'
+& $dotnet build tests/replay/ReplayCheck.csproj -c Release "--property:OutDir=$build/replay-out/"
+if ($LASTEXITCODE -ne 0) { throw 'Replay build failed' }
+$env:REPLAY_ROOT = $build
+```
+
+`REPLAY_ROOT` is the parent of `replay-out`, not the DLL directory. Do not rebuild
+this output while a replay uses it. Keep Git HEAD, dirty diff, command, runtime,
+model/prompt/cache and dataset identity in the round notes. After replay, verify
+`report.json`'s assembly informational versions and hashes. A commit field can refer
+to a different checkout; equal version strings can also hide dirty-build differences.
+Do not substitute an old scratchpad assembly after a failed build.
+
+## Reuse or derive scenes
+
+The three comparison sets are `cd-live7` (26 views), `sen-live` (32), and `ty-live`
+(27), as of round 18. Broader regression sets include `cd-survey`, `cd-live-all`,
+`ty-survey`, and `sen-survey`. Choose affected sets plus negative controls during
+iteration, then the declared full sets for the comparison. Count actual scene files
+instead of assuming the historical counts still hold.
+
+To derive a new set from a live run:
+
+```powershell
+& $python "$qa/tools/scenes.py" "$qa/<live-run>/run/*.source.png" "$qa/<new-set>"
+```
+
+Replace placeholders with actual existing inputs and a new output directory. This
+helper collapses adjacent frames with identical 32×18 signatures and writes
+`vNN/view.png` plus `scene.json`. It sets DPI 96/zoom 1 and leaves intended passages
+and protected artwork empty. These are development replay inputs, not independently
+annotated acceptance fixtures. Preserve the mapping to original exports and check
+dimensions, DPI, zoom and capture identity before using them for geometry claims.
+
+## Product replay: Hy-MT2
+
+```powershell
+$set = Join-Path $qa 'sen-live'
+$tag = $round + '-hy'
+$out = Join-Path $set "out-$tag"
+if (Test-Path $out) { throw 'Choose a fresh output tag' }
+Remove-Item Env:REPLAY_WORKER, Env:REPLAY_MODEL_DIR, Env:PRODUCT_ROOT -ErrorAction SilentlyContinue
+& powershell -NoProfile -ExecutionPolicy Bypass -File tests/gpu-lane.ps1 $python "$qa/tools/narrow.py" $tag $set
+$expected = @(Get-ChildItem -Path "$set/*/scene.json" -File).Count
+$report = Get-Content -LiteralPath "$out/report.json" -Raw | ConvertFrom-Json
+if (-not $report.succeeded) { throw "Replay failed: $($report.failure)" }
+if ($report.sampleCount -ne $expected) { throw 'Replay did not cover every scene' }
+$report.identity | ConvertTo-Json -Depth 10
+```
+
+Use a dedicated shell if it already has important replay overrides. `narrow.py`
+uses the fixed product root, even when launched from another worktree. It builds a
+sequence with a warmup followed by warm-uncached trials, writes `sequence.json`,
+`report.json`, `replay.log` and `trial-*`, then prints cramped-caption counts. It does
+**not** propagate the child replay failure. Inspect the report, log and expected
+rendered-view inventory, not just its exit status or first printed line.
+
+For a developer worktree, invoke the built replay DLL directly with that checkout's
+`--root`; setting `REPLAY_ROOT` alone does not change `narrow.py`'s product root:
+
+```powershell
+# Set these to the assigned worktree, its DLL, a fresh output and a prepared sequence.
+& powershell -NoProfile -ExecutionPolicy Bypass -File tests/gpu-lane.ps1 $dotnet $replayDll --processing-sequence $sequence --processing-report "$out/report.json" --root $candidateRoot --diagnostics $out
+if ($LASTEXITCODE -ne 0) { throw 'Candidate replay failed' }
+```
+
+A sequence has `schemaVersion: 1` and at least two `trials`, each with `fixturePath`
+(absolute or relative to the sequence) and `trialClass` (`warmup`, then
+`warm-uncached`). Reuse the existing sequence format rather than adding a runner.
+For one scene use `--processing <scene.json>` instead of `--processing-sequence`.
+Retain the same report gate and artifact checks for direct invocations.
+
+## Sonnet comparison and cache provenance
+
+Use the same build and scene set as the Hy-MT2 run. Set a fresh tag and log:
+
+```powershell
+$tag = $round + '-sonnet'
+$out = Join-Path $set "out-$tag"
+if (Test-Path $out) { throw 'Choose a fresh output tag' }
+$env:REPLAY_WORKER = Join-Path $qa 'tools/sonnet_worker.py'
+$env:PRODUCT_ROOT = $product
+$env:SONNET_MODEL = 'claude-sonnet-5-5'
+$env:SONNET_LOG = Join-Path $evidence 'sonnet.jsonl'
+# For a fresh translation comparison, remove SONNET_CACHE.
+Remove-Item Env:SONNET_CACHE -ErrorAction SilentlyContinue
+& powershell -NoProfile -ExecutionPolicy Bypass -File tests/gpu-lane.ps1 $python "$qa/tools/narrow.py" $tag $set
+$report = Get-Content -LiteralPath "$out/report.json" -Raw | ConvertFrom-Json
+if (-not $report.succeeded) { throw "Replay failed: $($report.failure)" }
+if ($report.sampleCount -ne $expected) { throw 'Replay did not cover every scene' }
+Remove-Item Env:REPLAY_WORKER, Env:PRODUCT_ROOT, Env:SONNET_MODEL, Env:SONNET_LOG, Env:SONNET_CACHE -ErrorAction SilentlyContinue
+```
+
+For layout-only iteration, replace the cache-removal line with a `SONNET_CACHE`
+assignment to existing JSONL logs separated by semicolons. Cache keys are
+`(kind, source, balloons)`;
+later valid replies win. **The key omits model, prompt and glossary identity.**
+Select only logs with known compatible provenance and record them in the round
+notes. Cache misses still call Claude: this is not an enforced offline-only mode.
+A changed prompt/model/glossary comparison needs fresh translations. Cached runs
+cannot measure fresh-model latency. If interrupted, clear overrides before another
+run and preserve the partial JSONL log.
+
+The QA worker invokes the installed CLI directly, using subscription authentication:
+
+```text
+claude -p --model <SONNET_MODEL> --tools "" --no-session-persistence --strict-mcp-config --setting-sources "" --effort low --system-prompt <SYSTEM>
+```
+
+It sends the `Items:` JSON through stdin; `SYSTEM` is defined in
+`qa/tools/sonnet_worker.py`. Joined items are translated as one utterance with one
+output line per balloon. It retries unusable replies and falls back to C# distribution
+when line counts do not match. Keep `items`, raw `reply` and `stderr` logs. A CLI
+session limit is an interrupted run, not an empty successful translation. Do not
+change authentication or install another model to hide that failure.
+
+## Audit outputs and compare
+
+```powershell
+& $python "$qa/tools/lobe_audit.py" $out
+& $python tests/placement-metrics.py $baselineOut $out
+```
+
+Set `$baselineOut` to the identified baseline's output over the same scenes. Read
+`audit.txt`, `lobes*.png` and `suspects*.png`. `OK` checks presence, margin/badge use
+and repeated strings; it does not establish correct meaning or clause boundaries.
+Review the full source image too, because detector-derived crops cannot reveal text
+the detector missed.
+
+Placement metrics are proxies: `small` uses 80% of the view's median font size
+(with a 0.5 DIP tolerance), `off_page` uses flat columns, `ruled` uses straight dark
+lines, `margin` counts margin fallback, and `art` estimates covered detail. Compare
+caption/view denominators. A missing caption must not appear as a quality gain.
+Investigate increases and retain concrete examples; no failure-count regression is
+silently accepted. New coverage can change the denominator, so explain the cause
+rather than weakening an expectation to restore a number.
+
+## Automated suite and logs
+
+```powershell
+$checkOut = Join-Path $evidence 'check-build'
+& powershell -NoProfile -ExecutionPolicy Bypass -File tests/check-all.ps1 -Dotnet $dotnet -Python $python -OutRoot $checkOut
+$checkExit = $LASTEXITCODE
+$checkLogs = Join-Path $env:TEMP ('check-all-' + (Split-Path $product -Leaf))
+Copy-Item -LiteralPath $checkLogs -Destination (Join-Path $evidence 'check-logs') -Recurse
+if ($checkExit -ne 0) { throw 'Automated suite failed; inspect preserved logs' }
+```
+
+For a worktree, use its script and leaf name. `OutRoot` must be absolute. The script
+runs all 14 steps despite failures and returns 1 if any fail; the per-worktree logs
+are overwritten on the next invocation, so retain them with the round. Read skip
+messages as well as the summary. `-SkipPython` omits three checks and is not the
+full suite; display-dependent checks may skip on a smaller screen. Contract checks
+use fakes/self-checks and do not establish real-model reading quality.
+
+## Historical shortcuts to avoid reproducing
+
+Claude's `qa/round14.sh` through `round18.sh` are useful command provenance, not the
+authoritative runner. `round18.sh` skips any set with an existing `replay.log`, runs
+serially without the lane, and emits `ROUND18-END` even when a report failed.
+`qa/tools/round.sh` deletes existing tagged outputs and filters command output through
+pipelines. Use fresh outputs, explicit lane calls and report gates above. Do not
+infer success from a shell job exit, a marker, log existence or a filtered build line.
