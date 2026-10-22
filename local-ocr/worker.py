@@ -1682,7 +1682,49 @@ def rejoin_paragraphs(image, regions, get_recognizer):
     return [{key: value for key, value in region.items() if key != 'paragraphOf'} for region in regions]
 
 
-def process_image(image, language, known, detector, get_recognizer, progress=False, emit=None):
+def over_art(image, x, y, width, height):
+    """True unless the 3-pixel ring around the box is one light paper colour (balloon interiors keep their own cover)."""
+    full_height, full_width = image.shape[:2]
+    left, top = max(0, x - 3), max(0, y - 3)
+    right, bottom = min(full_width, x + width + 3), min(full_height, y + height + 3)
+    window = image[top:bottom, left:right].astype(np.int16)
+    ring = np.ones(window.shape[:2], bool)
+    ring[y - top:y - top + height, x - left:x - left + width] = False
+    pixels = window[ring]
+    if len(pixels) == 0:
+        return False
+    paper = np.median(pixels, axis=0)
+    flat = (np.abs(pixels - paper).max(axis=1) <= 24).mean() >= 0.9
+    return not (flat and paper.mean() >= 200)
+
+
+def attach_inpainting(image, regions, inpainter, cache):
+    """Rebuilds the art under recognized lettering that sits over art and attaches it to the region as a PNG patch
+    covering the box and a margin for the lettering's outline. Repeated pixels (a scrolled page) reuse earlier patches."""
+    if inpainter is None:
+        return
+    for region in regions:
+        if not str(region.get("text", "")).strip():
+            continue
+        x, y, width, height = region["x"], region["y"], region["width"], region["height"]
+        margin = max(4, min(width, height) // 8)
+        box = (x - margin, y - margin, width + 2 * margin, height + 2 * margin)
+        if not over_art(image, *box):
+            continue
+        key = hashlib.sha1(np.ascontiguousarray(image[max(0, box[1]):box[1] + box[3], max(0, box[0]):box[0] + box[2]]).tobytes()
+                           + repr(box[2:]).encode()).hexdigest()
+        if key not in cache:
+            if len(cache) >= 512:
+                cache.clear()
+            patches = inpainter.patches(image, [box])
+            cache[key] = None if not patches else (patches[0][0] - box[0], patches[0][1] - box[1],
+                                                    base64.b64encode(cv2.imencode(".png", patches[0][2])[1]).decode("ascii"))
+        if cache[key] is not None:
+            dx, dy, png = cache[key]
+            region["inpaint"] = {"x": box[0] + dx, "y": box[1] + dy, "png": png}
+
+
+def process_image(image, language, known, detector, get_recognizer, progress=False, emit=None, inpaint=None):
     regions = detector.detect(image)
     if language == "ja":
         regions = split_chart_regions(image, regions)
@@ -1699,6 +1741,8 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
     if language == "ja" and regions:
         pending = [(index, region) for index, region in enumerate(regions) if "text" not in region]
         if not pending:
+            if inpaint:
+                inpaint(image, regions)
             return {"regions": regions, "reused": reused}
         recognizer = get_recognizer()
         crops = [recognition_images(image, region) for _, region in pending]
@@ -1720,6 +1764,8 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
                     recognized.append({"index": index, "text": text})
             if progress and recognized:
                 emit({"recognized": recognized})
+    if inpaint:
+        inpaint(image, regions)
     return {"regions": regions, "reused": reused}
 
 
@@ -1729,10 +1775,24 @@ def main():
     parser.add_argument("--image", help="Optional diagnostic image instead of JSON-lines protocol")
     parser.add_argument("--language", default="", help="Diagnostic OCR language; ja enables local manga recognition")
     parser.add_argument("--recognizer-model", type=Path, help="Local manga-ocr model folder; defaults to sibling models/manga-ocr")
+    parser.add_argument("--inpainter-model", type=Path,
+                        help="Manga inpainting weights; defaults to sibling models/inpainting. Absent weights disable inpainting.")
     args = parser.parse_args()
     sys.stdout.reconfigure(encoding="utf-8")
     detector = Detector(args.model)
     recognizer = None
+    inpainter = None
+    inpainted = {}
+
+    def inpaint(image, regions):
+        nonlocal inpainter
+        if inpainter is None:
+            from inpainter import MODEL_FILE, Inpainter
+            path = args.inpainter_model or Path(args.model).resolve().parent.parent / "inpainting" / MODEL_FILE
+            if not path.is_file():
+                return
+            inpainter = Inpainter(path, device=os.environ.get("LOCAL_OCR_DEVICE", "auto"))
+        attach_inpainting(image, regions, inpainter, inpainted)
 
     def get_recognizer():
         nonlocal recognizer
@@ -1767,7 +1827,7 @@ def main():
                 raise ValueError("Unsupported comic language.")
             progress = request_progress(request)
             reply = process_image(image, language, request.get("known"), detector, get_recognizer,
-                                  progress, emit)
+                                  progress, emit, inpaint if request.get("inpaint") is True else None)
             if request.get("warm") is True and language == "ja":
                 # Session start: load the recognizer and run it once so the first page skips model and kernel setup.
                 from PIL import Image

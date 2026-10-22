@@ -55,8 +55,8 @@ Thai caption wrapping uses the ICU word breaker included with supported Windows
 versions; installing a Thai language pack is not required.
 
 Keep the project folder together: the app is in `artifacts/app`, Python in `.venv`,
-and weights in `models/hy-mt2`, `models/tessdata`, `models/comic-text-detector`, and
-`models/manga-ocr`. A Python virtual environment is machine-specific: run setup
+and weights in `models/hy-mt2`, `models/tessdata`, `models/comic-text-detector`,
+`models/manga-ocr`, and `models/inpainting`. A Python virtual environment is machine-specific: run setup
 on each machine instead of copying its environment.
 
 Choose a capture mode, select its area/window/screen, then start. Window mode
@@ -158,6 +158,9 @@ component follows [dmMaze/comic-text-detector](https://github.com/dmMaze/comic-t
 and carries [GPL-3.0](local-ocr/LICENSE.comic-text-detector); retain that license and
 its corresponding source when distributing that component. The Japanese recognition
 model [manga-ocr-base](https://huggingface.co/kha-white/manga-ocr-base) is Apache-2.0.
+The art behind replaced lettering is rebuilt by LaMa (Suvorov et al., 2021) with the manga weights of
+[dreMaz/AnimeMangaInpainting](https://huggingface.co/dreMaz/AnimeMangaInpainting) (MIT), pinned by SHA-256;
+the generator in `local-ocr/inpainter.py` is this project's own implementation of LaMa's published layout.
 The translation model [HY-MT2](https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF) is Apache-2.0.
 Translation model provenance and runtime details are in [local-model](local-model/README.md).
 Model setup retains the model cards and notices beside the downloaded weights.

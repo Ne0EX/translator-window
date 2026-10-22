@@ -92,6 +92,8 @@ public sealed class SubtitleOverlay : Window
         if (frame is null || !ReferenceEquals(frame, erasedFrame)) { erasedCache.Clear(); erasedFrame = frame; }
         if (erasedCache.TryGetValue(local, out var known)) return known;
         var value = LetteringEraser.Erase(pixels, capture.Width, capture.Height, local, cancellationToken);
+        // Art an inpainting model rebuilt from these very pixels replaces the eraser's ring interpolation.
+        value = InpaintedArt.Find(pixels, capture.Width, capture.Height, local, value) ?? value;
         Brush? brush = null;
         if (value is not null)
         {
@@ -1236,6 +1238,14 @@ public sealed class SubtitleOverlay : Window
         {
             var source = sources[index];
             double target = plannedSizes.TryGetValue(index, out var planned) ? planned : fitted?.FontSize ?? 16;
+            // Free lettering outside any balloon keeps its own glyph scale, as the box sets it: a fit that shrank below it
+            // (a shout down a narrow column) pays for the shrink instead of defining the target.
+            if (planned == 0 && sourceCovers[index] is not { Plan.Classification: SourceCoverClass.Plain })
+            {
+                double body = plannedSizes.Count > 0 ? plannedSizes.Values.Order().ElementAt(plannedSizes.Count / 2) : 18;
+                double glyphs = letterHeights.TryGetValue(index, out var measured) ? measured : Math.Min(source.Width, source.Height) * scaleY * 0.8;
+                target = Math.Max(target, Math.Clamp(Math.Round(Math.Min(glyphs, body * 1.25)), 12, 40));
+            }
             double Shape(PlannedCaption caption)
             {
                 int lines = caption.Text.Split('\n').Length;

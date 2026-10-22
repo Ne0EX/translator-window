@@ -216,7 +216,7 @@ public sealed class SpatialOcr : IDisposable
                 process = detectorProcess;
             }
             ComicRequest? request = await Task.Run(() => EncodeComicRequest(bitmap, language, knownRegions,
-                progress is not null, warm), token);
+                progress is not null, warm, !warm && InpaintedArt.Available(detectorModel)), token);
             ComicReply? response;
             try
             {
@@ -264,6 +264,7 @@ public sealed class SpatialOcr : IDisposable
                     if (string.IsNullOrWhiteSpace(recognizedText))
                         throw new InvalidOperationException("Local manga recognizer returned empty text.");
                     result.Add(ParseProgressRegion(item, bitmap.Size, false));
+                    if (item.TryGetProperty("inpaint", out var art)) InpaintedArt.Add(bitmap, detected, art);
                     continue;
                 }
                 var cropBounds = Rectangle.Intersect(imageBounds, Rectangle.Inflate(detected, 8, 8));
@@ -301,7 +302,7 @@ public sealed class SpatialOcr : IDisposable
     }
 
     private static ComicRequest EncodeComicRequest(Bitmap bitmap, string language,
-        IReadOnlyList<TextRegion> knownRegions, bool progressive, bool warm = false)
+        IReadOnlyList<TextRegion> knownRegions, bool progressive, bool warm = false, bool inpaint = false)
     {
         if (bitmap.Width < 4 || bitmap.Height < 4 || bitmap.Width > 20000 || bitmap.Height > 20000
             || (long)bitmap.Width * bitmap.Height > 100_000_000)
@@ -343,9 +344,12 @@ public sealed class SpatialOcr : IDisposable
                     ? new[] { Math.Max(0, proof.X), Math.Max(0, proof.Y), Math.Min(bitmap.Width, proof.Right) - Math.Max(0, proof.X), Math.Min(bitmap.Height, proof.Bottom) - Math.Max(0, proof.Y) } : null }).ToArray();
             var mapping = new { name, width = bitmap.Width, height = bitmap.Height, stride, length,
                 pixelFormat = "bgra32" };
-            string payload = warm ? JsonSerializer.Serialize(new { mapping, language, known, warm = true })
-                : progressive ? JsonSerializer.Serialize(new { mapping, language, known, progress = true })
-                : JsonSerializer.Serialize(new { mapping, language, known });
+            object shape = warm ? new { mapping, language, known, warm = true }
+                : progressive ? new { mapping, language, known, progress = true } : new { mapping, language, known };
+            var body = JsonSerializer.SerializeToNode(shape)!.AsObject();
+            // The worker rebuilds the art under recognized lettering over art when its inpainting weights are installed.
+            if (inpaint) body["inpaint"] = true;
+            string payload = body.ToJsonString();
             return new ComicRequest(payload, mapped);
         }
         catch

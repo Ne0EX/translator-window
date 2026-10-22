@@ -949,6 +949,50 @@ def check_outlined_heading():
     print('PASS: repeated slanted outline interiors rectify once without changing the source; isolated pairs and lattices stay excluded.')
 
 
+def check_inpainting():
+    import cv2
+    import numpy as np
+    import worker
+    from inpainter import MODEL_FILE, Inpainter
+
+    page = np.full((240, 320, 3), 255, np.uint8)
+    page[:, 160:] = np.linspace(40, 200, 240, dtype=np.uint8)[:, None, None]
+    cv2.rectangle(page, (40, 60), (70, 180), (0, 0, 0), -1)
+    cv2.rectangle(page, (220, 60), (250, 180), (255, 255, 255), -1)
+    cv2.rectangle(page, (226, 66), (244, 174), (0, 0, 0), -1)
+    assert not worker.over_art(page, 30, 50, 50, 140), "Lettering on white paper keeps its paper cover"
+    assert worker.over_art(page, 210, 50, 50, 140), "Lettering on a gradient is over art"
+
+    class Fake:
+        calls = 0
+
+        def patches(self, image, boxes):
+            Fake.calls += 1
+            x, y, w, h = boxes[0]
+            return [(x, y, np.full((h, w, 3), 128, np.uint8))]
+    regions = [{"x": 40, "y": 60, "width": 31, "height": 121, "text": "白"},
+               {"x": 220, "y": 60, "width": 31, "height": 121, "text": "絵"},
+               {"x": 220, "y": 60, "width": 31, "height": 121}]
+    cache = {}
+    worker.attach_inpainting(page, regions, Fake(), cache)
+    worker.attach_inpainting(page, [dict(region) for region in regions], Fake(), cache)
+    assert "inpaint" not in regions[0] and "inpaint" not in regions[2], regions
+    patch = regions[1]["inpaint"]
+    decoded = cv2.imdecode(np.frombuffer(base64.b64decode(patch["png"]), np.uint8), cv2.IMREAD_COLOR)
+    assert patch["x"] < 220 and patch["y"] < 60 and decoded.shape[1] > 31 and decoded.shape[0] > 121, patch
+    assert Fake.calls == 1, "Repeated pixels must reuse the cached patch"
+
+    weights = Path(__file__).resolve().parent.parent / "models" / "inpainting" / MODEL_FILE
+    if weights.is_file():
+        clean = np.repeat(np.linspace(40, 200, 240, dtype=np.uint8)[:, None], 320, 1)[..., None].repeat(3, 2)
+        (x, y, rebuilt), = Inpainter(weights).patches(page, [(214, 54, 43, 133)])
+        error = np.abs(rebuilt.astype(int) - clean[y:y + rebuilt.shape[0], x:x + rebuilt.shape[1]].astype(int)).mean()
+        assert error < 20, f"Inpainted gradient differs from the art by {error:.1f}"
+        print(f"PASS: inpainting rebuilds art under lettering (mean error {error:.1f}); paper and unrecognized boxes skipped.")
+    else:
+        print("PASS: inpainting skips paper and unrecognized boxes and reuses patches (weights absent; model not run).")
+
+
 def check_block_graph(source, image_path):
     import cv2
     import numpy as np
@@ -1010,6 +1054,7 @@ def main():
         check_visual_paragraphs()
         check_grouped_lobes()
         check_separate_balloons()
+        check_inpainting()
         return
     if not args.model or not args.image:
         parser.error("--model and --image are required unless --device-self-check is used")

@@ -22,6 +22,8 @@ if ($Cuda) {
 if ($LASTEXITCODE -ne 0) { throw 'ONNX runtime installation failed.' }
 & $Python (Join-Path $PSScriptRoot 'provision_manga.py')
 if ($LASTEXITCODE -ne 0) { throw 'Japanese manga recognition model provisioning failed.' }
+& $Python (Join-Path $PSScriptRoot 'provision_inpainter.py')
+if ($LASTEXITCODE -ne 0) { throw 'Manga inpainting model provisioning failed.' }
 $mangaPath = Join-Path $PSScriptRoot '../models/manga-ocr'
 & $Python (Join-Path $PSScriptRoot 'export_manga_onnx.py') --model $mangaPath --output $mangaPath
 if ($LASTEXITCODE -ne 0) { throw 'Cached Japanese manga recognition graph export failed.' }
