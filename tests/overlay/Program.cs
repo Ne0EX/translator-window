@@ -68,6 +68,36 @@ internal static class Program
         Require(SubtitleLayout.BreakPenalty("พระ", "นาม") >= 1 && SubtitleLayout.BreakPenalty("นัก", "วาด") >= 1
             && SubtitleLayout.BreakPenalty("เป็น", "นักวาด") < 1,
             "A word-making prefix (พระ, นัก) must not close a line.");
+        foreach (var (before, after) in new[] { ("เครื่อง", "หมาย"), ("ราย", "ละเอียด"), ("สุข", "ภาพ"), ("พูด", "คุย") })
+            Require(SubtitleLayout.BreakPenalty(before, after) is > .05 and < 1,
+                "General dictionary compounds need a soft preference over ordinary word boundaries.");
+        Require(SubtitleLayout.BreakPenalty("บ้าน", "เกิดใหม่") == .05
+            && SubtitleLayout.BreakPenalty("บ้าน ", "เกิด") == 0 && SubtitleLayout.BreakPenalty("บ้าน!", "เกิด") == 0
+            && SubtitleLayout.BreakPenalty("แพ้", "ความ") < 1,
+            "Compound lookup must match whole tokens, respect pauses, and keep ambiguous dictionary joins available.");
+        Require(SubtitleLayout.BreakPenalty("เสร็จ", "แล้วนะครับ!") is > .05 and < 1
+            && SubtitleLayout.BreakPenalty("ดี", "จังเลยนะคะ") is > .05 and < 1
+            && SubtitleLayout.BreakPenalty("เป็นไง", "บ้าง?") is > .05 and < 1
+            && SubtitleLayout.BreakPenalty("ดี", "นะครับผม") < 1
+            && SubtitleLayout.BreakPenalty("ดี", "สิล่ะครับ!") >= 1
+            && SubtitleLayout.BreakPenalty("เสร็จ ", "แล้ว") == 0
+            && SubtitleLayout.BreakPenalty("เสร็จ", "แล้วเดิน") < 1,
+            "Particle stacks lean on the preceding word without swallowing a following verb or explicit pause.");
+        const string compoundCaption = "ฉันอยากพูดคุยกับเธอ";
+        Require(SubtitleOverlay.WrapWords(text, SubtitleOverlay.ThaiWords(compoundCaption), 100)
+            && text.Text.Replace("\r", "") == "ฉันอยาก\nพูดคุยกับเธอ",
+            "A measured two-line fit should keep พูดคุย together instead of balancing at พูด|คุย.");
+        Require(SubtitleOverlay.WrapWords(text, new[] { "บ้าน", "เกิด" }, 40)
+            && text.Text.Replace("\r", "") == "บ้าน\nเกิด",
+            "A compound wider than the available line must retain its dictionary-token emergency wrap.");
+        Require(ThaiPassageDistribution.Propose(compoundCaption, 2, default, null, new[] { "a", "b" })
+            .Any(spans => spans[0].Slice(compoundCaption).EndsWith("พูด", StringComparison.Ordinal)
+                && spans[1].Slice(compoundCaption).StartsWith("คุย", StringComparison.Ordinal)),
+            "A soft compound preference must not remove possible connected-passage distributions.");
+        const string clauseCaption = "ฉันไปแล้วเธอล่ะ";
+        Require(ThaiPassageDistribution.Propose(clauseCaption, 2, default, null, new[] { "a", "b" })
+            .Any(spans => spans[0].Slice(clauseCaption) == "ฉันไป"),
+            "แล้ว can introduce a new speaker's clause and must retain that passage boundary.");
         Require(SubtitleOverlay.ThaiWords("แฮ่ก~~~...").SequenceEqual(new[] { "แฮ่ก", "~~~..." }),
             "A drawn-out tail must be able to wrap onto its own line.");
         var words = SubtitleOverlay.ThaiWords(caption);

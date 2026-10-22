@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.IO;
 using System.Linq;
 using System.Threading;
 
@@ -35,16 +36,47 @@ internal static class SubtitleLayout
         "นี้", "นั้น", "โน้น", "ล่ะ", "ละ", "นะ", "น่ะ", "สิ", "ซิ", "ก็", "จ้ะ", "จ้า", "ครับ", "ค่ะ", "คะ",
         "เถอะ", "หรอก", "เลย", "ไหม", "มั้ย", "เหรอ", "ไง", "กัน", "ๆ", "เนี่ย", "แหละ", "โว้ย", "ขอรับ", "เจ้าค่ะ", "เจ้าคะ",
         "เปล่า" };
+    // These often close a phrase but can also open one (แล้ว as "then"). Keep those cuts available.
+    private static readonly HashSet<string> SoftParticles = new(StringComparer.Ordinal) {
+        "จ๊ะ", "จ๋า", "บ้าง", "จัง", "หน่อย", "แล้ว" };
     // พระ and นัก are prefixes that make a word (พระ|นาม, นัก|วาด), never the end of a line.
     private static readonly HashSet<string> Proclitics = new(StringComparer.Ordinal) {
         "ที่", "ของ", "การ", "ความ", "ผู้", "น่า", "แห่ง", "ซึ่ง", "ไม่", "อย่า", "พระ", "นัก" };
 
     // ICU glues trailing punctuation to a particle (นะ!?, เหรอ?) and keeps stacked particles as one word (สินะ, นะคะ).
-    private static bool Enclitic(string token)
+    private static double ParticlePenalty(string token)
     {
         string word = string.Concat(token.TrimStart().TakeWhile(character => character is >= '\u0e01' and <= '\u0e4e'));
-        return Enclitics.Contains(word) || Enclitics.Any(first => word.StartsWith(first, StringComparison.Ordinal)
-            && Enclitics.Contains(word[first.Length..]));
+        if (word.Length == 0) return 0;
+        var ends = new double[word.Length + 1];
+        ends[0] = 1;
+        for (int start = 0; start < word.Length; start++)
+            if (ends[start] > 0)
+                foreach (string particle in Enclitics.Concat(SoftParticles))
+                    if (word.AsSpan(start).StartsWith(particle, StringComparison.Ordinal))
+                        ends[start + particle.Length] = Math.Max(ends[start + particle.Length],
+                            Math.Min(ends[start], SoftParticles.Contains(particle) ? .5 : 1));
+        return ends[^1];
+    }
+
+    private static readonly Lazy<HashSet<string>> ThaiLexicon = new(() =>
+    {
+        using var stream = typeof(SubtitleLayout).Assembly.GetManifestResourceStream("Translumo.ThaiWords.txt")
+            ?? throw new InvalidOperationException("The Thai line-break lexicon is missing.");
+        using var reader = new StreamReader(stream);
+        var words = new HashSet<string>(StringComparer.Ordinal);
+        while (reader.ReadLine() is { } word) words.Add(word);
+        return words;
+    });
+
+    // Supplement system dictionary boundaries with whole lexemes. This is only a cost: narrow captions may still
+    // wrap between their existing tokens. Match complete adjacent words, never a substring inside another word.
+    private static bool Compound(string before, string after)
+    {
+        int start = before.Length, end = 0;
+        while (start > 0 && before[start - 1] is >= '\u0e01' and <= '\u0e4e') start--;
+        while (end < after.Length && after[end] is >= '\u0e01' and <= '\u0e4e') end++;
+        return start < before.Length && end > 0 && ThaiLexicon.Value.Contains(before[start..] + after[..end]);
     }
 
     // Common two-letter words are words; any other one- or two-letter Thai token is likely a piece of a word ICU does not
@@ -84,8 +116,10 @@ internal static class SubtitleLayout
         if (Opening(before.TrimEnd()) || after.TrimStart() is [var close, ..] && close is '”' or '’' or ')' or '」' or '』' or ']') return 1;
         if (before.Length == 0 || after.Length == 0 || char.IsWhiteSpace(before[^1]) || char.IsWhiteSpace(after[0])
             || char.IsPunctuation(before[^1]) || char.IsPunctuation(after[0])) return 0;
-        return Enclitic(after) || Proclitics.Contains(before.Trim()) || Fragment(before) || Fragment(after)
-            || NameEnd(after) ? 1 : .05;
+        double particle = ParticlePenalty(after);
+        if (particle >= 1 || Proclitics.Contains(before.Trim()) || Fragment(before) || Fragment(after) || NameEnd(after)) return 1;
+        // Dictionary membership and ambiguous particles are weaker evidence than a grammatical prohibition.
+        return Math.Max(particle, Compound(before, after) ? .5 : .05);
     }
 
     // A straight quote opens when it follows a space or starts the text, or is the odd one of the text so far.

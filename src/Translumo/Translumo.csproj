@@ -21,6 +21,7 @@
     <Compile Include="App.xaml.cs;Local\**\*.cs;SelectionAreaWindow.xaml.cs" />
     <Page Include="SelectionAreaWindow.xaml" />
     <Resource Include="Resources\Icons\favicon.ico" />
+    <EmbeddedResource Include="Resources/Thai/words_th.txt" LogicalName="Translumo.ThaiWords.txt" />
     <Content Include="..\..\local-model\worker.py" Link="local-model\worker.py" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>
