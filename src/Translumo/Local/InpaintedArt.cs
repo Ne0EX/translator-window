@@ -60,8 +60,11 @@ internal static class InpaintedArt
         long count = Math.Max(1, found.Bgra.Length / 4);
         var ground = Color.FromRgb((byte)(r / count), (byte)(g / count), (byte)(b / count));
         // The lettering's own colours still come from the eraser's reading of the source; only the art is the model's.
-        var fill = colors?.Fill ?? (0.299 * ground.R + 0.587 * ground.G + 0.114 * ground.B < 145 ? Color.FromRgb(255, 255, 255) : Color.FromRgb(0, 0, 0));
-        return new ErasedLettering(bounds, found.Bgra, fill, colors?.Outline, ground, FlatBackground: false);
+        // Without that reading, the reader's default: black on a white outline, white on black only over near-black art.
+        if (colors is not null) return new ErasedLettering(bounds, found.Bgra, colors.Fill, colors.Outline, ground, FlatBackground: false);
+        bool night = 0.299 * ground.R + 0.587 * ground.G + 0.114 * ground.B < 60;
+        return new ErasedLettering(bounds, found.Bgra, night ? Color.FromRgb(255, 255, 255) : Color.FromRgb(20, 20, 20),
+            night ? Color.FromRgb(0, 0, 0) : Color.FromRgb(255, 255, 255), ground, FlatBackground: false);
     }
 
     internal static void Clear() { lock (Gate) Patches.Clear(); }

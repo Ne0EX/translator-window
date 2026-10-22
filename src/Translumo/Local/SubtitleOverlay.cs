@@ -2264,8 +2264,9 @@ public sealed class SubtitleOverlay : Window
             int w = area.Width, h = area.Height;
             var under = Patched(visuals, pixels, capture, area, border);
             var (mean, unevenness) = ReadablePlacement.Underlay(under, w, h, new Drawing.Rectangle(0, 0, w, h));
-            // Busy art, dark ground or a fill that vanishes: bare Thai contrasting with its ground, never a plate (user decision).
-            if ((unevenness > 40 || mean < 110 || Math.Abs(ink - mean) < 110) && text is OutlinedTextBlock outlined)
+            // Free text anywhere but on near-white paper (art, tone, a grey sky) is bare Thai with a contrasting outline, never a
+            // plate (user decision); on clean paper the plain fill already reads.
+            if ((unevenness > 40 || mean < 230 || Math.Abs(ink - mean) < 110) && text is OutlinedTextBlock outlined)
                 Bare(border, outlined, under, w, h, new Drawing.Rectangle(0, 0, w, h));
         }
     }
