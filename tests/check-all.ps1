@@ -35,6 +35,7 @@ Step replay-canonical { Run tests/replay/ReplayCheck.csproj replay @("--canonica
 Step replay-footprint { Run tests/replay/ReplayCheck.csproj replay @("--placement-footprint-check") -NoBuild }
 Step color-style { Run tests/color-style/ColorStyleCheck.csproj color-style @() }
 Step scroll-alignment { Run tests/scroll-alignment/ScrollAlignmentCheck.csproj scroll-alignment @() }
+Step reading-scope { Run tests/reading-scope/ReadingScopeCheck.csproj reading-scope @() }
 Step bridge { Run local-model/check/BridgeCheck.csproj bridge @($Python) }
 if (-not $SkipPython) {
     Step model-contract { & $Python -B local-model/check.py }
