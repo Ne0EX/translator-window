@@ -74,6 +74,12 @@ Require(ReadingScope.Resolve(ads, true, window)!.SequenceEqual(new[] { document 
 var minimized = Node("Window", window.X, window.Y, window.Width, window.Height,
     Node("Document", -31982, -31811, 3826, 1892, Node("Image", -31000, -31700, 900, 1200)));
 Require(ReadingScope.Resolve(minimized, true, window) is null, "A minimized window's document must fail open.");
+// Recorded from Comet on comic-days (2026-10-22): an empty document sits before the live one with the same bounds.
+var comet = Node("Window", -11, -11, 3862, 2110, Node("Document", 8, 189, 3826, 1892),
+    Node("Document", 8, 189, 3825, 1892, Node("Image", 597, 189, 1324, 1892), Node("Image", 1920, 189, 1324, 1892),
+        Node("Image", 1793, 1020, 75, 75), Node("Image", 1770, 1191, 301, 62)), Node("Document", 0, 0, 0, 0));
+Require(ReadingScope.Resolve(comet, true, new Rectangle(-11, -11, 3862, 2110))!.SequenceEqual(new[] {
+    new Rectangle(597, 189, 1324, 1892), new Rectangle(1920, 189, 1324, 1892) }), "The live page document, not an empty twin, gives the mask.");
 Require(ReadingScope.Resolve(Node("Window", 0, 0, 3840, 2088, new ScopeNode("Document", document, true, Array.Empty<ScopeNode>())), true, window) is null
     && ReadingScope.Resolve(Node("Window", 0, 0, 3840, 2088), true, window) is null && ReadingScope.Resolve(null, true, window) is null,
     "An offscreen, missing or unread document must keep the whole capture.");

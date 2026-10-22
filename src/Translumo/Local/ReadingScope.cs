@@ -39,9 +39,12 @@ internal static class ReadingScope
         }
         Outermost(root);
         // Minimized or cloaked browsers report documents tens of thousands of pixels away while not "offscreen".
-        var document = documents.Where(node => !node.Offscreen && Area(node.Bounds) > 0
-                && Area(Rectangle.Intersect(node.Bounds, frame)) * 2 >= Area(node.Bounds))
-            .MaxBy(node => Area(Rectangle.Intersect(node.Bounds, frame)));
+        var visible = documents.Where(node => !node.Offscreen && Area(node.Bounds) > 0
+                && Area(Rectangle.Intersect(node.Bounds, frame)) * 2 >= Area(node.Bounds)).ToArray();
+        long widest = visible.Select(node => Area(Rectangle.Intersect(node.Bounds, frame))).DefaultIfEmpty().Max();
+        // Chromium also lists empty documents about as large as the live page (a pixel apart): the one holding content wins.
+        var document = visible.Where(node => Area(Rectangle.Intersect(node.Bounds, frame)) * 10 >= widest * 9)
+            .MaxBy(node => Descendants(node).Count());
         if (document is null) return null;
         var view = Rectangle.Intersect(document.Bounds, frame);
         // A truncated read may have missed the story's images; the document alone still removes browser chrome.
@@ -52,7 +55,7 @@ internal static class ReadingScope
         // Without a page-sized image (canvas readers, only ads) the story may be elsewhere in the document.
         bool page = images.Any(node => node.Bounds.Height >= document.Bounds.Height * PageShare
             || node.Bounds.Width >= document.Bounds.Width * PageShare);
-        return page ? images.Select(node => Rectangle.Intersect(node.Bounds, view)).ToArray() : new[] { view };
+        return page ? images.Select(node => Rectangle.Intersect(node.Bounds, view)).Distinct().ToArray() : new[] { view };
     }
 
     /// <summary>Drops capture-local regions outside the desktop scope; a passage stays whole if any part is inside.</summary>
