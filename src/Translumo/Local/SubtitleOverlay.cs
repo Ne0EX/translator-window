@@ -985,7 +985,7 @@ public sealed class SubtitleOverlay : Window
         // top to bottom, only inside a tall rectangular frame. Never for balloons, including ones whose flood failed.
         bool[]? offPage = null;
         (PlannedCaption Caption, (Border Border, Drawing.Rectangle Bounds)? Patch, double Cost)? Box(int index, string value,
-            bool rotate = false, bool stack = false, bool fitted = true, double? fittedSize = null)
+            bool rotate = false, bool stack = false, bool fitted = true, double? fittedSize = null, bool trustErase = true)
         {
             var source = sources[index];
             if (backgroundPixels is null || string.IsNullOrWhiteSpace(value) || value.Length > MaxCaptionLength
@@ -1069,7 +1069,7 @@ public sealed class SubtitleOverlay : Window
             var seedScreen = seed; seedScreen.Offset(captureBounds.Location);
             bool paintable = rule is not null && MostlyPaper(Drawing.Rectangle.Inflate(seedScreen, 6, 6), seedScreen, Colors.White);
             bool erased = visuals.Any(visual => visual.Border.Child is null && Equals(visual.Border.Tag, index)
-                && visual.Bounds.Contains(source));
+                && visual.Bounds.Contains(source)) && trustErase;
             // A qualified cover erases the whole lettering even where its footprint sits inside the detected box.
             if (onPaper && !(sourceCovers[index] is { LetteringComplete: true }
                 && visuals.Any(visual => visual.Border.Child is null && Equals(visual.Border.Tag, index)))) return null;
@@ -1158,14 +1158,22 @@ public sealed class SubtitleOverlay : Window
                 return (new PlannedCaption(new Border { Tag = index, Uid = "caption-paper", Background = Brushes.Transparent,
                     Child = won.Text }, bounds, won.Size, won.Text.Text), null, won.Cost);
             }
-            // Free lettering over art, its source erased, is bare Thai in colours inverted to the ground: no plate (user decision).
+            // Free lettering over art, its source erased, is bare Thai in colours that contrast with its ground: no plate (user decision).
             if (rule is null && !heading && automaticStyle && erased)
             {
-                var ground = ReadablePlacement.Underlay(Patched(visuals, backgroundPixels, captureBounds, bounds), bounds.Width, bounds.Height,
-                    new Drawing.Rectangle(0, 0, bounds.Width, bounds.Height));
+                // Plain white paper is not art: there a paper box is invisible and also covers lettering the detected box
+                // clipped, which the eraser keeps as art beside its patch. Bare Thai is for lettering over art.
+                if (ReadablePlacement.Underlay(Patched(visuals, backgroundPixels, captureBounds, bounds), bounds.Width, bounds.Height,
+                        new Drawing.Rectangle(0, 0, bounds.Width, bounds.Height)).Mean >= 245
+                    && ReadablePlacement.Detail(backgroundPixels, width, height, won.Box, seed) < .08
+                    && Box(index, value, rotate, stack, fitted, fittedSize, trustErase: false) is { } covering) return covering;
                 var bare = new Border { Tag = index, Background = Brushes.Transparent, Child = won.Text };
                 won.Text.VerticalAlignment = VerticalAlignment.Center;
-                Bare(bare, won.Text, ground.Mean, ground.Unevenness);
+                // The ground under the centred text block only, not the box's padding.
+                int textWidth = Math.Min(bounds.Width, (int)Math.Ceiling(won.Text.DesiredSize.Width / scaleX));
+                int textHeight = Math.Min(bounds.Height, (int)Math.Ceiling(won.Text.DesiredSize.Height / scaleY));
+                Bare(bare, won.Text, Patched(visuals, backgroundPixels, captureBounds, bounds), bounds.Width, bounds.Height,
+                    new Drawing.Rectangle((bounds.Width - textWidth) / 2, (bounds.Height - textHeight) / 2, textWidth, textHeight));
                 return (new PlannedCaption(bare, bounds, won.Size, won.Text.Text), null, won.Cost);
             }
             Brush fill = Brushes.White;
@@ -2192,7 +2200,7 @@ public sealed class SubtitleOverlay : Window
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (border.Child is not TextBlock text || border.Tag is not int owner || border.Uid == "association-badge"
-                || border.Background is ImageBrush || border.Uid == "caption-outline" || text.Foreground is not SolidColorBrush current
+                || border.Background is ImageBrush || border.Uid is "caption-outline" or "caption-backing" || text.Foreground is not SolidColorBrush current
                 || automatic(owner, bounds) is not { } free) continue;
             static double Luma(Color c) => 0.299 * c.R + 0.587 * c.G + 0.114 * c.B;
             double ink = Luma(current.Color);
@@ -2229,23 +2237,27 @@ public sealed class SubtitleOverlay : Window
             int w = area.Width, h = area.Height;
             var under = Patched(visuals, pixels, capture, area, border);
             var (mean, unevenness) = ReadablePlacement.Underlay(under, w, h, new Drawing.Rectangle(0, 0, w, h));
-            // Busy art, dark ground or a fill that vanishes: bare Thai inverted to the ground, never a plate (user decision).
-            if (unevenness > 40 || mean < 110 || Math.Abs(ink - mean) < 110) Bare(border, text, mean, unevenness);
+            // Busy art, dark ground or a fill that vanishes: bare Thai contrasting with its ground, never a plate (user decision).
+            if (unevenness > 40 || mean < 110 || Math.Abs(ink - mean) < 110) Bare(border, text, under, w, h, new Drawing.Rectangle(0, 0, w, h));
         }
     }
 
-    // Bare lettering: the fill and outline ReadablePlacement.BareInk picks for the ground; on busy ground the border repeats
-    // the outline around the text's own, thickening it.
-    private static void Bare(Border border, TextBlock text, double mean, double unevenness)
+    // Bare lettering: the fill and outline ReadablePlacement.BareInk picks for the ground under the text; where its worst
+    // patch reads poorly the border repeats the outline around the text's own, thickening it. Ground too mixed for either
+    // ink gets a tight, soft-edged backing in the outline colour: the last resort, still no box.
+    private static void Bare(Border border, TextBlock text, byte[] ground, int width, int height, Drawing.Rectangle under)
     {
-        var (fill, edge, heavy) = ReadablePlacement.BareInk(mean, unevenness);
+        var (fill, edge, heavy, backing, _) = ReadablePlacement.BareInk(ground, width, height, under);
         var ink = new SolidColorBrush(fill);
         ink.Freeze();
         text.Foreground = ink;
-        text.Effect = Outline(4);
-        border.Effect = heavy ? Outline(6) : null;
-        border.Background = Brushes.Transparent;
-        border.Uid = "caption-outline";
+        text.Effect = Outline(3);
+        border.Effect = heavy ? Outline(backing ? 10 : 5) : null;
+        var soft = new SolidColorBrush(Color.FromArgb(backing ? (byte)190 : (byte)0, edge.R, edge.G, edge.B));
+        soft.Freeze();
+        border.Background = soft;
+        border.CornerRadius = new CornerRadius(backing ? 6 : 0);
+        border.Uid = backing ? "caption-backing" : "caption-outline";
 
         Effect Outline(double blur)
         {

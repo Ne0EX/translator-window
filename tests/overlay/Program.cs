@@ -16,6 +16,28 @@ using Forms = System.Windows.Forms;
 
 internal static class Program
 {
+    // Outlined lettering whose pale halo meets pale art at the box edge: the halo and the glyph it holds are kept as art,
+    // so the eraser rebuilds the whole box instead of leaving that glyph beside the Thai.
+    private static void CheckErasedHalo()
+    {
+        const int width = 120, height = 120;
+        var page = new byte[width * height * 4];
+        void Paint(int left, int top, int right, int bottom, byte shade)
+        {
+            for (int y = top; y < bottom; y++)
+                for (int x = left; x < right; x++) { int at = (y * width + x) * 4; page[at] = page[at + 1] = page[at + 2] = shade; page[at + 3] = 255; }
+        }
+        Paint(0, 0, width, height, 128);
+        Paint(40, 0, 52, 70, 255);
+        Paint(43, 50, 49, 70, 20);
+        Paint(66, 50, 76, 70, 20);
+        var erased = LetteringEraser.Erase(page, width, height, new Drawing.Rectangle(38, 46, 42, 28), System.Threading.CancellationToken.None);
+        Require(erased is not null, "Lettering over grey art must be erased.");
+        int glyph = ((60 - erased!.Bounds.Top) * erased.Bounds.Width + 46 - erased.Bounds.Left) * 4;
+        Require(Math.Abs(erased.Patch[glyph] - 128) < 40, "A glyph joined to art through its halo must not survive the erase.");
+        Console.WriteLine("PASS: lettering kept with art at the box edge is rebuilt with the whole box.");
+    }
+
     private static void CheckThaiWrapping()
     {
         var compactFonts = SubtitleOverlay.CaptionFontSizes().ToArray();
@@ -284,6 +306,7 @@ internal static class Program
         CheckVisibilityCommit();
         CheckLargeMaskGradient();
         CheckThaiWrapping();
+        CheckErasedHalo();
         SubtitleLayout.SelfCheck();
         ReadablePlacement.SelfCheck();
         CheckCometMarginIfAvailable();

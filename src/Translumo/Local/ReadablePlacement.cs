@@ -308,18 +308,59 @@ internal static class ReadablePlacement
             + Math.Pow(caption.Top + caption.Height / 2d - source.Top - source.Height / 2d, 2))
            / Math.Max(1, Math.Sqrt((double)source.Width * source.Width + (double)source.Height * source.Height));
 
-    // Bare Thai over art, inverted to its ground as the reader asked: near-black ink with a white outline on light, even
-    // ground; white ink with a black outline on dark, mid or busy ground, where a heavy outline does the reading.
-    internal static (Color Fill, Color Outline, bool Heavy) BareInk(double mean, double unevenness)
-        => mean >= 150 && unevenness <= 40 ? (Color.FromRgb(20, 20, 20), Colors.White, false)
-            : (Colors.White, Colors.Black, unevenness > 40);
+    // Bare Thai over art (user decision): fill and outline chosen from the ground under the text itself by WCAG contrast,
+    // against its typical patch and its worst tenth (8 px blocks, so thin lines and tone dots do not count as ground).
+    // A worst patch below 4.5:1 doubles the outline; below 2:1 for both inks the ground is too mixed and only a soft
+    // backing reads (last resort). Contrast is the chosen fill's worse ratio. Pixels are Bgra32.
+    internal static (Color Fill, Color Outline, bool Heavy, bool Backing, double Contrast) BareInk(byte[] pixels, int width, int height,
+        Rectangle text)
+    {
+        static double Linear(int channel) { double c = channel / 255d; return c <= .04045 ? c / 12.92 : Math.Pow((c + .055) / 1.055, 2.4); }
+        static double Luminance(Color c) => .2126 * Linear(c.R) + .7152 * Linear(c.G) + .0722 * Linear(c.B);
+        static double Ratio(double a, double b) => (Math.Max(a, b) + .05) / (Math.Min(a, b) + .05);
+        text.Intersect(new Rectangle(0, 0, width, height));
+        var blocks = new List<double>();
+        for (int y = text.Top; y < text.Bottom; y += 8)
+            for (int x = text.Left; x < text.Right; x += 8)
+            {
+                double sum = 0; int count = 0;
+                for (int by = y; by < Math.Min(y + 8, text.Bottom); by++)
+                    for (int bx = x; bx < Math.Min(x + 8, text.Right); bx++, count++)
+                    {
+                        int at = (by * width + bx) * 4;
+                        sum += .2126 * Linear(pixels[at + 2]) + .7152 * Linear(pixels[at + 1]) + .0722 * Linear(pixels[at]);
+                    }
+                blocks.Add(sum / count);
+            }
+        if (blocks.Count == 0) blocks.Add(1);
+        blocks.Sort();
+        double typical = blocks[blocks.Count / 2], darkest = blocks[blocks.Count / 10], lightest = blocks[blocks.Count - 1 - blocks.Count / 10];
+        var ink = Color.FromRgb(20, 20, 20);
+        double white = Math.Min(Ratio(1, typical), Ratio(1, lightest)), dark = Math.Min(Ratio(Luminance(ink), typical), Ratio(Luminance(ink), darkest));
+        double best = Math.Max(white, dark);
+        return dark > white ? (ink, Colors.White, best < 4.5, best < 2, best) : (Colors.White, Colors.Black, best < 4.5, best < 2, best);
+    }
 
     internal static void SelfCheck()
     {
-        Require(BareInk(240, 5) == (Color.FromRgb(20, 20, 20), Colors.White, false), "Light, even ground takes dark ink with a light outline.");
-        Require(BareInk(40, 10) == (Colors.White, Colors.Black, false), "Dark ground takes white ink with a dark outline.");
-        Require(BareInk(130, 10).Fill == Colors.White, "Mid ground takes white ink.");
-        Require(BareInk(200, 70) == (Colors.White, Colors.Black, true), "Busy ground takes white ink with a heavy dark outline.");
+        byte[] Ground(int size, Func<int, int, byte> shade)
+        {
+            var ground = new byte[size * size * 4];
+            for (int y = 0; y < size; y++)
+                for (int x = 0; x < size; x++) { int at = (y * size + x) * 4; ground[at] = ground[at + 1] = ground[at + 2] = shade(x, y); ground[at + 3] = 255; }
+            return ground;
+        }
+        var whole = new Rectangle(0, 0, 64, 64);
+        Require(BareInk(Ground(64, (_, _) => 240), 64, 64, whole) is { Fill.R: 20, Heavy: false, Backing: false }, "Light, even ground takes dark ink.");
+        Require(BareInk(Ground(64, (_, _) => 30), 64, 64, whole) is { Fill.R: 255, Heavy: false, Backing: false }, "Dark ground takes white ink.");
+        // A white smudge over light-grey art: the old mean/unevenness rule chose white here and the text vanished.
+        Require(BareInk(Ground(64, (x, _) => (byte)(x < 32 ? 255 : 190)), 64, 64, whole) is { Fill.R: 20, Contrast: > 4.5 },
+            "White smudges on light art take dark ink.");
+        Require(BareInk(Ground(64, (x, y) => (byte)(x % 3 == 0 ? 0 : 235)), 64, 64, whole).Fill.R == 20, "Thin dark lines do not darken the ground.");
+        Require(BareInk(Ground(64, (x, _) => (byte)(x < 32 ? 255 : 0)), 64, 64, whole) is { Backing: true, Heavy: true },
+            "Ground half white, half black reads only on a backing.");
+        Require(BareInk(Ground(64, (x, _) => (byte)(x < 32 ? 255 : 0)), 64, 64, new Rectangle(0, 0, 30, 64)).Fill.R == 20,
+            "Only the ground under the text counts.");
         const int width = 120, height = 120;
         var page = new byte[width * height * 4];
         Array.Fill(page, (byte)255);

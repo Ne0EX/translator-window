@@ -187,6 +187,10 @@ internal static class LetteringEraser
         if (busy)
         {
             outline = Contrast(fill);
+            return Whole();
+        }
+        ErasedLettering Whole()
+        {
             var whole = new byte[w * h * 4];
             // Feather the rebuilt box into the art over a few pixels so the clean area reads as toned, not as a plate.
             int feather = Math.Max(2, Math.Min(w, h) / 24);
@@ -245,6 +249,20 @@ internal static class LetteringEraser
         if (residual.Count > 0 && residual[residual.Count * 3 / 4] <= 30)
             for (int y = Math.Max(0, text.Top - bounds.Top); y < Math.Min(h, text.Bottom - bounds.Top); y++)
                 for (int x = Math.Max(0, text.Left - bounds.Left); x < Math.Min(w, text.Right - bounds.Left); x++) covered[y * w + x] = true;
+        // Strokes joined to art or a frame at the box edge are kept as art. Where that keeps more than a trace of the text
+        // box's own ink (outlined lettering whose halo meets the art), the Japanese would show around the Thai: clean the
+        // whole box as for busy art.
+        bool Kept(int x, int y)
+        {
+            int i = y * w + x, at = At(bounds.Left + x, bounds.Top + y), bg = i * 3;
+            return !covered[i] && Math.Max(Math.Abs(pixels[at] - background[bg]),
+                Math.Max(Math.Abs(pixels[at + 1] - background[bg + 1]), Math.Abs(pixels[at + 2] - background[bg + 2]))) >= 40;
+        }
+        int kept = 0;
+        for (int y = Math.Max(0, text.Top - bounds.Top); y < Math.Min(h, text.Bottom - bounds.Top); y++)
+            for (int x = Math.Max(0, text.Left - bounds.Left); x < Math.Min(w, text.Right - bounds.Left); x++)
+                if (Kept(x, y)) kept++;
+        if (kept * 20 > insideBefore) return Whole();
         var patch = new byte[w * h * 4];
         for (int y = 0; y < h; y++)
             for (int x = 0; x < w; x++)

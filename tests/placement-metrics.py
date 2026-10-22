@@ -66,7 +66,7 @@ def summarize(folder):
                 issues.append('ruled')
             if caption.get('fallbackReason') == 'readable-margin':
                 issues.append('margin')
-            if kind in ('caption-box', 'caption-rotated', 'caption-stack', 'caption-glass') or caption['background'].startswith('#FF'):
+            if kind in ('caption-box', 'caption-rotated', 'caption-stack', 'caption-glass', 'caption-backing') or caption['background'].startswith('#FF'):
                 patch = source[y0:y1, x0:x1].astype(np.int32)
                 if patch.size:
                     gradient = np.zeros_like(patch, dtype=bool)
