@@ -735,7 +735,6 @@ public sealed class SubtitleOverlay : Window
                 var trial = new List<Drawing.Rectangle>();
                 PlannedCaption[]? GrowRoomy(PlannedCaption[]? plan, Func<int, double, PlannedCaption?> fit)
                 {
-                    // Roomy tall balloons can reach the page body size without creating a larger body tier.
                     return plan is not null && plan[0].FontSize < baseline
                         && plan.Select((caption, block) => Roomy(indices[block], caption)).All(roomy => roomy)
                         ? SubtitleLayout.Grow(indices, plan[0].FontSize, baseline, fit, cancellationToken) ?? plan : plan;

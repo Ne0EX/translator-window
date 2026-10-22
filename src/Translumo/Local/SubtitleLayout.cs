@@ -36,8 +36,7 @@ internal static class SubtitleLayout
         "นี้", "นั้น", "โน้น", "ล่ะ", "ละ", "นะ", "น่ะ", "สิ", "ซิ", "ก็", "จ้ะ", "จ้า", "ครับ", "ค่ะ", "คะ",
         "เถอะ", "หรอก", "เลย", "ไหม", "มั้ย", "เหรอ", "ไง", "กัน", "ๆ", "เนี่ย", "แหละ", "โว้ย", "ขอรับ", "เจ้าค่ะ", "เจ้าคะ",
         "เปล่า" };
-    // These often close a phrase but can also open one (แล้ว as "then"). Keep those cuts available.
-    private static readonly HashSet<string> SoftParticles = new(StringComparer.Ordinal) {
+    private static readonly HashSet<string> AmbiguousParticles = new(StringComparer.Ordinal) {
         "จ๊ะ", "จ๋า", "บ้าง", "จัง", "หน่อย", "แล้ว" };
     // พระ and นัก are prefixes that make a word (พระ|นาม, นัก|วาด), never the end of a line.
     private static readonly HashSet<string> Proclitics = new(StringComparer.Ordinal) {
@@ -52,10 +51,10 @@ internal static class SubtitleLayout
         ends[0] = 1;
         for (int start = 0; start < word.Length; start++)
             if (ends[start] > 0)
-                foreach (string particle in Enclitics.Concat(SoftParticles))
+                foreach (string particle in Enclitics.Concat(AmbiguousParticles))
                     if (word.AsSpan(start).StartsWith(particle, StringComparison.Ordinal))
                         ends[start + particle.Length] = Math.Max(ends[start + particle.Length],
-                            Math.Min(ends[start], SoftParticles.Contains(particle) ? .5 : 1));
+                            Math.Min(ends[start], AmbiguousParticles.Contains(particle) ? .5 : 1));
         return ends[^1];
     }
 
@@ -69,8 +68,6 @@ internal static class SubtitleLayout
         return words;
     });
 
-    // Supplement system dictionary boundaries with whole lexemes. This is only a cost: narrow captions may still
-    // wrap between their existing tokens. Match complete adjacent words, never a substring inside another word.
     private static bool Compound(string before, string after)
     {
         int start = before.Length, end = 0;
@@ -118,7 +115,6 @@ internal static class SubtitleLayout
             || char.IsPunctuation(before[^1]) || char.IsPunctuation(after[0])) return 0;
         double particle = ParticlePenalty(after);
         if (particle >= 1 || Proclitics.Contains(before.Trim()) || Fragment(before) || Fragment(after) || NameEnd(after)) return 1;
-        // Dictionary membership and ambiguous particles are weaker evidence than a grammatical prohibition.
         return Math.Max(particle, Compound(before, after) ? .5 : .05);
     }
 
@@ -146,7 +142,6 @@ internal static class SubtitleLayout
         return null;
     }
 
-    // Reflow can fit at a larger size after a smaller trial fails; try the largest sizes first.
     internal static T[]? Grow<T>(IReadOnlyList<int> blocks, double size, double ceiling,
         Func<int, double, T?> fit, CancellationToken cancellationToken = default) where T : class
     {
