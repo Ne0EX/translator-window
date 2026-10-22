@@ -1,5 +1,5 @@
 using System;
-using System.Globalization;
+using System.Linq;
 using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
@@ -211,42 +211,74 @@ internal sealed record DisplayLettering(SourceCoverPlan Cover, Color Ink, Color 
         double blur = Math.Max(3, size * 0.18);
         // Stroke half-width and glow both lie outside the glyph advance; reserve them so fitting sees the painted extent.
         double pad = style.Effect == CaptionEffect.None ? 0 : Math.Ceiling(Math.Max(stroke / 2, blur / 2));
-        return new DisplayText {
+        var text = new OutlinedTextBlock {
             Tag = Cover,
             Text = value, FontFamily = new FontFamily(style.Typeface), FontWeight = style.Weight,
             FontSize = size, Foreground = fill, Padding = new Thickness(pad),
-            Stroke = new SolidColorBrush(style.EffectColor), StrokeWidth = stroke,
             Effect = style.Effect == CaptionEffect.None ? null : new DropShadowEffect { Color = style.EffectColor, BlurRadius = blur,
                 ShadowDepth = style.Effect == CaptionEffect.Shadow ? 2 : 0, Opacity = 0.95 },
             TextWrapping = TextWrapping.NoWrap, TextAlignment = TextAlignment.Center,
             Language = System.Windows.Markup.XmlLanguage.GetLanguage("th-TH")
         };
+        text.SetStroke(new SolidColorBrush(style.EffectColor), stroke);
+        return text;
+    }
+}
+
+/// <summary>Text with a crisp outline drawn behind its fill, as lettered comics stroke their type.</summary>
+internal sealed class OutlinedTextBlock : TextBlock
+{
+    internal Brush? Stroke { get; private set; }
+    internal double StrokeWidth { get; private set; }
+
+    public OutlinedTextBlock() => SizeChanged += (_, _) => DrawStroke();
+
+    internal void SetStroke(Brush? stroke, double width)
+    {
+        if (stroke is { CanFreeze: true, IsFrozen: false }) stroke.Freeze();
+        (Stroke, StrokeWidth) = (stroke, Math.Max(0, width));
+        DrawStroke();
     }
 
-    private sealed class DisplayText : TextBlock
+    // Each line as laid out, including the per-line offsets and line height a balloon fit sets.
+    internal Geometry BuildTextGeometry()
     {
-        public Brush Stroke { get; init; } = Brushes.Black;
-        public double StrokeWidth { get; init; }
-
-        public DisplayText() => SizeChanged += (_, _) => DrawStroke();
-
-        private void DrawStroke()
+        FormattedText Format(string value)
         {
-            if (StrokeWidth <= 0) { Background = null; return; }
-            var text = new FormattedText(Text, CultureInfo.GetCultureInfo("th-TH"), FlowDirection.LeftToRight,
+            var formatted = new FormattedText(value, Language.GetEquivalentCulture(), FlowDirection,
                 new Typeface(FontFamily, FontStyle, FontWeight, FontStretch), FontSize, Foreground,
                 VisualTreeHelper.GetDpi(this).PixelsPerDip) {
-                TextAlignment = TextAlignment.Center, MaxTextWidth = Math.Max(1, ActualWidth - Padding.Left - Padding.Right)
+                TextAlignment = TextAlignment, MaxTextWidth = Math.Max(1, ActualWidth - Padding.Left - Padding.Right)
             };
-            var geometry = text.BuildGeometry(new Point(Padding.Left, Padding.Top));
-            var drawing = new GeometryDrawing(null, new Pen(Stroke, StrokeWidth) { LineJoin = PenLineJoin.Round }, geometry);
-            drawing.Freeze();
-            var brush = new DrawingBrush(drawing) {
-                ViewboxUnits = BrushMappingMode.Absolute, Viewbox = new Rect(0, 0, Math.Max(1, ActualWidth), Math.Max(1, ActualHeight)),
-                ViewportUnits = BrushMappingMode.Absolute, Viewport = new Rect(0, 0, Math.Max(1, ActualWidth), Math.Max(1, ActualHeight)),
-                Stretch = Stretch.None
-            };
-            brush.Freeze(); Background = brush;
+            if (LineHeight > 0) formatted.LineHeight = LineHeight;
+            return formatted;
         }
+        string value = Text.Replace("\r", "");
+        if (TextEffects is not { Count: > 0 } effects || effects.All(effect => effect.Transform is null))
+            return Format(value).BuildGeometry(new Point(Padding.Left, Padding.Top));
+        var lines = value.Split('\n');
+        double lineHeight = LineHeight > 0 ? LineHeight : Format(value).Height / lines.Length;
+        var group = new GeometryGroup();
+        for (int line = 0, start = 0; line < lines.Length; start += lines[line++].Length + 1)
+        {
+            var geometry = Format(lines[line]).BuildGeometry(new Point(Padding.Left, Padding.Top + line * lineHeight));
+            geometry.Transform = effects.FirstOrDefault(effect => effect.PositionStart == start
+                && effect.PositionCount == lines[line].Length)?.Transform;
+            group.Children.Add(geometry);
+        }
+        return group;
+    }
+
+    private void DrawStroke()
+    {
+        if (Stroke is null || StrokeWidth <= 0 || ActualWidth <= 0 || ActualHeight <= 0) { Background = null; return; }
+        var drawing = new GeometryDrawing(null, new Pen(Stroke, StrokeWidth) { LineJoin = PenLineJoin.Round }, BuildTextGeometry());
+        drawing.Freeze();
+        var brush = new DrawingBrush(drawing) {
+            ViewboxUnits = BrushMappingMode.Absolute, Viewbox = new Rect(0, 0, ActualWidth, ActualHeight),
+            ViewportUnits = BrushMappingMode.Absolute, Viewport = new Rect(0, 0, ActualWidth, ActualHeight),
+            Stretch = Stretch.None
+        };
+        brush.Freeze(); Background = brush;
     }
 }
