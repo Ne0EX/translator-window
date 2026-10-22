@@ -4,7 +4,97 @@ Current context recovered and resumed 2026-10-22, Asia/Bangkok, from Claude's la
 
 QA practice is now indexed in [Reading QA practice](../../agents/reading-qa/README.md): workflow, replay/CLI commands, live recording, evidence, specialist grading and delegation. Use that guide for procedure and this handoff for current status and user decisions.
 
-## Current continuation: implemented fixes verified, acceptance gates open
+## Current checkpoint: three-manga GPT-6-Luna QA complete
+
+The user selected `gpt-6-luna` for this comparison and requested the same three
+manga as Claude's benchmark. This authorizes the necessary app restarts and Comet
+navigation for the live checks. The prior pending browser permission below is
+superseded for this run. Hy-MT2 remains the product translator; Luna is the QA
+reference through the existing replay worker boundary. Do not call Sonnet this run.
+
+Evidence is in `qa/live-luna-20261022/`. Its `plan.md`, `decisions.tsv`, runner
+scripts, build identity and benchmark input hashes are the resumable run record.
+The comparison uses the unchanged 85 saved scenes: cd-live7 26, sen-live 32,
+ty-live 27. Fresh live captures are separate evidence and do not establish
+identical navigation coverage or comparable translator latency.
+
+Live/replay binaries match at `79f7f85` (SHA-256 recorded in `build-identity.json`).
+Comic DAYS has 26 complete live exports, all passing accepted-render evidence
+checks. Senmanga has 32 complete exports, all passing. Tameshiyo has 26 complete
+exports from 27 requested steps; 25 pass the checker and one stacked name differs
+in whitespace across its displayed lines. Its characters are preserved, but the
+stack extends beyond the source frame. The failed check is retained. Flow screen
+21 repeatedly rejected translated results at the exact region-pixel guard and
+never completed; the lossy video cannot establish the differing pixel or bound.
+See `ty-live-audit.md` and `ty-navigation21.json` before proposing a fix. Do not
+relax that guard from the current evidence. All three raw and reconstructed videos
+are saved; original settings and the pre-existing app were restored. Comet is
+minimized, but its earlier tabs, scroll positions and focus were not restored.
+Both user-marked paragraph splits now have live proof in
+`live-paragraph-check.json`: Photo 1 has three ordered blocks, Photo 2 two;
+each preserves one canonical translation. This establishes grouping, not correct
+Thai meaning or final visual acceptance. Fixed scenes also retain the same requested
+blocks with both translators. Hy still places Photo 2's `อ้อ!` in the first block;
+the correction belongs at the start of the second. Its final name is intact on one
+line, so do not carry the earlier fixed-text `ซารา|เมะ` occurrence into this run.
+
+All six fixed-scene runs and all three comparison videos are complete, retaining
+170 source/render pairs. Existing view checks pass 26/26 Hy and 26/26 Luna for
+Comic DAYS, 32/32 Hy and 31/32 Luna for Senmanga, and 26/27 Hy and 25/27 Luna for
+Tameshiyo: 166/170 checks, three of six successful reports. These are processing
+assertions, not translation acceptance. Failures retained:
+
+- Senmanga Luna `view-00/2`: English navigation buttons become corrupt OCR with
+  a Japanese suffix; the model retains it and display sanitization removes it.
+- Tameshiyo Hy retry `view-26/7`: recognized text has a translation but no caption.
+- Tameshiyo Luna `view-09/5`: `皇后` remains Japanese even after the model retry;
+  display sanitization removes the meaningful word “empress.”
+- Tameshiyo Luna `view-26`: missing captions for regions 4 and 7. The report stops
+  at 4, so use the exhaustive caption-ID inventory to retain both omissions.
+
+Tameshiyo's first Hy attempt has 27 renders and two assertions but no final report
+because PowerShell terminated on native stderr; preserve it separately. The scoped
+runner fix passed its stderr/final-output/exit-code check. The final Hy tag is
+`live-luna-20261022-hy-retry`; the other two use `live-luna-20261022-hy`. The first
+attempt's other failure changed with different model output, not a product fix.
+The final Luna candidate uses
+`qa/live-luna-20261022-batch4/` and tag `live-luna-20261022-luna-batch4`, advertising
+up to four whole passages in one serial CLI call. Fake checks and a real four-item
+canonical smoke passed. The old one-passage attempt was deliberately superseded
+after nine diagnostic views, not memory-killed; preserve it without mixing grades.
+All 331 final comparison CLI calls and the smoke call returned without transport
+errors. Language validation remains distinct from JSON/ID validation. All nine
+specialist reports and 510 score rows are complete. The aggregate audit passed:
+85 scene/image hashes unchanged, 170 captured sources pixel-identical to their
+originals, six report/build identities and complete score schemas verified.
+OCR, bounds and passage membership/order/count match across translators on every
+view. Reviewers use GPT-6-Luna at max effort; reference translations use low
+effort. These unblinded same-family model grades do not establish human acceptance.
+See the [round results and evidence index](../../../../qa/live-luna-20261022/results.md)
+for all videos, grades, commands, strict failures and ranked next work. The guide
+updates also received a read-only command/provenance review with no actionable
+defects. This benchmark is complete; human/holdout acceptance, interactive
+integration and exact live compositor behavior remain unverified.
+
+Fresh Comic DAYS exports contain 21 visible OCR occurrences of 赤城; all matching
+captions contain อาคากิ. The first source/render crop was visually checked.
+`live-akagi-occurrences.json` preserves the inventory; repeated passages can reuse
+translations. This closes the earlier unrun live spelling observation, not overall
+name accuracy. Fixed replays leave the series delegate unset, so their name errors
+do not test the scoped Akagi correction. See the round `findings.md` for code and
+evidence links.
+
+Next work is ranked in the round `findings.md`: automatic reading-area/source
+selection, raw-pixel diagnosis of the missed live step, Thai meaning and paragraph
+allocation, then artwork plates and narrow-name placement. The same Ty view-19
+margin fallback persists with both translators. The user still expects automatic
+reading-area selection; the manual-crop prototype and rejected pixel filters do not
+satisfy that requirement. No product behavior changed during this benchmark.
+
+## Earlier continuation: implemented fixes verified, acceptance gates open
+
+This section preserves the checkpoint before the three-manga run above. Its then-open
+live/comparison tasks and browser permission are superseded only as stated above.
 
 The user authorized continuing Claude's work after context recovery and the shared
 QA guide. They then invoked `poteto-mode` and supplied two explicit split examples.

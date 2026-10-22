@@ -24,6 +24,22 @@ the declared scene inventory so a failed/missing view is not concealed. Sheets c
 around detected regions; inspect the original full source as well for detection misses.
 For joined captions use `captions[].text/lines` and region/passage IDs; a joined
 region's individual `translation` field can be empty without the caption being absent.
+For an omission claim, inspect the rendered pixels and list every caption with the
+matching `regionId`, including margin fallbacks. The existing `inspect_view.py`
+prints those captions beside each region and produces an annotated source/render pair:
+
+```powershell
+& $python "$qa/tools/inspect_view.py" $set 'trial-15' $tagA $tagB "$judge/inspect-15.jpg"
+```
+
+A replay assertion can stop at the first failed region in a view. To report all
+recognized regions without captions, compare every region ID with every
+`kind=caption` record. Keep that inventory separate from source-text coverage:
+undetected text has no region ID, and a margin caption is present even when its
+source bubble remains Japanese.
+Determine source type from the original pixels and bounds, not the OCR wording or
+fallback caption position. A genuine poem or genealogy chart can produce
+web-like nonsense and then appear in a margin; that is not proof of browser UI.
 
 Replay video is a labelled slideshow, normally six seconds per screen at 30 fps.
 Its crop trims browser chrome and outliers; use full diagnostics to judge those
@@ -77,6 +93,10 @@ denominator. Keep additional defect detail fields when useful. Screen 01 general
 maps to view-00 in replay, while live scorecards begin at 00; the manifest is the
 authority. Preserve reviewer/model identity, images actually inspected, count rules
 and uncertainty in a companion note or the existing round notes.
+Distinguish the translation model/effort from the reviewer model/effort. An agent
+opening images is a model review of pixels, not human review. Disclose visible
+translator labels and same-family reviewers; their scores are not independent
+human acceptance or a reference answer key.
 
 Use the common assignment template in [README](README.md#assignment-template-for-any-agent),
 then append the role row above and these requirements:
@@ -95,6 +115,10 @@ The coordinator checks coverage, JSON shape, ranges and concrete notes before us
 the grades. Some round-18 language graders read JSON only; retain that limitation
 when comparing their results. Inspect disputed defects and return incomplete review
 for completion rather than treating a completed agent job as complete grading.
+Derive every score row from the manifest's exact path; do not reconstruct screen
+numbers from memory. If a note describes another view, recheck both the note and
+its numeric scores against the correct pixels. Superseded candidate notes must not
+carry into a fresh output tag without reviewing that candidate's render.
 
 ## User rubric
 

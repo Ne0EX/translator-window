@@ -149,6 +149,11 @@ next **flow scroll**, then writes `video.mp4` at width 1080. Its default crop is
 whole recording. Capture-local and desktop crops may differ when the window is moved
 or when multiple displays are involved.
 
+The helper includes every layer file, including `phase: restored` records. Audit
+those intervals separately: the Senmanga October 22 tail displays a restored layer
+over footer content, which is not a newly accepted translation. A captioned final
+video frame alone cannot establish complete capture coverage.
+
 Inspect the start, a translated view, a navigation transition and the end. Check
 alignment, captions, legibility, duration and missing sections. Ordinary key actions
 are not used by this helper to hide layers; multiple layers may overlap until the

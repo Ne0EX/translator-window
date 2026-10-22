@@ -79,6 +79,12 @@ A sequence has `schemaVersion: 1` and at least two `trials`, each with `fixtureP
 For one scene use `--processing <scene.json>` instead of `--processing-sequence`.
 Retain the same report gate and artifact checks for direct invocations.
 
+The current replay factory leaves `LocalTranslator.Series` unset. Existing captured
+scene files do not restore the live window title, so these runs do not qualify
+series-specific term sheets or editor corrections. Keep their visible name errors
+in the grades and report this context limit. A title-qualified live check is separate
+evidence; do not silently add series data to a frozen comparison halfway through.
+
 ## Sonnet comparison and cache provenance
 
 Use the same build and scene set as the Hy-MT2 run. Set a fresh tag and log:
@@ -122,6 +128,73 @@ output line per balloon. It retries unusable replies and falls back to C# distri
 when line counts do not match. Keep `items`, raw `reply` and `stderr` logs. A CLI
 session limit is an interrupted run, not an empty successful translation. Do not
 change authentication or install another model to hide that failure.
+
+## GPT-6-Luna replay comparison
+
+The preserved [run-local adapter and helpers](../../../../qa/live-luna-20261022-batch4/)
+reuse the Sonnet worker's batching and JSON-lines product protocol, replacing its
+model call with `codex exec -m gpt-6-luna`. Calls use low effort, an ephemeral
+read-only CLI session, disabled tools, and a strict schema requiring exactly the
+requested IDs. Historical Sonnet cache inputs and loaded entries are cleared. The product's normal
+in-process passage cache can still reuse identical passages within a sequence. This
+is a QA adapter only; it does not add a remote translator to the product. Its
+inherited Sonnet prompt lacks series/glossary context, as the historical Sonnet
+prompt does.
+
+The adapter advertises a maximum batch of four whole passages. Each CLI call stays
+serial; up to four sibling passages share its prompt context. This differs from
+the historical Sonnet adapter's advertised parallelism of one and may change
+translation choices. Record that difference when comparing quality. The earlier
+single-passage Luna attempt was deliberately superseded after nine diagnostic
+views; its outputs remain separate and must not be mixed into this candidate.
+
+From the product checkout, run the fake subprocess check (it dispatches no model):
+
+```powershell
+$qaRun = Join-Path $qa 'live-luna-20261022-batch4'
+& $python (Join-Path $qaRun 'check_luna_worker.py')
+if ($LASTEXITCODE -ne 0) { throw 'Luna fake check failed' }
+```
+
+Run the 26/32/27 scenes, serially under the GPU lane (85 total):
+
+```powershell
+$gpuLane = Join-Path $product 'tests/gpu-lane.ps1'
+$benchmark = Join-Path $qaRun 'run-benchmark.ps1'
+foreach ($set in @('cd-live7', 'sen-live', 'ty-live')) {
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $gpuLane powershell -NoProfile -ExecutionPolicy Bypass -File $benchmark -Set $set -Translator luna
+    if ($LASTEXITCODE -ne 0) { throw "Luna benchmark failed for $set" }
+}
+```
+
+The runner fixes the output tag to `out-live-luna-20261022-$Translator-batch4` and
+refuses an existing target. It reuses the original run's recorded replay DLL, so
+both translators use the same build. The Hy baseline uses the original runner and
+tag `out-live-luna-20261022-hy`. For another run, use a fresh helper directory,
+unique output tag, isolated CLI logs and an explicitly identified replay DLL;
+preserve partial and failed outputs. The [four-passage smoke](../../../../qa/live-luna-20261022-batch4/identity.json)
+passed in one CLI call, including a joined passage, progressive index mapping and
+four canonical proofs. The fake check also covers exact keys, failure propagation
+and retrying only the malformed joined item. See the [batching review](../../../../qa/live-luna-20261022/batching-review.md)
+and [current results](../../../../qa/live-luna-20261022/results.md) for benchmark status.
+Metadata's `batchSize: 4` is the configured maximum; `request.txt` records actual
+items, including smaller final batches or retries. Metadata records the requested model, not the
+effective backend version. The smoke and its CLI startup/cold-warm conditions do not
+support a latency ranking.
+The inherited engine retries a reply containing Japanese/CJK text once and can
+then return a still-mixed reply. Exact JSON keys and nonblank strings do not prove
+Thai-only output. The October 22 Tameshiyo Luna run retained `皇后` after retry;
+the display sanitizer removed it and the joined-text check failed. Preserve such
+failures and inspect the raw reply, final captions and source meaning separately.
+
+Windows PowerShell 5 can turn native stderr into a terminating error under
+`$ErrorActionPreference = 'Stop'`, interrupting a replay before its final report is
+written. The current run-local runner scopes `Continue` to the native invocation,
+restores `Stop`, then checks the process exit code and report explicitly. A fake
+stderr/exit-7/final-output check covers this behavior. Tameshiyo's first Hy attempt
+retains 27 diagnostics but no final report; its fresh retry uses
+`out-live-luna-20261022-hy-retry`. Do not relabel the first attempt as a pass or
+overwrite it. See the round index for the retry outcome.
 
 ## Audit outputs and compare
 

@@ -10,7 +10,7 @@ practice against the scripts inspected on October 22, 2026.
 | Need | Read |
 |---|---|
 | Workflow, scope, handoff to another agent | This file |
-| Build, offline replay, Hy-MT2/Sonnet CLI, automated checks | [Replay and checks](replay.md) |
+| Build, offline replay, Hy-MT2/Sonnet/Luna CLI, automated checks | [Replay and checks](replay.md) |
 | Live driver, recording, exported layers, timings, video | [Live recording](live.md) |
 | Evidence, specialist prompts, schemas, scores, resolution | [Review and evidence](review.md) |
 | Current tasks, user decisions, unfinished work | [Implementation handoff](../../plans/reading-quality-tasks/implementation-handoff.md) |
@@ -41,8 +41,9 @@ The latest user instruction overrides an older rubric or historical example.
    on baseline and candidate. Inspect pixels as well as metrics. Repair actionable
    regressions before integration; preserve existing failures and frozen expectations.
 5. **Integrate and compare.** Record the integrated binary identity. When a full
-   comparison is requested, replay all three manga with Hy-MT2 and Sonnet using the
-   same build and inputs, then generate judge sheets and comparison video. Commit a
+   comparison is requested, replay all three manga with Hy-MT2 and the reference
+   translator selected by the user (historically Sonnet) using the same build and
+   inputs, then generate judge sheets and comparison video. Commit a
    verified implementation round when authorized; do not push or release by default.
 6. **Record live when the scope calls for it.** Follow [live.md](live.md) under the
    current live-run authorization. A live read becomes the next batch of evidence.
