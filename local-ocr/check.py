@@ -804,20 +804,12 @@ def check_visual_paragraphs():
     for detected, recognized in zip(events[0]['detected'], final['regions']):
         assert worker.passage_metadata(detected) == worker.passage_metadata(recognized)
         assert all(detected[key] == recognized[key] for key in ('x', 'y', 'width', 'height', 'sourceAssociationId'))
-    # One sentence running on across the gap (評価5はくだらない|出来栄え) is restored to the detector region.
+    # One sentence running on across the gap (評価5はくだらない|出来栄え) stays two lobes of one passage: translated
+    # whole, its Thai distributed (the reader marks a merged two-lobe balloon as a split error).
     run_on = SimpleNamespace(recognize=lambda crops: ['くだらない'] * (len(crops) - 1) + ['出来栄え'])
-    events = []
-    rejoined = worker.process_image(image, 'ja', None, detector, lambda: run_on, True, events.append)['regions']
-    assert [tuple(b[key] for key in ('x', 'y', 'width', 'height')) for b in rejoined] == [(65, 90, 245, 190)], rejoined
-    assert 'passageId' not in rejoined[0] and 'paragraphOf' not in events[0]['detected'][0]
-    # Inside a larger passage the rejoined pair keeps the passage, renumbered.
-    lobe = dict(x=70, y=100, width=20, height=20, passageId='joined:0:0', passageOrder=0, passageCount=3)
-    source = dict(x=100, y=100, width=150, height=160)
-    pair = [dict(x=220, y=100, width=80, height=160, paragraphOf=source, passageId='joined:0:0', passageOrder=1, passageCount=3),
-            dict(x=100, y=100, width=50, height=160, paragraphOf=source, passageId='joined:0:0', passageOrder=2, passageCount=3)]
-    nested = worker.rejoin_paragraphs(image, [lobe, *pair], lambda: run_on)
-    assert [(b['x'], b['width'], b['passageOrder'], b['passageCount']) for b in nested] == [(70, 20, 0, 2), (100, 150, 1, 2)], nested
-    assert all('paragraphOf' not in b for b in nested)
+    lobes = worker.process_image(image, 'ja', None, detector, lambda: run_on)['regions']
+    assert [tuple(b[key] for key in ('x', 'y', 'width', 'height')) for b in lobes] == expected, lobes
+    assert len({b['passageId'] for b in lobes}) == 1 and all('paragraphOf' not in b for b in lobes)
 
     ruby = original.copy()
     for top in range(105, 250, 14):
@@ -873,7 +865,7 @@ def check_visual_paragraphs():
     blocks = worker.visual_regions(stepped, [dict(x=115, y=55, width=60, height=285)])
     assert [tuple(b[key] for key in ('x', 'y', 'width', 'height')) for b in blocks] == [
         (120, 60, 50, 76), (120, 230, 50, 104)], 'Rejecting paragraph evidence must retain the vertical contour path.'
-    print('PASS: closed visual paragraphs retain ordered passage metadata and ruby; a sentence running on across the gap is rejoined; ordinary spacing, punctuation, crossed ink, transformed inputs and open containers stay unsplit.')
+    print('PASS: closed visual paragraphs retain ordered passage metadata and ruby; a sentence running on across the gap stays two lobes of one passage; ordinary spacing, punctuation, crossed ink, transformed inputs and open containers stay unsplit.')
 
 
 def check_grouped_lobes():
@@ -947,6 +939,34 @@ def check_outlined_heading():
             cv2.rectangle(lattice, (x, y - 50 * row), (x+60, y+40 - 50 * row), (0, 0, 0), 3)
     assert not worker.outlined_regions(lattice, []), 'A window lattice is rows of holes, not outlined lettering.'
     print('PASS: repeated slanted outline interiors rectify once without changing the source; isolated pairs and lattices stay excluded.')
+
+
+def check_stepped_lobes():
+    import cv2
+    import numpy as np
+    import worker
+
+    def page(ovals, columns):
+        image = np.full((440, 440, 3), 255, np.uint8)
+        for center, axes in ovals:
+            cv2.ellipse(image, center, (axes[0] + 3, axes[1] + 3), 0, 0, 360, (0, 0, 0), -1)
+        for center, axes in ovals:
+            cv2.ellipse(image, center, axes, 0, 0, 360, (255, 255, 255), -1)
+        for left, top, glyphs in columns:
+            for index in range(glyphs):
+                image[top + index * 26:top + index * 26 + 20, left:left + 20] = 0
+        return image
+    # Two lobes whose columns step at the waist (ふるさとへ戻ります。| 大切にしてくださって…): the straight cut between the
+    # waist's corners clips the lower lobe's first glyphs, so the lettering is split by whole columns.
+    lobes = page([((270, 150), (75, 115)), ((160, 280), (95, 125))],
+                 [(285, 70, 6), (250, 70, 6), (190, 170, 7), (155, 170, 7), (120, 170, 7)])
+    split = worker.visual_regions(lobes, [dict(x=115, y=65, width=195, height=330)])
+    assert [(b['x'], b['y'], b['width'], b['height']) for b in split] == [(250, 70, 55, 150), (120, 170, 90, 176)], split
+    assert len({b['passageId'] for b in split}) == 1 and [b['passageOrder'] for b in split] == [0, 1]
+    # One oval whose sentence has a short first line (縁談は | 断わられたことに…) stays one region.
+    oval = page([((200, 200), (110, 150))], [(240, 90, 3), (205, 90, 8), (170, 90, 8), (135, 90, 7)])
+    assert len(worker.visual_regions(oval, [dict(x=130, y=85, width=135, height=215)])) == 1
+    print("PASS: lobes whose columns step at a waist split by whole columns into one passage; a short first line stays.")
 
 
 def check_inpainting():
@@ -1054,6 +1074,7 @@ def main():
         check_visual_paragraphs()
         check_grouped_lobes()
         check_separate_balloons()
+        check_stepped_lobes()
         check_inpainting()
         return
     if not args.model or not args.image:

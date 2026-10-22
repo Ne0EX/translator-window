@@ -1112,6 +1112,51 @@ def wide_gap(gaps):
 assert wide_gap([(0, 8), (20, 27), (40, 72), (90, 97)]) and not wide_gap([(0, 8), (20, 28), (40, 47)])
 
 
+def column_sides(ink, distance, total):
+    """The lettering split by whole columns at a cut: each column goes to the side most of its ink lies on. None unless the
+    columns form two runs (one lobe's columns, then the other's), each of two full columns at least (a sentence's short
+    first or last line in one balloon is a single column) and a real share of the lettering."""
+    edges = np.flatnonzero(np.diff(np.r_[False, ink.any(axis=0), False]))
+    columns = list(zip(edges[::2], edges[1::2]))
+    signs = [np.mean(distance[:, a:b][ink[:, a:b]]) > 0 for a, b in columns]
+    if len(columns) < 4 or sum(first != second for first, second in zip(signs, signs[1:])) != 1:
+        return None
+    glyph = float(np.median([b - a for a, b in columns]))
+    # The cut may clip a glyph at a column's end; a stroke longer than a glyph across it is lettering bridging the neck.
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(np.uint8(ink))
+    crossing = np.unique(labels[ink & (np.abs(distance) <= 2)])
+    if any(max(stats[label, 2], stats[label, 3]) > 1.5 * glyph for label in crossing if label):
+        return None
+    if any(sum(b - a >= .65 * glyph for (a, b), sign in zip(columns, signs) if sign == side) < 2 for side in (True, False)):
+        return None
+    positive = np.zeros_like(ink)
+    for (a, b), sign in zip(columns, signs):
+        positive[:, a:b] = sign
+    sides = (ink & positive, ink & ~positive)
+    return sides if all(np.count_nonzero(side) >= total * .15 for side in sides) else None
+
+
+def stepped_columns(ink):
+    """Two lobes of one balloon: neighbouring lettering columns whose tops or bottoms jump by a glyph and a half, where
+    one lobe's columns end and the other's begin (a plain oval's columns shorten a little at a time). Only a cue: the
+    outline's waist still decides the cut."""
+    edges = np.flatnonzero(np.diff(np.r_[False, ink.any(axis=0), False]))
+    columns = [(start, stop) for start, stop in zip(edges[::2], edges[1::2])]
+    if len(columns) < 4:
+        return False
+    glyph = float(np.median([stop - start for start, stop in columns]))
+    spans = [(rows[0], rows[-1]) for start, stop in columns if stop - start >= .65 * glyph
+             for rows in [np.flatnonzero(ink[:, start:stop].any(axis=1))]]
+    return glyph >= 8 and any(abs(a[0] - b[0]) >= 1.5 * glyph or abs(a[1] - b[1]) >= 1.5 * glyph
+                              for a, b in zip(spans, spans[1:]))
+
+
+_lobe = lambda top: np.pad(np.ones((60, 10), bool), ((top, 40 - top), (2, 2)))
+assert stepped_columns(np.hstack([_lobe(0), _lobe(0), _lobe(40), _lobe(40)])), "Two lobes' columns step"
+assert not stepped_columns(np.hstack([np.pad(np.ones((60 - 4 * abs(i - 2), 10), bool), ((2 * abs(i - 2), 2 * abs(i - 2) + 40), (2, 2)))
+                                      for i in range(5)]))
+
+
 def _paragraph_bounds(ink):
     def runs(mask):
         edges = np.flatnonzero(np.diff(np.r_[False, mask, False]))
@@ -1307,6 +1352,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
                & (silhouette[y-y0:y-y0+height, x-x0:x-x0+width] != 0))
         source_closed = not open_support and (_paper_clip is None or _paper_clip[3])
         paragraphs = _paragraph_bounds(ink) if source_closed else None
+        stepped = source_closed and not paragraphs and stepped_columns(ink)
         if not diagonal:
             # Recognition separators can hide an offset neck inside one former child.
             # Use only actual lettering inside this observed connected contour.
@@ -1318,7 +1364,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
                     tx, ty, tw, th = cv2.boundingRect(np.uint8(part_ink))
                     ink_boxes.append((bx+tx, by+ty, tw, th))
             diagonal = any(b[0]+b[2] <= a[0] for a, b in zip(ink_boxes, ink_boxes[1:]))
-        if diagonal or _corners or paragraphs:
+        if diagonal or _corners or paragraphs or stepped:
             contour = max(contours, key=cv2.contourArea)
             hull = cv2.convexHull(contour, returnPoints=False)
             try:
@@ -1337,7 +1383,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
             lengths = np.hypot(*edges.T)
             if lengths[np.abs(edges).min(axis=1) <= 2].sum() >= .9*lengths.sum() or len(corners) > 6:
                 paragraphs = None
-        if diagonal or _corners or paragraphs:
+        if diagonal or _corners or paragraphs or stepped:
             yy, xx = np.indices(ink.shape)
             paper_y, paper_x = np.nonzero(silhouette)
             total_ink = np.count_nonzero(ink)
@@ -1382,64 +1428,74 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
             if not paragraphs and not steps and not 2 <= len(corners) <= 16:
                 result.append(region)
                 continue
-            for a, b in steps or [(a, b) for index, a in enumerate(corners) for b in corners[index+1:]]:
-                dx, dy = b-a
-                length = float(np.hypot(dx, dy))
-                if not steps and not min(sw, sh)*.15 <= length <= max(sw, sh)*.7:
-                    continue
-                distance = ((xx+x-x0-a[0])*dy - (yy+y-y0-a[1])*dx)/length
-                sides = (ink & (distance > 0), ink & (distance < 0))
-                if any(np.count_nonzero(side) < 16 for side in sides):
-                    continue
-                if np.any(ink & (abs(distance) <= (2 if steps else max(2, length*.04)))):
-                    # A line through lettering is a narrower neck that vetoes a wider clear cut only when it
-                    # divides the lettering; one that clips a column's last glyph runs from a corner to a tail.
-                    if all(np.count_nonzero(side) >= total_ink*.15 for side in sides):
-                        shortest_neck = min(shortest_neck, length)
-                    continue
-                shortest_neck = min(shortest_neck, length)
-                # A neck pinches: each lobe is wider along the cut than the cut itself. Two columns of one
-                # balloon (a thought cloud's scallops give it concave corners) only have a full-height gap.
-                # Lobes joined along a wide, shallow notch pinch less: 1.33x the cut suffices (a scalloped cloud reaches 1.30).
-                across = ((paper_x-a[0])*dy - (paper_y-a[1])*dx)/length
-                along = ((paper_x-a[0])*dx + (paper_y-a[1])*dy)/length
-                spans = [np.ptp(along[side]) for side in (across > 0, across < 0) if np.any(side)]
-                # Two speakers' sentences in one balloon of two shallow lobes: the cut also runs through a lettering
-                # gap far wider than the spacing between columns, so 1.1x the cut suffices. A thought cloud's even
-                # scallops (more than six notches) never count.
-                vertical_cut = abs(dx) < abs(dy)
-                clear_gap = np.min(distance[sides[0]]) - np.max(distance[sides[1]])
-                gaps = column_gaps(ink, 0 if vertical_cut else 1)
-                spacing = sorted(stop - start for start, stop in gaps)
-                grouped = (len(corners) <= 6 and wide_gap(gaps)
-                           and clear_gap >= max(12, 2.5 * spacing[len(spacing) // 2 - (len(spacing) % 2 == 0)]))
-                if not steps and any(span * (.9 if grouped else .75) < length for span in spans):
-                    continue
-                lettering = []
-                for side in sides:
-                    tx, ty, tw, th = cv2.boundingRect(np.uint8(side))
-                    lettering.append((x+tx, y+ty, tw, th))
-                positive, negative = lettering
-                # Reading order: the right lobe first when the lobes sit side by side; the upper box first when
-                # stepped narration boxes stack.
-                if negative[0]+negative[2] <= positive[0]:
-                    positive_first = True
-                elif positive[0]+positive[2] <= negative[0]:
-                    positive_first = False
-                elif positive[1]+positive[3] <= negative[1]:
-                    positive_first = True
-                elif negative[1]+negative[3] <= positive[1]:
-                    positive_first = False
-                else:
-                    continue
-                lettering = [positive, negative] if positive_first else [negative, positive]
-                shortest_clear = min(shortest_clear, length)
-                if lettering not in candidates:
-                    candidates.append(lettering)
-                    candidate_lines.append((a, b, positive_first))
-                    # A step cut that leaves box-shaped pieces beats one that leaves an L.
-                    candidate_pinch.append(sum(np.count_nonzero(side) / (np.ptp(paper_x[side])+1) / (np.ptp(paper_y[side])+1)
-                                               for side in (across > 0, across < 0)) if steps else min(spans) / length)
+            # Whole columns per side only when no clean cut stands: a waist whose straight cut clips the lower lobe's
+            # first glyphs (stepped lobes).
+            for columnwise_pass in (False, True):
+                if columnwise_pass and (candidates or not stepped or steps):
+                    break
+                for a, b in steps or [(a, b) for index, a in enumerate(corners) for b in corners[index+1:]]:
+                    dx, dy = b-a
+                    length = float(np.hypot(dx, dy))
+                    if not steps and not min(sw, sh)*.15 <= length <= max(sw, sh)*.7:
+                        continue
+                    distance = ((xx+x-x0-a[0])*dy - (yy+y-y0-a[1])*dx)/length
+                    sides = (ink & (distance > 0), ink & (distance < 0))
+                    if any(np.count_nonzero(side) < 16 for side in sides):
+                        continue
+                    if np.any(ink & (abs(distance) <= (2 if steps else max(2, length*.04)))):
+                        # Two lobes whose columns step at the waist: the straight cut clips the lower lobe's first glyphs,
+                        # but each whole column lies on one side; the pinch test below still decides.
+                        if columnwise_pass and (columnwise := column_sides(ink, distance, total_ink)) is not None:
+                            sides = columnwise
+                        else:
+                            # A line through lettering is a narrower neck that vetoes a wider clear cut only when it
+                            # divides the lettering; one that clips a column's last glyph runs from a corner to a tail.
+                            if all(np.count_nonzero(side) >= total_ink*.15 for side in sides):
+                                shortest_neck = min(shortest_neck, length)
+                            continue
+                    shortest_neck = min(shortest_neck, length)
+                    # A neck pinches: each lobe is wider along the cut than the cut itself. Two columns of one
+                    # balloon (a thought cloud's scallops give it concave corners) only have a full-height gap.
+                    # Lobes joined along a wide, shallow notch pinch less: 1.33x the cut suffices (a scalloped cloud reaches 1.30).
+                    across = ((paper_x-a[0])*dy - (paper_y-a[1])*dx)/length
+                    along = ((paper_x-a[0])*dx + (paper_y-a[1])*dy)/length
+                    spans = [np.ptp(along[side]) for side in (across > 0, across < 0) if np.any(side)]
+                    # Two speakers' sentences in one balloon of two shallow lobes: the cut also runs through a lettering
+                    # gap far wider than the spacing between columns, so 1.1x the cut suffices. A thought cloud's even
+                    # scallops (more than six notches) never count.
+                    vertical_cut = abs(dx) < abs(dy)
+                    clear_gap = np.min(distance[sides[0]]) - np.max(distance[sides[1]])
+                    gaps = column_gaps(ink, 0 if vertical_cut else 1)
+                    spacing = sorted(stop - start for start, stop in gaps)
+                    grouped = (len(corners) <= 6 and wide_gap(gaps)
+                               and clear_gap >= max(12, 2.5 * spacing[len(spacing) // 2 - (len(spacing) % 2 == 0)]))
+                    if not steps and any(span * (.9 if grouped else .75) < length for span in spans):
+                        continue
+                    lettering = []
+                    for side in sides:
+                        tx, ty, tw, th = cv2.boundingRect(np.uint8(side))
+                        lettering.append((x+tx, y+ty, tw, th))
+                    positive, negative = lettering
+                    # Reading order: the right lobe first when the lobes sit side by side; the upper box first when
+                    # stepped narration boxes stack.
+                    if negative[0]+negative[2] <= positive[0]:
+                        positive_first = True
+                    elif positive[0]+positive[2] <= negative[0]:
+                        positive_first = False
+                    elif positive[1]+positive[3] <= negative[1]:
+                        positive_first = True
+                    elif negative[1]+negative[3] <= positive[1]:
+                        positive_first = False
+                    else:
+                        continue
+                    lettering = [positive, negative] if positive_first else [negative, positive]
+                    shortest_clear = min(shortest_clear, length)
+                    if lettering not in candidates:
+                        candidates.append(lettering)
+                        candidate_lines.append((a, b, positive_first))
+                        # A step cut that leaves box-shaped pieces beats one that leaves an L.
+                        candidate_pinch.append(sum(np.count_nonzero(side) / (np.ptp(paper_x[side])+1) / (np.ptp(paper_y[side])+1)
+                                                   for side in (across > 0, across < 0)) if steps else min(spans) / length)
             # Neutral paper touching the viewport proves no continuation. Only an
             # observed lettering-partition neck makes an open association unresolved.
             if open_support and shortest_clear < float('inf'):
@@ -1491,19 +1547,18 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
                 if not paragraphs or shortest_clear != shortest_neck:
                     result.append(region)
                     continue
+                # Each group is a lobe of one passage: a sentence running on across the gap is still translated whole
+                # and its Thai distributed over the lobes (the reader wants the lobes split).
                 lettering = [(x+bx, y+by, bw, bh) for bx, by, bw, bh in paragraphs]
-                # Recognition may rejoin a sentence that runs on across the gap; both groups name what to restore.
-                joins = [region, region]
             # Several clear cuts (a three-lobe balloon, or a neck plus a tail): take the deepest pinch; the recursion
             # below finds any further neck inside each lobe.
             else:
                 best = max(range(len(candidates)), key=lambda index: candidate_pinch[index])
                 lettering = candidates[best]
-                joins = [None]*len(lettering)
             # Revisit only source-verified children, bounded by the passage budget.
             # A nested neck may expose a third lobe; recognition cuts alone cannot.
             if candidates and shortest_clear == shortest_neck and _depth < 4:
-                children, joins = [], []
+                children = []
                 a, b, positive_first = candidate_lines[best]
                 yy_support, xx_support = np.indices(silhouette.shape)
                 distance_support = (xx_support-a[0])*(b[1]-a[1]) - (yy_support-a[1])*(b[0]-a[0])
@@ -1513,16 +1568,14 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
                     partition = silhouette & np.uint8(distance_support > 0 if positive else distance_support < 0)
                     parts = visual_regions(image, [child], _depth+1, (x0, y0, partition, source_closed))
                     children.extend((part['x'], part['y'], part['width'], part['height']) for part in parts)
-                    joins.extend(part.get('paragraphOf') for part in parts)
                 if len(children) > 16:
                     result.append(region)
                     continue
                 lettering = children
             # Paper that runs on into the art (a balloon touching white areas) is still a whole, visible balloon; only a
             # balloon cut by the view edge may continue out of sight and stays unresolved.
-            for order, (box, join) in enumerate(zip(lettering, joins)):
+            for order, box in enumerate(lettering):
                 result.append(dict(zip(('x', 'y', 'width', 'height'), map(int, box)), vertical=True,
-                                   **({'paragraphOf': join} if join is not None else {}),
                                    passageId=f'joined:{x}:{y}', passageOrder=order, passageCount=len(lettering),
                                    membershipEvidence='Unknown' if open_support and clipped_view else 'ObservedContainerConnection', membershipConfidence='Unknown' if open_support and clipped_view else 'Confirmed',
                                    containerCompleteness=('Incomplete' if clipped_view else 'Unknown') if open_support else 'Complete', sourceEvidenceBounds=list(map(int, [x0+sx, y0+sy, sw, sh]))))
@@ -1636,52 +1689,6 @@ def recognition_images(image, region):
     return group
 
 
-def runs_on(first, second):
-    """A paragraph gap is no sentence end when the first group stops on a comma, or on a plain or te form that a noun
-    opening the second group continues (評価5はくだらない|出来栄えだったぜ, 大きくなって|実の父を)."""
-    first, second = first.strip(), second.strip()
-    if not first or not second:
-        return False
-    head = '\u4e00' <= second[0] <= '\u9fff' or '\u30a1' <= second[0] <= '\u30fa'
-    return first[-1] in '、,，' or (first[-1] in 'いうくぐすつぬぶむるたてで' and head)
-
-
-assert all(runs_on(a, b) for a, b in [('ざっと〔成績表の〕評価5はくだらない', '出来栄えだったぜ☆'),
-    ('あの子が大きくなって', '実の父を殺したのが私だと知ったら...'), ('お前たちも踊れ、', 'さあ。')])
-assert not any(runs_on(a, b) for a, b in [('ザラメにしては意外っていうか', 'あ!変って事じゃなくて!'),
-    ('また描いてよ', '楽しみにしてるからさ'), ('大学卒業してこっち戻ってきたと思ったら', 'いつまでもダラダラ'),
-    ('天皇が殺されたのだ!', 'たとえ相手が子供でも'), ('誰もが納得する方に天皇になっていただかないと。', 'もめごとのもとになる。')])
-
-
-def rejoin_paragraphs(image, regions, get_recognizer):
-    """Restore the region a paragraph split cut mid-sentence; recognition is the only evidence of the sentence end."""
-    pairs = [index for index, (a, b) in enumerate(zip(regions, regions[1:]))
-             if a.get('paragraphOf') is not None and a['paragraphOf'] is b.get('paragraphOf')]
-    if pairs:
-        # shortcut: kept groups are recognized again later; cache texts if paragraph splits become common.
-        groups = [recognition_images(image, regions[index+offset]) for index in pairs for offset in (0, 1)]
-        crops = [crop for group in groups for crop in group]
-        texts = [text for offset in range(0, len(crops), 32) for text in get_recognizer().recognize(crops[offset:offset+32])]
-        if len(texts) != len(crops) or any(not isinstance(text, str) for text in texts):
-            raise ValueError("Local manga recognizer returned invalid text.")
-        cursor, joined = 0, []
-        for group in groups:
-            joined.append(''.join(texts[cursor:cursor+len(group)]))
-            cursor += len(group)
-        for index, first, second in reversed(list(zip(pairs, joined[::2], joined[1::2]))):
-            if not runs_on(first, second):
-                continue
-            source = regions[index]['paragraphOf']
-            if regions[index]['passageCount'] == 2:
-                regions[index:index+2] = [source]
-            else:
-                regions[index:index+2] = [dict(regions[index], **{key: source[key] for key in ('x', 'y', 'width', 'height')})]
-                members = [region for region in regions if region.get('passageId') == regions[index]['passageId']]
-                for order, member in enumerate(members):
-                    member.update(passageOrder=order, passageCount=len(members))
-    return [{key: value for key, value in region.items() if key != 'paragraphOf'} for region in regions]
-
-
 def over_art(image, x, y, width, height):
     """True unless the 3-pixel ring around the box is one light paper colour (balloon interiors keep their own cover)."""
     full_height, full_width = image.shape[:2]
@@ -1728,7 +1735,7 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
     regions = detector.detect(image)
     if language == "ja":
         regions = split_chart_regions(image, regions)
-        regions = rejoin_paragraphs(image, visual_regions(image, regions), get_recognizer)
+        regions = visual_regions(image, regions)
     height, width = image.shape[:2]
     regions = annotate_source_evidence(image, regions)
     regions, reused = reconcile_known_regions(regions, known, width, height)
