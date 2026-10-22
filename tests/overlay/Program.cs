@@ -36,6 +36,18 @@ internal static class Program
         int glyph = ((60 - erased!.Bounds.Top) * erased.Bounds.Width + 46 - erased.Bounds.Left) * 4;
         Require(Math.Abs(erased.Patch[glyph] - 128) < 40, "A glyph joined to art through its halo must not survive the erase.");
         Console.WriteLine("PASS: lettering kept with art at the box edge is rebuilt with the whole box.");
+
+        // Black glyphs ringed in thick white over dark art are mostly lighter than their ring, like a balloon, but they are
+        // lettering to erase; a white balloon interior far from its few glyphs is still left alone.
+        Paint(0, 0, width, height, 60);
+        for (int x = 30; x < 90; x += 20) { Paint(x, 30, x + 16, 90, 255); Paint(x + 5, 35, x + 11, 85, 15); }
+        Require(LetteringEraser.Erase(page, width, height, new Drawing.Rectangle(30, 30, 56, 60), System.Threading.CancellationToken.None)
+            is not null, "White-outlined lettering over dark art must be erased.");
+        Paint(20, 20, 100, 100, 255);
+        Paint(55, 55, 60, 65, 15);
+        Require(LetteringEraser.Erase(page, width, height, new Drawing.Rectangle(25, 25, 70, 70), System.Threading.CancellationToken.None)
+            is null, "A box over a light balloon interior must not rebuild it from the dark ring.");
+        Console.WriteLine("PASS: haloed lettering over dark art is erased; a light balloon interior is not.");
     }
 
     private static void CheckThaiWrapping()
@@ -309,6 +321,7 @@ internal static class Program
         CheckErasedHalo();
         SubtitleLayout.SelfCheck();
         ReadablePlacement.SelfCheck();
+        InpaintedArt.SelfCheck();
         CheckCometMarginIfAvailable();
         Console.WriteLine("Subtitle geometry checks passed.");
         if (args.Contains("--vertical"))

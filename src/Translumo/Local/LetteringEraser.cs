@@ -117,7 +117,28 @@ internal static class LetteringEraser
                 int at = At(bounds.Left + x, bounds.Top + y), bg = (y * w + x) * 3;
                 if (Luma(pixels[at], pixels[at + 1], pixels[at + 2]) > Luma(background[bg], background[bg + 1], background[bg + 2]) + 15) lighter++;
             }
-        if (lighter * 20 > w * h * 9) return null;
+        if (lighter * 20 > w * h * 9 && !Halo()) return null;
+        // Dark glyphs ringed in a light outline over art are mostly lighter than their ring too, but every light pixel
+        // hugs dark ink; a balloon's light interior lies far from it.
+        bool Halo()
+        {
+            int reach = Math.Max(4, Math.Min(w, h) / 8);
+            var dark = new int[(w + 1) * (h + 1)];
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++)
+                    dark[(y + 1) * (w + 1) + x + 1] = (ink[y * w + x] < 0 ? 1 : 0)
+                        + dark[y * (w + 1) + x + 1] + dark[(y + 1) * (w + 1) + x] - dark[y * (w + 1) + x];
+            int near = 0;
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++)
+                {
+                    int at = At(bounds.Left + x, bounds.Top + y), bg = (y * w + x) * 3;
+                    if (Luma(pixels[at], pixels[at + 1], pixels[at + 2]) <= Luma(background[bg], background[bg + 1], background[bg + 2]) + 15) continue;
+                    int x0 = Math.Max(0, x - reach), y0 = Math.Max(0, y - reach), x1 = Math.Min(w, x + reach + 1), y1 = Math.Min(h, y + reach + 1);
+                    if (dark[y1 * (w + 1) + x1] - dark[y0 * (w + 1) + x1] - dark[y1 * (w + 1) + x0] + dark[y0 * (w + 1) + x0] > 0) near++;
+                }
+            return near * 10 >= lighter * 9;
+        }
         int InkInsideText()
         {
             int count = 0;
