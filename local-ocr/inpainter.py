@@ -11,7 +11,8 @@ MODEL_URL = "https://huggingface.co/dreMaz/AnimeMangaInpainting/resolve/main/lam
 MODEL_SHA256 = "11d30fbb3000fb2eceae318b75d9ced9229d99ae990a7f8b3ac35c8d31f2c935"
 # The receptive field must see past the lettering: each crop carries this much page around the masked box.
 CONTEXT = 0.6
-MAX_SIDE = 1024
+# At 1024 LaMa's working memory pushed a 6 GB GPU past its limit beside the translator (pages 28-35 s); 512 costs ~0.5 PSNR.
+MAX_SIDE = 512
 
 
 def build_generator(torch):
