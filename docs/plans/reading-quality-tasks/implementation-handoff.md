@@ -28,6 +28,7 @@ suite (15/15) passed at `9ecb68b`; `322e843` changed only the OCR worker and pas
 | `9ecb68b` | LaMa works at most 512 px (`MAX_SIDE`), down from 1024: the 1024 working memory made the 6 GB GPU spill. |
 | `322e843` | The worker releases PyTorch's cached LaMa blocks after each page (`empty_cache`, < 10 ms): live peak 5.74 → 5.46 GB, mean 5.10 → 4.55 GB. |
 | `8739e12` | The ONNX manga-ocr returns free CUDA arena regions once per batch (encoder and first decoder steps): offline spare pool 0.59 → 0.14–0.29 GB with identical text. Live run p vs o: peak 5.46 → 5.16 GB, mean while reading 4.80 → 4.39 GB, per-page completion times unchanged. |
+| `d3c5177` | A block's chosen caption, not the auto fit it superseded, is the obstacle for later blocks: kj/ty 3/27 しかし column left the side box. Live 2026-10-24 a/b/c (ty 13, cd 26, sen 33 views): remaining side-box items are ty 8/27 tree labels and ty 18/27 (cover unresolved), comic-days and senmanga web page text, and sen 翌朝 in a narrow balloon (also before this fix). |
 
 Codex's uncommitted policy-7 attempt is preserved on branch `codex/policy7-wip` (`b02db9c`); only its stroke idea
 was adopted.
