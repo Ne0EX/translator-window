@@ -85,8 +85,14 @@ internal static class CanonicalChecks
                 int publications = 0;
                 await Invalid(async () => { await translator.TranslatePassagesAsync(new[] { Region(failure, null, 0, 1, 0) }, "ja-comic", "th", default,
                     _ => { publications++; return Task.CompletedTask; }); });
-                Require(publications == 0 && translator.CanonicalCacheState.Entries == 0 && translator.CanonicalCacheState.Inflight == 0, "Malformed/limit output published or cached");
+                // A passage whose own proof validated is shown on arrival; a later transport fault still fails and caches nothing.
+                bool lateFault = failure is "canon-duplicate" or "canon-mismatch";
+                Require(publications <= (lateFault ? 1 : 0) && translator.CanonicalCacheState.Entries == 0 && translator.CanonicalCacheState.Inflight == 0, "Malformed/limit output published or cached");
             }
+            var watch = System.Diagnostics.Stopwatch.StartNew(); long publishedAt = -1;
+            await translator.TranslatePassagesAsync(new[] { Region("canon-slow", null, 0, 1, 0) }, "ja-comic", "th", default,
+                _ => { publishedAt = watch.ElapsedMilliseconds; return Task.CompletedTask; });
+            Require(publishedAt >= 0 && watch.ElapsedMilliseconds - publishedAt >= 250, "A finished passage waited for the rest of its request");
             await Translate(Source("runtime-change")); calls = Calls();
             File.AppendAllText(asset, "changed asset"); await Translate(Source("runtime-change"));
             Require(Calls() == calls + 1, "Changed model asset reused stale worker/cache");

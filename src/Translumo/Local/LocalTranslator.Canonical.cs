@@ -50,6 +50,8 @@ public sealed partial class LocalTranslator
         internal required CanonicalSourcePassage Source;
         internal required int SourceBytes;
         internal readonly TaskCompletionSource<CanonicalTranslation> Completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Set when this passage's own validated progress arrives, before the rest of its request finishes.
+        internal readonly TaskCompletionSource<CanonicalTranslation> Staged = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal int Waiters;
         internal CanonicalBatch? Batch;
     }
@@ -104,28 +106,24 @@ public sealed partial class LocalTranslator
             result.Add(reused);
             if (progress is not null) await progress(reused).ConfigureAwait(false);
         }
-        for (int offset = 0; offset < bindings.Count;)
-        {
-            int count = Math.Min(Math.Clamp(Parallelism, 1, 4), bindings.Count - offset);
-            var batch = bindings.Skip(offset).Take(count).ToArray();
-            var values = await TranslateCanonicalBatchAsync(batch.Select(binding => binding.Source).ToArray(), source, target, token).ConfigureAwait(false);
-            for (int index = 0; index < count; index++)
+        // One request per group lets the worker refill its slots as passages finish, and each passage is published as it
+        // arrives instead of waiting for the slowest of its group. Groups stay well under the shared inflight limit.
+        foreach (var batch in bindings.Chunk(CanonicalPendingLimit / 4))
+            await TranslateCanonicalBatchAsync(batch.Select(binding => binding.Source).ToArray(), source, target, token, async (index, translation) =>
             {
                 token.ThrowIfCancellationRequested();
                 var binding = batch[index];
-                var value = new CanonicalPassageResult(values[index], binding.RegionIndices, binding.SourceOrders, binding.AssociationId);
+                var value = new CanonicalPassageResult(translation, binding.RegionIndices, binding.SourceOrders, binding.AssociationId);
                 result.Add(value);
                 if (progress is not null) await progress(value).ConfigureAwait(false);
-            }
-            offset += count;
-        }
+            }).ConfigureAwait(false);
         // Results follow the view's passage order regardless of which were reused or translated.
         var position = all.Select((binding, at) => (binding.RegionIndices[0], at)).ToDictionary(item => item.Item1, item => item.at);
         return result.OrderBy(item => position.GetValueOrDefault(item.RegionIndices[0], int.MaxValue)).ToImmutableArray();
     }
 
     private async Task<ImmutableArray<CanonicalTranslation>> TranslateCanonicalBatchAsync(IReadOnlyList<CanonicalSourcePassage> passages,
-        string source, string target, CancellationToken token)
+        string source, string target, CancellationToken token, Func<int, CanonicalTranslation, Task>? staged = null)
     {
         ArgumentNullException.ThrowIfNull(passages);
         ArgumentException.ThrowIfNullOrWhiteSpace(source); ArgumentException.ThrowIfNullOrWhiteSpace(target);
@@ -162,7 +160,7 @@ public sealed partial class LocalTranslator
                 {
                     _canonicalOrder.Remove(cached.Position); _canonicalOrder.AddLast(cached.Position);
                     var hit = new CanonicalWork { Key = key, Source = passage, SourceBytes = 0, Waiters = 1 };
-                    hit.Completion.SetResult(cached.Value); work.Add(hit); continue;
+                    hit.Completion.SetResult(cached.Value); hit.Staged.SetResult(cached.Value); work.Add(hit); continue;
                 }
                 if (!_canonicalPending.TryGetValue(key, out var pending))
                 {
@@ -178,6 +176,18 @@ public sealed partial class LocalTranslator
         bool canceled = false;
         try
         {
+            if (staged is not null)
+            {
+                var waiting = work.Select((item, index) => (item.Staged.Task, index)).ToList();
+                while (waiting.Count != 0)
+                {
+                    var done = await Task.WhenAny(waiting.Select(entry => entry.Task)).WaitAsync(token).ConfigureAwait(false);
+                    int at = waiting.FindIndex(entry => entry.Task == done);
+                    int index = waiting[at].index; waiting.RemoveAt(at);
+                    await staged(index, await done.ConfigureAwait(false)).ConfigureAwait(false);
+                }
+            }
+            // The whole request must still finish and validate; a late failure ends the session as before.
             var values = await Task.WhenAll(work.Select(item => item.Completion.Task)).WaitAsync(token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested(); return values.ToImmutableArray();
         }
@@ -203,9 +213,12 @@ public sealed partial class LocalTranslator
         {
             var inputs = batch.Work.Select(item => item.Source).ToArray();
             var reply = await TranslateRequestAsync(inputs.Select(input => input.SourceText).ToArray(), source, target,
-                null, batch.Cancellation.Token, null, inputs).ConfigureAwait(false);
+                null, batch.Cancellation.Token, null, inputs, (index, text, proof) =>
+                    batch.Work[index].Staged.TrySetResult(CanonicalValue(inputs[index], source, target, text, proof))).ConfigureAwait(false);
             if (reply.CanonicalProofs is null || reply.CanonicalProofs.Length != inputs.Length || !Digest(reply.ActiveConfigurationIdentity)) throw InvalidResponse();
-            var values = inputs.Select((input, index) => CanonicalValue(input, source, target, reply.Translations[index], reply.CanonicalProofs[index])).ToArray();
+            // Keep the instance already shown on arrival, so later reuse returns the very translation on screen.
+            var values = inputs.Select((input, index) => batch.Work[index].Staged.Task.IsCompletedSuccessfully ? batch.Work[index].Staged.Task.Result
+                : CanonicalValue(input, source, target, reply.Translations[index], reply.CanonicalProofs[index])).ToArray();
             lock (_canonicalLock)
             {
                 _canonicalConfiguration = reply.ActiveConfigurationIdentity;
@@ -215,7 +228,7 @@ public sealed partial class LocalTranslator
                     var item = batch.Work[index];
                     _canonicalPending.Remove(item.Key); _canonicalPendingBytes -= item.SourceBytes;
                     if (item.Waiters > 0 && !batch.Cancellation.IsCancellationRequested) RememberCanonical(item.Key, values[index]);
-                    item.Completion.TrySetResult(values[index]);
+                    item.Completion.TrySetResult(values[index]); item.Staged.TrySetResult(values[index]);
                 }
             }
         }
@@ -228,7 +241,7 @@ public sealed partial class LocalTranslator
                 foreach (var item in batch.Work)
                 {
                     _canonicalPending.Remove(item.Key); _canonicalPendingBytes -= item.SourceBytes;
-                    item.Completion.TrySetException(error);
+                    item.Completion.TrySetException(error); item.Staged.TrySetException(error);
                 }
             }
         }

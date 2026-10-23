@@ -87,7 +87,8 @@ def summarize(folder):
         'total_interruptions_after_complete': sum(view['interruptions_after_complete'] for view in views),
         'peak_total_mb': max((view['peak_total_mb'] or 0 for view in views), default=None),
         'peak_gpu_mem_mb': max((view['peak_gpu_mem_mb'] or 0 for view in views), default=None),
-        'mean_gpu_util': round(statistics.mean(view['mean_gpu_util'] for view in views if view['mean_gpu_util'] is not None), 1)}}
+        'mean_gpu_util': round(statistics.mean(view['mean_gpu_util'] for view in views if view['mean_gpu_util'] is not None), 1)
+                         if any(view['mean_gpu_util'] is not None for view in views) else None}}
     (folder / 'live-metrics.json').write_text(json.dumps(report, indent=1), encoding='utf-8')
     return report
 

@@ -34,6 +34,8 @@ $evidence = if ($Evidence) { $Evidence } else { Join-Path $AppRoot ".cache\live-
 $settings = Join-Path $env:LOCALAPPDATA "TranslumoLocal\settings.json"
 $backup = "$settings.live-qa-backup"
 New-Item -ItemType Directory -Force $Out, $evidence | Out-Null
+# The resource sampler is a background job with its own working directory, so it needs an absolute path.
+$Out = (Resolve-Path $Out).Path
 Get-ChildItem $evidence -File | Remove-Item
 if (Test-Path $settings) { Copy-Item $settings $backup -Force }
 $env:DOTNET_ROOT = Join-Path $root ".tools\dotnet"

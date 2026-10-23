@@ -53,7 +53,7 @@ public sealed partial class LocalTranslator : IDisposable
 
     private async Task<TranslationReply> TranslateRequestAsync(IReadOnlyList<string> texts, string source, string target,
         Func<int, string, Task>? progress, CancellationToken token, IReadOnlyList<string>? contexts,
-        IReadOnlyList<CanonicalSourcePassage>? canonical = null)
+        IReadOnlyList<CanonicalSourcePassage>? canonical = null, Action<int, string, JsonElement>? passageReady = null)
     {
         ArgumentNullException.ThrowIfNull(texts);
         if (contexts is not null && (contexts.Count != texts.Count
@@ -84,7 +84,7 @@ public sealed partial class LocalTranslator : IDisposable
                 : JsonSerializer.Serialize(new { texts, source, target, contexts, progress = true, series });
             await process.StandardInput.WriteLineAsync(request).ConfigureAwait(false);
             await process.StandardInput.FlushAsync().ConfigureAwait(false);
-            var responseTask = ReadResponseAsync(process, texts.Count, progress, token, canonical is not null);
+            var responseTask = ReadResponseAsync(process, texts.Count, progress, token, canonical is not null, passageReady);
             _pendingResponse = responseTask;
             var response = await responseTask.WaitAsync(token).ConfigureAwait(false);
             if (ReferenceEquals(_pendingResponse, responseTask)) _pendingResponse = null;
@@ -117,7 +117,8 @@ public sealed partial class LocalTranslator : IDisposable
     }
 
     private async Task<TranslationReply> ReadResponseAsync(Process process, int count,
-        Func<int, string, Task>? progress, CancellationToken callerToken, bool canonical = false)
+        Func<int, string, Task>? progress, CancellationToken callerToken, bool canonical = false,
+        Action<int, string, JsonElement>? passageReady = null)
     {
         var received = new string?[count];
         var seen = new bool[count];
@@ -190,7 +191,9 @@ public sealed partial class LocalTranslator : IDisposable
             {
                 if (!root.TryGetProperty("canonical", out var proof) || proof.ValueKind != JsonValueKind.Object) throw InvalidResponse();
                 progressProofs![responseIndex] = proof.Clone();
-                continue; // Canonical results publish only after the complete transport/final proof validates.
+                // Each passage is shown once its own proof validates; caching still waits for the final reply.
+                passageReady?.Invoke(responseIndex, translation, progressProofs[responseIndex]!.Value);
+                continue;
             }
             if (callbackError is null && !callerToken.IsCancellationRequested)
             {
