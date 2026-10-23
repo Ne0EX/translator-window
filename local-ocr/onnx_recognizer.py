@@ -32,6 +32,10 @@ ORT_RUNTIME_ERRORS = (
     ort.capi.onnxruntime_pybind11_state.EngineError,
     ort.capi.onnxruntime_pybind11_state.Fail,
 )
+# Return free CUDA arena regions after a run; otherwise a dense page's growth stays reserved beside the translator.
+# Applied once per batch (encoder, first decoder steps): shrinking on every beam step costs ~0.15 s per page.
+SHRINK = ort.RunOptions()
+SHRINK.add_run_config_entry("memory.enable_memory_arena_shrinkage", "gpu:0")
 
 
 class _BeamHypotheses:
@@ -208,7 +212,7 @@ class OnnxMangaRecognizer:
         return (np.stack(next_sequences), np.asarray(next_scores, dtype=np.float32).reshape(batch, beams),
                 np.asarray(sources, dtype=np.int64))
 
-    def _run_bound(self, session, cpu_inputs, device_inputs):
+    def _run_bound(self, session, cpu_inputs, device_inputs, shrink=False):
         binding = session.io_binding()
         for name, value in cpu_inputs.items():
             binding.bind_cpu_input(name, value)
@@ -217,7 +221,7 @@ class OnnxMangaRecognizer:
         binding.bind_output("logits", "cpu")
         for name in self.present_names:
             binding.bind_output(name, "cuda")
-        session.run_with_iobinding(binding)
+        session.run_with_iobinding(binding, SHRINK if shrink else None)
         values = binding.get_outputs()
         return values[0].numpy()[:, -1, :], list(values[1:])
 
@@ -250,7 +254,7 @@ class OnnxMangaRecognizer:
         for _ in range(EXPECTED_GENERATION["max_length"] - 1):
             if past is None:
                 logits, present = self._run_bound(
-                    self.decoder_init, {"input_ids": sequences}, {"encoder_hidden_states": hidden},
+                    self.decoder_init, {"input_ids": sequences}, {"encoder_hidden_states": hidden}, True,
                 )
             else:
                 device_inputs = {"encoder_hidden_states": hidden}
@@ -258,6 +262,7 @@ class OnnxMangaRecognizer:
                 logits, present = self._run_bound(
                     self.decoder_with_past,
                     {"input_ids": sequences[:, -1:], "beam_indices": sources}, device_inputs,
+                    sequences.shape[1] == 2,  # The first cached step frees the previous batch's past.
                 )
             sequences, beam_scores, sources = self._advance(logits, sequences, beam_scores, finished)
             if all(item.done for item in finished):
@@ -304,7 +309,7 @@ class OnnxMangaRecognizer:
                 binding = self.encoder.io_binding()
                 binding.bind_cpu_input("pixel_values", pixels)
                 binding.bind_output(self.encoder.get_outputs()[0].name, "cuda")
-                self.encoder.run_with_iobinding(binding)
+                self.encoder.run_with_iobinding(binding, SHRINK)
                 finished = self._generate_cuda(binding.get_outputs()[0])
             else:
                 hidden = self.encoder.run(None, {"pixel_values": pixels})[0]
