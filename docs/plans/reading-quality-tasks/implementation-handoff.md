@@ -27,7 +27,7 @@ suite (15/15) passed at `9ecb68b`; `322e843` changed only the OCR worker and pas
 | `59f4a8e` | Up to 16 canonical passages per worker request; each passage is shown once its own proof validates (no more waiting for the slowest of a group of four). Also live-qa sampler absolute path and live-metrics without GPU samples. |
 | `9ecb68b` | LaMa works at most 512 px (`MAX_SIDE`), down from 1024: the 1024 working memory made the 6 GB GPU spill. |
 | `322e843` | The worker releases PyTorch's cached LaMa blocks after each page (`empty_cache`, < 10 ms): live peak 5.74 → 5.46 GB, mean 5.10 → 4.55 GB. |
-| (next) | The ONNX manga-ocr returns free CUDA arena regions once per batch (encoder and first decoder steps): spare pool after 12 pages 0.59 → 0.14–0.29 GB, same text, same time. Not yet measured live. |
+| `8739e12` | The ONNX manga-ocr returns free CUDA arena regions once per batch (encoder and first decoder steps): offline spare pool 0.59 → 0.14–0.29 GB with identical text. Live run p vs o: peak 5.46 → 5.16 GB, mean while reading 4.80 → 4.39 GB, per-page completion times unchanged. |
 
 Codex's uncommitted policy-7 attempt is preserved on branch `codex/policy7-wip` (`b02db9c`); only its stroke idea
 was adopted.
