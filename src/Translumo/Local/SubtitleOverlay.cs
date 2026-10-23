@@ -1582,6 +1582,9 @@ public sealed class SubtitleOverlay : Window
                     }
                     else planned = Choose(i, translation, planned);
                 }
+                // Later blocks avoid this block's chosen caption, not the fit it superseded (kj 3/27: a box replacing a fit
+                // left the fit's paper blocked, and the narrow column between had no room).
+                autoPlans[i] = planned;
                 if (planned is null) marginIndices.Add(i);
                 else
                 {
