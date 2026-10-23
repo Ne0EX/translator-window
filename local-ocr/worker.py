@@ -1800,6 +1800,9 @@ def main():
                 return
             inpainter = Inpainter(path, device=os.environ.get("LOCAL_OCR_DEVICE", "auto"))
         attach_inpainting(image, regions, inpainter, inpainted)
+        if inpainter.device == "cuda":
+            # LaMa's cached working blocks (~0.7 GB at 512) would otherwise stay reserved beside the translator until the next page.
+            inpainter.torch.cuda.empty_cache()
 
     def get_recognizer():
         nonlocal recognizer
