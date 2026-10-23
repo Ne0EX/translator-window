@@ -63,3 +63,44 @@ a second cap still fails. Not reproduced under the trace, so the trigger stays u
 - LaMa on CPU, off the GPU entirely, if its latency is acceptable once deferred.
 - Keep 4 translator slots busy: refill slots as passages finish instead of awaiting whole chunks.
 - Remeasure on undimmed pages first; the dimmed spread exaggerates the inpainting load.
+
+## Undimmed remeasure and the fix (2026-10-23, later)
+
+The user closed the share dialog; runs `live-20261023i` (old code), `k` (per-passage publishing, LaMa 1024),
+`l` (LaMa weights hidden), `m` (LaMa GPU 512) and `n` (LaMa CPU 512) read the same 古事記 pages 1–27 (brightness
+153–188). `k` stalled on two pages (> 40 s) and was cut short.
+
+| Run | Median first caption | Median whole page | Worst page | Peak GPU | OCR worker RAM |
+|---|---|---|---|---|---|
+| i: LaMa 1024 | 6.3 s | 12.2 s | 34.6 s | not sampled | — |
+| k: LaMa 1024, `59f4a8e` | — | — | > 40 s | 5.90 GB | 4.1–4.5 GB |
+| l: no LaMa | 3.6 s | 9.0 s | 15.2 s | 4.46 GB | 2.5 GB |
+| m: LaMa GPU 512 | 4.1 s | 9.1 s | 16.3 s | 5.74 GB | 3.1 GB |
+| n: LaMa CPU 512 | 4.3 s | 9.7 s | 20.3 s | 4.49 GB | 3.6 GB |
+
+Offline, OCR + LaMa on these white pages take 0.4–6 s per page; LaMa inpaints 0–10 regions per page (not 17/20 as on
+dimmed pages). The live slowdown at 1024 was memory, not compute: GPU at 100% with memory pinned at the 6 GB limit
+while Hy-MT2 produced one passage every 1–5 s. `59f4a8e` (per-passage publishing) works but cannot help while
+memory spills. `9ecb68b` makes 512 the default.
+
+## Inpainting candidate bench (`../qa/inpaint-bench/`)
+
+`collect.py` takes the boxes the worker inpaints today (58 on 13 white pages, page area only) and the same box sizes
+moved onto text-free art (57, true pixels known). `bench.py <backend>` runs one candidate per process through the
+product's crop/context code; `score.py` writes `report.json` and `sheet.html` (all crops side by side).
+
+| Backend | Crop median | Page median / worst | Extra GPU | PSNR | Screentone ratio |
+|---|---|---|---|---|---|
+| torch LaMa GPU 1024 | 0.12 s | 0.5 / 1.7 s | +2.9 GB | 22.8 | 0.92 |
+| torch LaMa GPU 512 | 0.10 s | 0.4 / 1.0 s | +1.3 GB | 22.3 | 0.88 |
+| torch LaMa CPU 1024 | 1.8 s | 7.3 / 28 s | 0 | 22.9 | 0.92 |
+| torch LaMa CPU 512 | 1.2 s | 4.3 / 10 s | 0 | 22.3 | 0.88 |
+| LaMa ONNX int8 / fp16 CPU (fixed 512) | 2.1 s | 7.2 / 21 s | 0 | 21.9 / 22.3 | 0.80 / 0.81 |
+| LaMa ONNX dynamic CPU / GPU | 1.8 / 0.37 s | 7.8 / 1.3 s | 0 / +2.2 GB | 19.3 | 0.82 |
+| MI-GAN CPU / GPU | 0.92 / 0.06 s | 3.2 / 0.2 s | 0 / +1.1 GB | 18.8 | 0.82 |
+| LaMa-Dilated (Qualcomm, CelebA-HQ) CPU / GPU | 1.07 / 0.19 s | 3.9 / 0.7 s | 0 / +1.5 GB | 16.4 | 0.34 |
+| Moebius GPU (15 crops) | 11.6 s | — | +5.2 GB | 25.8 (LaMa 29.5 on the same 15) | 0.84 |
+
+By eye: MI-GAN and Moebius invent figures in empty balloons; Moebius leaves glyph-like strokes. Not run: ASUKA
+(FLUX.1-Fill-dev 12B, non-commercial weights). Read, not implemented: WACV 2024 layout-guided inpainting (needs a
+trained refinement network, no released weights). Downloads are in `models/inpainting-bench/` (not shipped).

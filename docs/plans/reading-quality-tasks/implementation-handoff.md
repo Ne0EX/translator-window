@@ -4,10 +4,11 @@ Updated 2026-10-23, Asia/Bangkok. The current checkpoint below takes precedence 
 
 QA practice is now indexed in [Reading QA practice](../../agents/reading-qa/README.md): workflow, replay/CLI commands, live recording, evidence, specialist grading and delegation. Use that guide for procedure and this handoff for current status and user decisions.
 
-## Current checkpoint (2026-10-23): live speed bottleneck, consult pending
+## Current checkpoint (2026-10-23): live speed fixed, GPU memory reduction next
 
-Product `implement/reading-product` at `1a53224` (plus this documentation), not pushed. The last full check suite
-(15/15) passed at `ed91c03`; `1a53224` changed only the translator worker and passed `local-model/check.py`.
+The project is now called **Tsuzuki** (formerly Translumo Local); code, assemblies and paths keep the old names until
+the user asks. Product `implement/reading-product` at `9ecb68b` (plus this documentation), not pushed. The full check
+suite (15/15) passed at `9ecb68b`.
 
 ### Committed since round 19
 
@@ -23,6 +24,8 @@ Product `implement/reading-product` at `1a53224` (plus this documentation), not 
 | `b1e948f` | Free text off clean paper always gets its contrasting outline. |
 | `ed91c03` | In a balloon, place the Thai on its source's centre first (fixed sen 11, ty 12 top lobe). |
 | `1a53224` | A capped native decode is retried once at repeat penalty 1.3 (a live session had ended on one capped passage). |
+| `59f4a8e` | Up to 16 canonical passages per worker request; each passage is shown once its own proof validates (no more waiting for the slowest of a group of four). Also live-qa sampler absolute path and live-metrics without GPU samples. |
+| `9ecb68b` | LaMa works at most 512 px (`MAX_SIDE`), down from 1024: the 1024 working memory made the 6 GB GPU spill. |
 
 Codex's uncommitted policy-7 attempt is preserved on branch `codex/policy7-wip` (`b02db9c`); only its stroke idea
 was adopted.
@@ -43,22 +46,59 @@ comic-days 26/26 Hy-MT2 and 26/26 Sonnet; senmanga 32/32 and 32/32; tameshiyo 25
 "ขอแปลข้อความต่อไปนี้เป็นภาษาญี่ปุ่น", view-26 budget overrun since fixed) and 26/27 Sonnet. Videos `../qa/r21-video`.
 No full round since `b1e948f`/`ed91c03`.
 
-### Live test 2026-10-23 and the bottleneck
+### Live speed: what was found and fixed
 
-See [live-gpu-bottleneck.md](implementation-evidence/live-gpu-bottleneck.md). In short: with inpainting a page takes
-8–28 s to finish, without it 5–6.5 s; the cause is GPU contention between the OCR worker (manga-ocr + LaMa) and
-Hy-MT2 on the 6 GB laptop GPU, not runaway decodes. All measured pages were dimmed by Comet's open share dialog
-(worst case). The user is consulting Codex on the optimization; do not implement a fix before that decision.
+Full record: [live-gpu-bottleneck.md](implementation-evidence/live-gpu-bottleneck.md). Same 古事記 white pages
+(undimmed, after the user closed Comet's share dialog):
+
+| Setup | Median whole page | Worst page | Peak GPU (6 GB card) |
+|---|---|---|---|
+| LaMa at 1024 (old default) | 12.2 s | 34.6 s, two pages > 40 s | 5.87–5.90 GB (spills) |
+| No inpainting | 9.0 s | 15.2 s | 4.46 GB |
+| **LaMa at 512 (now default)** | **9.1 s** | 16.3 s | 5.74 GB |
+| LaMa on CPU at 512 | 9.7 s | 20.3 s | 4.49 GB |
+
+The cause was LaMa's resident working memory pushing the GPU past 6 GB, after which every stage (OCR, Hy-MT2) slowed
+3–5×; LaMa's own compute is only 0–1.6 s per page. Codex's design package (defer LaMa after translation) was
+reviewed: right ownership idea, but deferral alone keeps the memory resident, so it was not implemented.
+
+Inpainting model bench (offline, 58 real + 57 known-truth crops, `../qa/inpaint-bench/`): current torch LaMa with
+the dreMaz manga weights won on quality. MI-GAN and Moebius invent objects in empty balloons; Moebius and ASUKA
+(FLUX.1-Fill 12B, non-commercial) are far too heavy for 6 GB; LaMa ONNX int8/fp16 are not faster on CPU and smooth
+screentone; Qualcomm LaMa-Dilated ships only CelebA-HQ face weights (PSNR 16.4, screentone ratio 0.34). The WACV 2024
+layout-guided inpainting paper needs a trained refinement net with no released weights; its split-by-layout idea may
+help the ty 24/27 border-crossing box later.
+
+### Limitations now
+
+- GPU headroom is thin: 5.74 of 6 GB. Any other GPU user (games, video, Comet's own rendering) can tip it back into
+  spilling; CPU LaMa is the measured fallback (+4–7 s on heavy pages).
+- LaMa at 512 costs about 0.5 dB PSNR and some screentone texture (ratio 0.88 vs 0.92); not yet judged by the user
+  on real pages.
+- Per-process GPU memory is not visible on Windows WDDM; component sizes beyond LaMa are estimates.
+- Live timings come from one 13-page book (古事記); first caption median rose from 3.6 s (no LaMa) to 4.1 s.
+- System RAM: the app needs about 6–7 GB with LaMa; a background live-qa job was killed once for low memory, so run
+  live-qa in the foreground.
+
+### Next steps (experiments, in order)
+
+1. Memory breakdown: start each component alone (llama-server, OCR detector + manga-ocr, LaMa) and record what it
+   adds, replacing estimates.
+2. Run the same LaMa weights inside the OCR worker's existing ONNX Runtime (own export, not training), dropping the
+   PyTorch CUDA runtime from the worker; must match torch output on the bench before it counts.
+3. If more headroom is needed: run LaMa only after the page's translations finish and release its cache between pages.
+4. Then, with a JA/TH grading round: a smaller Hy-MT2 quantization (Q6_K / Q5_K_M, saves 0.5–0.65 GB).
+5. Future mobile port: LaMa's FFT layers do not run on phone NPUs; the dilated variant would need manga weights.
 
 ### Open items
 
-- Optimization design (consult pending), then remeasure on undimmed pages once the user closes the dialog.
 - ty 18/27 poem: region 16 OCR is garbage (grey archaic verse with furigana); region 18 goes to the margin because
   its box overlaps 16 by 24 px. Needs real OCR work.
 - ty 24/27 torn box: "แต่ว่า..." crosses into the panel below; splitting off the lone しかし… is not solved.
 - ty 12/27 region 1 (意富美!助けて! | 僕っ) not split: 僕っ is a single column.
 - sen 14 "คำชม": white space (black mark). ty 27 天皇。 under the dimming layer: no caption.
 - Hy-MT2 meaning errors and prompt leaks.
+- No full replay round since `b1e948f`/`ed91c03`; caption/art quality at 512 not graded live.
 - Colibri (github JustVugg/colibri, MoE engine) is a possible future translator; untested.
 
 ## Earlier checkpoint: three-manga GPT-6-Luna QA complete
