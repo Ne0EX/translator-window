@@ -156,6 +156,21 @@ def check_native_client():
             assert tokenize[2] == {
                 'content': '父→子🙂', 'add_special': True, 'parse_special': False,
             }
+            # A looping decode that hits the cap gets one stricter retry; a second cap still fails the passage.
+            finishes = iter(['length', 'stop', 'length', 'length'])
+            penalties = []
+
+            def complete(path, body=None, **_):
+                penalties.append(body['repeat_penalty'])
+                return {'choices': [{'finish_reason': next(finishes), 'message': {'content': 'ครบ'}}]}
+            with mock.patch.object(server, '_request', complete):
+                assert server._complete('k', 'p', 64) == ('k', 'ครบ')
+                try:
+                    server._complete('k', 'p', 64)
+                    raise AssertionError('A repeated output cap must fail.')
+                except ValueError:
+                    pass
+            assert penalties == [1.05, 1.3, 1.05, 1.3], penalties
             server.close()
             server.close()
             assert process.terminated

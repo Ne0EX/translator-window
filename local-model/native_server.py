@@ -15,6 +15,8 @@ import urllib.error
 import urllib.request
 
 
+RETRY_REPEAT_PENALTY = 1.3
+
 class NativeServerError(RuntimeError):
     pass
 
@@ -155,16 +157,19 @@ class NativeServer:
         except (OSError, urllib.error.URLError, json.JSONDecodeError) as error:
             raise NativeServerError(f'Native complete-prompt tokenization failed: {error}') from error
 
-    def _complete(self, key, prompt, max_tokens, grammar=None):
+    def _complete(self, key, prompt, max_tokens, grammar=None, repeat_penalty=1.05):
         response = self._request('/v1/chat/completions', {
             'messages': [{'role': 'user', 'content': prompt}],
             'temperature': 0, 'top_p': 0.6, 'top_k': 20,
-            'repeat_penalty': 1.05, 'max_tokens': max_tokens,
+            'repeat_penalty': repeat_penalty, 'max_tokens': max_tokens,
             'cache_prompt': False, 'stream': False,
             'grammar': grammar or '',
         })
         try:
             choice = response['choices'][0]
+            if choice.get('finish_reason') == 'length' and repeat_penalty < RETRY_REPEAT_PENALTY:
+                # A greedy decode that hits the cap is almost always looping; one stricter retry ends most loops.
+                return self._complete(key, prompt, max_tokens, grammar, RETRY_REPEAT_PENALTY)
             if choice.get('finish_reason') != 'stop':
                 raise ValueError('Translation reached its output limit; select a smaller text region.')
             translated = choice['message']['content'].strip()
