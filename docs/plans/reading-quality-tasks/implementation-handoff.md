@@ -1,10 +1,67 @@
 # Reading quality handoff
 
-Current context recovered and resumed 2026-10-22, Asia/Bangkok, from Claude's latest conversation, its subagent transcripts, saved artifacts and Git state. The continuation below takes precedence over the interrupted and historical checkpoints.
+Updated 2026-10-23, Asia/Bangkok. The current checkpoint below takes precedence over the earlier, interrupted and historical checkpoints.
 
 QA practice is now indexed in [Reading QA practice](../../agents/reading-qa/README.md): workflow, replay/CLI commands, live recording, evidence, specialist grading and delegation. Use that guide for procedure and this handoff for current status and user decisions.
 
-## Current checkpoint: three-manga GPT-6-Luna QA complete
+## Current checkpoint (2026-10-23): live speed bottleneck, consult pending
+
+Product `implement/reading-product` at `1a53224` (plus this documentation), not pushed. The last full check suite
+(15/15) passed at `ed91c03`; `1a53224` changed only the translator worker and passed `local-model/check.py`.
+
+### Committed since round 19
+
+| Commit | Change |
+|---|---|
+| `92ae247` | Free lettering is bare Thai with a crisp stroke (`OutlinedTextBlock`); no white plate or soft backing. |
+| `a9ad48b` | Eraser: dark glyphs in a light halo over art are lettering. |
+| `cb8aa3e` | LaMa big-lama inpainting (`local-ocr/inpainter.py`, MIT weights `models/inpainting/lama_large_512px.ckpt`, provisioned by setup); patches keyed by source pixels (`InpaintedArt.cs`). |
+| `3eb3f1b` | Free lettering keeps its own larger scale only when glyph pitch ≥ 1.2× the page median. |
+| `cd74ca1` | `BackgroundBrush` rejects a candidate at its first pixel > 80 from the reference (fixed ty 27 budget overrun). |
+| `9ae087f` | Bare free text is black on a white stroke unless ground luminance < 0.05. |
+| `85ead9c` | Two-lobe balloons split at a column waist (`column_sides`); paragraph lobes stay one passage. |
+| `b1e948f` | Free text off clean paper always gets its contrasting outline. |
+| `ed91c03` | In a balloon, place the Thai on its source's centre first (fixed sen 11, ty 12 top lobe). |
+| `1a53224` | A capped native decode is retried once at repeat penalty 1.3 (a live session had ended on one capped passage). |
+
+Codex's uncommitted policy-7 attempt is preserved on branch `codex/policy7-wip` (`b02db9c`); only its stroke idea
+was adopted.
+
+### User decisions this session
+
+- Free text over light or mixed art: black fill, white stroke; white fill only on near-black ground; never a white box.
+- ty 25/27 恩返しはできた: 19 px in round 21's black-on-white-stroke style is right; sen 12 "นี่อะไรน่ะ" at 17 px is right.
+- Pen legend from 2026-10-23: black = inpainting issue or white space inpainting could free; blue = split/merge;
+  yellow = re-centre (Thai centre = Japanese box centre). Full legend in Claude memory `qgrade-specialist-agents.md`.
+- Pass/fail only from `out-*/report.json` `succeeded` and `replay.log`.
+- Driver page turns in Comet are approved ("Let's driver turn page"); other Comet input (clicking dialogs) was
+  blocked by the auto-mode classifier and needs the user.
+
+### Round 21 (built at `cb8aa3e`, before the later layout fixes)
+
+comic-days 26/26 Hy-MT2 and 26/26 Sonnet; senmanga 32/32 and 32/32; tameshiyo 25/27 Hy-MT2 (view-06/1 prompt leak
+"ขอแปลข้อความต่อไปนี้เป็นภาษาญี่ปุ่น", view-26 budget overrun since fixed) and 26/27 Sonnet. Videos `../qa/r21-video`.
+No full round since `b1e948f`/`ed91c03`.
+
+### Live test 2026-10-23 and the bottleneck
+
+See [live-gpu-bottleneck.md](implementation-evidence/live-gpu-bottleneck.md). In short: with inpainting a page takes
+8–28 s to finish, without it 5–6.5 s; the cause is GPU contention between the OCR worker (manga-ocr + LaMa) and
+Hy-MT2 on the 6 GB laptop GPU, not runaway decodes. All measured pages were dimmed by Comet's open share dialog
+(worst case). The user is consulting Codex on the optimization; do not implement a fix before that decision.
+
+### Open items
+
+- Optimization design (consult pending), then remeasure on undimmed pages once the user closes the dialog.
+- ty 18/27 poem: region 16 OCR is garbage (grey archaic verse with furigana); region 18 goes to the margin because
+  its box overlaps 16 by 24 px. Needs real OCR work.
+- ty 24/27 torn box: "แต่ว่า..." crosses into the panel below; splitting off the lone しかし… is not solved.
+- ty 12/27 region 1 (意富美!助けて! | 僕っ) not split: 僕っ is a single column.
+- sen 14 "คำชม": white space (black mark). ty 27 天皇。 under the dimming layer: no caption.
+- Hy-MT2 meaning errors and prompt leaks.
+- Colibri (github JustVugg/colibri, MoE engine) is a possible future translator; untested.
+
+## Earlier checkpoint: three-manga GPT-6-Luna QA complete
 
 The user selected `gpt-6-luna` for this comparison and requested the same three
 manga as Claude's benchmark. This authorizes the necessary app restarts and Comet
