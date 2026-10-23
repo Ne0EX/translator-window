@@ -1483,7 +1483,8 @@ public sealed class SubtitleOverlay : Window
                     (int)Math.Ceiling((text.DesiredSize.Height + insetY * 2) / scaleY));
                 if (dimensions.Height > (container ? area.Height : Math.Max(72, source.Height * 1.8))) continue;
                 Brush? background = null;
-                var position = SubtitleLayout.Place(area, dimensions, permitted, blockers, false, 6, candidate => {
+                bool Accepts(Drawing.Rectangle candidate)
+                {
                     workBudget.CheckPlacement();
                     if (!permitted.Contains(candidate)) return false;
                     background = BackgroundBrush(candidate, masks[index], captureBounds, backgroundPixels, frame,
@@ -1493,7 +1494,12 @@ public sealed class SubtitleOverlay : Window
                         && LinesFitCover(text, candidate, captureBounds, plan, neighbors, scaleX, scaleY,
                             insetY, workBudget, cancellationToken)) background = Brushes.Transparent;
                     return background is not null;
-                });
+                }
+                // In a balloon the Thai first seeks its source's centre (the reader's rule, sen 11 覚悟して at a panel edge) and
+                // keeps that place only when it centres there; otherwise it searches from the balloon's centre as before.
+                var position = container && SubtitleLayout.Place(source, dimensions, permitted, blockers, false, 6, Accepts) is { } onSource
+                    && Math.Abs(onSource.Left + onSource.Width / 2 - (source.Left + source.Width / 2)) <= Math.Max(6, source.Width / 5)
+                    ? onSource : SubtitleLayout.Place(area, dimensions, permitted, blockers, false, 6, Accepts);
                 if (position is null) continue;
                 double dx = position.Value.Left + dimensions.Width / 2d - (source.Left + source.Width / 2d);
                 double dy = position.Value.Top + dimensions.Height / 2d - (source.Top + source.Height / 2d);
@@ -1770,8 +1776,7 @@ public sealed class SubtitleOverlay : Window
                             : Math.Max(72, source.Height * (style == SubtitleStyle.Overlay ? 2.4 : 1.8)));
                     if (height > maxHeight || !hasContainer && height > width * 1.6) continue;
                     Brush? candidateBackground = backgroundPixels is null ? Brushes.White : null;
-                    var candidatePosition = SubtitleLayout.Place(placementArea, new Drawing.Size(width, height), captureBounds,
-                        blockers, style == SubtitleStyle.Overlay, 6, frame is null ? null
+                    Func<Drawing.Rectangle, bool>? accepts = frame is null ? null
                             : candidate => {
                                 workBudget.CheckPlacement();
                                 if (style == SubtitleStyle.Overwrite && !permittedLocalArea.Contains(candidate))
@@ -1793,7 +1798,16 @@ public sealed class SubtitleOverlay : Window
                                             cancellationToken, containerPlan) is not null))
                                     candidateBackground = Brushes.Transparent;
                                 return candidateBackground is not null;
-                            });
+                            };
+                    // In a balloon the Thai first seeks its source's centre (the reader's rule) and keeps that place only when it
+                    // centres there; otherwise it centres in the balloon as before.
+                    var candidatePosition = hasContainer
+                        && SubtitleLayout.Place(source, new Drawing.Size(width, height), captureBounds, blockers,
+                            style == SubtitleStyle.Overlay, 6, accepts) is { } onSource
+                        && Math.Abs(onSource.Left + onSource.Width / 2 - (source.Left + source.Width / 2)) <= Math.Max(6, source.Width / 5)
+                        ? onSource
+                        : SubtitleLayout.Place(placementArea, new Drawing.Size(width, height), captureBounds, blockers,
+                            style == SubtitleStyle.Overlay, 6, accepts);
                     if (candidatePosition is null && style == SubtitleStyle.Overwrite && backgroundPixels is not null)
                         backgroundRejected = true;
                     if (candidatePosition is null) continue;
@@ -1801,7 +1815,7 @@ public sealed class SubtitleOverlay : Window
                     double sourceRatio = TargetRatio(source);
                     double candidateRatio = (double)width / Math.Max(1, height);
                     double centerX = candidatePosition.Value.Left + candidatePosition.Value.Width / 2d
-                        - (placementArea.Left + placementArea.Width / 2d);
+                        - (hasContainer ? source.Left + source.Width / 2d : placementArea.Left + placementArea.Width / 2d);
                     double centerY = candidatePosition.Value.Top + candidatePosition.Value.Height / 2d
                         - (placementArea.Top + placementArea.Height / 2d);
                     double score = centerX * centerX + centerY * centerY
