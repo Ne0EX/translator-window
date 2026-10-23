@@ -7,8 +7,8 @@ QA practice is now indexed in [Reading QA practice](../../agents/reading-qa/READ
 ## Current checkpoint (2026-10-23): live speed fixed, GPU memory reduction next
 
 The project is now called **Tsuzuki** (formerly Translumo Local); code, assemblies and paths keep the old names until
-the user asks. Product `implement/reading-product` at `9ecb68b` (plus this documentation), not pushed. The full check
-suite (15/15) passed at `9ecb68b`.
+the user asks. Product `implement/reading-product` at `322e843` (plus this documentation), not pushed. The full check
+suite (15/15) passed at `9ecb68b`; `322e843` changed only the OCR worker and passed `local-ocr/check.py`.
 
 ### Committed since round 19
 
@@ -26,6 +26,7 @@ suite (15/15) passed at `9ecb68b`.
 | `1a53224` | A capped native decode is retried once at repeat penalty 1.3 (a live session had ended on one capped passage). |
 | `59f4a8e` | Up to 16 canonical passages per worker request; each passage is shown once its own proof validates (no more waiting for the slowest of a group of four). Also live-qa sampler absolute path and live-metrics without GPU samples. |
 | `9ecb68b` | LaMa works at most 512 px (`MAX_SIDE`), down from 1024: the 1024 working memory made the 6 GB GPU spill. |
+| `322e843` | The worker releases PyTorch's cached LaMa blocks after each page (`empty_cache`, < 10 ms): live peak 5.74 → 5.46 GB, mean 5.10 → 4.55 GB. |
 
 Codex's uncommitted policy-7 attempt is preserved on branch `codex/policy7-wip` (`b02db9c`); only its stroke idea
 was adopted.
@@ -55,7 +56,8 @@ Full record: [live-gpu-bottleneck.md](implementation-evidence/live-gpu-bottlenec
 |---|---|---|---|
 | LaMa at 1024 (old default) | 12.2 s | 34.6 s, two pages > 40 s | 5.87–5.90 GB (spills) |
 | No inpainting | 9.0 s | 15.2 s | 4.46 GB |
-| **LaMa at 512 (now default)** | **9.1 s** | 16.3 s | 5.74 GB |
+| LaMa at 512 | 9.1 s | 16.3 s | 5.74 GB |
+| **LaMa at 512 + cache release (now default)** | **8.8 s** | 15.5 s | **5.46 GB** (mean 4.55 GB) |
 | LaMa on CPU at 512 | 9.7 s | 20.3 s | 4.49 GB |
 
 The cause was LaMa's resident working memory pushing the GPU past 6 GB, after which every stage (OCR, Hy-MT2) slowed
@@ -71,24 +73,27 @@ help the ty 24/27 border-crossing box later.
 
 ### Limitations now
 
-- GPU headroom is thin: 5.74 of 6 GB. Any other GPU user (games, video, Comet's own rendering) can tip it back into
-  spilling; CPU LaMa is the measured fallback (+4–7 s on heavy pages).
+- GPU headroom is still modest: peak 5.46 of 6 GB while LaMa runs (mean 4.55 GB). Another GPU user (games, video)
+  can still tip it into spilling; CPU LaMa is the measured fallback (+4–7 s on heavy pages).
 - LaMa at 512 costs about 0.5 dB PSNR and some screentone texture (ratio 0.88 vs 0.92); not yet judged by the user
   on real pages.
-- Per-process GPU memory is not visible on Windows WDDM; component sizes beyond LaMa are estimates.
+- Per-process GPU memory is not visible on Windows WDDM; the component breakdown is device-wide deltas sampled
+  every 50 ms (`../qa/inpaint-bench/memory_breakdown.py`).
 - Live timings come from one 13-page book (古事記); first caption median rose from 3.6 s (no LaMa) to 4.1 s.
 - System RAM: the app needs about 6–7 GB with LaMa; a background live-qa job was killed once for low memory, so run
   live-qa in the foreground.
 
 ### Next steps (experiments, in order)
 
-1. Memory breakdown: start each component alone (llama-server, OCR detector + manga-ocr, LaMa) and record what it
-   adds, replacing estimates.
-2. Run the same LaMa weights inside the OCR worker's existing ONNX Runtime (own export, not training), dropping the
-   PyTorch CUDA runtime from the worker; must match torch output on the bench before it counts.
-3. If more headroom is needed: run LaMa only after the page's translations finish and release its cache between pages.
-4. Then, with a JA/TH grading round: a smaller Hy-MT2 quantization (Q6_K / Q5_K_M, saves 0.5–0.65 GB).
-5. Future mobile port: LaMa's FFT layers do not run on phone NPUs; the dilated variant would need manga weights.
+Memory breakdown (one component at a time, `../qa/inpaint-bench/memory-breakdown.json`): desktop and apps 0.90 GB,
+Hy-MT2 Q8_0 server 2.23 GB (fixed; decoding adds nothing), manga-ocr 0.51 GB, detector + first pages 0.49 GB, LaMa
+weights and runtime 0.20 GB, LaMa working blocks 0.76 GB (released by `322e843`). Running LaMa in ONNX Runtime was
+dropped: PyTorch's own overhead is only ~0.2 GB and ORT's arena would keep the working memory instead.
+
+1. If more headroom is wanted: a smaller Hy-MT2 quantization (Q6_K saves about 0.45 GB, Q5_K_M about 0.6 GB);
+   needs a JA/TH grading round before adoption.
+2. The ORT arenas of detector + manga-ocr (~1 GB) never shrink; capping or shrinking them is untested.
+3. Future mobile port: LaMa's FFT layers do not run on phone NPUs; the dilated variant would need manga weights.
 
 ### Open items
 

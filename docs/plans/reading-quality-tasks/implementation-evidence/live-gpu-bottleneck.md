@@ -77,6 +77,7 @@ The user closed the share dialog; runs `live-20261023i` (old code), `k` (per-pas
 | l: no LaMa | 3.6 s | 9.0 s | 15.2 s | 4.46 GB | 2.5 GB |
 | m: LaMa GPU 512 | 4.1 s | 9.1 s | 16.3 s | 5.74 GB | 3.1 GB |
 | n: LaMa CPU 512 | 4.3 s | 9.7 s | 20.3 s | 4.49 GB | 3.6 GB |
+| o: LaMa GPU 512 + cache release (`322e843`) | 4.0 s | 8.8 s | 15.5 s | 5.46 GB (mean 4.55) | 3.1 GB |
 
 Offline, OCR + LaMa on these white pages take 0.4–6 s per page; LaMa inpaints 0–10 regions per page (not 17/20 as on
 dimmed pages). The live slowdown at 1024 was memory, not compute: GPU at 100% with memory pinned at the 6 GB limit
