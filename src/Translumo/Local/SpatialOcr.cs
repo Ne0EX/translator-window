@@ -551,7 +551,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
         if (art is null) patch = needsPatch.GetBoolean() ? new PatchState.Pending() : new PatchState.NotNeeded();
         else if (!needsPatch.GetBoolean()) patch = hasArt || hasMissing ? throw Invalid() : new PatchState.NotNeeded();
         else if (hasArt == hasMissing) throw Invalid();
-        else if (hasArt) patch = InpaintedArt.Accept(art, bounds, lettering, payload);
+        else if (hasArt) patch = InpaintedArt.Accept(art, lettering, payload);
         else patch = new PatchState.Missing((missing.ValueKind == JsonValueKind.String ? missing.GetString() : null) switch
         {
             "disabled" => PatchFailure.Disabled,

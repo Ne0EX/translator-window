@@ -182,15 +182,16 @@ internal static class Program
         using var seededPatch = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(
             new { x = 8, y = 6, png = Convert.ToBase64String(seededPng.ToArray()) }));
         byte[] seededPixels = Enumerable.Repeat(new byte[] { 30, 60, 90, 255 }, 40 * 30).SelectMany(pixel => pixel).ToArray();
-        Require(InpaintedArt.Accept(seededPage, new Rectangle(10, 8, 10, 8), new Rectangle(9, 7, 12, 10), seededPatch.RootElement) is PatchState.Delivered
-            && InpaintedArt.Find(seededPixels, 40, 30, new Rectangle(10, 8, 10, 8), null) is not null,
-            "An earlier session's inpainted art must be findable before the next session starts.");
+        var seededLettering = new Rectangle(9, 7, 12, 10);
+        var seeded = InpaintedArt.Accept(seededPage, seededLettering, seededPatch.RootElement) as PatchState.Delivered;
+        Require(seeded is not null && InpaintedArt.Find(seeded.ArtKey, seededPixels, 40, 30, seededLettering) is not null,
+            "An earlier Best quality session's inpainted art must be findable before the next session starts.");
         var ownershipRun = new LiveTranslationSession(new LocalTranslator(), ownershipOverlay, _ => { })
             .RunAsync(() => new Rectangle(80, 60, 600, 300), "ja", "th",
                 SubtitleStyle.Overwrite, 6, ownershipCancellation.Token, hideOriginals: true);
         Bitmap ownedCapture = await firstOwnedCapture.Task.WaitAsync(TimeSpan.FromSeconds(2));
-        Require(InpaintedArt.Find(seededPixels, 40, 30, new Rectangle(10, 8, 10, 8), null) is null,
-            "A new session must not reuse inpainted art from an earlier session.");
+        Require(InpaintedArt.Find(seeded!.ArtKey, seededPixels, 40, 30, seededLettering) is null,
+            "A Fast session on the same pixels must not reuse inpainted art from an earlier session.");
         try
         {
             await nextOwnershipCapture.Task.WaitAsync(TimeSpan.FromSeconds(2));

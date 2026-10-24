@@ -50,6 +50,152 @@ internal static class Program
         Console.WriteLine("PASS: haloed lettering over dark art is erased; a light balloon interior is not.");
     }
 
+    private static void CheckCoverPolicy()
+    {
+        var fallback = (Bounds: new Drawing.Rectangle(100, 100, 40, 120), Complete: true);
+        var notNeeded = new PatchState.NotNeeded();
+        var pending = new PatchState.Pending();
+        var delivered = new PatchState.Delivered("k");
+        foreach (var (patch, art, eraser, paperMask, expected) in new (PatchState, bool, EraserVerdict, bool, ResolvedCover)[] {
+                     (notNeeded, false, EraserVerdict.Textured, false, new ResolvedCover.Erased("eraser")),
+                     (notNeeded, false, EraserVerdict.None, true, new ResolvedCover.Erased("paper-mask")),
+                     (notNeeded, false, EraserVerdict.None, false, new ResolvedCover.None("no-cover")),
+                     (pending, false, EraserVerdict.Textured, false, new ResolvedCover.Erased("eraser")),
+                     (pending, false, EraserVerdict.None, false, new ResolvedCover.None("pending")),
+                     (delivered, true, EraserVerdict.Textured, false, new ResolvedCover.Inpainted()),
+                     (delivered, false, EraserVerdict.Textured, false,
+                         new ResolvedCover.FallbackSquare(new(100, 100, 40, 120), PatchFailure.ArtUnavailable, true)),
+                     (delivered, false, EraserVerdict.Flat, false, new ResolvedCover.Erased("eraser")),
+                     (new PatchState.Missing(PatchFailure.Disabled), false, EraserVerdict.Textured, true,
+                         new ResolvedCover.FallbackSquare(new(100, 100, 40, 120), PatchFailure.Disabled, true)),
+                     (new PatchState.Missing(PatchFailure.Disabled), false, EraserVerdict.Flat, false, new ResolvedCover.Erased("eraser")),
+                     (new PatchState.Missing(PatchFailure.LoadFailed), false, EraserVerdict.None, false,
+                         new ResolvedCover.FallbackSquare(new(100, 100, 40, 120), PatchFailure.LoadFailed, true)) })
+        {
+            var decided = CoverPolicy.Decide(patch, art, eraser, paperMask, fallback);
+            Require(decided == expected, $"Cover for {patch} art={art} eraser={eraser} paperMask={paperMask}: expected {expected}, got {decided}.");
+        }
+        foreach (var patch in new PatchState[] { notNeeded, pending })
+            foreach (var eraser in Enum.GetValues<EraserVerdict>())
+                foreach (bool paperMask in new[] { false, true })
+                    Require(CoverPolicy.Decide(patch, false, eraser, paperMask, fallback) is not ResolvedCover.FallbackSquare,
+                        $"Only a missing patch may fall back to the white square ({patch}, {eraser}).");
+        Require(new ResolvedCover.FallbackSquare(Drawing.Rectangle.Empty, PatchFailure.WeightsMissing, true) is { Kind: "fallback-square", Cause: "weights-missing" }
+            && new ResolvedCover.None("pending").Kind == "none" && new ResolvedCover.Inpainted().Kind == "inpainted",
+            "The cover kind and reason are derived from the decided variant.");
+
+        var capture = new Drawing.Rectangle(0, 0, 1000, 800);
+        foreach (var (lettering, core, neighbours, bounds, complete) in new (Drawing.Rectangle, Drawing.Rectangle, Drawing.Rectangle[], Drawing.Rectangle, bool)[] {
+                     (new(95, 95, 50, 130), new(100, 100, 40, 120), Array.Empty<Drawing.Rectangle>(), new(95, 95, 50, 130), true),
+                     (new(-5, 10, 40, 40), new(0, 15, 30, 30), Array.Empty<Drawing.Rectangle>(), new(0, 10, 35, 40), true),
+                     (new(95, 95, 50, 130), new(100, 100, 40, 120), new Drawing.Rectangle[] { new(142, 90, 30, 40) }, new(95, 95, 47, 130), true),
+                     (new(95, 95, 50, 130), new(100, 100, 40, 120), new Drawing.Rectangle[] { new(135, 90, 30, 40) }, new(95, 95, 40, 130), false) })
+        {
+            var fitted = CoverPolicy.Fallback(lettering, core, capture, neighbours);
+            Require(fitted == (bounds, complete) && !neighbours.Any(fitted.Bounds.IntersectsWith),
+                $"The fallback for {lettering} beside [{string.Join(",", neighbours)}] must be {bounds} complete={complete}, got {fitted}.");
+        }
+        Console.WriteLine("PASS: one cover decision per part; the fallback fits the lettering, the capture and its neighbours.");
+    }
+
+    // A region the worker said needs a patch: Fast mode (patch missing) hides it with exactly one white square over art,
+    // keeps the eraser while the patch is pending or the ground is flat, and never reuses a cleared session's art.
+    private static void CheckCoverDecisions()
+    {
+        const int width = 600, height = 300;
+        var core = new Drawing.Rectangle(280, 90, 40, 120);
+        var lettering = new Drawing.Rectangle(275, 85, 50, 130);
+        byte[] Page(bool flat)
+        {
+            var pixels = new byte[width * height * 4];
+            for (int y = 0; y < height; y++)
+                for (int x = 0; x < width; x++)
+                {
+                    // Art: a steep vertical gradient the eraser rebuilds but cannot call flat; or one flat grey panel.
+                    bool art = x is >= 200 and < 400 && y is >= 40 and < 260;
+                    // A drawn line through the box keeps the lettering from qualifying as print on its own ground.
+                    bool ink = x is >= 288 and < 312 && y is >= 96 and < 200 && (y - 96) % 22 < 4 || art && x is >= 283 and < 285;
+                    byte shade = ink ? (byte)0 : !art ? (byte)255 : flat ? (byte)60 : (byte)(40 + (y - 40) * 4 / 5);
+                    int at = (y * width + x) * 4;
+                    pixels[at] = pixels[at + 1] = pixels[at + 2] = shade;
+                    pixels[at + 3] = 255;
+                }
+            return pixels;
+        }
+        BitmapSource Frame(byte[] pixels)
+        {
+            var frame = new WriteableBitmap(width, height, 96, 96, PixelFormats.Bgra32, null);
+            frame.WritePixels(new Int32Rect(0, 0, width, height), pixels, width * 4, 0);
+            frame.Freeze();
+            return frame;
+        }
+        TextRegion Region(PatchState patch) => new("本文", core, TextCompleteness: SourceCompleteness.Complete,
+            MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed)
+        {
+            Cover = RegionCover.Single(new CoverPart(new(0, 0, 40, 120), new(-5, -5, 50, 130), patch))
+        };
+        var textured = Page(flat: false);
+        Require(LetteringEraser.Erase(textured, width, height, core, System.Threading.CancellationToken.None) is { FlatBackground: false },
+            "The fixture's art must be erasable but not flat ground.");
+        var overlay = new SubtitleOverlay();
+        try
+        {
+            (CaptionOutcome Outcome, Border[] Fallbacks) Render(BitmapSource frame, PatchState patch)
+            {
+                overlay.Render(new Drawing.Rectangle(0, 0, width, height), new[] { Region(patch) }, new[] { "ข้อความ" },
+                    SubtitleStyle.Overwrite, 6, frame, japaneseToThai: true,
+                    captionStyle: CaptionStyles.ResolveInstalled(new CaptionStyleOptions(CaptionRole.Auto)));
+                return (overlay.Outcomes.Single(), ((Canvas)overlay.Content).Children.OfType<Border>()
+                    .Where(border => border.Uid == "cover-fallback").ToArray());
+            }
+            var frame = Frame(textured);
+            var pendingCover = Render(frame, new PatchState.Pending());
+            Require(pendingCover.Outcome is { CoverKind: "erased", CoverReason: "eraser" } && pendingCover.Fallbacks.Length == 0,
+                $"A pending patch keeps the eraser's cover and no white square (got {pendingCover.Outcome}).");
+            var missing = Render(frame, new PatchState.Missing(PatchFailure.Disabled));
+            Require(missing.Outcome is { CoverKind: "fallback-square", CoverReason: "disabled", CoverComplete: true }
+                && missing.Fallbacks.Length == 1 && ReferenceEquals(missing.Fallbacks[0].Background, Brushes.White)
+                && missing.Fallbacks[0].Child is null,
+                $"A missing patch over art, after a pending render of the same frame, is one white fallback square (got {missing.Outcome}, {missing.Fallbacks.Length}).");
+            var desktop = Forms.SystemInformation.VirtualScreen;
+            var device = PresentationSource.FromVisual(overlay)!.CompositionTarget!.TransformFromDevice;
+            var square = missing.Fallbacks[0];
+            var drawn = new Drawing.Rectangle((int)Math.Round(Canvas.GetLeft(square) / device.M11) + desktop.X,
+                (int)Math.Round(Canvas.GetTop(square) / device.M22) + desktop.Y,
+                (int)Math.Round(square.Width / device.M11), (int)Math.Round(square.Height / device.M22));
+            Require(drawn == lettering, $"The fallback square covers the lettering outline and no more (got {drawn}).");
+
+            var flat = Render(Frame(Page(flat: true)), new PatchState.Missing(PatchFailure.Disabled));
+            Require(flat.Outcome.CoverKind == "erased" && flat.Fallbacks.Length == 0,
+                $"Flat dark ground the eraser rebuilds is erased, not a fallback square (got {flat.Outcome}).");
+
+            using var page = new Drawing.Bitmap(width, height, Drawing.Imaging.PixelFormat.Format32bppArgb);
+            var data = page.LockBits(new Drawing.Rectangle(0, 0, width, height), Drawing.Imaging.ImageLockMode.WriteOnly,
+                Drawing.Imaging.PixelFormat.Format32bppArgb);
+            for (int row = 0; row < height; row++) Marshal.Copy(textured, row * width * 4, IntPtr.Add(data.Scan0, row * data.Stride), width * 4);
+            page.UnlockBits(data);
+            using var art = new Drawing.Bitmap(lettering.Width, lettering.Height, Drawing.Imaging.PixelFormat.Format32bppArgb);
+            using (var paint = Drawing.Graphics.FromImage(art)) paint.Clear(Drawing.Color.FromArgb(10, 200, 30));
+            using var png = new MemoryStream();
+            art.Save(png, Drawing.Imaging.ImageFormat.Png);
+            using var payload = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(
+                new { x = lettering.X, y = lettering.Y, png = Convert.ToBase64String(png.ToArray()) }));
+            InpaintedArt.Clear();
+            var delivered = InpaintedArt.Accept(page, lettering, payload.RootElement);
+            var best = Render(Frame(textured), delivered);
+            Require(best.Outcome.CoverKind == "inpainted" && best.Fallbacks.Length == 0,
+                $"Delivered art for these pixels is the cover (got {delivered}, {best.Outcome}).");
+            // A session ends with the overlay cleared; the next one starts with no inpainted art.
+            overlay.Clear();
+            InpaintedArt.Clear();
+            var after = Render(Frame(textured), delivered);
+            Require(after.Outcome is { CoverKind: "fallback-square", CoverReason: "art-unavailable" } && after.Fallbacks.Length == 1,
+                $"A cleared session's art is never reused on the same pixels (got {after.Outcome}).");
+        }
+        finally { overlay.Close(); InpaintedArt.Clear(); }
+        Console.WriteLine("PASS: missing patches fall back to one fitted white square; pending, flat ground and cleared art do not reuse or invent covers.");
+    }
+
     private static void CheckThaiWrapping()
     {
         var compactFonts = SubtitleOverlay.CaptionFontSizes().ToArray();
@@ -319,6 +465,7 @@ internal static class Program
         CheckLargeMaskGradient();
         CheckThaiWrapping();
         CheckErasedHalo();
+        CheckCoverPolicy();
         SubtitleLayout.SelfCheck();
         ReadablePlacement.SelfCheck();
         InpaintedArt.SelfCheck();
@@ -327,7 +474,7 @@ internal static class Program
         if (args.Contains("--vertical"))
         {
             var verticalApp = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
-            try { CheckReadableVerticalCaption(); CheckVerticalIndex(); CheckForcedLabels(); }
+            try { CheckReadableVerticalCaption(); CheckVerticalIndex(); CheckForcedLabels(); CheckCoverDecisions(); }
             finally { verticalApp.Shutdown(); }
             return;
         }

@@ -6,7 +6,6 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
-using Color = System.Windows.Media.Color;
 
 namespace Translumo.Local;
 
@@ -19,10 +18,10 @@ internal static class InpaintedArt
     private static readonly object Gate = new();
     private static readonly Dictionary<string, (Point Offset, Size Size, byte[] Bgra)> Patches = new();
 
-    /// <summary>Stores the worker's "inpaint" patch ({x, y, png} in image pixels) for the detected region of image, keyed by
-    /// the region's source pixels. A patch that fails validation, or does not cover the lettering, is that region's
-    /// missing art: Missing(Rejected), never an exception.</summary>
-    internal static PatchState Accept(Bitmap image, Rectangle region, Rectangle lettering, JsonElement patch)
+    /// <summary>Stores the worker's "inpaint" patch ({x, y, png} in image pixels) for the lettering bounds of image, keyed by
+    /// those source pixels. A patch that fails validation, or does not cover the lettering, is that region's missing art:
+    /// Missing(Rejected), never an exception.</summary>
+    internal static PatchState Accept(Bitmap image, Rectangle lettering, JsonElement patch)
     {
         static PatchState Rejected(string detail) => new PatchState.Missing(PatchFailure.Rejected, detail);
         if (patch.ValueKind != JsonValueKind.Object
@@ -47,37 +46,29 @@ internal static class InpaintedArt
         {
             return Rejected("decode");
         }
-        string key = Key(Read(image, region), region.Width);
+        string key = Key(Read(image, lettering), lettering.Width);
         lock (Gate)
         {
             if (Patches.Count >= Capacity) Patches.Clear();
-            Patches[key] = (new Point(bounds.X - region.X, bounds.Y - region.Y), bounds.Size, pixels);
+            Patches[key] = (new Point(bounds.X - lettering.X, bounds.Y - lettering.Y), bounds.Size, pixels);
         }
         return new PatchState.Delivered(key);
     }
 
-    /// <summary>The rebuilt art for local (capture-local lettering bounds) when pixels there are what the worker saw.</summary>
-    internal static ErasedLettering? Find(byte[] pixels, int width, int height, Rectangle local, ErasedLettering? colors)
+    /// <summary>The art delivered under key, placed for lettering (capture-local), while the pixels there still hash to key;
+    /// null once the session cleared it or the page changed.</summary>
+    internal static (Rectangle Bounds, byte[] Bgra)? Find(string key, byte[] pixels, int width, int height, Rectangle lettering)
     {
-        if (local.Width <= 0 || local.Height <= 0 || !new Rectangle(0, 0, width, height).Contains(local)) return null;
-        var area = new byte[local.Width * local.Height * 4];
-        for (int row = 0; row < local.Height; row++)
-            Buffer.BlockCopy(pixels, ((local.Y + row) * width + local.X) * 4, area, row * local.Width * 4, local.Width * 4);
+        if (lettering.Width <= 0 || lettering.Height <= 0 || !new Rectangle(0, 0, width, height).Contains(lettering)) return null;
+        var area = new byte[lettering.Width * lettering.Height * 4];
+        for (int row = 0; row < lettering.Height; row++)
+            Buffer.BlockCopy(pixels, ((lettering.Y + row) * width + lettering.X) * 4, area, row * lettering.Width * 4, lettering.Width * 4);
+        if (Key(area, lettering.Width) != key) return null;
         (Point Offset, Size Size, byte[] Bgra) found;
         lock (Gate)
-            if (!Patches.TryGetValue(Key(area, local.Width), out found)) return null;
-        var bounds = new Rectangle(local.X + found.Offset.X, local.Y + found.Offset.Y, found.Size.Width, found.Size.Height);
-        if (!new Rectangle(0, 0, width, height).Contains(bounds)) return null;
-        long b = 0, g = 0, r = 0;
-        for (int at = 0; at < found.Bgra.Length; at += 4) { b += found.Bgra[at]; g += found.Bgra[at + 1]; r += found.Bgra[at + 2]; }
-        long count = Math.Max(1, found.Bgra.Length / 4);
-        var ground = Color.FromRgb((byte)(r / count), (byte)(g / count), (byte)(b / count));
-        // The lettering's own colours still come from the eraser's reading of the source; only the art is the model's.
-        // Without that reading, the reader's default: black on a white outline, white on black only over near-black art.
-        if (colors is not null) return new ErasedLettering(bounds, found.Bgra, colors.Fill, colors.Outline, ground, FlatBackground: false);
-        bool night = 0.299 * ground.R + 0.587 * ground.G + 0.114 * ground.B < 60;
-        return new ErasedLettering(bounds, found.Bgra, night ? Color.FromRgb(255, 255, 255) : Color.FromRgb(20, 20, 20),
-            night ? Color.FromRgb(0, 0, 0) : Color.FromRgb(255, 255, 255), ground, FlatBackground: false);
+            if (!Patches.TryGetValue(key, out found)) return null;
+        var bounds = new Rectangle(lettering.X + found.Offset.X, lettering.Y + found.Offset.Y, found.Size.Width, found.Size.Height);
+        return new Rectangle(0, 0, width, height).Contains(bounds) ? (bounds, found.Bgra) : null;
     }
 
     internal static void Clear() { lock (Gate) Patches.Clear(); }
@@ -115,25 +106,25 @@ internal static class InpaintedArt
         using var reply = JsonDocument.Parse(JsonSerializer.Serialize(new { x = 8, y = 6, png = Convert.ToBase64String(png.ToArray()) }));
         using var broken = JsonDocument.Parse("""{"x":8,"y":6,"png":"!!"}""");
         Clear();
-        var region = new Rectangle(10, 8, 10, 8);
-        if (Accept(page, region, new Rectangle(9, 7, 12, 10), broken.RootElement) is not PatchState.Missing { Reason: PatchFailure.Rejected }
+        var lettering = new Rectangle(9, 7, 12, 10);
+        if (Accept(page, lettering, broken.RootElement) is not PatchState.Missing { Reason: PatchFailure.Rejected }
             || Patches.Count != 0)
             throw new InvalidOperationException("An undecodable patch must be rejected for its region without storing art.");
-        if (Accept(page, region, new Rectangle(7, 7, 12, 10), reply.RootElement) is not PatchState.Missing { Reason: PatchFailure.Rejected }
+        if (Accept(page, new Rectangle(7, 7, 12, 10), reply.RootElement) is not PatchState.Missing { Reason: PatchFailure.Rejected }
             || Patches.Count != 0)
             throw new InvalidOperationException("A patch that does not cover the lettering must be rejected.");
-        if (Accept(page, region, new Rectangle(9, 7, 12, 10), reply.RootElement) is not PatchState.Delivered)
+        if (Accept(page, lettering, reply.RootElement) is not PatchState.Delivered { ArtKey: var key })
             throw new InvalidOperationException("A valid patch covering the lettering must be delivered.");
         var pixels = Read(page, new Rectangle(0, 0, 40, 30));
-        var found = Find(pixels, 40, 30, new Rectangle(10, 8, 10, 8), null);
-        if (found is not { Bounds: { X: 8, Y: 6, Width: 14, Height: 12 } } || found.Patch[1] != 200)
+        var found = Find(key, pixels, 40, 30, lettering);
+        if (found is not { Bounds: { X: 8, Y: 6, Width: 14, Height: 12 } } || found.Value.Bgra[1] != 200)
             throw new InvalidOperationException("Inpainted art must be found for the pixels it was rebuilt from.");
         pixels[(9 * 40 + 12) * 4] ^= 0xFF;
-        if (Find(pixels, 40, 30, new Rectangle(10, 8, 10, 8), null) is not null)
+        if (Find(key, pixels, 40, 30, lettering) is not null)
             throw new InvalidOperationException("Changed page pixels must not reuse inpainted art.");
         pixels[(9 * 40 + 12) * 4] ^= 0xFF;
         Clear();
-        if (Find(pixels, 40, 30, new Rectangle(10, 8, 10, 8), null) is not null)
+        if (Find(key, pixels, 40, 30, lettering) is not null)
             throw new InvalidOperationException("A cleared session must not reuse inpainted art.");
     }
 }

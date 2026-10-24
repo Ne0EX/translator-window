@@ -61,7 +61,9 @@ def frames(run, crop=None):
                 if os.path.exists(f'{export}.json'):
                     report = json.load(open(f'{export}.json', encoding='utf-8'))
                     entry['blocks'] = [{'source': region['recognizedText'], 'thai': region['translation'],
-                                        'cover': region['coverOutcome'], 'placement': region['placementOutcome']}
+                                        'cover': region['coverOutcome'], 'placement': region['placementOutcome'],
+                                        # A fallback square is an inpainting defect (BLACK); older exports lack the field.
+                                        'coverKind': region.get('coverKind'), 'coverReason': region.get('coverReason')}
                                        for region in report['regions']]
             previous = pixels
             entry['export'] = export.name

@@ -665,6 +665,9 @@ public sealed class LiveTranslationSession
                     membershipEvidence = region.MembershipEvidence.ToString(), membershipConfidence = region.MembershipConfidence.ToString(),
                     sourceAssociationId = region.SourceAssociationId, contentRevision = region.ContentRevision,
                     coverOutcome = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].Cover : "unreviewed",
+                    coverKind = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].CoverKind : "unreviewed",
+                    coverReason = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].CoverReason : null,
+                    coverComplete = index >= _overlay.Outcomes.Count || _overlay.Outcomes[index].CoverComplete,
                     placementOutcome = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].Placement : "unreviewed",
                     passageContext = contexts[index], semanticAccuracy = "unreviewed",
                     groupingOutcome = !ready[index] ? "unresolved-passage" : region.PassageId is null ? "independent"

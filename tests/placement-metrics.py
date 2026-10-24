@@ -6,7 +6,8 @@ Per Thai caption it flags:
   off-page  over a column that is one flat non-paper color through 90% of the capture (viewer chrome, not the page)
   ruled     a straight dark rule of 60% of the caption's width or height running through its text area
   margin    moved to the side margin (readable-margin fallback)
-and sums 'art', the detailed source pixels hidden under opaque captions outside their own lettering.
+and sums 'art', the detailed source pixels hidden under opaque captions outside their own lettering, and
+'fallback_square', the regions whose Japanese is hidden by a white fallback cover (an inpainting defect).
 Prints totals per directory and the flagged captions.
 """
 import glob
@@ -24,7 +25,7 @@ def luma(path):
 
 
 def summarize(folder):
-    totals = dict(captions=0, small=0, off_page=0, ruled=0, margin=0, art=0)
+    totals = dict(captions=0, small=0, off_page=0, ruled=0, margin=0, art=0, fallback_square=0)
     treatments, flagged = {}, []
     for path in sorted(glob.glob(os.path.join(folder, 'trial-*', 'view-*.json'))):
         data = json.load(open(path, encoding='utf-8'))
@@ -38,7 +39,9 @@ def summarize(folder):
         median = np.median(columns, axis=0)
         off_page = ((np.abs(columns - median) <= 6).mean(axis=0) >= 0.9) & (median < 236)
         regions = {region['id']: region['bounds'] for region in data['regions']}
-        captions = [caption for caption in data['captions'] if caption['kind'] == 'caption'
+        # Exports before coverKind existed count none.
+        totals['fallback_square'] += sum(region.get('coverKind') == 'fallback-square' for region in data['regions'])
+        captions =[caption for caption in data['captions'] if caption['kind'] == 'caption'
                     and any('฀' <= ch <= '๿' for ch in caption['text'] or '')]
         sizes = [caption['fontSize'] for caption in captions if caption['fontSize'] > 0]
         median = statistics.median(sizes) if sizes else 0
