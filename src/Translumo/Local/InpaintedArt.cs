@@ -14,33 +14,46 @@ namespace Translumo.Local;
 /// the overlay finds a patch only while it draws over the same page content the worker saw, wherever it has scrolled.</summary>
 internal static class InpaintedArt
 {
-    internal const string ModelFile = "lama_large_512px.ckpt";
     private const int Capacity = 512;
+    private const long MaximumPixels = 4_000_000;
     private static readonly object Gate = new();
     private static readonly Dictionary<string, (Point Offset, Size Size, byte[] Bgra)> Patches = new();
 
-    /// <summary>Weights beside the detector's model folder: models/inpainting next to models/comic-text-detector.</summary>
-    internal static bool Available(string? detectorModel)
-        => detectorModel is not null && Path.GetDirectoryName(Path.GetDirectoryName(Path.GetFullPath(detectorModel))) is { } models
-            && File.Exists(Path.Combine(models, "inpainting", ModelFile));
-
-    /// <summary>Stores the worker's "inpaint" patch ({x, y, png} in image pixels) for the region bounds of image.</summary>
-    internal static void Add(Bitmap image, Rectangle region, JsonElement patch)
+    /// <summary>Stores the worker's "inpaint" patch ({x, y, png} in image pixels) for the detected region of image, keyed by
+    /// the region's source pixels. A patch that fails validation, or does not cover the lettering, is that region's
+    /// missing art: Missing(Rejected), never an exception.</summary>
+    internal static PatchState Accept(Bitmap image, Rectangle region, Rectangle lettering, JsonElement patch)
     {
-        if (!patch.TryGetProperty("x", out var x) || !patch.TryGetProperty("y", out var y) || !patch.TryGetProperty("png", out var png)
-            || png.ValueKind != JsonValueKind.String)
-            throw new InvalidOperationException("Local manga detector returned an invalid inpainting patch.");
-        using var decoded = new Bitmap(new MemoryStream(Convert.FromBase64String(png.GetString()!)));
-        var bounds = new Rectangle(x.GetInt32(), y.GetInt32(), decoded.Width, decoded.Height);
-        if (!bounds.Contains(region) || !new Rectangle(Point.Empty, image.Size).Contains(bounds))
-            throw new InvalidOperationException("Local manga detector returned an inpainting patch outside its region or image.");
-        var pixels = Read(decoded, new Rectangle(Point.Empty, decoded.Size));
+        static PatchState Rejected(string detail) => new PatchState.Missing(PatchFailure.Rejected, detail);
+        if (patch.ValueKind != JsonValueKind.Object
+            || !patch.TryGetProperty("x", out var x) || x.ValueKind != JsonValueKind.Number || !x.TryGetInt32(out int left)
+            || !patch.TryGetProperty("y", out var y) || y.ValueKind != JsonValueKind.Number || !y.TryGetInt32(out int top)
+            || !patch.TryGetProperty("png", out var png) || png.ValueKind != JsonValueKind.String)
+            return Rejected("fields");
+        byte[] encoded;
+        try { encoded = Convert.FromBase64String(png.GetString()!); }
+        catch (FormatException) { return Rejected("base64"); }
+        Rectangle bounds;
+        byte[] pixels;
+        try
+        {
+            using var decoded = new Bitmap(new MemoryStream(encoded));
+            if ((long)decoded.Width * decoded.Height > MaximumPixels) return Rejected("size");
+            bounds = new Rectangle(left, top, decoded.Width, decoded.Height);
+            if (!bounds.Contains(lettering) || !new Rectangle(Point.Empty, image.Size).Contains(bounds)) return Rejected("bounds");
+            pixels = Read(decoded, new Rectangle(Point.Empty, decoded.Size));
+        }
+        catch (Exception error) when (error is ArgumentException or ExternalException or OutOfMemoryException)
+        {
+            return Rejected("decode");
+        }
         string key = Key(Read(image, region), region.Width);
         lock (Gate)
         {
             if (Patches.Count >= Capacity) Patches.Clear();
             Patches[key] = (new Point(bounds.X - region.X, bounds.Y - region.Y), bounds.Size, pixels);
         }
+        return new PatchState.Delivered(key);
     }
 
     /// <summary>The rebuilt art for local (capture-local lettering bounds) when pixels there are what the worker saw.</summary>
@@ -100,8 +113,17 @@ internal static class InpaintedArt
         using var png = new MemoryStream();
         art.Save(png, ImageFormat.Png);
         using var reply = JsonDocument.Parse(JsonSerializer.Serialize(new { x = 8, y = 6, png = Convert.ToBase64String(png.ToArray()) }));
+        using var broken = JsonDocument.Parse("""{"x":8,"y":6,"png":"!!"}""");
         Clear();
-        Add(page, new Rectangle(10, 8, 10, 8), reply.RootElement);
+        var region = new Rectangle(10, 8, 10, 8);
+        if (Accept(page, region, new Rectangle(9, 7, 12, 10), broken.RootElement) is not PatchState.Missing { Reason: PatchFailure.Rejected }
+            || Patches.Count != 0)
+            throw new InvalidOperationException("An undecodable patch must be rejected for its region without storing art.");
+        if (Accept(page, region, new Rectangle(7, 7, 12, 10), reply.RootElement) is not PatchState.Missing { Reason: PatchFailure.Rejected }
+            || Patches.Count != 0)
+            throw new InvalidOperationException("A patch that does not cover the lettering must be rejected.");
+        if (Accept(page, region, new Rectangle(9, 7, 12, 10), reply.RootElement) is not PatchState.Delivered)
+            throw new InvalidOperationException("A valid patch covering the lettering must be delivered.");
         var pixels = Read(page, new Rectangle(0, 0, 40, 30));
         var found = Find(pixels, 40, 30, new Rectangle(10, 8, 10, 8), null);
         if (found is not { Bounds: { X: 8, Y: 6, Width: 14, Height: 12 } } || found.Patch[1] != 200)
@@ -109,6 +131,9 @@ internal static class InpaintedArt
         pixels[(9 * 40 + 12) * 4] ^= 0xFF;
         if (Find(pixels, 40, 30, new Rectangle(10, 8, 10, 8), null) is not null)
             throw new InvalidOperationException("Changed page pixels must not reuse inpainted art.");
+        pixels[(9 * 40 + 12) * 4] ^= 0xFF;
         Clear();
+        if (Find(pixels, 40, 30, new Rectangle(10, 8, 10, 8), null) is not null)
+            throw new InvalidOperationException("A cleared session must not reuse inpainted art.");
     }
 }

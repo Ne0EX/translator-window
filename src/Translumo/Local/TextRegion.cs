@@ -12,6 +12,44 @@ public enum SourceCompleteness { Unknown, Complete, Incomplete }
 public enum PassageMembershipEvidence { Unknown, IndependentDetection, ObservedContainerConnection, SourceAnnotation, NativeParagraph }
 public enum PassageMembershipConfidence { Unknown, Confirmed }
 
+internal enum PatchFailure { Disabled, WeightsMissing, LoadFailed, NotProduced, InferenceFailed, Rejected, ArtUnavailable }
+
+/// <summary>Whether the worker rebuilt the art under one piece of lettering. Pending exists only during progress; a final
+/// reply ends every needed patch Delivered (ArtKey proves the source pixels) or Missing with its reason.</summary>
+internal abstract record PatchState
+{
+    private protected PatchState() { }
+    internal sealed record NotNeeded : PatchState;
+    internal sealed record Pending : PatchState;
+    internal sealed record Delivered(string ArtKey) : PatchState;
+    internal sealed record Missing(PatchFailure Reason, string? Detail = null) : PatchState;
+}
+
+/// <summary>Core is the detected box; Lettering the outline-inclusive box the worker tested. Both are relative to the
+/// owning region's Bounds origin, so a scrolled region carries its cover unchanged.</summary>
+internal sealed record CoverPart(Rectangle Core, Rectangle Lettering, PatchState Patch);
+
+internal sealed record RegionCover(IReadOnlyList<CoverPart> Parts)
+{
+    // Native OCR, fixtures and workers that do not report patch needs.
+    internal static RegionCover Unassessed { get; } = new(Array.Empty<CoverPart>());
+
+    internal static RegionCover Single(CoverPart part) => new(new[] { part });
+
+    internal static RegionCover Merge(RegionCover first, Rectangle firstBounds, RegionCover second, Rectangle secondBounds,
+        Rectangle merged) => new(Rebase(first, firstBounds, merged).Concat(Rebase(second, secondBounds, merged)).ToArray());
+
+    private static IEnumerable<CoverPart> Rebase(RegionCover cover, Rectangle from, Rectangle to)
+    {
+        int dx = from.X - to.X, dy = from.Y - to.Y;
+        Rectangle Shift(Rectangle box) => new(box.X + dx, box.Y + dy, box.Width, box.Height);
+        return cover.Parts.Select(part => part with { Core = Shift(part.Core), Lettering = Shift(part.Lettering) });
+    }
+
+    public bool Equals(RegionCover? other) => other is not null && Parts.SequenceEqual(other.Parts);
+    public override int GetHashCode() => Parts.Aggregate(Parts.Count, (hash, part) => HashCode.Combine(hash, part));
+}
+
 public sealed record TextRegion(string Text, Rectangle Bounds,
     string? PassageId = null, int PassageOrder = 0, int PassageCount = 1,
     SourceCompleteness TextCompleteness = SourceCompleteness.Unknown,
@@ -22,6 +60,8 @@ public sealed record TextRegion(string Text, Rectangle Bounds,
 {
     // Only verified source movement may retain an already complete passage outside the view.
     internal string? VerifiedPassageContext { get; init; }
+    // Not part of ContentRevision: a patch arriving never retranslates.
+    internal RegionCover Cover { get; init; } = RegionCover.Unassessed;
     public string ContentRevision => Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
         $"{Text}\0{(PassageId is null ? "independent" : "group")}\0{PassageOrder}\0{PassageCount}\0{TextCompleteness}\0{ContainerCompleteness}\0{MembershipEvidence}\0{MembershipConfidence}\0{SourceAssociationId}")));
 

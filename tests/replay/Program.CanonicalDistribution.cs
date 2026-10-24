@@ -101,6 +101,26 @@ internal static partial class Program
             new TextRegion("夢を見た", new Drawing.Rectangle(2200, 1004, 40, 120)) });
         Require(reread.Count == 2 && reread.Any(region => region.Text == "夢も諦めてみじめに出戻り") && reread.Any(region => region.Text == "夢を見た"),
             "One column read twice keeps its larger read; a separate column with a similar opening stays.");
+        static RegionCover Needed(Drawing.Rectangle core, PatchState patch) => RegionCover.Single(new CoverPart(
+            new Drawing.Rectangle(0, 0, core.Width, core.Height), new Drawing.Rectangle(-5, -5, core.Width + 10, core.Height + 10), patch));
+        var joined = SpatialOcr.WithoutContainedDuplicates(new[] {
+            new TextRegion("あいうえおかき", new Drawing.Rectangle(100, 100, 40, 120)) {
+                Cover = Needed(new Drawing.Rectangle(100, 100, 40, 120), new PatchState.Pending()) },
+            new TextRegion("えおかきくけ", new Drawing.Rectangle(110, 150, 40, 120)) {
+                Cover = Needed(new Drawing.Rectangle(110, 150, 40, 120), new PatchState.Missing(PatchFailure.Disabled)) } });
+        Require(joined.Count == 1 && joined[0].Bounds == new Drawing.Rectangle(100, 100, 50, 170)
+            && joined[0].Cover.Equals(new RegionCover(new[] {
+                new CoverPart(new Drawing.Rectangle(0, 0, 40, 120), new Drawing.Rectangle(-5, -5, 50, 130), new PatchState.Pending()),
+                new CoverPart(new Drawing.Rectangle(10, 50, 40, 120), new Drawing.Rectangle(5, 45, 50, 130), new PatchState.Missing(PatchFailure.Disabled)) })),
+            "Joined fragments must keep both cover parts, rebased onto the joined bounds.");
+        var contained = SpatialOcr.WithoutContainedDuplicates(new[] {
+            new TextRegion("あいうえおかきくけこ", new Drawing.Rectangle(100, 100, 100, 200)),
+            new TextRegion("かきく", new Drawing.Rectangle(110, 120, 40, 60)) {
+                Cover = Needed(new Drawing.Rectangle(110, 120, 40, 60), new PatchState.NotNeeded()) } });
+        Require(contained.Count == 1 && contained[0].Bounds == new Drawing.Rectangle(100, 100, 100, 200)
+            && contained[0].Cover.Equals(RegionCover.Single(new CoverPart(new Drawing.Rectangle(10, 20, 40, 60),
+                new Drawing.Rectangle(5, 15, 50, 70), new PatchState.NotNeeded()))),
+            "A dropped contained read must leave its cover part on the kept region.");
         string seriesFile = System.IO.Path.Combine(AppContext.BaseDirectory, "../../../../../local-model/series.json");
         foreach (var dir in new[] { Environment.CurrentDirectory, AppContext.BaseDirectory })
             for (var at = new System.IO.DirectoryInfo(dir); at is not null; at = at.Parent)

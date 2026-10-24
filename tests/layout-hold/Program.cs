@@ -174,10 +174,23 @@ internal static class Program
             else if (count == 2) nextOwnershipCapture.TrySetResult();
         };
         SpatialOcr.DisposeAsyncCalls = SpatialOcr.DisposeCalls = 0;
+        using var seededPage = new Bitmap(40, 30, PixelFormat.Format32bppArgb);
+        using (var paint = Graphics.FromImage(seededPage)) paint.Clear(Color.FromArgb(255, 90, 60, 30));
+        using var seededArt = new Bitmap(14, 12, PixelFormat.Format32bppArgb);
+        using var seededPng = new System.IO.MemoryStream();
+        seededArt.Save(seededPng, ImageFormat.Png);
+        using var seededPatch = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(
+            new { x = 8, y = 6, png = Convert.ToBase64String(seededPng.ToArray()) }));
+        byte[] seededPixels = Enumerable.Repeat(new byte[] { 30, 60, 90, 255 }, 40 * 30).SelectMany(pixel => pixel).ToArray();
+        Require(InpaintedArt.Accept(seededPage, new Rectangle(10, 8, 10, 8), new Rectangle(9, 7, 12, 10), seededPatch.RootElement) is PatchState.Delivered
+            && InpaintedArt.Find(seededPixels, 40, 30, new Rectangle(10, 8, 10, 8), null) is not null,
+            "An earlier session's inpainted art must be findable before the next session starts.");
         var ownershipRun = new LiveTranslationSession(new LocalTranslator(), ownershipOverlay, _ => { })
             .RunAsync(() => new Rectangle(80, 60, 600, 300), "ja", "th",
                 SubtitleStyle.Overwrite, 6, ownershipCancellation.Token, hideOriginals: true);
         Bitmap ownedCapture = await firstOwnedCapture.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Require(InpaintedArt.Find(seededPixels, 40, 30, new Rectangle(10, 8, 10, 8), null) is null,
+            "A new session must not reuse inpainted art from an earlier session.");
         try
         {
             await nextOwnershipCapture.Task.WaitAsync(TimeSpan.FromSeconds(2));

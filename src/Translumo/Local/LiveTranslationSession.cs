@@ -45,6 +45,8 @@ public sealed class LiveTranslationSession
         CaptionStyleOptions? captionStyle = null)
     {
         using var captureSession = new ScreenCapture.Session();
+        // Art rebuilt in an earlier session belongs to that session's options and pages.
+        InpaintedArt.Clear();
         var captionProfile = CaptionStyles.ResolveInstalled(captionStyle ?? new CaptionStyleOptions());
         bool progressiveManga = hideOriginals && style == SubtitleStyle.Overwrite;
         var warmup = _translator.TranslateAsync(Array.Empty<string>(), source, target, token);

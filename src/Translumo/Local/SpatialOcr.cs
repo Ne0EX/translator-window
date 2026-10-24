@@ -121,6 +121,9 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                 {
                     var first = list[a]; var second = list[b];
                     if (a == b || first.PassageId is not null || second.PassageId is not null) continue;
+                    // The kept region inherits the dropped one's cover evidence, so its lettering is still covered.
+                    TextRegion Kept(System.Drawing.Rectangle bounds) => first with { Bounds = bounds,
+                        Cover = RegionCover.Merge(first.Cover, first.Bounds, second.Cover, second.Bounds, bounds) };
                     long overlap = Area(System.Drawing.Rectangle.Intersect(first.Bounds, second.Bounds));
                     long smaller = Math.Min(Area(first.Bounds), Area(second.Bounds));
                     if (overlap == 0 || overlap < smaller / 4) continue;
@@ -128,7 +131,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                     if (Area(first.Bounds) > Area(second.Bounds) && overlap >= Area(second.Bounds) * 4 / 5 && own.Length >= 2
                         && Letters(first.Text).Contains(own, StringComparison.Ordinal))
                     {
-                        list.RemoveAt(b); changed = true; continue;
+                        list[a] = Kept(first.Bounds); list.RemoveAt(b); changed = true; continue;
                     }
                     // One column read twice, once misread (夢も諦めてメックニュー / 夢も諦めてみじめに出戻り): the boxes
                     // overlap by half and open with the same words. Two captions would block each other into the margin.
@@ -137,14 +140,14 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                     while (prefix < Math.Min(theirs.Length, own.Length) && theirs[prefix] == own[prefix]) prefix++;
                     if (prefix >= 3 && overlap * 2 >= smaller && Area(first.Bounds) >= Area(second.Bounds))
                     {
-                        list.RemoveAt(b); changed = true; continue;
+                        list[a] = Kept(first.Bounds); list.RemoveAt(b); changed = true; continue;
                     }
                     int shared = SharedBoundary(first.Text, second.Text);
                     if (shared == 0) continue;
                     var bounds = System.Drawing.Rectangle.Union(first.Bounds, second.Bounds);
                     var evidence = first.SourceEvidenceBounds is { } one && second.SourceEvidenceBounds is { } two
                         ? System.Drawing.Rectangle.Union(System.Drawing.Rectangle.Union(one, two), bounds) : (System.Drawing.Rectangle?)null;
-                    list[a] = first with { Text = first.Text + second.Text[shared..], Bounds = bounds, SourceEvidenceBounds = evidence };
+                    list[a] = Kept(bounds) with { Text = first.Text + second.Text[shared..], SourceEvidenceBounds = evidence };
                     list.RemoveAt(b); changed = true;
                 }
         }
@@ -271,8 +274,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                     var recognizedText = recognized.GetString();
                     if (string.IsNullOrWhiteSpace(recognizedText))
                         throw new InvalidOperationException("Local manga recognizer returned empty text.");
-                    result.Add(ParseProgressRegion(item, bitmap.Size, false));
-                    if (item.TryGetProperty("inpaint", out var art)) InpaintedArt.Add(bitmap, detected, art);
+                    result.Add(ParseProgressRegion(item, bitmap.Size, false) with { Cover = ParseCover(item, detected, bitmap.Size, bitmap) });
                     continue;
                 }
                 var cropBounds = Rectangle.Intersect(imageBounds, Rectangle.Inflate(detected, 8, 8));
@@ -284,7 +286,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                 var text = string.Join(Joiner(language), words.Select(word => word.Text));
                 // Preserve detected blocks even when OCR cannot read them, so overwrite
                 // can keep their source covered instead of exposing an untranslated gap.
-                result.Add(ParseProgressRegion(item, bitmap.Size, false) with { Text = text });
+                result.Add(ParseProgressRegion(item, bitmap.Size, false) with { Text = text, Cover = ParseCover(item, detected, bitmap.Size, bitmap) });
             }
             TextRegion.ValidatePassages(result);
             if (!verticalJapanese && language == "ja" && ShouldTryVerticalComicColumns(result, bitmap.Size)
@@ -527,7 +529,40 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
         return new TextRegion(text, bounds, passage, order, count,
             Evidence<SourceCompleteness>("textCompleteness"), Evidence<SourceCompleteness>("containerCompleteness"),
             Evidence<PassageMembershipEvidence>("membershipEvidence"), Evidence<PassageMembershipConfidence>("membershipConfidence"),
-            association, evidenceBounds);
+            association, evidenceBounds) { Cover = ParseCover(item, bounds, image, null) };
+    }
+
+    // Progress (art null) only says whether a patch is needed; a final reply must end each needed patch delivered or
+    // missing. A patch that fails validation is that region's missing art, never a protocol error.
+    private static RegionCover ParseCover(JsonElement item, Rectangle bounds, Size image, Bitmap? art)
+    {
+        if (!item.TryGetProperty("needsPatch", out var needsPatch)) return RegionCover.Unassessed;
+        static InvalidOperationException Invalid() => new("Local manga detector returned invalid patch evidence.");
+        if (needsPatch.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
+            || !item.TryGetProperty("letteringBounds", out var letteringValue) || letteringValue.ValueKind != JsonValueKind.Array
+            || letteringValue.GetArrayLength() != 4 || letteringValue.EnumerateArray().Any(value => !value.TryGetInt32(out _)))
+            throw Invalid();
+        int[] values = letteringValue.EnumerateArray().Select(value => value.GetInt32()).ToArray();
+        var lettering = new Rectangle(values[0], values[1], values[2], values[3]);
+        if (!lettering.Contains(bounds) || !new Rectangle(Point.Empty, image).Contains(lettering)) throw Invalid();
+        bool hasArt = item.TryGetProperty("inpaint", out var payload);
+        bool hasMissing = item.TryGetProperty("patchMissing", out var missing);
+        PatchState patch;
+        if (art is null) patch = needsPatch.GetBoolean() ? new PatchState.Pending() : new PatchState.NotNeeded();
+        else if (!needsPatch.GetBoolean()) patch = hasArt || hasMissing ? throw Invalid() : new PatchState.NotNeeded();
+        else if (hasArt == hasMissing) throw Invalid();
+        else if (hasArt) patch = InpaintedArt.Accept(art, bounds, lettering, payload);
+        else patch = new PatchState.Missing((missing.ValueKind == JsonValueKind.String ? missing.GetString() : null) switch
+        {
+            "disabled" => PatchFailure.Disabled,
+            "weights-missing" => PatchFailure.WeightsMissing,
+            "load-failed" => PatchFailure.LoadFailed,
+            "not-produced" => PatchFailure.NotProduced,
+            "inference-failed" => PatchFailure.InferenceFailed,
+            _ => throw Invalid()
+        });
+        return RegionCover.Single(new CoverPart(new Rectangle(Point.Empty, bounds.Size),
+            new Rectangle(lettering.X - bounds.X, lettering.Y - bounds.Y, lettering.Width, lettering.Height), patch));
     }
 
     private static async Task<Exception?> InvokeComicProgressAsync(Func<IReadOnlyList<TextRegion>, Task> progress,

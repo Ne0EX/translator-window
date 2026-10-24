@@ -159,7 +159,9 @@ for line in sys.stdin:
         using (var bitmap = new Bitmap(200, 100))
         {
             bitmap.SetPixel(0, 0, Color.FromArgb(255, 47, 83, 149));
-            string first = (await bridgeOcr.RecognizeAsync(bitmap, "en-comic", CancellationToken.None))[0].Text;
+            var firstRegion = (await bridgeOcr.RecognizeAsync(bitmap, "en-comic", CancellationToken.None))[0];
+            Require(firstRegion.Cover.Equals(RegionCover.Unassessed), "A worker that reports no patch needs leaves regions unassessed.");
+            string first = firstRegion.Text;
             string[] firstParts = first.Split('|');
             int workerPid = int.Parse(firstParts[1]);
             Require(!MappingExists(firstParts[2]), "Completed OCR retained its named mapping.");
@@ -355,6 +357,46 @@ while (line := lines.get()) is not None:
         await idle.DisposeAsync();
         Require(idleShutdown is { Outcome: "not-started" } && ReferenceEquals(idleShutdown, idle.Shutdown),
             "A never-started worker must report not-started once, however often it is shut down.");
+        string coverWorker = Path.Combine(output, "cover_worker.py");
+        File.WriteAllText(coverWorker, """
+import json, sys
+count = 0
+for line in sys.stdin:
+    count += 1
+    request = json.loads(line)
+    rejected = {'x':10,'y':10,'width':100,'height':40,'vertical':False,'text':'transport-ok','needsPatch':True,
+                'letteringBounds':[5,5,110,50],'inpaint':{'x':5,'y':5,'png':'!!'}}
+    missing = {'x':120,'y':10,'width':40,'height':40,'vertical':False,'text':'missing','needsPatch':True,
+               'letteringBounds':[115,5,50,50],'patchMissing':'weights-missing'}
+    paper = {'x':120,'y':60,'width':40,'height':30,'vertical':False,'text':'paper','needsPatch':False,
+             'letteringBounds':[115,55,50,40]}
+    if count == 1: regions = [rejected, missing, paper]
+    elif count == 2: regions = [dict(paper, text=f'alive|{count}')]
+    else: regions = [{key: value for key, value in missing.items() if key != 'patchMissing'}]
+    print(json.dumps({'regions': regions}), flush=True)
+""");
+        using (var coverOcr = new SpatialOcr(tessdata, python, coverWorker, coverWorker))
+        using (var bitmap = new Bitmap(200, 100))
+        {
+            var covered = await coverOcr.RecognizeAsync(bitmap, "en-comic", CancellationToken.None);
+            Require(covered.Count == 3 && covered[0].Text == "transport-ok"
+                && covered[0].Cover.Parts.Count == 1
+                && covered[0].Cover.Parts[0] is { Core: { X: 0, Y: 0, Width: 100, Height: 40 }, Lettering: { X: -5, Y: -5, Width: 110, Height: 50 },
+                    Patch: PatchState.Missing { Reason: PatchFailure.Rejected } }
+                && covered[1].Cover.Equals(RegionCover.Single(new CoverPart(new Rectangle(0, 0, 40, 40), new Rectangle(-5, -5, 50, 50),
+                    new PatchState.Missing(PatchFailure.WeightsMissing))))
+                && covered[2].Cover.Equals(RegionCover.Single(new CoverPart(new Rectangle(0, 0, 40, 30), new Rectangle(-5, -5, 50, 40),
+                    new PatchState.NotNeeded()))),
+                "A rejected patch must become that region's missing art and keep the page's OCR; reported outcomes stay typed.");
+            Require((await coverOcr.RecognizeAsync(bitmap, "en-comic", CancellationToken.None))[0].Text == "alive|2",
+                "A rejected patch must not stop the OCR worker.");
+            try
+            {
+                await coverOcr.RecognizeAsync(bitmap, "en-comic", CancellationToken.None);
+                throw new Exception("A needed patch without an outcome was accepted.");
+            }
+            catch (InvalidOperationException) { }
+        }
         var statuses = new List<string>();
         var overlay = new SubtitleOverlay(); // No handle, Show, capture, or desktop mutation.
         using var translator = new LocalTranslator(Path.Combine(root, ".venv/Scripts/python.exe"), worker, output);
@@ -437,7 +479,7 @@ while (line := lines.get()) is not None:
         Require(await Process(false) is null, "An entirely unreadable page must not publish a translated frame.");
         Require(statuses.Any(text => text.Contains("could not be read") && text.Contains("try zooming in")),
             "Unreadable frame must explain why the changed view was cleared.");
-        Console.WriteLine("PASS: mapped BGRA transport and progressive OCR preserve protocol alignment, drain canceled callback failures on the same worker, reject malformed progress, release mappings, retain unreadable source bounds, and record acknowledged or failed worker shutdowns. "
+        Console.WriteLine("PASS: mapped BGRA transport and progressive OCR preserve protocol alignment, drain canceled callback failures on the same worker, reject malformed progress, release mappings, retain unreadable source bounds, keep rejected patches region-local, and record acknowledged or failed worker shutdowns. "
             + (visual ? "The test-owned desktop overlay rendered ready captions only; no GPU used."
                 : "No desktop or GPU used."));
     }
