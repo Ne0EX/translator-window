@@ -13,7 +13,7 @@ internal static partial class Program
 
     private static SpatialOcr CreateProcessingOcr(string root) => new(Path.Combine(root, "models", "tessdata"),
         Path.Combine(root, ".venv", "Scripts", "python.exe"), Path.Combine(root, "local-ocr", "worker.py"),
-        Path.Combine(root, "models", "comic-text-detector", "comictextdetector.onnx"));
+        Path.Combine(root, "models", "comic-text-detector", "comictextdetector.onnx"), reading: _reading);
     private static string? _replaySeries;
 
     private static LocalTranslator CreateProcessingTranslator(string root) => new(Path.Combine(root, ".venv", "Scripts", "python.exe"),

@@ -23,7 +23,8 @@ namespace Translumo.Local;
 
 public enum SubtitleStyle { Overlay, Overwrite }
 internal sealed record CaptionOutcome(string Cover, string Placement, string Style = "body",
-    string CoverKind = "none", string? CoverReason = null, bool CoverComplete = true);
+    string CoverKind = "none", string? CoverReason = null, bool CoverComplete = true,
+    string CaptionBranch = "none", string? StyleEvidence = null);
 
 /// <summary>The one cover drawn over a region's source lettering, decided before any caption is placed.</summary>
 internal abstract record ResolvedCover
@@ -619,7 +620,7 @@ public sealed class SubtitleOverlay : Window
         }
         sourceStyles.BeginFrame(frame?.IsFrozen == true ? frame : null);
         var regionEvidence = regions.Select(region => {
-            if (backgroundPixels is null) return null;
+            if (!captionStyle.AutoStyling || backgroundPixels is null) return null;
             var evidence = sourceStyles.Get(backgroundPixels, captureBounds.Width, captureBounds.Height, region.Bounds, cancellationToken);
             if (evidence.Foreground is not null || evidence.ForegroundGradient is not null) return evidence;
             // Lettering over tone, speed lines or art: read its fill and outline against the rebuilt background instead.
@@ -932,7 +933,8 @@ public sealed class SubtitleOverlay : Window
         {
             var source = sources[index];
             if (string.IsNullOrWhiteSpace(value) || value.Length > MaxCaptionLength || source.Width <= 0 || source.Height <= 0) return null;
-            var appearance = CaptionAppearance(regionStyles[index], sourceCovers[index]?.Background);
+            var appearance = CaptionAppearance(regionStyles[index],
+                sourceCovers[index] is { Plan.Classification: SourceCoverClass.Plain } paperCover ? paperCover.Background : null);
             bool thai = value.Any(character => character is >= '฀' and <= '๿');
             var words = thai ? ThaiWords(value) : value.Split(' ').Select((word, at) => at == 0 ? word : " " + word).ToArray();
             // Captions planned for the other blocks (a passage's other lobes) are obstacles too, not only placed ones.
@@ -945,7 +947,6 @@ public sealed class SubtitleOverlay : Window
             double sourceScale = plannedSizes.TryGetValue(index, out var planned) ? planned
                 : letterHeights.TryGetValue(index, out var measured) ? measured
                 : glyphs ?? Math.Min(source.Width, source.Height) * scaleY * 0.8;
-            // The source lettering keeps the cover already decided for it; the sticker only places the Thai.
             var paperColor = sourceCovers[index]?.Background is { A: > 0 } background ? background : Colors.White;
             var paper = new SolidColorBrush(paperColor);
             paper.Freeze();
@@ -989,8 +990,6 @@ public sealed class SubtitleOverlay : Window
             // The page's size is a floor first; only when nothing fits at it does the sticker shrink to the old minimum
             // (Shape() then charges for the shrink), so a caption is never lost to the floor.
             int pageFloor = plannedSizes.TryGetValue(index, out var pageSize) ? (int)Math.Max(12, Math.Ceiling(pageSize * .8)) : 12;
-            // First an opaque paper box that may grow only over clean paper; over artwork, as in a printed edition, only
-            // the lettering is patched and the Thai is typeset over the art with a paper halo.
             // Clean placements at the page size, then shrunk, before the last-resort tier at either size.
             foreach (var (floor, tier) in new[] { 0, 1, 2 }.Select(tier => (pageFloor, tier)).Concat(new[] { 0, 1, 2 }.Select(tier => (12, tier)))
                          .Append((pageFloor, 3)).Append((12, 3)).Distinct())
@@ -1016,31 +1015,21 @@ public sealed class SubtitleOverlay : Window
                 if (best is not { } chosen) continue;
                 var (chosenSize, text, chosenBounds) = chosen;
                 stickerTier = tier;
-                bool overArt = tier > 0;
-                // Over art the Thai keeps the source's own outline, or a paper halo where the source had none.
-                if (appearance.Effect is null && overArt)
-                {
-                    var halo = new DropShadowEffect { Color = paperColor, BlurRadius = 6, ShadowDepth = 0, Opacity = 1 };
-                    halo.Freeze();
-                    text.Effect = halo;
-                }
-                return new(new Border { Tag = index, Background = overArt ? Brushes.Transparent : paper,
+                return new(new Border { Tag = index,
+                    Background = tier == 0 && sourceCovers[index] is { Plan.Classification: SourceCoverClass.Plain }
+                        ? paper : Brushes.Transparent,
                     Padding = new Thickness(4 * scaleX, 4 * scaleY, 4 * scaleX, 4 * scaleY), Child = text }, chosenBounds, chosenSize, text.Text);
             }
             return null;
         }
 
-        // The box treatment: when the Thai cannot sit in the source's own space at the page's size, typeset it in a
-        // ruled box that covers the source lettering. A source already in a rectangular frame gets that frame redrawn
-        // larger in the frame's own rule; free lettering gets a thin rule. The box keeps the page size, never crosses a
-        // panel border or leaves the page, and grows toward the least detailed art. Paper fill over plain areas,
-        // frosted glass over art. Returns the caption, any paper patch erasing the old frame, and its cost.
+        // A genuine narration frame is redrawn; free lettering uses the same fit with a transparent background.
         // Forced shapes for a short label from a vertical column (a family tree, a diagram) when no horizontal line fits:
         // stack sets one syllable per line within the column's height; rotate sets one line turned 90° clockwise, read
         // top to bottom, only inside a tall rectangular frame. Never for balloons, including ones whose flood failed.
         bool[]? offPage = null;
         (PlannedCaption Caption, (Border Border, Drawing.Rectangle Bounds)? Patch, double Cost)? Box(int index, string value,
-            bool rotate = false, bool stack = false, bool fitted = true, double? fittedSize = null, bool trustErase = true)
+            bool rotate = false, bool stack = false, bool fitted = true, double? fittedSize = null)
         {
             var source = sources[index];
             if (backgroundPixels is null || string.IsNullOrWhiteSpace(value) || value.Length > MaxCaptionLength
@@ -1052,13 +1041,21 @@ public sealed class SubtitleOverlay : Window
             // A source in a closed container: a rectangular frame is redrawn; a balloon (a container not much larger than its
             // lettering) keeps its own path; a wide open area around the lettering (a white shirt, sky) is free space.
             var seed = local;
+            var otherSources = sources.Where((_, other) => other != index).Select(other => {
+                other.Offset(-captureBounds.X, -captureBounds.Y); return other; }).ToArray();
+            var letteringFootprint = masks[index];
+            letteringFootprint.Offset(-captureBounds.X, -captureBounds.Y);
+            (int Thickness, Color Color, Drawing.Rectangle Outer)? Frame(Drawing.Rectangle area, int reach = 8)
+                => ReadablePlacement.RectangleFrame(backgroundPixels, width, height, area, reach) is { } candidate
+                    && ReadablePlacement.IsGenuineFrame(backgroundPixels, width, height, candidate, local, otherSources, letteringFootprint)
+                    ? candidate : null;
             (int Thickness, Color Color, Drawing.Rectangle Outer)? rule = null;
             // A balloon keeps its own fit, unless its paper reaches well beyond the cover the flood found: an open, sketchy
             // outline stops the flood near the lettering, and that fit wraps the Thai a few letters a line. A balloon with no
             // fit at all (its passage's group plan failed) sets plain Thai within the interior its flood measured.
             Drawing.Rectangle? balloonInterior = null;
             if (sourceCovers[index] is { Plan: { Classification: SourceCoverClass.Plain } } cover && cover.Bounds.Contains(source)
-                && (rule = ReadablePlacement.RectangleFrame(backgroundPixels, width, height,
+                && (rule = Frame(
                     new Drawing.Rectangle(cover.Bounds.X - captureBounds.X, cover.Bounds.Y - captureBounds.Y, cover.Bounds.Width, cover.Bounds.Height))) is null
                 && Balloon(cover.Bounds, source)
                 && !(ReadablePlacement.OnPaper(backgroundPixels, width, height, local, out _, out var reach)
@@ -1073,7 +1070,7 @@ public sealed class SubtitleOverlay : Window
             else
             {
                 // Only a tight frame counts; a panel border farther out is not this lettering's note box.
-                rule = ReadablePlacement.RectangleFrame(backgroundPixels, width, height, Drawing.Rectangle.Inflate(local, 3, 3),
+                rule = Frame(Drawing.Rectangle.Inflate(local, 3, 3),
                     Math.Max(24, Math.Max(local.Width, local.Height) / 2));
                 if (rule is { } found && (long)found.Outer.Width * found.Outer.Height > 4L * local.Width * local.Height) rule = null;
                 if (rule is { } note) seed = Drawing.Rectangle.Inflate(note.Outer, 1, 1);
@@ -1083,7 +1080,6 @@ public sealed class SubtitleOverlay : Window
             // its Thai is set plain over the erased lettering, growing only within the paper around it.
             int paper = 0;
             var interior = Drawing.Rectangle.Empty;
-            // A chapter heading (第3話, 第二章, その一) is set in a plain ruled rectangle box, as the reader asked.
             bool heading = !rotate && !stack && ChapterHeading.IsMatch(regions[index].Text);
             bool onPaper = !heading && rule is null && ReadablePlacement.OnPaper(backgroundPixels, width, height, local, out paper, out interior);
             if (!onPaper && !heading && balloonInterior is { } flooded && sourceCovers[index]?.Background is { A: 255 } balloonPaper)
@@ -1109,13 +1105,11 @@ public sealed class SubtitleOverlay : Window
             target = Math.Clamp(Math.Round(target), 12, 40);
             // Plain text inside a balloon may shrink to the smallest size: its interior still beats the lettering footprint.
             int floor = onPaper ? 12 : (int)Math.Max(12, Math.Ceiling(target * .8));
-            var appearance = CaptionAppearance(regionStyles[index], Colors.White);
+            var appearance = CaptionAppearance(regionStyles[index], onPaper || rule is not null ? Colors.White : null);
             bool automaticStyle = !regionStyles[index].ForegroundExplicit && !regionStyles[index].EffectExplicit;
             bool thai = value.Any(character => character is >= '฀' and <= '๿');
             var words = thai ? ThaiWords(value) : value.Split(' ').Select((word, at) => at == 0 ? word : " " + word).ToArray();
             var lineWidths = new Dictionary<int, Dictionary<string, double>>();
-            var otherSources = sources.Where((_, other) => other != index).Select(other => {
-                other.Offset(-captureBounds.X, -captureBounds.Y); return other; }).ToArray();
             // Captions already placed, and those planned for other blocks of the page but not placed yet.
             var otherPlaced = placed.Concat(autoPlans.Where(plan => plan.Key != index && plan.Value is not null)
                     .Select(plan => plan.Value!.Bounds))
@@ -1124,7 +1118,7 @@ public sealed class SubtitleOverlay : Window
             var seedScreen = seed; seedScreen.Offset(captureBounds.Location);
             bool paintable = rule is not null && MostlyPaper(Drawing.Rectangle.Inflate(seedScreen, 6, 6), seedScreen, Colors.White);
             bool erased = visuals.Any(visual => visual.Border.Child is null && Equals(visual.Border.Tag, index)
-                && visual.Bounds.Contains(source)) && trustErase;
+                && visual.Bounds.Contains(source));
             // A qualified cover erases the whole lettering even where its footprint sits inside the detected box.
             if (onPaper && !(sourceCovers[index] is { LetteringComplete: true }
                 && visuals.Any(visual => visual.Border.Child is null && Equals(visual.Border.Tag, index)))) return null;
@@ -1132,7 +1126,7 @@ public sealed class SubtitleOverlay : Window
             int rulePixels = rule?.Thickness ?? Math.Max(1, (int)Math.Round(1.5 / scaleX));
             // The Thai centres where the source lettering centred, as the reader asked: a column read from its top left the
             // translation high in its balloon.
-            (Drawing.Rectangle Box, int Size, OutlinedTextBlock Text, bool Glass, bool Dark, double Cost)? best = null;
+            (Drawing.Rectangle Box, int Size, OutlinedTextBlock Text, double Cost)? best = null;
             // An off-centre box may give way to a centred one up to two sizes smaller; the cost weighs size against centring.
             int? fitSize = null;
             for (int size = (int)target; size >= floor && (best is null || ReadablePlacement.OffCentre(best.Value.Box, seed) > .1 && size >= fitSize - 2); size--)
@@ -1183,22 +1177,17 @@ public sealed class SubtitleOverlay : Window
                             var screen = box; screen.Offset(captureBounds.Location);
                             if (CrossesFrameLine(screen, seedScreen, Colors.White) || RuleThroughOutside(box, seed)) continue;
                             double detail = ReadablePlacement.Detail(backgroundPixels, width, height, box, seed);
-                            var patched = Patched(visuals, backgroundPixels, captureBounds, screen);
                             if (onPaper && (!ReadablePlacement.PaperLines(backgroundPixels, width, height, box, pad,
                                     rowWidths ??= text.Text.Split('\n').Select(row => new FormattedText(row, text.Language.GetEquivalentCulture(),
                                         text.FlowDirection, new Typeface(text.FontFamily, text.FontStyle, text.FontWeight, text.FontStretch),
                                         size, Brushes.Black, VisualTreeHelper.GetDpi(text).PixelsPerDip).WidthIncludingTrailingWhitespace / scaleX).ToArray(),
                                     Drawing.Rectangle.Inflate(local, 3, 3), paper))) continue;
-                            var under = ReadablePlacement.Underlay(patched, box.Width, box.Height, new Drawing.Rectangle(0, 0, box.Width, box.Height));
-                            // Free lettering outside a frame (over art, speed lines) is set bare below; a redrawn frame over
-                            // detailed art is frosted; explicit user colors stay paper.
-                            bool glass = detail > .08 && rule is not null && automaticStyle && !onPaper && !heading;
                             double area = (double)box.Width * box.Height - (double)seed.Width * seed.Height;
                             double covered = Math.Max(0, area) / Math.Max(1, (double)seed.Width * seed.Height);
                             // Plain text on paper hides nothing.
-                            double cost = .4 + shared + (onPaper ? 0 : Math.Min(3, covered * (0.05 + detail * (glass ? .5 : 1))));
+                            double cost = .4 + shared + (onPaper ? 0 : Math.Min(3, covered * (0.05 + detail)));
                             if (best is { } current && cost >= current.Cost) continue;
-                            best = (box, size, text, glass, glass && under.Mean < 110, cost);
+                            best = (box, size, text, cost);
                             fitSize ??= size;
                         }
                 }
@@ -1213,44 +1202,20 @@ public sealed class SubtitleOverlay : Window
                 return (new PlannedCaption(new Border { Tag = index, Uid = "caption-paper", Background = Brushes.Transparent,
                     Child = won.Text }, bounds, won.Size, won.Text.Text), null, won.Cost);
             }
-            // Free lettering is bare Thai in colours that contrast with its ground, never a plate (user decision), as scanlations
-            // letter text over art: where the source could not be erased, the Thai's thick outline masks the Japanese behind it.
-            if (rule is null && !heading && automaticStyle)
+            if (rule is null)
             {
-                // Plain white paper is not art: there a paper box is invisible and also covers lettering the detected box
-                // clipped, which the eraser keeps as art beside its patch. Bare Thai is for lettering over art.
-                if (erased && ReadablePlacement.Underlay(Patched(visuals, backgroundPixels, captureBounds, bounds), bounds.Width, bounds.Height,
-                        new Drawing.Rectangle(0, 0, bounds.Width, bounds.Height)).Mean >= 245
-                    && ReadablePlacement.Detail(backgroundPixels, width, height, won.Box, seed) < .08
-                    && Box(index, value, rotate, stack, fitted, fittedSize, trustErase: false) is { } covering) return covering;
                 var bare = new Border { Tag = index, Background = Brushes.Transparent, Child = won.Text };
                 won.Text.VerticalAlignment = VerticalAlignment.Center;
-                // The ground under the centred text block only, not the box's padding.
-                int textWidth = Math.Min(bounds.Width, (int)Math.Ceiling(won.Text.DesiredSize.Width / scaleX));
-                int textHeight = Math.Min(bounds.Height, (int)Math.Ceiling(won.Text.DesiredSize.Height / scaleY));
-                Bare(bare, won.Text, Patched(visuals, backgroundPixels, captureBounds, bounds), bounds.Width, bounds.Height,
-                    new Drawing.Rectangle((bounds.Width - textWidth) / 2, (bounds.Height - textHeight) / 2, textWidth, textHeight),
-                    heavy: !erased);
+                BaseBare(bare, won.Text, regionStyles[index]);
                 return (new PlannedCaption(bare, bounds, won.Size, won.Text.Text), null, won.Cost);
             }
-            Brush fill = Brushes.White;
-            if (won.Glass)
-            {
-                var shown = won.Box; shown.Offset(captureBounds.Location);
-                fill = new ImageBrush(ReadablePlacement.Glass(Patched(visuals, backgroundPixels, captureBounds, shown), won.Box.Width,
-                    won.Box.Height, new Drawing.Rectangle(0, 0, won.Box.Width, won.Box.Height), won.Dark)) { Stretch = Stretch.Fill };
-                fill.Freeze();
-            }
-            var ink = new SolidColorBrush(won.Dark ? Colors.White : rule?.Color ?? Color.FromRgb(40, 40, 40));
+            var ink = new SolidColorBrush(rule.Value.Color);
             ink.Freeze();
-            won.Text.Foreground = automaticStyle ? won.Dark ? Brushes.White : Brushes.Black : appearance.Foreground;
-            won.Text.Effect = automaticStyle ? null : appearance.Effect;
+            won.Text.Foreground = appearance.Foreground;
+            won.Text.Effect = appearance.Effect;
             won.Text.VerticalAlignment = VerticalAlignment.Center;
-            var caption = new Border { Tag = index, Uid = rotate ? "caption-rotated" : stack ? "caption-stack" : "caption-box", Background = fill, BorderBrush = ink,
-                // A rule only where the source had a frame; free lettering's frosted plate is borderless and softly rounded.
-                BorderThickness = new Thickness(rule is not null || heading ? rulePixels * scaleX : 0),
-                CornerRadius = new CornerRadius(rule is null && !heading ? 3 : 0),
-                Child = won.Text };
+            var caption = new Border { Tag = index, Uid = rotate ? "caption-rotated" : stack ? "caption-stack" : "caption-box",
+                Background = Brushes.White, BorderBrush = ink, BorderThickness = new Thickness(rulePixels * scaleX), Child = won.Text };
             // The redrawn frame is smaller than the old one: paper over the old frame and its rule first.
             (Border, Drawing.Rectangle)? patch = rule is not null && !won.Box.Contains(seed)
                 ? (new Border { Tag = index, Background = Brushes.White }, Drawing.Rectangle.Inflate(seedScreen, 2, 2)) : null;
@@ -1486,7 +1451,7 @@ public sealed class SubtitleOverlay : Window
                 && cached.Badge is null && permitted.Contains(cached.Bounds)
                 && !blockers.Any(other => other.IntersectsWith(cached.Bounds)))
                 return new(cached.Caption, cached.Bounds, size, cached.DisplayText);
-            var appearance = CaptionAppearance(regionStyles[index], sourceCover?.Background);
+            var appearance = CaptionAppearance(regionStyles[index], container ? sourceCover?.Background : null);
             bool thai = value.Any(character => character is >= '\u0e00' and <= '\u0e7f');
             var words = thai ? ThaiWords(value, canonicalByRegion.TryGetValue(index, out var owner)
                 && !owner.ProtectedTargetUnits.IsDefault ? owner.ProtectedTargetUnits : null) : null;
@@ -1561,7 +1526,7 @@ public sealed class SubtitleOverlay : Window
                     + (Glyphs(value) < 8 && text.Text.Contains('\n') ? 1000 : 0);
                 if (score >= bestScore) continue;
                 bestScore = score;
-                best = new(new Border { Tag = index, Background = CaptionBacking(regionStyles[index], background),
+                best = new(new Border { Tag = index, Background = container ? CaptionBacking(regionStyles[index], background) : Brushes.Transparent,
                     Padding = new Thickness(inset, insetY, inset, insetY), Child = text }, position.Value, size, text.Text);
             }
             return best;
@@ -1599,7 +1564,7 @@ public sealed class SubtitleOverlay : Window
                     && background == Colors.White && other.Bounds.IntersectsWith(placementArea))
                     .Select(candidate => candidate!.Value.Plan!).ToArray()
                 : Array.Empty<SourceCoverPlan>();
-            var appearance = CaptionAppearance(regionStyles[i], sourceCovers[i]?.Background);
+            var appearance = CaptionAppearance(regionStyles[i], hasContainer ? sourceCovers[i]?.Background : null);
             string translation = canonicalValues.TryGetValue(i, out var canonicalValue) ? canonicalValue
                 : japaneseToThai && style == SubtitleStyle.Overwrite ? SafeThaiTranslation(translations[i]) : translations[i];
             if (deferredAuto.Contains(i)) continue;
@@ -1665,7 +1630,9 @@ public sealed class SubtitleOverlay : Window
                     continue;
                 }
                 var headingStyle = CaptionStyles.FromSource(regionStyles[i], DisplayLettering.Evidence(display));
-                for (double size = Math.Min(72, Math.Floor(source.Height * scaleY * 0.72)); size >= 12; size--)
+                double displaySize = captionStyle.AutoStyling ? Math.Min(72, Math.Floor(source.Height * scaleY * 0.72))
+                    : SubtitleLayout.BodySize(letterHeights.Values);
+                for (double size = displaySize; size >= 12; size--)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     var text = display.CreateText(translation, headingStyle, size);
@@ -1676,7 +1643,7 @@ public sealed class SubtitleOverlay : Window
                     var bounds = new Drawing.Rectangle(source.Left, source.Top + (source.Height - height) / 2,
                         source.Width, height);
                     if (sources.Where((_, index) => index != i).Concat(placed).Any(other => other.IntersectsWith(bounds))) break;
-                    var heading = new Border { Tag = i, Background = Brushes.Transparent,
+                    var heading = new Border { Tag = i, Uid = captionStyle.AutoStyling ? "caption-display" : "caption-outline", Background = Brushes.Transparent,
                         Padding = new Thickness(2), Child = text };
                     placed.Add(bounds); visuals.Add((heading, bounds));
                     if (cacheCaptions) captionCache[i] = new CachedCaption(translation, regions[i].Text, source,
@@ -1725,7 +1692,7 @@ public sealed class SubtitleOverlay : Window
                             LineStackingStrategy = ((TextBlock)previous.Caption.Child).LineStackingStrategy,
                             TextTrimming = TextTrimming.None
                         };
-                        var cachedCaption = new Border { Tag = i, Background = CaptionBacking(regionStyles[i], cachedBackground),
+                        var cachedCaption = new Border { Tag = i, Background = hasContainer ? CaptionBacking(regionStyles[i], cachedBackground) : Brushes.Transparent,
                             Padding = previous.Caption!.Padding,
                             Child = cachedText };
                         placed.Add(previous.Bounds);
@@ -1880,7 +1847,7 @@ public sealed class SubtitleOverlay : Window
                     bestScore = score;
                     caption = new Border {
                         Tag = i,
-                        Background = CaptionBacking(regionStyles[i], candidateBackground ?? Brushes.White),
+                        Background = hasContainer ? CaptionBacking(regionStyles[i], candidateBackground ?? Brushes.White) : Brushes.Transparent,
                         Padding = new Thickness(insetX, insetY, insetX, insetY),
                         Child = text
                     };
@@ -1930,16 +1897,32 @@ public sealed class SubtitleOverlay : Window
             else captionCache.Remove(i);
         }
 
-        // Before any margin layout returns: on-page captions on a page with margin text must read too.
-        // Only automatic styling is corrected; an explicit color or effect from the user is kept as chosen.
+        bool OnPaper(int index, Drawing.Rectangle bounds) => sourceCovers[index] is
+            { Plan.Classification: SourceCoverClass.Plain } own && Drawing.Rectangle.Inflate(own.Bounds, 2, 2).Contains(bounds);
+        var nearBlackGround = new HashSet<int>();
+        foreach (var (border, bounds) in visuals)
+            if (style == SubtitleStyle.Overwrite && border.Tag is int index && border.Child is OutlinedTextBlock text
+                && border.Uid is not ("association-badge" or "caption-box" or "caption-rotated" or "caption-stack" or "caption-paper" or "caption-display")
+                && (border.Uid == "caption-outline" || !OnPaper(index, bounds)))
+            {
+                var bareStyle = regionStyles[index];
+                if (backgroundPixels is not null && !bareStyle.ForegroundExplicit && !bareStyle.SourceForegroundQualified)
+                {
+                    int textWidth = Math.Min(bounds.Width, (int)Math.Ceiling(text.DesiredSize.Width / scaleX));
+                    int textHeight = Math.Min(bounds.Height, (int)Math.Ceiling(text.DesiredSize.Height / scaleY));
+                    if (ReadablePlacement.NearBlackGround(Patched(visuals, backgroundPixels, captureBounds, bounds, border),
+                            bounds.Width, bounds.Height,
+                            new Drawing.Rectangle((bounds.Width - textWidth) / 2, (bounds.Height - textHeight) / 2, textWidth, textHeight)))
+                    {
+                        bareStyle = bareStyle with { Foreground = Colors.White, EffectColor = Colors.Black };
+                        nearBlackGround.Add(index);
+                    }
+                }
+                BaseBare(border, text, bareStyle);
+            }
         if (backgroundPixels is not null) EnsureReadable(visuals, backgroundPixels, captureBounds,
-            // A caption fitted inside its own balloon sits on that balloon's paper; its outline is not busy art, so only
-            // its contrast is checked (false). Explicit choices are skipped (null).
-            (index, bounds) => index < 0 || index >= regionStyles.Length || regionStyles[index].ForegroundExplicit
-                || regionStyles[index].EffectExplicit ? null
-                : !(sourceCovers[index] is { Plan: { Classification: SourceCoverClass.Plain } } own
-                    && Drawing.Rectangle.Inflate(own.Bounds, 2, 2).Contains(bounds)),
-            cancellationToken);
+            (index, bounds) => index >= 0 && index < regionStyles.Length && !regionStyles[index].ForegroundExplicit
+                && !regionStyles[index].EffectExplicit, cancellationToken);
 
         if (marginIndices.Count > 0)
         {
@@ -2029,8 +2012,44 @@ public sealed class SubtitleOverlay : Window
                     : passageMargin || marginIndices.Contains(index) ? "margin" : "local";
                 var decided = sourceCovers[index] is { } drawn
                     && visuals.Any(visual => Equals(visual.Border.Tag, index) && visual.Border.Child is null) ? drawn.Resolved : null;
+                var rendered = visuals.FirstOrDefault(visual => Equals(visual.Border.Tag, passageMargin ? associatedLeader : index)
+                    && visual.Border.Child is TextBlock && visual.Border.Uid != "association-badge");
+                string branch = "none";
+                var evidence = new List<string>();
+                if (rendered.Border?.Child is TextBlock text)
+                {
+                    branch = rendered.Border.Uid switch {
+                        "caption-box" or "caption-rotated" or "caption-stack" => "framed",
+                        "caption-paper" => "balloon-paper",
+                        "caption-outline" or "caption-display" => "base-bare",
+                        _ => OnPaper(index, rendered.Bounds) || placement == "margin" ? "balloon-paper" : "base-bare"
+                    };
+                    if (captionStyle.AutoStyling)
+                    {
+                        bool display = rendered.Border.Uid == "caption-display";
+                        var used = display && displayStyles[index] is { } lettering
+                            ? CaptionStyles.FromSource(regionStyles[index], DisplayLettering.Evidence(lettering)) : regionStyles[index];
+                        var expected = CaptionAppearance(used);
+                        if (used.SourceForegroundQualified && text.Foreground.ToString() == expected.Foreground.ToString()
+                            && text.Foreground.ToString() != CaptionAppearance(captionStyle).Foreground.ToString())
+                            evidence.Add("foreground:" + text.Foreground);
+                        if (!used.EffectExplicit && (used.EffectColor != captionStyle.EffectColor || used.EffectRatio > 0)
+                            && (text.Effect is DropShadowEffect shadow && shadow.Color == used.EffectColor
+                                || text is OutlinedTextBlock { Stroke: SolidColorBrush stroke, StrokeWidth: > 0 } && stroke.Color == used.EffectColor))
+                            evidence.Add("outline:" + used.EffectColor);
+                        if (!used.TypefaceExplicit && text.FontFamily.Source != captionStyle.Typeface)
+                            evidence.Add("typeface:" + text.FontFamily.Source);
+                        if (!used.WeightExplicit && text.FontWeight != captionStyle.Weight)
+                            evidence.Add("weight:" + text.FontWeight);
+                        if (display) evidence.Add("display-scale");
+                        if (evidence.Count > 0) branch = "auto:" + (display ? "display" : branch == "framed"
+                            ? "framed-narration" : branch == "balloon-paper" ? "dialogue" : "free");
+                    }
+                    if (nearBlackGround.Contains(index)) evidence.Add("near-black-ground");
+                }
                 return new CaptionOutcome(cover, placement, styleNotes[index], decided?.Kind ?? "none", decided?.Cause,
-                    decided is not ResolvedCover.FallbackSquare { Complete: false });
+                    decided is not ResolvedCover.FallbackSquare { Complete: false }, branch,
+                    evidence.Count == 0 ? null : string.Join(";", evidence));
             }).ToArray();
         }
     }
@@ -2294,21 +2313,21 @@ public sealed class SubtitleOverlay : Window
     private static double TargetRatio(Drawing.Rectangle source) => Math.Max(1, (double)source.Width / Math.Max(1, source.Height));
 
     private static void EnsureReadable(List<(Border Border, Drawing.Rectangle Bounds)> visuals, byte[] pixels,
-        Drawing.Rectangle capture, Func<int, Drawing.Rectangle, bool?> automatic, CancellationToken cancellationToken)
+        Drawing.Rectangle capture, Func<int, Drawing.Rectangle, bool> automatic, CancellationToken cancellationToken)
     {
         foreach (var (border, bounds) in visuals)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (border.Child is not TextBlock text || border.Tag is not int owner || border.Uid == "association-badge"
-                || border.Background is ImageBrush || border.Uid == "caption-outline" || text.Foreground is not SolidColorBrush current
-                || automatic(owner, bounds) is not { } free) continue;
+                || border.Background is ImageBrush || border.Uid is "caption-outline" or "caption-display" || text.Foreground is not SolidColorBrush current
+                || !automatic(owner, bounds)) continue;
             static double Luma(Color c) => 0.299 * c.R + 0.587 * c.G + 0.114 * c.B;
             double ink = Luma(current.Color);
             // Source colours are copied from the lettering, but the caption may sit on other ground: on its own plate,
             // in its balloon or in a box, a fill that vanishes into the ground becomes black or white with the opposite
             // outline (no white-on-white, no black-on-black).
             bool plate = border.Background is SolidColorBrush { Color.A: > 0 };
-            if (plate || !free || border.Uid is "caption-box" or "caption-rotated" or "caption-stack")
+            if (plate || automatic(owner, bounds))
             {
                 double ground;
                 if (border.Background is SolidColorBrush { Color: { A: > 0 } fill }) ground = Luma(fill);
@@ -2332,35 +2351,21 @@ public sealed class SubtitleOverlay : Window
                 }
                 continue;
             }
-            var area = Drawing.Rectangle.Intersect(bounds, capture);
-            if (area.Width < 4 || area.Height < 4) continue;
-            int w = area.Width, h = area.Height;
-            var under = Patched(visuals, pixels, capture, area, border);
-            var (mean, unevenness) = ReadablePlacement.Underlay(under, w, h, new Drawing.Rectangle(0, 0, w, h));
-            // Free text anywhere but on near-white paper (art, tone, a grey sky) is bare Thai with a contrasting outline, never a
-            // plate (user decision); on clean paper the plain fill already reads.
-            if ((unevenness > 40 || mean < 230 || Math.Abs(ink - mean) < 110) && text is OutlinedTextBlock outlined)
-                Bare(border, outlined, under, w, h, new Drawing.Rectangle(0, 0, w, h));
         }
     }
 
-    // Bare lettering: the fill ReadablePlacement.BareInk picks for the ground under the text, with a crisp stroke of the
-    // opposite ink behind it, as scanlators letter over art. Mixed ground, or source lettering left behind, takes a stroke
-    // thick enough to mask what lies under it.
-    private static void Bare(Border border, OutlinedTextBlock text, byte[] ground, int width, int height, Drawing.Rectangle under,
-        bool heavy = false)
+    private static void BaseBare(Border border, OutlinedTextBlock text, CaptionStyleProfile style)
     {
-        var (fill, edge, mixed, _) = ReadablePlacement.BareInk(ground, width, height, under);
-        var ink = new SolidColorBrush(fill);
-        ink.Freeze();
-        text.Foreground = ink;
-        text.Effect = null;
-        // The pen is centred on the glyph edge: half its width shows outside the fill, so the block makes room for it.
-        double stroke = text.FontSize * (heavy || mixed ? .4 : .25);
+        var appearance = CaptionAppearance(style);
+        text.Foreground = appearance.Foreground;
+        text.Effect = style.Effect == CaptionEffect.Outline ? null : appearance.Effect;
+        double stroke = style.Effect == CaptionEffect.Outline
+            ? text.FontSize * (style.EffectRatio > 0 ? Math.Min(style.EffectRatio * 2, .25) : .25) : 0;
         text.Padding = new Thickness(text.Padding.Left, stroke / 2, text.Padding.Right, stroke / 2);
-        text.SetStroke(new SolidColorBrush(edge), stroke);
+        text.SetStroke(stroke > 0 ? new SolidColorBrush(style.EffectColor) : null, stroke);
         border.Effect = null;
         border.Background = Brushes.Transparent;
+        border.BorderThickness = new Thickness(0);
         border.CornerRadius = new CornerRadius(0);
         border.Uid = "caption-outline";
     }

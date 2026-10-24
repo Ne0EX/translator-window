@@ -515,10 +515,17 @@ internal static partial class Program
         Require(SourceStyleCache.Analyze(artwork, width, height).Foreground is null,
             "Artwork crossing the crop border cannot become glyph evidence.");
         var locked = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto, "Tahoma", CaptionWeight.Normal,
-            "#FF000000", CaptionEffect.None), new[] { "Tahoma" });
+            "#FF000000", CaptionEffect.None), new[] { "Tahoma" }) with { AutoStyling = true };
         Require(CaptionStyles.FromSource(locked, light) == locked && locked.ForegroundExplicit && locked.WeightExplicit
             && locked.TypefaceExplicit && locked.EffectExplicit, "Normal/black/None/font remain explicit in Auto.");
-        var auto = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto), new[] { "Tahoma" });
+        var auto = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto), new[] { "Tahoma" }) with { AutoStyling = true };
+        var off = auto with { AutoStyling = false };
+        Require(CaptionStyles.FromSource(off, light) == off,
+            "Auto role must not copy source colours when the session disables auto-styling.");
+        Require(CaptionStyles.FromSource(auto with { Role = CaptionRole.Dialogue }, light).Foreground == Colors.White,
+            "The session styling switch, not the layout role, controls source colours.");
+        Require(CaptionStyles.ForHierarchy(off, CaptionHierarchy.Shout, new SourceStyleEvidence(FontCategory: ThaiTypefaceCategory.Heavy),
+            new[] { "Tahoma" }) == off, "Disabled auto-styling must not copy source hierarchy.");
         Require(auto != locked && CaptionStyles.FromSource(auto, light).Foreground == Colors.White,
             "Equal-looking treatment and explicit intent must have distinct cache identities.");
         var saved = new LocalWindowSettings("ja", "th", "", "", true, 6, CaptionRole: "Auto",

@@ -47,7 +47,8 @@ public sealed class LiveTranslationSession
         using var captureSession = new ScreenCapture.Session();
         // Art rebuilt in an earlier session belongs to that session's options and pages.
         InpaintedArt.Clear();
-        var captionProfile = CaptionStyles.ResolveInstalled(captionStyle ?? new CaptionStyleOptions());
+        var captionProfile = CaptionStyles.ResolveInstalled(captionStyle ?? new CaptionStyleOptions())
+            with { AutoStyling = _ocr.Reading.AutoStyling };
         bool progressiveManga = hideOriginals && style == SubtitleStyle.Overwrite;
         var warmup = _translator.TranslateAsync(Array.Empty<string>(), source, target, token);
         // The manga worker loads alongside the translator; the first page then only waits for real work.
@@ -668,6 +669,8 @@ public sealed class LiveTranslationSession
                     coverKind = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].CoverKind : "unreviewed",
                     coverReason = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].CoverReason : null,
                     coverComplete = index >= _overlay.Outcomes.Count || _overlay.Outcomes[index].CoverComplete,
+                    captionBranch = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].CaptionBranch : "none",
+                    styleEvidence = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].StyleEvidence : null,
                     placementOutcome = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].Placement : "unreviewed",
                     passageContext = contexts[index], semanticAccuracy = "unreviewed",
                     groupingOutcome = !ready[index] ? "unresolved-passage" : region.PassageId is null ? "independent"

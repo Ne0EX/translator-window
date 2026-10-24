@@ -77,13 +77,13 @@ internal static partial class Program
         Require(CaptionStyles.Hierarchies(new[] { Body(), Body(32, .09), null }).All(item => item == CaptionHierarchy.Body),
             "Fewer than three measured blocks provide no reliable body baseline.");
 
-        var auto = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto), Installed);
+        var auto = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto), Installed) with { AutoStyling = true };
         var styles = CaptionStyles.ForPassages(auto, evidence, new string?[8], new string?[8], Installed, out var notes);
         Require(styles[3].Weight == FontWeights.Bold && styles[0].Weight == FontWeights.Normal && styles[4].Weight == FontWeights.Normal
             && styles[5].Weight == FontWeights.Normal && styles[6].Weight == FontWeights.Normal && notes[3] == "hierarchy:shout"
             && notes[5] == "hierarchy:aside" && notes[0] == "body",
             "Only the reliably measured heavy reaction gets the heavy face; body, title, aside and unmeasured blocks stay readable.");
-        var explicitWeight = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto, "Tahoma", CaptionWeight.Normal), Installed);
+        var explicitWeight = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto, "Tahoma", CaptionWeight.Normal), Installed) with { AutoStyling = true };
         var kept = CaptionStyles.ForPassages(explicitWeight, evidence, new string?[8], new string?[8], Installed, out _);
         Require(kept[3].Weight == FontWeights.Normal && kept[3].Typeface == "Tahoma", "Explicit family and weight always win over hierarchy.");
         var dialogue = CaptionStyles.Resolve(new CaptionStyleOptions(), Installed);
@@ -152,11 +152,11 @@ internal static partial class Program
         Require(SourceStyleCache.Analyze(Make(_ => Colors.White, 0, (x, y) => MediaColor.FromRgb((byte)(40 + x), (byte)(40 + y), 90)), width, height).ForegroundGradient is null,
             "A gradient background beside plain text assigns no text gradient.");
 
-        var auto = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto), Installed);
+        var auto = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto), Installed) with { AutoStyling = true };
         var sourced = CaptionStyles.FromSource(auto, thick);
         Require(sourced.Gradient is not null && sourced.EffectColor == Colors.Black && sourced.EffectRatio == thick.OutlineRatio,
             "Qualified gradient and halo reach the resolved caption style.");
-        var fixedColor = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto, null, null, "#FF0066CC", CaptionEffect.None), Installed);
+        var fixedColor = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto, null, null, "#FF0066CC", CaptionEffect.None), Installed) with { AutoStyling = true };
         var locked = CaptionStyles.FromSource(fixedColor, thick);
         Require(locked.Gradient is null && locked.Foreground == MediaColor.FromRgb(0, 102, 204) && locked.Effect == CaptionEffect.None && locked.EffectRatio == 0,
             "Explicit foreground and no-effect choices override gradient and halo evidence.");

@@ -41,6 +41,12 @@ internal static partial class Program
         string? failure = null;
         try
         {
+            _reading = args.Contains("--reading") ? ParseReading(Value(args, "--reading") ?? "") : null;
+            if (args.Contains("--reading-combinations-only"))
+            {
+                VerifyReadingCombinations(Value(args, "--diagnostics"));
+                return 0;
+            }
             if (args.Contains("--canonical-distribution-only"))
             {
                 VerifyCanonicalDistribution(Value(args, "--diagnostics"));
@@ -198,7 +204,7 @@ internal static partial class Program
             region.PassageId, region.PassageOrder, region.PassageCount, region.TextCompleteness, region.ContainerCompleteness,
             region.MembershipEvidence, region.MembershipConfidence, region.SourceAssociationId, region.SourceEvidenceBounds?.Drawing)).ToArray();
         var translations = fixture.Regions.Select(region => region.Translation).ToArray();
-        var captionStyle = CaptionStyles.ResolveInstalled(new CaptionStyleOptions(CaptionRole.Auto));
+        var captionStyle = CaptionStyles.ResolveInstalled(new CaptionStyleOptions(CaptionRole.Auto)) with { AutoStyling = true };
         var overlay = new SubtitleOverlay();
         try
         {
@@ -372,6 +378,7 @@ internal static partial class Program
     private static void RunFixed(string fixturePath, string? diagnostics, bool performance, bool sourceScaleOnly)
     {
         var suite = Read<ReplaySuite>(fixturePath);
+        if (!sourceScaleOnly && !performance) VerifyReadingCombinations(diagnostics);
         if (sourceScaleOnly) suite = suite with { Cases = suite.Cases.Where(fixture => fixture.Background == "bubble").ToArray() };
         Require(suite.SchemaVersion == 1 && suite.Cases.Length > 0, "Replay fixture schema is unsupported or empty.");
         foreach (var fixture in suite.Cases)
@@ -1858,7 +1865,7 @@ internal static partial class Program
         // The live window picks the series term sheet from its title; a recorded scene carries the title it was captured under.
         _replaySeries = ReadingSeries.Resolve(input.WindowTitle, Path.Combine(root, "local-model", "series.json"));
         string viewPath = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(manifestPath))!, input.CapturedView));
-        _processingMeasurement?.Record("source-input", new { input.Id, input.Dpi, input.Zoom, input.AutoStyle, input.SourceLanguage, input.TargetLanguage, image = ProcessingFileIdentity(viewPath), settingsSha256 = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(input, _jsonOptions))) });
+        _processingMeasurement?.Record("source-input", new { input.Id, input.Dpi, input.Zoom, input.AutoStyle, reading = _reading, input.SourceLanguage, input.TargetLanguage, image = ProcessingFileIdentity(viewPath), settingsSha256 = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(input, _jsonOptions))) });
         using var bitmap = new Drawing.Bitmap(viewPath);
         var frame = ToBitmapSource(bitmap);
         using var cancellation = new CancellationTokenSource(TimeSpan.FromMinutes(5));
@@ -1928,7 +1935,7 @@ internal static partial class Program
         ReplayResult result;
         _processingMeasurement?.Begin("replay-call");
         var layoutClock = System.Diagnostics.Stopwatch.StartNew();
-        try { result = Replay(fixture, frame, canonical: canonical); _processingMeasurement?.End("replay-call", true); }
+        try { result = Replay(fixture, frame, canonical: canonical, observedRegions: regions); _processingMeasurement?.End("replay-call", true); }
         catch (SubtitleLayoutException error)
         {
             _processingMeasurement?.End("replay-call", false);
@@ -1995,13 +2002,14 @@ internal static partial class Program
 
     private static ReplayResult Replay(ReplayCase fixture, BitmapSource frame, bool performance = false,
         bool allowMissing = false, bool allowLayoutRejection = false, int? pendingRegionIndex = null,
-        CaptionStyleProfile? overrideStyle = null, IReadOnlyList<CanonicalPassageResult>? canonical = null)
+        CaptionStyleProfile? overrideStyle = null, IReadOnlyList<CanonicalPassageResult>? canonical = null,
+        IReadOnlyList<TextRegion>? observedRegions = null, ReadingSessionOptions? reading = null, bool pendingPatches = false)
     {
         var screen = Forms.Screen.PrimaryScreen?.Bounds ?? throw new InvalidOperationException("No primary display is available.");
         Require(fixture.Width <= screen.Width && fixture.Height <= screen.Height,
             $"{fixture.Id}: the synthetic captured view must fit the primary display.");
         var capture = new Drawing.Rectangle(screen.X, screen.Y, fixture.Width, fixture.Height);
-        var regions = fixture.Regions.Select(region => new TextRegion(region.RecognizedText, region.Bounds.Drawing,
+        var regions = observedRegions?.ToArray() ?? fixture.Regions.Select(region => new TextRegion(region.RecognizedText, region.Bounds.Drawing,
             region.PassageId, region.PassageOrder, region.PassageCount, region.TextCompleteness, region.ContainerCompleteness,
             region.MembershipEvidence, region.MembershipConfidence, region.SourceAssociationId, region.SourceEvidenceBounds?.Drawing)).ToArray();
         var overlay = new SubtitleOverlay();
@@ -2009,8 +2017,10 @@ internal static partial class Program
         {
             bool japaneseToThai = fixture.SourceLanguage.StartsWith("ja", StringComparison.OrdinalIgnoreCase)
                 && fixture.TargetLanguage.StartsWith("th", StringComparison.OrdinalIgnoreCase);
-            var captionStyle = overrideStyle ?? (fixture.AutoStyle || fixture.Background == "colored-ink"
-                ? CaptionStyles.ResolveInstalled(new CaptionStyleOptions(CaptionRole.Auto)) : null);
+            var mode = reading ?? _reading;
+            var captionStyle = overrideStyle ?? CaptionStyles.ResolveInstalled(new CaptionStyleOptions(
+                mode is not null || fixture.AutoStyle || fixture.Background == "colored-ink" ? CaptionRole.Auto : CaptionRole.Dialogue));
+            captionStyle = captionStyle with { AutoStyling = mode?.AutoStyling ?? (fixture.AutoStyle || fixture.Background == "colored-ink") };
             SceneItem[]? pendingSnapshot = null;
             void VerifyPendingSource()
             {
@@ -2054,6 +2064,15 @@ internal static partial class Program
                 }
             }
             VerifyPendingSource();
+            if (pendingPatches)
+            {
+                var pending = regions.Select(region => region with { Cover = new RegionCover(region.Cover.Parts.Select(part =>
+                    part with { Patch = part.Patch is PatchState.NotNeeded ? part.Patch : new PatchState.Pending() }).ToArray()) }).ToArray();
+                overlay.Render(capture, pending, fixture.Regions.Select(region => region.Translation).ToArray(),
+                    SubtitleStyle.Overwrite, 6, frame, japaneseToThai, captionStyle: captionStyle);
+                Require(overlay.Outcomes.All(outcome => outcome.CoverKind != "fallback-square"),
+                    "Pending patches must not draw a fallback square in any reading mode.");
+            }
             var measurement = performance ? BeginPerformanceMeasurement(fixture, frame, captionStyle, pendingRegionIndex) : null;
             if (measurement is not null) overlay.FrameComparisonMeasured = measurement.FrameComparisons.Add;
             var firstRender = Stopwatch.StartNew();
@@ -2199,7 +2218,7 @@ internal static partial class Program
             if (fixture.LocalHeadings is { Length: > 0 })
             {
                 var custom = CaptionStyles.ResolveInstalled(new CaptionStyleOptions(CaptionRole.Auto,
-                    Foreground: "#0066FF", Effect: CaptionEffect.None));
+                    Foreground: "#0066FF", Effect: CaptionEffect.None)) with { AutoStyling = captionStyle.AutoStyling };
                 overlay.Render(capture, regions, fixture.Regions.Select(region => region.Translation).ToArray(),
                     SubtitleStyle.Overwrite, 6, frame, japaneseToThai, captionStyle: custom);
                 overlay.UpdateLayout();
@@ -2647,7 +2666,7 @@ internal static partial class Program
         IReadOnlyList<CaptionOutcome> Outcomes, IReadOnlyList<SceneItem>? PendingItems = null);
     private sealed record SceneItem(string Kind, string? RegionId, Box Bounds, string? Text, string[] Lines,
         string Typeface, string FontWeight, double FontSize, string Foreground, string Background,
-        string? FallbackReason, Box? PaintedBounds = null, string? Treatment = null)
+        string? FallbackReason, Box? PaintedBounds = null, string? Treatment = null, string? Effect = null, string? Outline = null)
     {
         public static SceneItem From(Border border, ReplayCase fixture, Drawing.Rectangle capture,
             Drawing.Rectangle desktop, Matrix transform)
@@ -2668,7 +2687,8 @@ internal static partial class Program
                 text?.Text.Replace("\r", "").Split('\n') ?? Array.Empty<string>(),
                 text?.FontFamily.Source ?? "", text?.FontWeight.ToString() ?? "", text?.FontSize ?? 0,
                 text?.Foreground?.ToString() ?? "", border.Background?.ToString() ?? "", fallback,
-                _inspectPaintedBounds ? PaintedBoundsFor(border, bounds) : null, string.IsNullOrEmpty(border.Uid) ? null : border.Uid);
+                _inspectPaintedBounds ? PaintedBoundsFor(border, bounds) : null, string.IsNullOrEmpty(border.Uid) ? null : border.Uid,
+                text?.Effect?.GetType().Name, text is OutlinedTextBlock { StrokeWidth: > 0 } outlined ? outlined.Stroke?.ToString() : null);
         }
     }
 }

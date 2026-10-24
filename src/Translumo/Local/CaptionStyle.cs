@@ -28,7 +28,8 @@ public sealed record CaptionStyleProfile(
     CaptionStyleOptions? Choices = null,
     bool SourceForegroundQualified = false,
     (Color Top, Color Bottom)? Gradient = null,
-    double EffectRatio = 0)
+    double EffectRatio = 0,
+    bool AutoStyling = false)
 {
     public bool ForegroundExplicit => Choices is null || CaptionStyles.TryParseColor(Choices.Foreground, out _);
     public bool WeightExplicit => Choices is null || Choices.Weight is not null;
@@ -95,7 +96,7 @@ public static class CaptionStyles
 
     internal static CaptionStyleProfile FromSource(CaptionStyleProfile selected, SourceStyleEvidence? evidence)
     {
-        if (selected.Role != CaptionRole.Auto || evidence is null) return selected;
+        if (!selected.AutoStyling || evidence is null) return selected;
         var gradient = !selected.ForegroundExplicit ? evidence.ForegroundGradient : null;
         var foreground = !selected.ForegroundExplicit && evidence.Foreground is { } ink ? ink
             : gradient is { } pair ? Color.FromRgb((byte)((pair.Top.R + pair.Bottom.R) / 2), (byte)((pair.Top.G + pair.Bottom.G) / 2),
@@ -129,11 +130,11 @@ public static class CaptionStyles
         return result;
     }
 
-    // Auto roles only; explicit family and weight always win. Aside keeps the readable body face (size floor is the placer's).
+    // Explicit family and weight always win. Aside keeps the readable body face (size floor is the placer's).
     internal static CaptionStyleProfile ForHierarchy(CaptionStyleProfile style, CaptionHierarchy hierarchy, SourceStyleEvidence? evidence,
         IEnumerable<string> installed, string? targetText = null)
     {
-        if (style.Role != CaptionRole.Auto) return style;
+        if (!style.AutoStyling) return style;
         var category = evidence?.FontCategory ?? (hierarchy == CaptionHierarchy.Shout ? ThaiTypefaceCategory.Heavy : ThaiTypefaceCategory.Regular);
         if (category == ThaiTypefaceCategory.Regular && style.TypefaceExplicit) return style;
         var (family, weight, _) = ThaiTypefaces.Pick(category, installed, targetText);

@@ -79,6 +79,15 @@ A sequence has `schemaVersion: 1` and at least two `trials`, each with `fixtureP
 For one scene use `--processing <scene.json>` instead of `--processing-sequence`.
 Retain the same report gate and artifact checks for direct invocations.
 
+To replay a reading mode, append `--reading fast`, `--reading best`,
+`--reading custom:on:off` (inpainting only), or `--reading custom:off:on`
+(auto-styling only) to the direct DLL command above. The switch sets both the OCR
+session's inpainting option and the caption's auto-styling flag. Omit it to retain
+the scene's `autoStyle` and the existing OCR default. Use a separate output folder
+for each mode. `--reading-combinations-only --diagnostics <folder>` runs the
+model-free four-mode regression and writes a source | Fast | Best | Custom(on,off)
+| Custom(off,on) sheet using a validated synthetic art patch.
+
 The current replay factory leaves `LocalTranslator.Series` unset. Existing captured
 scene files do not restore the live window title, so these runs do not qualify
 series-specific term sheets or editor corrections. Keep their visible name errors
