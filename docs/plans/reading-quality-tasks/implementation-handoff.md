@@ -17,8 +17,8 @@ All evidence is local under `.cache/implement-spec/qa/` (copyrighted pages: neve
 ### User decisions (2026-10-24)
 
 - **Covering the Japanese, two cases.** Default: erase the Japanese and rebuild the art, screentone included (LaMa).
-  Japanese left visible means an inpainting problem (BLACK). Fallback, only when that erase fails: a white square
-  background that hides the Japanese. This refines "never a white box": a white box is no longer a styling choice for
+  Japanese left visible means an inpainting problem (BLACK). Fallback, only when that erase fails (a region that
+  needed a patch got none: a false negative): a white rectangle fitted to the source lettering that hides the Japanese. This refines "never a white box": a white box is no longer a styling choice for
   free text, only the cover of last resort, and it still counts as an inpainting defect when grading.
 - **Auto-styling becomes its own full feature**, planned as T18 on top of T10's source evidence, so text style and
   background overlay are graded together. Base rule outside it: free text is black fill, white outline, transparent
@@ -31,14 +31,16 @@ All evidence is local under `.cache/implement-spec/qa/` (copyrighted pages: neve
   language rules, measure the OCR-reader wait before decoupling it, instrument dense-render sampling; no planner
   rewrite yet.
 - **Reading modes: "Fast" / "Best quality" / Custom** (the user's wording; spec [T18](T18.md)). Inpainting and auto-styling are both
-  opt-in. Fast: no inpainting (the LaMa model is not loaded, and switching to Fast unloads it to free GPU memory),
+  opt-in. Fast: no inpainting (the LaMa model is never loaded; after a session with it on, the worker drops the model
+  and clears the CUDA cache),
   no auto-styling; balloons on plain paper are still cleaned by the existing eraser, free text over art takes the
   white-square fallback. Best quality: inpainting and auto-styling on. Custom: each switch on its own. The first-run
   mode is chosen from GPU memory (proposed: below 8 GB → Fast; confirm the threshold by measurement). Put the mode
-  selector first in the settings window; switching to Best quality loads LaMa in the background with a status
-  message. Existing installs, where auto-styling is on today, migrate through T10's Auto/explicit provenance with a
+  selector first in the settings window; the mode is set before Start and cannot change while reading. Existing installs, where auto-styling is on today, migrate through T10's Auto/explicit provenance with a
   one-time notice. Measured basis (古事記, LaMa off vs 512): first caption 3.6 vs 4.1 s, whole page 9.0 vs 9.1 s, peak
   GPU 4.46 vs 5.74 GB; the large slowdowns came from GPU memory spills, so Fast mainly buys memory headroom.
+- SFX translation is deferred. Settings get a version for migration; the user also wants CI/CD with stable and
+  preview channels (separate release delivery).
 
 ### Evidence and logs
 
