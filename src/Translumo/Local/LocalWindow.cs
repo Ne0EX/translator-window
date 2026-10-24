@@ -16,6 +16,12 @@ namespace Translumo.Local;
 
 public sealed class LocalWindow : Window
 {
+    private readonly ComboBox readingMode = new() { ItemsSource = new[] { "Fast", "Best quality", "Custom" }, SelectedIndex = 0 };
+    private readonly CheckBox inpainting = new() { Content = "Inpainting" };
+    private readonly CheckBox autoStyling = new() { Content = "Auto-styling" };
+    private readonly StackPanel custom = new();
+    private readonly TextBlock modeDescription = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) };
+    private bool modeNoticeShown;
     private readonly ComboBox mode = new() { ItemsSource = new[] { "Selected area", "Window", "Screen" }, SelectedIndex = 0 };
     private readonly ComboBox style = new() { ItemsSource = new[] { "Subtitle overlay — beside text", "Subtitle overwrite — cover text" }, SelectedIndex = 1 };
     private readonly ComboBox captionRole = new() { ItemsSource = Enum.GetValues<CaptionRole>(), SelectedItem = CaptionRole.Auto };
@@ -60,6 +66,9 @@ public sealed class LocalWindow : Window
         panel.Children.Add(new TextBlock { Text = "Read in your language", FontSize = 28, FontWeight = FontWeights.SemiBold });
         panel.Children.Add(new TextBlock { Text = "On-device recognition and translation", Foreground = Brushes.DimGray, Margin = new Thickness(0, 4, 0, 20) });
         panel.Children.Add(settings);
+        AddField("Reading mode", readingMode);
+        settings.Children.Add(modeDescription);
+        readingMode.SelectionChanged += (_, _) => UpdateReadingMode();
         AddField("Capture", mode);
         var areaRow = new StackPanel { Orientation = Orientation.Horizontal };
         var selectArea = new Button { Content = "Select area…", Padding = new Thickness(12, 6, 12, 6) };
@@ -75,11 +84,13 @@ public sealed class LocalWindow : Window
         AddField("Source language", source); settings.Children.Add(comics);
         AddField("Translate to", target);
         AddField("Subtitle style", style);
-        AddField("Caption preset", captionRole);
-        AddField("Thai typeface", captionTypeface);
-        AddField("Caption weight", captionWeight);
-        AddField("Foreground (Auto, #RRGGBB or #AARRGGBB)", captionForeground);
-        AddField("Outline / shadow", captionEffect);
+        settings.Children.Add(custom);
+        custom.Children.Add(inpainting); custom.Children.Add(autoStyling);
+        AddField("Caption preset", captionRole, custom);
+        AddField("Thai typeface", captionTypeface, custom);
+        AddField("Caption weight", captionWeight, custom);
+        AddField("Foreground (Auto, #RRGGBB or #AARRGGBB)", captionForeground, custom);
+        AddField("Outline / shadow", captionEffect, custom);
         AddField("Cover padding (0–30 pixels)", padding);
         var modelSettings = new StackPanel();
         modelSettings.Children.Add(new TextBlock { Text = "Python runtime" }); modelSettings.Children.Add(python);
@@ -88,6 +99,7 @@ public sealed class LocalWindow : Window
         python.Text = Path.Combine(root, ".venv", "Scripts", "python.exe");
         model.Text = Path.Combine(root, "models", "hy-mt2");
         LoadSettings();
+        UpdateReadingMode();
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 12, 0, 16) };
         buttons.Children.Add(start); buttons.Children.Add(stop); panel.Children.Add(buttons); panel.Children.Add(status);
         panel.Children.Add(new TextBlock { Text = "Keep reading and scrolling while translated captions appear.", TextWrapping = TextWrapping.Wrap, Foreground = Brushes.DimGray, Margin = new Thickness(0, 10, 0, 0) });
@@ -123,12 +135,23 @@ public sealed class LocalWindow : Window
         };
     }
 
-    private TextBlock AddField(string label, UIElement control)
+    private void UpdateReadingMode()
+    {
+        custom.Visibility = readingMode.SelectedIndex == 2 ? Visibility.Visible : Visibility.Collapsed;
+        modeDescription.Text = readingMode.SelectedIndex switch
+        {
+            1 => "Best quality loads the inpainting model and follows source text styling.",
+            2 => "Choose inpainting, auto-styling and caption style independently.",
+            _ => "Fast uses less GPU memory; free text over art may get a white cover."
+        };
+    }
+
+    private TextBlock AddField(string label, UIElement control, StackPanel? parent = null)
     {
         var caption = new TextBlock { Text = label, Margin = new Thickness(0, 10, 0, 4) };
-        settings.Children.Add(caption);
+        (parent ?? settings).Children.Add(caption);
         System.Windows.Automation.AutomationProperties.SetName(control, label);
-        settings.Children.Add(control);
+        (parent ?? settings).Children.Add(control);
         return caption;
     }
 
@@ -188,6 +211,7 @@ public sealed class LocalWindow : Window
             }
             if (!File.Exists(python.Text) || !Directory.Exists(model.Text) || Directory.EnumerateFiles(model.Text, "*.gguf").Count() != 1)
                 throw new InvalidOperationException("Install the local model first: run local-model/setup.ps1 in the project folder, then verify the paths under Local model setup.");
+            var saved = CurrentSettings();
             SaveSettings();
             translator?.Dispose();
             translator = new LocalTranslator(python.Text, Path.Combine(root, "local-model", "worker.py"), model.Text) { Series = seriesTitle };
@@ -199,7 +223,7 @@ public sealed class LocalWindow : Window
             status.Text = "Loading the local model…";
             ocr = new SpatialOcr(Path.Combine(root, "models", "tessdata"), python.Text,
                 Path.Combine(root, "local-ocr", "worker.py"), Path.Combine(root, "models", "comic-text-detector", "comictextdetector.onnx"),
-                new ReadingSessionOptions(Inpainting: true, AutoStyling: SelectedCaptionStyle.Role == CaptionRole.Auto));
+                saved.Session());
             var windowSource = PresentationSource.FromVisual(this) as HwndSource
                 ?? throw new InvalidOperationException("The translation window is not ready.");
             nint overlayWindow = new WindowInteropHelper(overlay).EnsureHandle();
@@ -209,7 +233,7 @@ public sealed class LocalWindow : Window
                 Path.Combine(root, ".cache", "live-qa")) { Scope = selectedWindow == 0 ? null : new UiaReadingScope(selectedWindow) };
             await session.RunAsync(getBounds, sourceCode, (string)target.SelectedValue,
                 style.SelectedIndex == 0 ? SubtitleStyle.Overlay : SubtitleStyle.Overwrite, (int)padding.Value,
-                cancellation.Token, hideOriginals, SelectedCaptionStyle);
+                cancellation.Token, hideOriginals, saved.SessionCaptionStyle());
         }
         catch (OperationCanceledException)
         {
@@ -246,9 +270,22 @@ public sealed class LocalWindow : Window
     {
         try
         {
-            if (!File.Exists(SettingsPath)) return;
-            var saved = JsonSerializer.Deserialize<LocalWindowSettings>(File.ReadAllText(SettingsPath));
-            if (saved is null) return;
+            LocalWindowSettings saved;
+            bool showNotice = false;
+            bool save = !File.Exists(SettingsPath);
+            if (save) saved = LocalWindowSettings.FirstRun(CurrentSettings(), LocalWindowSettings.ProbeGpuMiB);
+            else
+            {
+                using var document = JsonDocument.Parse(File.ReadAllText(SettingsPath));
+                var loaded = document.RootElement.Deserialize<LocalWindowSettings>();
+                if (loaded is null) return;
+                var fields = document.RootElement.EnumerateObject().Select(property => property.Name).ToHashSet(StringComparer.Ordinal);
+                (saved, showNotice) = loaded.Migrate(fields, LocalWindowSettings.ProbeGpuMiB);
+                save = loaded != saved;
+            }
+            readingMode.SelectedIndex = (int)saved.ParsedMode;
+            inpainting.IsChecked = saved.CustomInpainting; autoStyling.IsChecked = saved.CustomAutoStyling;
+            modeNoticeShown = saved.ModeNoticeShown;
             if (Languages.Any(l => l.Code == saved.Source)) source.SelectedValue = saved.Source;
             if (Languages.Any(l => l.Code == saved.Target)) target.SelectedValue = saved.Target;
             if (!string.IsNullOrWhiteSpace(saved.Python)) python.Text = saved.Python;
@@ -263,9 +300,23 @@ public sealed class LocalWindow : Window
             captionWeight.SelectedItem = caption.Weight?.ToString() ?? "Auto";
             captionForeground.Text = caption.Foreground ?? "Auto";
             captionEffect.SelectedItem = caption.Effect?.ToString() ?? "Auto";
+            if (showNotice) status.Text = "Reading modes are now available. Your mode is "
+                + readingMode.SelectedItem + ". Explicit caption choices are kept under Custom.";
+            if (save) SaveSettings();
         }
         catch (Exception error) when (error is IOException or JsonException or UnauthorizedAccessException)
         { status.Text = "Saved settings could not be read. Using defaults."; }
+    }
+
+    private LocalWindowSettings CurrentSettings()
+    {
+        var caption = SelectedCaptionStyle;
+        return new((string)source.SelectedValue, (string)target.SelectedValue,
+            python.Text, model.Text, style.SelectedIndex == 1, (int)padding.Value, comics.IsChecked == true,
+            caption.Role.ToString(), caption.Typeface ?? "Auto", caption.Weight?.ToString() ?? "Auto",
+            caption.Foreground ?? "Auto", caption.Effect?.ToString() ?? "Auto", 1,
+            LocalWindowSettings.CurrentSettingsVersion, ((ReadingMode)readingMode.SelectedIndex).ToString(),
+            inpainting.IsChecked == true, autoStyling.IsChecked == true, modeNoticeShown);
     }
 
     private void SaveSettings()
@@ -273,12 +324,7 @@ public sealed class LocalWindow : Window
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(SettingsPath)!);
-            var caption = SelectedCaptionStyle;
-            var text = JsonSerializer.Serialize(new LocalWindowSettings((string)source.SelectedValue, (string)target.SelectedValue,
-                python.Text, model.Text, style.SelectedIndex == 1, (int)padding.Value, comics.IsChecked == true,
-                caption.Role.ToString(), caption.Typeface ?? "Auto",
-                caption.Weight?.ToString() ?? "Auto", caption.Foreground ?? "Auto",
-                caption.Effect?.ToString() ?? "Auto", 1));
+            var text = JsonSerializer.Serialize(CurrentSettings());
             File.WriteAllText(SettingsPath + ".tmp", text);
             File.Move(SettingsPath + ".tmp", SettingsPath, true);
         }

@@ -13,6 +13,7 @@
     <Compile Include="../../src/Translumo/Local/InlineEmphasis.cs" />
     <Compile Include="../../src/Translumo/Local/SourceStyleEvidence.cs" />
     <Compile Include="../../src/Translumo/Local/LocalWindowSettings.cs" />
+    <Compile Include="../../src/Translumo/Local/ReadingSessionOptions.cs" />
     <Compile Include="../../src/Translumo/Local/SourceCover.cs" />
     <Compile Include="../../src/Translumo/Local/TextRegion.cs" />
   </ItemGroup>
