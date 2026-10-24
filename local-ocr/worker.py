@@ -1693,19 +1693,20 @@ def recognition_images(image, region):
     return group
 
 
-def over_art(image, x, y, width, height):
-    """True unless the 3-pixel ring around the box is one light paper colour (balloon interiors keep their own cover)."""
+def over_art(image, x, y, width, height, core=None):
+    """Only flat paper around the lettering can be rebuilt by the eraser."""
     full_height, full_width = image.shape[:2]
     left, top = max(0, x - 3), max(0, y - 3)
     right, bottom = min(full_width, x + width + 3), min(full_height, y + height + 3)
     window = image[top:bottom, left:right].astype(np.int16)
     ring = np.ones(window.shape[:2], bool)
-    ring[y - top:y - top + height, x - left:x - left + width] = False
+    cx, cy, cw, ch = core or (x, y, width, height)
+    ring[max(0, cy - top):max(0, cy - top + ch), max(0, cx - left):max(0, cx - left + cw)] = False
     pixels = window[ring]
     if len(pixels) == 0:
         return False
     paper = np.median(pixels, axis=0)
-    flat = (np.abs(pixels - paper).max(axis=1) <= 24).mean() >= 0.9
+    flat = (np.abs(pixels - paper).max(axis=1) <= 8).mean() >= 0.9
     return not (flat and paper.mean() >= 200)
 
 
@@ -1725,7 +1726,8 @@ def classify_patch_need(image, regions):
     for region in regions:
         x, y, w, h = patch_box(region)
         left, top = max(0, x), max(0, y)
-        region["needsPatch"] = over_art(image, x, y, w, h)
+        core = tuple(region[key] for key in ("x", "y", "width", "height"))
+        region["needsPatch"] = over_art(image, x, y, w, h, core)
         region["letteringBounds"] = [left, top, min(width, x + w) - left, min(height, y + h) - top]
 
 
@@ -1740,7 +1742,7 @@ def attach_inpainting(image, regions, inpainter, cache, stop=None):
         if not str(region.get("text", "")).strip():
             continue
         box = patch_box(region)
-        if not over_art(image, *box):
+        if not region.get("needsPatch", over_art(image, *box)):
             continue
         key = hashlib.sha1(np.ascontiguousarray(image[max(0, box[1]):box[1] + box[3], max(0, box[0]):box[0] + box[2]]).tobytes()
                            + repr(box[2:]).encode()).hexdigest()

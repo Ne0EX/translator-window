@@ -48,6 +48,11 @@ internal static class Program
         Require(LetteringEraser.Erase(page, width, height, new Drawing.Rectangle(25, 25, 70, 70), System.Threading.CancellationToken.None)
             is null, "A box over a light balloon interior must not rebuild it from the dark ring.");
         Console.WriteLine("PASS: haloed lettering over dark art is erased; a light balloon interior is not.");
+        Paint(0, 0, width, height, 255);
+        for (int y = 0; y < height; y += 2) Paint(0, y, width, y + 1, 238);
+        for (int x = 35; x < 85; x += 20) Paint(x, 45, x + 10, 75, 0);
+        Require(LetteringEraser.Erase(page, width, height, new Drawing.Rectangle(30, 40, 60, 40), default)
+            is { FlatBackground: false }, "Pale texture must not qualify as flat paper after edge smoothing.");
     }
 
     private static void CheckCoverPolicy()
@@ -83,6 +88,9 @@ internal static class Program
         Require(new ResolvedCover.FallbackSquare(Drawing.Rectangle.Empty, PatchFailure.WeightsMissing, true) is { Kind: "fallback-square", Cause: "weights-missing" }
             && new ResolvedCover.None("pending").Kind == "none" && new ResolvedCover.Inpainted().Kind == "inpainted",
             "The cover kind and reason are derived from the decided variant.");
+        Require(new ResolvedCover[] { new ResolvedCover.Inpainted(), new ResolvedCover.Inpainted(false) }
+                .MaxBy(CoverPolicy.Severity) is ResolvedCover.Inpainted { Complete: false },
+            "A complete art part cannot hide another part clipped into its source core.");
 
         var capture = new Drawing.Rectangle(0, 0, 1000, 800);
         foreach (var (lettering, core, neighbours, bounds, complete) in new (Drawing.Rectangle, Drawing.Rectangle, Drawing.Rectangle[], Drawing.Rectangle, bool)[] {
@@ -169,6 +177,17 @@ internal static class Program
             Require(flat.Outcome.CoverKind == "erased" && flat.Fallbacks.Length == 0,
                 $"Flat dark ground the eraser rebuilds is erased, not a fallback square (got {flat.Outcome}).");
 
+            var partial = Page(flat: false);
+            for (int y = 60; y < 240; y++) for (int x = 240; x < 300; x++)
+            {
+                int at = (y * width + x) * 4;
+                byte shade = x is >= 288 and < 294 && y is >= 100 and < 200 && y % 24 < 12 ? (byte)0 : (byte)255;
+                partial[at] = partial[at + 1] = partial[at + 2] = shade;
+            }
+            var partialPaper = Render(Frame(partial), new PatchState.Missing(PatchFailure.Disabled));
+            Require(partialPaper.Outcome.CoverKind == "fallback-square" && partialPaper.Fallbacks.Length == 1,
+                $"Paper behind only part of the source cannot suppress the missing-patch fallback (got {partialPaper.Outcome}).");
+
             using var page = new Drawing.Bitmap(width, height, Drawing.Imaging.PixelFormat.Format32bppArgb);
             var data = page.LockBits(new Drawing.Rectangle(0, 0, width, height), Drawing.Imaging.ImageLockMode.WriteOnly,
                 Drawing.Imaging.PixelFormat.Format32bppArgb);
@@ -185,6 +204,12 @@ internal static class Program
             var best = Render(Frame(textured), delivered);
             Require(best.Outcome.CoverKind == "inpainted" && best.Fallbacks.Length == 0,
                 $"Delivered art for these pixels is the cover (got {delivered}, {best.Outcome}).");
+            overlay.Render(new Drawing.Rectangle(0, 0, width, height), new[] { Region(delivered),
+                    new TextRegion("pending", new Drawing.Rectangle(323, 90, 20, 120)) }, new[] { "ดี", "" },
+                SubtitleStyle.Overwrite, 6, Frame(textured), japaneseToThai: true,
+                captionStyle: CaptionStyles.ResolveInstalled(new CaptionStyleOptions(CaptionRole.Auto)), allowMissingTranslations: true);
+            Require(overlay.Outcomes[0] is { CoverKind: "inpainted", CoverComplete: true },
+                $"A protected neighbour touching only the art patch margin must not discard the whole validated patch (got {overlay.Outcomes[0]}).");
             // A session ends with the overlay cleared; the next one starts with no inpainted art.
             overlay.Clear();
             InpaintedArt.Clear();

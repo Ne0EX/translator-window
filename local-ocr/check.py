@@ -1031,6 +1031,11 @@ def check_patch_outcomes():
         regions = [box.copy()]
         worker.classify_patch_need(page, regions)
         assert regions == [dict(box, needsPatch=expected, letteringBounds=[35, 35, 50, 110])]
+    pale_art = paper.copy()
+    pale_art[35:145:2, 35:85] = 238
+    regions = [box.copy()]
+    worker.classify_patch_need(pale_art, regions)
+    assert regions[0]['needsPatch'], 'Pale texture inside the lettering margin is art even when the outer ring is white'
     edge = [dict(x=0, y=0, width=20, height=20)]
     worker.classify_patch_need(dark, edge)
     assert edge[0]['letteringBounds'] == [0, 0, 24, 24]

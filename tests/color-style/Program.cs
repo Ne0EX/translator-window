@@ -446,6 +446,16 @@ internal static partial class Program
             return pixels;
         }
         var light = SourceStyleCache.Analyze(Make(255, 0), width, height);
+        var ruby = Make(0, 255, paper: 255);
+        for (int y = 60; y < 65; y++) for (int x = 16; x < 144; x++)
+            if (x % 8 < 3) { int at = (y * width + x) * 4; ruby[at] = ruby[at + 1] = ruby[at + 2] = 0; }
+        Require(SourceStyleCache.MeasureLetterHeight(ruby, width, height) == 32,
+            "Repeated body glyphs retain their measured scale beside many small ruby components.");
+        var scales = new SourceStyleEvidence?[] { new(LetterHeight: 24), new(LetterHeight: 25), new(LetterHeight: 26),
+            new(LetterHeight: 43), new(LetterHeight: 25) };
+        Require(CaptionStyles.Hierarchies(scales).SequenceEqual(new[] { CaptionHierarchy.Body, CaptionHierarchy.Body,
+            CaptionHierarchy.Body, CaptionHierarchy.Title, CaptionHierarchy.Body }),
+            "Only independently measured display glyphs qualify; ordinary short dialogue remains body-sized.");
         var dark = SourceStyleCache.Analyze(Make(0, 255), width, height);
         Require(light.Foreground == Colors.White && light.Outline == Colors.Black
             && dark.Foreground == Colors.Black && dark.Outline == Colors.White,

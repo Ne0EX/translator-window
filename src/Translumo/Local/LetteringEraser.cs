@@ -67,8 +67,18 @@ internal static class LetteringEraser
         double Median(Func<(double B, double G, double R), double> channel)
         { var values = ring.ConvertAll(item => channel(item)); values.Sort(); return values[values.Count / 2]; }
         var paper = (B: Median(item => item.B), G: Median(item => item.G), R: Median(item => item.R));
-        bool flat = ring.FindAll(item => Math.Max(Math.Abs(item.B - paper.B), Math.Max(Math.Abs(item.G - paper.G), Math.Abs(item.R - paper.R))) <= 24)
-            .Count >= ring.Count * 0.6;
+        int rawCount = 0, flatCount = 0;
+        for (int y = bounds.Top; y < bounds.Bottom; y++)
+            for (int x = bounds.Left; x < bounds.Right; x++)
+            {
+                if (text.Contains(x, y)) continue;
+                int at = At(x, y);
+                rawCount++;
+                if (Math.Max(Math.Abs(pixels[at] - paper.B), Math.Max(Math.Abs(pixels[at + 1] - paper.G),
+                    Math.Abs(pixels[at + 2] - paper.R))) <= 8) flatCount++;
+            }
+        // Smoothed edges hide screentone and pale art; only the original paper samples can qualify a flat erase.
+        bool flat = rawCount > 0 && flatCount >= rawCount * .9;
         var background = new byte[w * h * 3];
         for (int y = 0; y < h; y++)
             for (int x = 0; x < w; x++)

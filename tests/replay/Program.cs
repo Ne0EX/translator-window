@@ -1925,7 +1925,9 @@ internal static partial class Program
         var processingRegions = regions.Select((region, index) => new RegionFixture(index.ToString(), Box.From(region.Bounds),
             region.Text, translations[index], region.PassageId, region.PassageOrder, region.PassageCount,
             region.TextCompleteness, region.ContainerCompleteness, region.MembershipEvidence, region.MembershipConfidence, region.SourceAssociationId,
-            region.SourceEvidenceBounds is { } evidence ? Box.From(evidence) : null)).ToArray();
+            region.SourceEvidenceBounds is { } evidence ? Box.From(evidence) : null,
+            region.Cover.Parts.Select(part => new CoverPartFixture(Box.From(part.Core), Box.From(part.Lettering),
+                part.Patch.GetType().Name, part.Patch is PatchState.Missing missing ? missing.Reason.ToString() : null)).ToArray())).ToArray();
         var fixture = new ReplayCase(input.Id, "complete-processing", bitmap.Width, bitmap.Height, input.Dpi,
             input.Zoom, input.SourceLanguage, input.TargetLanguage, "local-capture",
             processingRegions, Array.Empty<ContainerFixture>(), input.ProtectedArtwork,
@@ -2633,7 +2635,9 @@ internal static partial class Program
         string? PassageId = null, int PassageOrder = 0, int PassageCount = 1,
         SourceCompleteness TextCompleteness = SourceCompleteness.Complete, SourceCompleteness ContainerCompleteness = SourceCompleteness.Unknown,
         PassageMembershipEvidence MembershipEvidence = PassageMembershipEvidence.SourceAnnotation,
-        PassageMembershipConfidence MembershipConfidence = PassageMembershipConfidence.Confirmed, string? SourceAssociationId = null, Box? SourceEvidenceBounds = null);
+        PassageMembershipConfidence MembershipConfidence = PassageMembershipConfidence.Confirmed, string? SourceAssociationId = null, Box? SourceEvidenceBounds = null,
+        CoverPartFixture[]? CoverParts = null);
+    private sealed record CoverPartFixture(Box Core, Box Lettering, string PatchState, string? Failure);
     private sealed record ContainerFixture(string RegionId, Box Bounds, bool RequireCaptionInside = false);
     private sealed record ProtectedFixture(string Id, Box Bounds);
     private sealed record PassageFixture(string Id, string SourceText, string? RegionId, string ExpectedStage, Box? Bounds = null);

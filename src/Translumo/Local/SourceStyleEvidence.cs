@@ -74,6 +74,7 @@ internal sealed class SourceStyleCache
         if (!proofs.TryGetValue(key, out var evidence))
         {
             evidence = Analyze(copy, crop.Width, crop.Height, token);
+            evidence = evidence with { LetterHeight = MeasureLetterHeight(copy, crop.Width, crop.Height, token) ?? evidence.LetterHeight };
             AnalysisCount++; AnalyzedPixels += area;
             while (proofs.Count >= MaxEntries) proofs.Remove(order.Dequeue());
             proofs.Add(key, evidence); order.Enqueue(key);
@@ -84,6 +85,49 @@ internal sealed class SourceStyleCache
             if (current.Count < MaxEntries) current[source] = value;
             return value;
         }
+    }
+
+    // Ruby and disconnected strokes must not vote down the scale of repeated full-size glyphs.
+    // This establishes scale only; neither polarity nor colour follows from these components.
+    internal static double? MeasureLetterHeight(byte[] pixels, int width, int height, CancellationToken token = default)
+    {
+        int length = checked(width * height);
+        if (length > MaxRegionPixels || pixels.Length != length * 4) return null;
+        double? measured = null;
+        foreach (bool light in new[] { false, true })
+        {
+            var seen = new bool[length]; var queue = new int[length];
+            var glyphs = new List<(int Height, int Area)>();
+            bool Ink(int i) => light ? Math.Min(pixels[i * 4], Math.Min(pixels[i * 4 + 1], pixels[i * 4 + 2])) >= 224
+                : Math.Max(pixels[i * 4], Math.Max(pixels[i * 4 + 1], pixels[i * 4 + 2])) < 128;
+            for (int seed = 0; seed < length; seed++)
+            {
+                if ((seed & 4095) == 0) token.ThrowIfCancellationRequested();
+                if (seen[seed] || !Ink(seed)) continue;
+                int head = 0, tail = 0, left = width, right = 0, top = height, bottom = 0;
+                void Visit(int i) { if (!seen[i] && Ink(i)) { seen[i] = true; queue[tail++] = i; } }
+                Visit(seed);
+                while (head < tail)
+                {
+                    int i = queue[head++], x = i % width, y = i / width;
+                    left = Math.Min(left, x); right = Math.Max(right, x); top = Math.Min(top, y); bottom = Math.Max(bottom, y);
+                    for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++)
+                        if (x + dx >= 0 && x + dx < width && y + dy >= 0 && y + dy < height) Visit(i + dy * width + dx);
+                }
+                int w = right - left + 1, h = bottom - top + 1;
+                if (left == 0 || top == 0 || right == width - 1 || bottom == height - 1 || tail < 16 || Math.Min(w, h) < 6
+                    || w > h * 2 || h > w * 2.5 || Math.Max(w, h) >= Math.Max(width, height) * .8 || tail < w * h * .12) continue;
+                glyphs.Add((h, tail));
+            }
+            if (glyphs.Count < 3) continue;
+            int largest = glyphs.Max(g => g.Area);
+            var substantial = glyphs.Where(g => g.Area >= largest / 4.0).ToArray();
+            int tallest = substantial.Max(g => g.Height);
+            var heights = substantial.Where(g => g.Height >= tallest / 1.8).Select(g => g.Height).Order().ToArray();
+            if (heights.Length >= 3)
+                measured = Math.Max(measured ?? 0, heights[heights.Length * 4 / 5]);
+        }
+        return measured;
     }
 
     internal static SourceStyleEvidence Analyze(byte[] pixels, int width, int height, CancellationToken token = default)
