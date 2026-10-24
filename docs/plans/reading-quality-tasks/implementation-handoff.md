@@ -29,7 +29,16 @@ All evidence is local under `.cache/implement-spec/qa/` (copyrighted pages: neve
 - Codex's plan and Claude's two reviews: `qa/qa-20261024-041252/codex-plan-review{,-2}.md`. Agreed order: diagnose RED
   (measurement → cluster → group size → fit), classify GREEN (101 `green_items` against `BreakPenalty`), geometry before
   language rules, measure the OCR-reader wait before decoupling it, instrument dense-render sampling; no planner
-  rewrite yet. Open: whether auto-styling is on by default for readers or opt-in until graded.
+  rewrite yet.
+- **Reading modes: "Fast" / "Best quality" / Custom** (the user's wording). Inpainting and auto-styling are both
+  opt-in. Fast: no inpainting (the LaMa model is not loaded, and switching to Fast unloads it to free GPU memory),
+  no auto-styling; balloons on plain paper are still cleaned by the existing eraser, free text over art takes the
+  white-square fallback. Best quality: inpainting and auto-styling on. Custom: each switch on its own. The first-run
+  mode is chosen from GPU memory (proposed: below 8 GB → Fast; confirm the threshold by measurement). Put the mode
+  selector first in the settings window; switching to Best quality loads LaMa in the background with a status
+  message. Existing installs, where auto-styling is on today, migrate through T10's Auto/explicit provenance with a
+  one-time notice. Measured basis (古事記, LaMa off vs 512): first caption 3.6 vs 4.1 s, whole page 9.0 vs 9.1 s, peak
+  GPU 4.46 vs 5.74 GB; the large slowdowns came from GPU memory spills, so Fast mainly buys memory headroom.
 
 ### Evidence and logs
 
