@@ -18,10 +18,10 @@ All evidence is local under `.cache/implement-spec/qa/` (copyrighted pages: neve
 
 | What | Where |
 |---|---|
-| Live runs (build `d3c5177`, Hy-MT2, Comet, LaMa on) | `qa/live-20261024a` (古事記 pages 1-13, 12 views), `b` (comic-days, 26), `c` (senmanga, 34 incl. 2 duplicates) |
+| Live runs (build `d3c5177`, Hy-MT2, Comet, LaMa on) | `qa/live-20261024a` (古事記 pages 1-13, 12 views), `b` (comic-days, 26), `c` (senmanga, 34 incl. 2 duplicates); `d` (senmanga rerun 10:21, 34, display scaling 150%, DPI 144) |
 | Live raw logs per run | `driver.log`, `flicker-trace-*.jsonl` (pipeline events), `metrics.csv` (RAM/GPU samples), `live-metrics.json`, per view `*.json` / `.source.png` / `.rendered.png` / `.layer.png` |
 | Live frames and timings | each run's `judge/manifest.json` (`tests/read-scorecard.py frames`) |
-| Live specialist Q-grade (9 graders) | `qa/live-20261024-qgrade.md`; per screen `<run>/judge-qgrade/<manga>-{ja,th,layout}.json` |
+| Live specialist Q-grade (9 graders a-c, 3 graders d) | `qa/live-20261024-qgrade.md`; per screen `<run>/judge-qgrade/<manga>-{ja,th,layout}.json`. Run d's th.json lists every GREEN in `green_items` (from rendered crops); its layout.json gives every RED a `red_detail` (source/caption/balloon bounds, fontSize, ink fill); measurement scripts in `live-20261024d/judge-qgrade/tools/` (`fill.py`) |
 | Replay scenes from the live sources | `qa/live24-ty` (10 used + `live24-ty-excluded` v02, v06), `qa/live24-cd` (26), `qa/live24-sen` (32) |
 | Replays, same build `012973c` | `out-q24-hy` (Hy-MT2) and `out-q24-sonnet` (Sonnet 5.5) in each set: `report.json`, `replay.log`, `sequence.json`, `trial-*` |
 | Sonnet request/reply logs | `qa/qa-20261024-041252/sonnet-live24-{ty,cd}.jsonl` |
@@ -34,9 +34,11 @@ All evidence is local under `.cache/implement-spec/qa/` (copyrighted pages: neve
 | 古事記 | 4.2 s | 9.2 s | 25.3 s | 29.2 s |
 | comic-days | 3.8 s | 9.6 s | 15.1 s | 38.1 s |
 | senmanga | 2.8 s | 4.7 s | 7.1 s | 13.7 s |
+| senmanga rerun (d) | 2.7 s | 4.7 s | 7.2 s | 20.5 s |
 
 GPU, device-wide, with the starting baseline normalised to run p's 1.10 GB: peaks 4.97 / 4.94 / 4.87 GB (raw 5.84 /
-5.56 / 5.49 GB; other apps held 0.6-0.9 GB more at start). Background on the bottleneck (OCR + LaMa vs Hy-MT2 on one
+5.56 / 5.49 GB; other apps held 0.6-0.9 GB more at start). Run d (same build `d3c5177`): baseline 2.80 GB, peak
+5.80 GB, so the app added 2.99 GB (run c: 3.77 GB); the higher peak came from other GPU users at start, not the app. Background on the bottleneck (OCR + LaMa vs Hy-MT2 on one
 6 GB GPU): [live-gpu-bottleneck.md](implementation-evidence/live-gpu-bottleneck.md).
 
 ### RED and GREEN counts
@@ -44,6 +46,7 @@ GPU, device-wide, with the starting baseline normalised to run p's 1.10 GB: peak
 | Evidence | 古事記 RED / GREEN | comic-days RED / GREEN | senmanga RED / GREEN |
 |---|---|---|---|
 | Live (Hy-MT2) | 12 / 44 | 20 / 35 | 31 / 62 |
+| Live rerun d, pixel-checked | | | 60 / 101 (about 43 unique RED; repeats from scroll overlap) |
 | Replay Hy-MT2 | 8 / 28 | 4 / 32 | not run |
 | Replay Sonnet 5.5 | 7 / 35 | 5 / 32 | not run |
 
@@ -52,13 +55,22 @@ longer royal names stack syllable by syllable in narrow ty columns (`นาง�
 one-word stacks (`ไม่/สามารถ/นอน/หลับได้`, sen 08), breaks inside names and compounds (`โอตา / เคย์`,
 `แห่งเมีย/วเจียง`, `ใช้ชีวิตเรื่อย / เปื่อยไปสี่ปี`), ครับ/นะครับ at line starts. RED: one short line in a tall
 balloon (cd 08, 12, 15, 21; `45 คะแนน!` cd 04), `・・・` shrunk to one dot, 12-13 px afterword in big freed columns
-(ty 5). Concrete bounds are in the layout/th JSON notes. The Thai graders read mostly `captions[].lines`, not pixels.
+(ty 5). Concrete bounds are in the layout/th JSON notes. The Thai graders read mostly `captions[].lines`, not pixels,
+except run d, which was checked on rendered crops (hence its higher counts).
+
+Run d measurements: nearly every caption is 15-17 px whatever the balloon size, so short lines, `!?` and big bold
+lettering become one small line filling under 10% of the balloon (sen 21 嫌だった? fill 0.039 at fs17 in a
+253x338 balloon; 04 `!?` 0.027; 06 なるほど 0.058; 12 うま…っ 0.028; 15 まずった!? 0.014). The same text changes size
+between overlapping views (24 fs15, 25 fs19). GREEN on run d: compounds split (พูด / คุย, สารภาพ / รัก, เตรียม / ตัว,
+หมายความ / ว่า, นอน / หลับ), loanwords and names split (คาส / เทลลา, ซารา / เมะ), lines starting with a particle
+(เหรอ!?, ล่ะ??, หรอก!, นะ!?), and an 8-line one-word stack on sen 03/04 (`เอาล่ะ / วันนี้ก็ / คงต้อง / ทำมัน / ให้ /
+สำเร็จ / แล้ว / ล่ะ…!`).
 
 ### Scores (model graders; overall = mean of 11 scores)
 
 | Evidence | 古事記 | comic-days | senmanga |
 |---|---|---|---|
-| Live Hy-MT2 | 6.08 | 7.69 | 6.81 |
+| Live Hy-MT2 | 6.08 | 7.69 | 6.81 (rerun d: 7.05) |
 | Replay Hy-MT2 | 6.47 (10 screens) | 7.70 | not run |
 | Replay Sonnet 5.5 | 7.62 (10 screens) | 8.63 | not run |
 
@@ -76,8 +88,14 @@ inactive in replay, so both translators miss อาคากิ there.
 - live24-cd: Hy succeeded 26/26. Sonnet not succeeded only on view-13's browser address bar (web UI), caused by a
   QA-only change: `qa/tools/sonnet_worker.py` now fills an item Sonnet leaves empty (web-UI OCR garbage) with its
   source after 3 tries; the Japanese tail is then stripped at render.
-- live24-sen: Hy stopped at view-23 (23/32 rendered) when the primary display changed from 3840 wide to 2560x1440;
-  `the synthetic captured view must fit the primary display`. Sonnet not run. Needs the 4K display.
+- live24-sen: Hy stopped at view-23 (23/32 rendered) when Windows display scaling changed from 100% to 150% (the
+  4K display then reports 2560x1440 to the replay); `the synthetic captured view must fit the primary display`.
+  Sonnet not run. The senmanga comparison needs scaling back at 100%; run d's captures (DPI 144) would need new
+  scenes (`tools/scenes.py` writes DPI 96).
+
+Run d specialist means (34 screens; 31-34 are ad/footer): JA ocr 8.93, coverage 9.82, split 9.44, meaning 5.97
+(blue 5, missed 1); TH naturalness 5.21, register 6.29, linebreaks 6.47; layout fit 6.37, centring 7.50, sizing
+5.27, cleanliness 6.30 (black 24, gray 29, red 60, yellow 0, side 1 = 翌朝).
 
 ### Other defects seen this round
 
