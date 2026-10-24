@@ -5,13 +5,17 @@ GPL-3.0; see LICENSE.comic-text-detector and README.md.
 """
 import argparse
 import base64
+from functools import partial
+import gc
 import hashlib
 import json
 import mmap
 import os
 from pathlib import Path
+import queue
 import re
 import sys
+import threading
 
 import cv2
 import numpy as np
@@ -1705,33 +1709,134 @@ def over_art(image, x, y, width, height):
     return not (flat and paper.mean() >= 200)
 
 
-def attach_inpainting(image, regions, inpainter, cache):
+class Cancelled(Exception):
+    def __init__(self):
+        super().__init__("cancelled")
+
+
+def patch_box(region):
+    x, y, width, height = (region[key] for key in ("x", "y", "width", "height"))
+    margin = max(4, min(width, height) // 8)
+    return x - margin, y - margin, width + 2 * margin, height + 2 * margin
+
+
+def classify_patch_need(image, regions):
+    height, width = image.shape[:2]
+    for region in regions:
+        x, y, w, h = patch_box(region)
+        left, top = max(0, x), max(0, y)
+        region["needsPatch"] = over_art(image, x, y, w, h)
+        region["letteringBounds"] = [left, top, min(width, x + w) - left, min(height, y + h) - top]
+
+
+def attach_inpainting(image, regions, inpainter, cache, stop=None):
     """Rebuilds the art under recognized lettering that sits over art and attaches it to the region as a PNG patch
     covering the box and a margin for the lettering's outline. Repeated pixels (a scrolled page) reuse earlier patches."""
     if inpainter is None:
         return
     for region in regions:
+        if stop is not None and stop.is_set():
+            raise Cancelled()
         if not str(region.get("text", "")).strip():
             continue
-        x, y, width, height = region["x"], region["y"], region["width"], region["height"]
-        margin = max(4, min(width, height) // 8)
-        box = (x - margin, y - margin, width + 2 * margin, height + 2 * margin)
+        box = patch_box(region)
         if not over_art(image, *box):
             continue
         key = hashlib.sha1(np.ascontiguousarray(image[max(0, box[1]):box[1] + box[3], max(0, box[0]):box[0] + box[2]]).tobytes()
                            + repr(box[2:]).encode()).hexdigest()
-        if key not in cache:
-            if len(cache) >= 512:
-                cache.clear()
-            patches = inpainter.patches(image, [box])
-            cache[key] = None if not patches else (patches[0][0] - box[0], patches[0][1] - box[1],
-                                                    base64.b64encode(cv2.imencode(".png", patches[0][2])[1]).decode("ascii"))
-        if cache[key] is not None:
-            dx, dy, png = cache[key]
-            region["inpaint"] = {"x": box[0] + dx, "y": box[1] + dy, "png": png}
+        try:
+            if key not in cache:
+                if len(cache) >= 512:
+                    cache.clear()
+                patches = inpainter.patches(image, [box])
+                cache[key] = None if not patches else (patches[0][0] - box[0], patches[0][1] - box[1],
+                                                        base64.b64encode(cv2.imencode(".png", patches[0][2])[1]).decode("ascii"))
+            if cache[key] is not None:
+                dx, dy, png = cache[key]
+                region["inpaint"] = {"x": box[0] + dx, "y": box[1] + dy, "png": png}
+        except Exception:
+            region["patchMissing"] = "inference-failed"
 
 
-def process_image(image, language, known, detector, get_recognizer, progress=False, emit=None, inpaint=None):
+class Inpainting:
+    def __init__(self, model_path, device, stop):
+        self.model_path, self.device, self.stop = Path(model_path), device, stop
+        self.model, self.failure, self.cache = None, None, {}
+
+    def finish(self, image, regions, enabled):
+        for region in regions:
+            region.pop("inpaint", None)
+            region.pop("patchMissing", None)
+        reason = "disabled"
+        if enabled:
+            if self.stop.is_set():
+                raise Cancelled()
+            reason = self.failure
+            if self.model is None and reason is None:
+                if not self.model_path.is_file():
+                    reason = "weights-missing"
+                else:
+                    try:
+                        from inpainter import Inpainter
+                        self.model = Inpainter(self.model_path, device=self.device)
+                    except Exception:
+                        self.failure = reason = "load-failed"
+            if self.model is not None:
+                try:
+                    attach_inpainting(image, regions, self.model, self.cache, self.stop)
+                finally:
+                    torch = sys.modules.get("torch")
+                    if torch is not None and torch.cuda.is_initialized():
+                        torch.cuda.empty_cache()
+        for region in regions:
+            if region["needsPatch"] and "inpaint" not in region:
+                region.setdefault("patchMissing", reason or "not-produced")
+
+    def unload(self):
+        torch = sys.modules.get("torch")
+        cuda = torch.cuda if torch is not None and torch.cuda.is_initialized() else None
+        before = cuda.memory_reserved() if cuda is not None else None
+        released = self.model is not None
+        self.model = self.failure = None
+        self.cache.clear()
+        gc.collect()
+        if cuda is not None:
+            cuda.empty_cache()
+        return {"modelReleased": released, "reservedBytesBefore": before,
+                "reservedBytesAfter": cuda.memory_reserved() if cuda is not None else None}
+
+
+def start_reader(stream, stop):
+    requests = queue.Queue()
+
+    def read():
+        try:
+            for line in stream:
+                if line.strip() == '{"unload":true}':
+                    stop.set()
+                requests.put(line)
+        finally:
+            requests.put(None)
+    threading.Thread(target=read, daemon=True).start()
+    return requests
+
+
+def serve(requests, emit, handle, inpainting):
+    while True:
+        line = requests.get()
+        if line is None:
+            return
+        if line.strip() == '{"unload":true}':
+            emit({"unloaded": inpainting.unload()})
+        else:
+            try:
+                reply = handle(line)
+            except Exception as error:
+                reply = {"error": str(error)}
+            emit(reply)
+
+
+def process_image(image, language, known, detector, get_recognizer, progress=False, emit=None, finish=None, stop=None):
     regions = detector.detect(image)
     if language == "ja":
         regions = split_chart_regions(image, regions)
@@ -1740,6 +1845,7 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
     regions = annotate_source_evidence(image, regions)
     regions, reused = reconcile_known_regions(regions, known, width, height)
     validate_passages(regions)
+    classify_patch_need(image, regions)
     if progress:
         detected = [{**region, "vertical": region.get(
             "vertical", bool(region["height"] > region["width"] * 0.8),
@@ -1748,13 +1854,15 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
     if language == "ja" and regions:
         pending = [(index, region) for index, region in enumerate(regions) if "text" not in region]
         if not pending:
-            if inpaint:
-                inpaint(image, regions)
+            if finish is not None:
+                finish(image, regions)
             return {"regions": regions, "reused": reused}
         recognizer = get_recognizer()
         crops = [recognition_images(image, region) for _, region in pending]
         batch_size = 8 if progress else 32  # At most two crops per region; recognizer accepts 64.
         for offset in range(0, len(crops), batch_size):
+            if stop is not None and stop.is_set():
+                raise Cancelled()
             batch = pending[offset:offset + batch_size]
             groups = crops[offset:offset + batch_size]
             texts = recognizer.recognize([crop for group in groups for crop in group])
@@ -1771,8 +1879,8 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
                     recognized.append({"index": index, "text": text})
             if progress and recognized:
                 emit({"recognized": recognized})
-    if inpaint:
-        inpaint(image, regions)
+    if finish is not None:
+        finish(image, regions)
     return {"regions": regions, "reused": reused}
 
 
@@ -1788,21 +1896,9 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8")
     detector = Detector(args.model)
     recognizer = None
-    inpainter = None
-    inpainted = {}
-
-    def inpaint(image, regions):
-        nonlocal inpainter
-        if inpainter is None:
-            from inpainter import MODEL_FILE, Inpainter
-            path = args.inpainter_model or Path(args.model).resolve().parent.parent / "inpainting" / MODEL_FILE
-            if not path.is_file():
-                return
-            inpainter = Inpainter(path, device=os.environ.get("LOCAL_OCR_DEVICE", "auto"))
-        attach_inpainting(image, regions, inpainter, inpainted)
-        if inpainter.device == "cuda":
-            # LaMa's cached working blocks (~0.7 GB at 512) would otherwise stay reserved beside the translator until the next page.
-            inpainter.torch.cuda.empty_cache()
+    stop = threading.Event()
+    path = args.inpainter_model or Path(args.model).resolve().parent.parent / "inpainting" / "lama_large_512px.ckpt"
+    inpainting = Inpainting(path, os.environ.get("LOCAL_OCR_DEVICE", "auto"), stop)
 
     def get_recognizer():
         nonlocal recognizer
@@ -1824,7 +1920,8 @@ def main():
         print(json.dumps(process_image(image, args.language, None, detector, get_recognizer), ensure_ascii=False))
         return
     sys.stdin.reconfigure(encoding="utf-8")
-    for line in sys.stdin:
+
+    def handle(line):
         try:
             if len(line) > 150_000_000:
                 raise ValueError("Encoded frame exceeds 150 MB.")
@@ -1837,14 +1934,16 @@ def main():
                 raise ValueError("Unsupported comic language.")
             progress = request_progress(request)
             reply = process_image(image, language, request.get("known"), detector, get_recognizer,
-                                  progress, emit, inpaint if request.get("inpaint") is True else None)
+                                  progress, emit, partial(inpainting.finish, enabled=request.get("inpaint") is True), stop)
             if request.get("warm") is True and language == "ja":
                 # Session start: load the recognizer and run it once so the first page skips model and kernel setup.
                 from PIL import Image
                 get_recognizer().recognize([Image.new("RGB", (64, 64), "white")])
         except Exception as error:
             reply = {"error": str(error)}
-        print(json.dumps(reply), flush=True)
+        return reply
+
+    serve(start_reader(sys.stdin, stop), emit, handle, inpainting)
 
 
 if __name__ == "__main__":

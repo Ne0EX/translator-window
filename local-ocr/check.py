@@ -1013,6 +1013,209 @@ def check_inpainting():
         print("PASS: inpainting skips paper and unrecognized boxes and reuses patches (weights absent; model not run).")
 
 
+def check_patch_outcomes():
+    import threading
+    import weakref
+    from types import SimpleNamespace
+    from unittest.mock import Mock, patch
+    import numpy as np
+    import worker
+
+    paper = np.full((200, 200, 3), 255, np.uint8)
+    paper[40:140, 40:80] = 0
+    dark = np.full((200, 200, 3), 60, np.uint8)
+    dark[40:140, 40:80] = 0
+    noise = np.random.default_rng(18).integers(0, 256, (200, 200, 3), dtype=np.uint8)
+    box = dict(x=40, y=40, width=40, height=100)
+    for page, expected in ((paper, False), (dark, True), (noise, True)):
+        regions = [box.copy()]
+        worker.classify_patch_need(page, regions)
+        assert regions == [dict(box, needsPatch=expected, letteringBounds=[35, 35, 50, 110])]
+    edge = [dict(x=0, y=0, width=20, height=20)]
+    worker.classify_patch_need(dark, edge)
+    assert edge[0]['letteringBounds'] == [0, 0, 24, 24]
+    stop = threading.Event()
+    regions = [dict(box, text='kept'), dict(box, x=110, text='second'), box.copy()]
+    worker.classify_patch_need(dark, regions)
+    owner = worker.Inpainting(Path(tempfile.gettempdir()) / 't18-no-such-model', 'cpu', stop)
+    owner.finish(dark, regions, True)
+    assert [r['patchMissing'] for r in regions] == ['weights-missing'] * 3
+    with tempfile.NamedTemporaryFile() as weights:
+        loader = Mock(side_effect=RuntimeError('load failed'))
+        with patch.dict(sys.modules, {'inpainter': SimpleNamespace(Inpainter=loader)}):
+            owner = worker.Inpainting(weights.name, 'cpu', stop)
+            for _ in range(2):
+                owner.finish(dark, regions, True)
+                assert [r['patchMissing'] for r in regions] == ['load-failed'] * 3
+                assert regions[0]['text'] == 'kept'
+            assert loader.call_count == 1
+            events = []
+            final = worker.process_image(dark, '', None, SimpleNamespace(detect=lambda _: [dict(box, text='kept')]),
+                                         lambda: None, True, events.append,
+                                         lambda image, items: owner.finish(image, items, True))
+            assert events[0]['detected'][0]['needsPatch'] is True
+            assert events[0]['detected'][0]['letteringBounds'] == [35, 35, 50, 110]
+            assert 'patchMissing' not in events[0]['detected'][0]
+            assert final['regions'][0]['text'] == 'kept'
+            assert final['regions'][0]['patchMissing'] == 'load-failed'
+            stop.set()
+            loader.reset_mock()
+            try:
+                worker.Inpainting(weights.name, 'cpu', stop).finish(dark, regions, True)
+                assert False, 'Expected cancellation'
+            except worker.Cancelled as error:
+                assert str(error) == 'cancelled'
+            assert loader.call_count == 0
+            stop.clear()
+
+        class Fake:
+            calls = 0
+            def patches(self, image, boxes):
+                self.calls += 1
+                if self.calls == 1:
+                    raise RuntimeError('one bad region')
+                x, y, w, h = boxes[0]
+                return [(x, y, np.full((h, w, 3), 128, np.uint8))]
+        with patch.dict(sys.modules, {'inpainter': SimpleNamespace(Inpainter=lambda *a, **k: Fake()), 'torch': None}):
+            owner = worker.Inpainting(weights.name, 'cpu', stop)
+            owner.finish(dark, regions, True)
+            assert regions[0]['patchMissing'] == 'inference-failed' and regions[0]['text'] == 'kept'
+            assert set(regions[1]['inpaint']) == {'x', 'y', 'png'} and 'patchMissing' not in regions[1]
+            assert regions[1]['inpaint']['x'] == 105 and regions[1]['inpaint']['y'] == 35
+            assert regions[2]['patchMissing'] == 'not-produced'
+            ref = weakref.ref(owner.model)
+            assert owner.unload() == {'modelReleased': True, 'reservedBytesBefore': None, 'reservedBytesAfter': None}
+            assert ref() is None and owner.cache == {} and owner.failure is None
+            assert owner.unload() == {'modelReleased': False, 'reservedBytesBefore': None, 'reservedBytesAfter': None}
+
+    cuda = SimpleNamespace(is_initialized=lambda: True, memory_reserved=Mock(side_effect=[1073741824, 402653184]),
+                           empty_cache=Mock())
+    with patch.dict(sys.modules, {'torch': SimpleNamespace(cuda=cuda)}):
+        assert owner.unload() == {'modelReleased': False, 'reservedBytesBefore': 1073741824,
+                                  'reservedBytesAfter': 402653184}
+        assert cuda.empty_cache.call_count == 1
+
+    calls = []
+    def recognize(crops):
+        calls.append(len(crops))
+        stop.set()
+        return ['text'] * len(crops)
+    detector = SimpleNamespace(detect=lambda _: [dict(box, x=i * 20, width=10) for i in range(9)])
+    with patch.object(worker, 'split_chart_regions', side_effect=lambda _, r: r), patch.object(worker, 'visual_regions', side_effect=lambda _, r: r):
+        try:
+            worker.process_image(dark, 'ja', None, detector, lambda: SimpleNamespace(recognize=recognize),
+                                 True, lambda _: None, stop=stop)
+            assert False, 'Expected cancellation between batches'
+        except worker.Cancelled:
+            pass
+    assert len(calls) == 1
+    stop.clear()
+    model = SimpleNamespace(patches=lambda *a: (stop.set() or []))
+    try:
+        worker.attach_inpainting(dark, regions, model, {}, stop)
+        assert False, 'Expected cancellation between regions'
+    except worker.Cancelled:
+        pass
+    print('PASS: patch classification, all missing reasons, load failure containment, stop checkpoints and model release.')
+
+
+def check_unload_protocol():
+    import io
+    import threading
+    import worker
+
+    stop = threading.Event()
+    replies = []
+    def handle(line):
+        assert line == 'page\n'
+        assert stop.wait(5)
+        raise worker.Cancelled()
+    worker.serve(worker.start_reader(io.StringIO('page\n{"unload":true}\n'), stop), replies.append,
+                 handle, worker.Inpainting('unused', 'cpu', stop))
+    assert replies == [{'error': 'cancelled'}, {'unloaded': {
+        'modelReleased': False, 'reservedBytesBefore': None, 'reservedBytesAfter': None}}]
+    runner = r"""import json, sys, threading
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+import worker
+stop = threading.Event()
+owner = worker.Inpainting('unused', 'cpu', stop)
+page = np.full((200, 200, 3), 255, np.uint8)
+page[:, 100:] = 60
+regions = [dict(x=20, y=40, width=20, height=100), dict(x=140, y=40, width=20, height=100)]
+worker.classify_patch_need(page, regions)
+owner.finish(page, regions, False)
+assert 'inpaint' not in regions[0] and 'patchMissing' not in regions[0]
+assert regions[1]['patchMissing'] == 'disabled'
+assert 'inpainter' not in sys.modules
+assert owner.unload() == {'modelReleased': False, 'reservedBytesBefore': None, 'reservedBytesAfter': None}
+assert 'inpainter' not in sys.modules
+def emit(reply): print(json.dumps(reply), flush=True)
+def handle(line):
+    assert line == 'page\n'
+    emit({'detected': []})
+    assert stop.wait(5)
+    raise worker.Cancelled()
+worker.serve(worker.start_reader(sys.stdin, stop), emit, handle, owner)
+"""
+    with subprocess.Popen([sys.executable, '-B', '-c', runner, str(Path(__file__).parent.resolve())],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, encoding='utf-8') as process:
+        process.stdin.write('page\n')
+        process.stdin.flush()
+        assert json.loads(process.stdout.readline()) == {'detected': []}
+        process.stdin.write('{"unload":true}\n')
+        process.stdin.flush()
+        assert json.loads(process.stdout.readline()) == {'error': 'cancelled'}
+        assert json.loads(process.stdout.readline()) == {'unloaded': {
+            'modelReleased': False, 'reservedBytesBefore': None, 'reservedBytesAfter': None}}
+        assert process.poll() is None
+        process.stdin.close()
+        assert process.wait(timeout=10) == 0, process.stderr.read()
+        assert process.stdout.read() == ''
+    print('PASS: disabled never imports inpainter; page final precedes unload ack; worker lives until stdin closes.')
+
+
+def check_unload_gpu(model, image):
+    import time
+
+    def memory(pid):
+        result = subprocess.run(['nvidia-smi', '--query-compute-apps=pid,used_memory', '--format=csv,noheader,nounits'],
+                                capture_output=True, text=True, check=True, timeout=10)
+        for line in result.stdout.splitlines():
+            process_id, used = line.split(',')
+            if int(process_id.strip()) == pid:
+                return int(used.strip())
+        raise AssertionError('Worker GPU memory unavailable')
+
+    with subprocess.Popen([sys.executable, '-B', str(Path(__file__).with_name('worker.py')), '--model', str(model)],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding='utf-8') as process:
+        try:
+            process.stdin.write(json.dumps({'image': base64.b64encode(image.read_bytes()).decode('ascii'), 'inpaint': True}) + '\n')
+            process.stdin.flush()
+            reply = json.loads(process.stdout.readline())
+            assert 'regions' in reply, reply
+            before = memory(process.pid)
+            process.stdin.write('{"unload":true}\n')
+            process.stdin.flush()
+            ack = json.loads(process.stdout.readline())['unloaded']
+            assert ack['modelReleased'] is True and ack['reservedBytesAfter'] < ack['reservedBytesBefore'], ack
+            after = memory(process.pid)
+            deadline = time.monotonic() + 5
+            while before - after < 700 and time.monotonic() < deadline:
+                time.sleep(.1)
+                after = memory(process.pid)
+            assert process.poll() is None and before - after >= 700, (before, after)
+            process.stdin.close()
+            assert process.wait(timeout=10) == 0
+            print(f'PASS: acknowledged unload released {before - after} MiB while worker remained alive; exit code 0.')
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+
 def check_block_graph(source, image_path):
     import cv2
     import numpy as np
@@ -1054,8 +1257,14 @@ def main():
     parser.add_argument("--image", type=Path)
     parser.add_argument("--language", default="", choices=("", "ja", "ko", "en", "th"))
     parser.add_argument("--device-self-check", action="store_true")
+    parser.add_argument("--unload-gpu-check", action="store_true")
     args = parser.parse_args()
-    if args.device_self_check:
+    if args.unload_gpu_check:
+        if not args.model or not args.image:
+            parser.error("--unload-gpu-check requires --model and --image")
+        check_unload_gpu(args.model, args.image)
+        return
+    if args.device_self_check or (not args.model and not args.image):
         check_device_selection()
         check_mapping_validation()
         check_progress_protocol()
@@ -1075,6 +1284,8 @@ def main():
         check_grouped_lobes()
         check_separate_balloons()
         check_stepped_lobes()
+        check_patch_outcomes()
+        check_unload_protocol()
         check_inpainting()
         return
     if not args.model or not args.image:
