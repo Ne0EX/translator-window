@@ -173,6 +173,7 @@ internal static class Program
             if (count == 1) firstOwnedCapture.TrySetResult(bitmap);
             else if (count == 2) nextOwnershipCapture.TrySetResult();
         };
+        SpatialOcr.DisposeAsyncCalls = SpatialOcr.DisposeCalls = 0;
         var ownershipRun = new LiveTranslationSession(new LocalTranslator(), ownershipOverlay, _ => { })
             .RunAsync(() => new Rectangle(80, 60, 600, 300), "ja", "th",
                 SubtitleStyle.Overwrite, 6, ownershipCancellation.Token, hideOriginals: true);
@@ -187,7 +188,11 @@ internal static class Program
             try { await ownershipRun; } catch (OperationCanceledException) { }
             Require(!BitmapReadable(ownedCapture),
                 "Stopping the session must dispose the captured comparison frame it owns.");
-            Console.WriteLine("PASS: captured comparison-frame ownership transfers once and is disposed on Stop.");
+            ownershipCancellation.Cancel();
+            try { await ownershipRun; } catch (OperationCanceledException) { }
+            Require(SpatialOcr.DisposeAsyncCalls == 1 && SpatialOcr.DisposeCalls == 0,
+                $"Stop must shut the OCR worker down once through DisposeAsync, never the emergency Dispose ({SpatialOcr.DisposeAsyncCalls}/{SpatialOcr.DisposeCalls}).");
+            Console.WriteLine("PASS: captured comparison-frame ownership transfers once and is disposed on Stop; the OCR worker shuts down once, acknowledged.");
         }
         finally
         {
@@ -1602,8 +1607,13 @@ namespace Translumo.Local
             return reusedResults.Concat(results.OfType<CanonicalPassageResult>()).ToImmutableArray();
         }
     }
-    public sealed class SpatialOcr : IDisposable
+    public sealed record WorkerShutdown(string Outcome, bool ModelReleased = false,
+        long? ReservedBytesBefore = null, long? ReservedBytesAfter = null, string? Failure = null, TimeSpan Elapsed = default);
+    public sealed class SpatialOcr : IDisposable, IAsyncDisposable
     {
+        public static int DisposeAsyncCalls, DisposeCalls;
+        public ReadingSessionOptions Reading { get; init; } = ReadingSessionOptions.Fast;
+        public WorkerShutdown? Shutdown { get; private set; }
         public static List<string[]> KnownRequests { get; } = new();
         public static int RecognizeCalls;
         public static TaskCompletionSource? FirstProgressiveChunk;
@@ -1700,7 +1710,13 @@ namespace Translumo.Local
             return marker is 10 or 16 ? new[] { first, independent } : new[] { first, second, independent };
         }
 
-        public void Dispose() { }
+        public ValueTask DisposeAsync()
+        {
+            Interlocked.Increment(ref DisposeAsyncCalls);
+            Shutdown = new WorkerShutdown("unloaded");
+            return ValueTask.CompletedTask;
+        }
+        public void Dispose() => Interlocked.Increment(ref DisposeCalls);
     }
     public static class ScreenCapture
     {

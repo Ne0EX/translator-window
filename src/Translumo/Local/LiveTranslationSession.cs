@@ -93,7 +93,7 @@ public sealed class LiveTranslationSession
         string? tracePath = _diagnosticsDirectory is null ? null : Path.Combine(_diagnosticsDirectory,
             $"flicker-trace-{DateTime.UtcNow:yyyyMMdd-HHmmssfff}.jsonl");
         bool? traceFrameChanged = null, traceTextChanged = null, traceBoundsChanged = null, traceScanDue = null;
-        void TraceFlicker(string reason)
+        void TraceFlicker(string reason, object? detail = null)
         {
             if (tracePath is null || traceEvents >= 512) return;
             try
@@ -114,7 +114,7 @@ public sealed class LiveTranslationSession
                     hasMotionTranslation = motionTranslation is not null,
                     pending = pending is not null, pendingCompleted = pending?.IsCompleted,
                     overlayVisible = _overlay.IsVisible, visualCount = ((Canvas)_overlay.Content).Children.Count,
-                    canceled = token.IsCancellationRequested
+                    canceled = token.IsCancellationRequested, detail
                 }) + Environment.NewLine);
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException
@@ -524,7 +524,7 @@ public sealed class LiveTranslationSession
                                 capture.ElapsedMs, hash, lastScanStarted, frame => recognizedFrame = frame,
                                 frame => recognizedFrame is { } current && current.Version == _version
                                     && ReferenceEquals(current.Frame, frame) && !captionsSuppressedForMotion,
-                                warmup, captionProfile, TraceFlicker);
+                                warmup, captionProfile, reason => TraceFlicker(reason));
                         }
                         if (frameChanged)
                         {
@@ -569,11 +569,22 @@ public sealed class LiveTranslationSession
                 finally
                 {
                     try { await layoutWarmup; }
-                    finally { _ocr.Dispose(); }
+                    finally
+                    {
+                        await _ocr.DisposeAsync();
+                        TraceFlicker("worker-shutdown", _ocr.Shutdown);
+                        if (ShutdownText(_ocr.Shutdown) is { } text) _status(text);
+                    }
                 }
             }
         }
     }
+
+    private static string? ShutdownText(WorkerShutdown? shutdown) => shutdown switch
+    {
+        { Outcome: "failed" } => $"The OCR worker did not confirm releasing its models ({shutdown.Failure}); it was stopped.",
+        _ => null
+    };
 
     private void TryWriteLiveEvidence(TranslatedFrame accepted, int generation, string phase, CancellationToken token)
     {

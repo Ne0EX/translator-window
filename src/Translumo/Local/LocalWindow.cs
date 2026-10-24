@@ -162,6 +162,7 @@ public sealed class LocalWindow : Window
 
     private async Task StartAsync()
     {
+        SpatialOcr? ocr = null;
         try
         {
             Func<Rectangle?> getBounds;
@@ -196,8 +197,9 @@ public sealed class LocalWindow : Window
             if (comics.IsChecked == true) sourceCode += "-comic";
             bool hideOriginals = comics.IsChecked == true && style.SelectedIndex == 1;
             status.Text = "Loading the local model…";
-            var ocr = new SpatialOcr(Path.Combine(root, "models", "tessdata"), python.Text,
-                Path.Combine(root, "local-ocr", "worker.py"), Path.Combine(root, "models", "comic-text-detector", "comictextdetector.onnx"));
+            ocr = new SpatialOcr(Path.Combine(root, "models", "tessdata"), python.Text,
+                Path.Combine(root, "local-ocr", "worker.py"), Path.Combine(root, "models", "comic-text-detector", "comictextdetector.onnx"),
+                new ReadingSessionOptions(Inpainting: true, AutoStyling: SelectedCaptionStyle.Role == CaptionRole.Auto));
             var windowSource = PresentationSource.FromVisual(this) as HwndSource
                 ?? throw new InvalidOperationException("The translation window is not ready.");
             nint overlayWindow = new WindowInteropHelper(overlay).EnsureHandle();
@@ -209,7 +211,11 @@ public sealed class LocalWindow : Window
                 style.SelectedIndex == 0 ? SubtitleStyle.Overlay : SubtitleStyle.Overwrite, (int)padding.Value,
                 cancellation.Token, hideOriginals, SelectedCaptionStyle);
         }
-        catch (OperationCanceledException) { status.Text = "Translation stopped."; }
+        catch (OperationCanceledException)
+        {
+            // A failed worker shutdown keeps its own status; it is not a clean stop.
+            if (ocr?.Shutdown is not { Outcome: "failed" }) status.Text = "Translation stopped.";
+        }
         catch (Exception error) { status.Text = error.Message; }
         finally
         {

@@ -21,7 +21,7 @@ using Windows.Media.Ocr;
 
 namespace Translumo.Local;
 
-public sealed class SpatialOcr : IDisposable
+public sealed class SpatialOcr : IDisposable, IAsyncDisposable
 {
     private OcrEngine? engine;
     private string? engineLanguage;
@@ -35,15 +35,22 @@ public sealed class SpatialOcr : IDisposable
     private Process? detectorProcess;
     private Task<string>? detectorErrors;
     private Task<ComicReply?>? pendingDetectorReply;
-    private bool disposed;
+    private bool disposed, shuttingDown;
+    private Task<WorkerShutdown>? shutdownTask;
 
-    public SpatialOcr(string? dataPath = null, string? pythonPath = null, string? detectorWorkerPath = null, string? detectorModelPath = null)
+    public SpatialOcr(string? dataPath = null, string? pythonPath = null, string? detectorWorkerPath = null,
+        string? detectorModelPath = null, ReadingSessionOptions? reading = null)
     {
         this.dataPath = dataPath ?? Path.Combine(AppContext.BaseDirectory, "tessdata");
         detectorPython = pythonPath;
         detectorWorker = detectorWorkerPath;
         detectorModel = detectorModelPath;
+        Reading = reading ?? ReadingSessionOptions.Fast;
     }
+
+    public ReadingSessionOptions Reading { get; }
+    internal TimeSpan ShutdownDeadline { get; init; } = TimeSpan.FromSeconds(10);
+    public WorkerShutdown? Shutdown { get; private set; }
 
     public static IReadOnlyList<OcrLanguage> AvailableLanguages => OcrEngine.AvailableRecognizerLanguages
         .Select(language => new OcrLanguage(language.LanguageTag, language.DisplayName)).ToArray();
@@ -160,10 +167,10 @@ public sealed class SpatialOcr : IDisposable
     {
         using var blank = new Bitmap(64, 64, PixelFormat.Format32bppArgb);
         using (var graphics = Graphics.FromImage(blank)) graphics.Clear(Color.White);
+        ThrowIfStopping();
         await recognitionGate.WaitAsync(token);
         try
         {
-            ObjectDisposedException.ThrowIf(disposed, this);
             await RecognizeComicAsync(blank, "ja", false, token, Array.Empty<TextRegion>(), null, warm: true);
         }
         finally { recognitionGate.Release(); }
@@ -173,6 +180,7 @@ public sealed class SpatialOcr : IDisposable
         string language, bool verticalJapanese, CancellationToken token, IReadOnlyList<TextRegion> knownRegions,
         Func<IReadOnlyList<TextRegion>, Task>? progress, bool warm = false)
     {
+        ThrowIfStopping();
         if (!File.Exists(detectorPython) || !File.Exists(detectorWorker) || !File.Exists(detectorModel))
             throw new InvalidOperationException("Local manga detector is missing. Run local-ocr/setup.ps1, then select the installed Python runtime.");
         var imageBounds = new Rectangle(0, 0, bitmap.Width, bitmap.Height);
@@ -216,7 +224,7 @@ public sealed class SpatialOcr : IDisposable
                 process = detectorProcess;
             }
             ComicRequest? request = await Task.Run(() => EncodeComicRequest(bitmap, language, knownRegions,
-                progress is not null, warm, !warm && InpaintedArt.Available(detectorModel)), token);
+                progress is not null, warm, !warm && Reading.Inpainting), token);
             ComicReply? response;
             try
             {
@@ -347,7 +355,7 @@ public sealed class SpatialOcr : IDisposable
             object shape = warm ? new { mapping, language, known, warm = true }
                 : progressive ? new { mapping, language, known, progress = true } : new { mapping, language, known };
             var body = JsonSerializer.SerializeToNode(shape)!.AsObject();
-            // The worker rebuilds the art under recognized lettering over art when its inpainting weights are installed.
+            // The session asked the worker to rebuild the art under lettering over art.
             if (inpaint) body["inpaint"] = true;
             string payload = body.ToJsonString();
             return new ComicRequest(payload, mapped);
@@ -811,6 +819,92 @@ public sealed class SpatialOcr : IDisposable
             throw new InvalidOperationException("OCR word segmentation joined separate bubbles.");
     }
 
+    private void ThrowIfStopping()
+    {
+        lock (detectorLock) ObjectDisposedException.ThrowIf(disposed || shuttingDown, this);
+    }
+
+    // The acknowledged stop: the worker ends the abandoned page, releases its models and says so before stdin closes.
+    public async ValueTask DisposeAsync()
+    {
+        Task<WorkerShutdown> shutdown;
+        lock (detectorLock)
+        {
+            shuttingDown = true;
+            shutdown = shutdownTask ??= ShutdownAsync();
+        }
+        Shutdown = await shutdown;
+    }
+
+    private async Task<WorkerShutdown> ShutdownAsync()
+    {
+        var watch = Stopwatch.StartNew();
+        using var deadline = new CancellationTokenSource(ShutdownDeadline);
+        bool gated = false;
+        WorkerShutdown Failed(string failure)
+        {
+            StopDetector();
+            return new WorkerShutdown("failed", Failure: failure, Elapsed: watch.Elapsed);
+        }
+        try
+        {
+            await recognitionGate.WaitAsync(deadline.Token);
+            gated = true;
+            Process? process;
+            lock (detectorLock) process = disposed ? null : detectorProcess;
+            if (process is null) return new WorkerShutdown("not-started", Elapsed: watch.Elapsed);
+            if (process.HasExited) return Failed("worker-exited");
+            await process.StandardInput.WriteLineAsync("{\"unload\":true}").WaitAsync(deadline.Token);
+            await process.StandardInput.FlushAsync().WaitAsync(deadline.Token);
+            if (pendingDetectorReply is { } abandoned && await abandoned.WaitAsync(deadline.Token) is null)
+                return Failed("worker-exited");
+            pendingDetectorReply = null;
+            string? line = await process.StandardOutput.ReadLineAsync().WaitAsync(deadline.Token);
+            if (line is null) return Failed("worker-exited");
+            if (ParseUnloaded(line) is not { } unloaded) return Failed("malformed-ack");
+            process.StandardInput.Close();
+            using (var exit = new CancellationTokenSource(TimeSpan.FromSeconds(2)))
+                try { await process.WaitForExitAsync(exit.Token); }
+                catch (OperationCanceledException) { }
+            StopDetector();
+            return unloaded with { Elapsed = watch.Elapsed };
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested) { return Failed("timeout"); }
+        catch (Exception error) when (error is IOException or ObjectDisposedException) { return Failed("worker-exited"); }
+        catch (Exception error) when (error is InvalidOperationException or JsonException) { return Failed("malformed-ack"); }
+        finally
+        {
+            lock (detectorLock) disposed = true;
+            fallbackEngine?.Dispose();
+            fallbackEngine = null;
+            if (gated) recognitionGate.Release();
+        }
+    }
+
+    // Only this parser accepts "unloaded"; during a page it stays a protocol error.
+    private static WorkerShutdown? ParseUnloaded(string line)
+    {
+        using var document = JsonDocument.Parse(line);
+        var root = document.RootElement;
+        if (root.ValueKind != JsonValueKind.Object || root.EnumerateObject().Count() != 1
+            || !root.TryGetProperty("unloaded", out var ack) || ack.ValueKind != JsonValueKind.Object
+            || !ack.TryGetProperty("modelReleased", out var released)
+            || released.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            return null;
+        bool Bytes(string key, out long? value)
+        {
+            value = null;
+            if (!ack.TryGetProperty(key, out var element)) return false;
+            if (element.ValueKind == JsonValueKind.Null) return true;
+            if (element.ValueKind != JsonValueKind.Number || !element.TryGetInt64(out long bytes) || bytes < 0) return false;
+            value = bytes;
+            return true;
+        }
+        return Bytes("reservedBytesBefore", out var before) && Bytes("reservedBytesAfter", out var after)
+            ? new WorkerShutdown("unloaded", released.GetBoolean(), before, after) : null;
+    }
+
+    // Emergency stop: kills the worker without asking it to release anything.
     public void Dispose()
     {
         lock (detectorLock)
@@ -832,5 +926,10 @@ public sealed class SpatialOcr : IDisposable
 
     private sealed class ComicProgressCallbackException(Exception innerException) : Exception(null, innerException);
 }
+
+/// <summary>How the OCR worker stopped. Outcome: "unloaded" | "not-started" | "failed"; Failure: "timeout" |
+/// "malformed-ack" | "worker-exited". Only "unloaded" means the worker acknowledged releasing its models.</summary>
+public sealed record WorkerShutdown(string Outcome, bool ModelReleased = false,
+    long? ReservedBytesBefore = null, long? ReservedBytesAfter = null, string? Failure = null, TimeSpan Elapsed = default);
 
 

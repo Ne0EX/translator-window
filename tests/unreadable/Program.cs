@@ -274,6 +274,87 @@ for line in sys.stdin:
                 catch (InvalidOperationException) { }
             }
         }
+        string tessdata = Path.Combine(root, "models/tessdata"), python = Path.Combine(root, ".venv/Scripts/python.exe");
+        string ShutdownWorker(string mode)
+        {
+            string path = Path.Combine(output, $"shutdown_{mode}_worker.py");
+            File.Delete(path + ".pid");
+            File.WriteAllText(path, $$$"""
+import json, os, queue, sys, threading
+mode = {{{JsonSerializer.Serialize(mode)}}}
+with open(__file__ + '.pid', 'w') as pid: pid.write(str(os.getpid()))
+lines, stop = queue.Queue(), threading.Event()
+def read():
+    for line in sys.stdin:
+        if line.strip() == '{"unload":true}': stop.set()
+        lines.put(line)
+    lines.put(None)
+threading.Thread(target=read, daemon=True).start()
+def emit(value): print(json.dumps(value), flush=True)
+ack = {'unloaded': {'modelReleased': True, 'reservedBytesBefore': 1073741824, 'reservedBytesAfter': 402653184}}
+while (line := lines.get()) is not None:
+    request = json.loads(line)
+    if 'mapping' in request:
+        emit({'detected': [{'x':10,'y':10,'width':100,'height':40,'vertical':False}]})
+        emit({'recognized': [{'index':0,'text':'shutdown-page'}]})
+        stop.wait()
+        if mode == 'swapped': emit(ack)
+        emit({'error': 'cancelled'})
+    elif mode == 'ok': emit(ack)
+    elif mode == 'bool-ack': emit({'unloaded': True})
+    elif mode == 'exit': sys.exit(0)
+""");
+            return path;
+        }
+        // Stop in the middle of a page: the caller cancels after the first recognized chunk, then the session shuts down.
+        async Task<(WorkerShutdown Shutdown, System.Diagnostics.Process Worker)> StopDuringPage(string mode, TimeSpan deadline)
+        {
+            string path = ShutdownWorker(mode);
+            var stopping = new SpatialOcr(tessdata, python, path, path) { ShutdownDeadline = deadline };
+            using var bitmap = new Bitmap(200, 100);
+            using var cancellation = new CancellationTokenSource();
+            var recognized = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var page = stopping.RecognizeProgressiveAsync(bitmap, "en-comic", cancellation.Token, regions =>
+            {
+                if (regions[0].Text == "shutdown-page") recognized.TrySetResult();
+                return Task.CompletedTask;
+            });
+            await recognized.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            cancellation.Cancel();
+            try { await page; throw new Exception("The stopped page did not cancel its caller."); }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+            var worker = System.Diagnostics.Process.GetProcessById(int.Parse(File.ReadAllText(path + ".pid")));
+            _ = worker.Handle; // Keeps the exit code readable after the worker exits.
+            var shutdown = stopping.DisposeAsync();
+            try { await stopping.WarmAsync(CancellationToken.None); throw new Exception("A warm-up was written after shutdown began."); }
+            catch (ObjectDisposedException) { }
+            await shutdown;
+            return (stopping.Shutdown!, worker);
+        }
+        var (acknowledged, acknowledgedWorker) = await StopDuringPage("ok", TimeSpan.FromSeconds(10));
+        Require(acknowledged is { Outcome: "unloaded", ModelReleased: true, ReservedBytesBefore: 1073741824,
+            ReservedBytesAfter: 402653184, Failure: null } && acknowledged.Elapsed < TimeSpan.FromSeconds(10),
+            $"The worker's acknowledgement after the abandoned page's final reply must stand: {acknowledged}.");
+        Require(acknowledgedWorker.WaitForExit(5000) && acknowledgedWorker.ExitCode == 0,
+            "An acknowledged worker must exit by itself once stdin closes.");
+        var (swapped, _) = await StopDuringPage("swapped", TimeSpan.FromSeconds(10));
+        Require(swapped is { Outcome: "failed", Failure: "malformed-ack" },
+            $"An acknowledgement before the page's final reply must fail the shutdown: {swapped}.");
+        var (silent, silentWorker) = await StopDuringPage("silent", TimeSpan.FromSeconds(1));
+        Require(silent is { Outcome: "failed", Failure: "timeout" } && silent.Elapsed < TimeSpan.FromSeconds(2)
+            && silentWorker.WaitForExit(2000), $"A worker that never acknowledges must be killed at the deadline: {silent}.");
+        var (boolean, _) = await StopDuringPage("bool-ack", TimeSpan.FromSeconds(10));
+        Require(boolean is { Outcome: "failed", Failure: "malformed-ack" },
+            $"An acknowledgement without release metadata must fail the shutdown: {boolean}.");
+        var (exited, _) = await StopDuringPage("exit", TimeSpan.FromSeconds(10));
+        Require(exited is { Outcome: "failed", Failure: "worker-exited" },
+            $"A worker that exits instead of acknowledging must fail the shutdown: {exited}.");
+        var idle = new SpatialOcr(tessdata, python, ShutdownWorker("ok"), ShutdownWorker("ok"));
+        await idle.DisposeAsync();
+        var idleShutdown = idle.Shutdown;
+        await idle.DisposeAsync();
+        Require(idleShutdown is { Outcome: "not-started" } && ReferenceEquals(idleShutdown, idle.Shutdown),
+            "A never-started worker must report not-started once, however often it is shut down.");
         var statuses = new List<string>();
         var overlay = new SubtitleOverlay(); // No handle, Show, capture, or desktop mutation.
         using var translator = new LocalTranslator(Path.Combine(root, ".venv/Scripts/python.exe"), worker, output);
@@ -356,7 +437,7 @@ for line in sys.stdin:
         Require(await Process(false) is null, "An entirely unreadable page must not publish a translated frame.");
         Require(statuses.Any(text => text.Contains("could not be read") && text.Contains("try zooming in")),
             "Unreadable frame must explain why the changed view was cleared.");
-        Console.WriteLine("PASS: mapped BGRA transport and progressive OCR preserve protocol alignment, drain canceled callback failures on the same worker, reject malformed progress, release mappings, and retain unreadable source bounds. "
+        Console.WriteLine("PASS: mapped BGRA transport and progressive OCR preserve protocol alignment, drain canceled callback failures on the same worker, reject malformed progress, release mappings, retain unreadable source bounds, and record acknowledged or failed worker shutdowns. "
             + (visual ? "The test-owned desktop overlay rendered ready captions only; no GPU used."
                 : "No desktop or GPU used."));
     }
