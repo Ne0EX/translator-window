@@ -40,6 +40,7 @@ Step bridge { Run local-model/check/BridgeCheck.csproj bridge @($Python) }
 if (-not $SkipPython) {
     Step model-contract { & $Python -B local-model/check.py }
     Step ocr-contract { & $Python -B local-ocr/check.py --device-self-check }
+    Step unreadable { Run tests/unreadable/UnreadableCheck.csproj unreadable @() }
     Step evaluation { & $Python tests/replay/check-evaluation.py --self-check }
 }
 if ($results.Values | Where-Object { $_ -ne "pass" }) { exit 1 }

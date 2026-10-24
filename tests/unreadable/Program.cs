@@ -109,12 +109,25 @@ for line in sys.stdin:
         string worker = Path.Combine(output, "stub_worker.py");
         // Two detector blocks: one readable and one empty crop. No models/GPU/network.
         File.WriteAllText(worker, """
-import json, sys
+import hashlib, json, sys
+independent = {'vertical':False, 'textCompleteness':'Complete', 'membershipEvidence':'IndependentDetection',
+               'membershipConfidence':'Confirmed'}
 for line in sys.stdin:
     request = json.loads(line)
     if 'mapping' in request:
-        reply = {'regions': [{'x':25,'y':25,'width':250,'height':75,'vertical':False},
-                             {'x':400,'y':25,'width':250,'height':75,'vertical':False}]}
+        reply = {'regions': [dict(independent, x=25, y=25, width=250, height=75),
+                             dict(independent, x=400, y=25, width=250, height=75)]}
+    elif request.get('canonical'):
+        proofs = []
+        for blocks, scope in zip(request['blocks'], request['scopes']):
+            value = ''.join(f'{len(text.encode("utf-8"))}:{text}' for text in [scope, *blocks])
+            proofs.append({'sourceRevision': hashlib.sha256(value.encode('utf-8')).hexdigest().upper(),
+                'configurationIdentity': 'A' * 64, 'promptRevision': 'canonical-passage-v5',
+                'glossaryIdentity': 'none', 'finishReason': 'stop',
+                'mangaMode': request['source'].endswith(('-comic', '-vert')),
+                'promptTokens': 40, 'outputTokenLimit': 128, 'contextTokenLimit': 2048})
+        reply = {'translations': ['translated text' for _ in request['texts']], 'canonical': proofs,
+                 'activeConfigurationIdentity': 'A' * 64}
     else:
         reply = {'translations': ['translated text' if text.strip() else '' for text in request['texts']]}
     print(json.dumps(reply), flush=True)
@@ -285,7 +298,7 @@ for line in sys.stdin:
                 "en-comic", "th", SubtitleStyle.Overwrite, 6, CancellationToken.None, true, null!, false,
                 0L, Array.Empty<byte>(), 0L, recognizedCallback,
                 (Func<System.Windows.Media.Imaging.BitmapSource?, bool>)(_ => true), Task.CompletedTask,
-                CaptionStyles.ResolveInstalled(new CaptionStyleOptions()) })!;
+                CaptionStyles.ResolveInstalled(new CaptionStyleOptions()), (Action<string>)(_ => { }) })!;
             await task;
             return task.GetType().GetProperty("Result")!.GetValue(task);
         }
