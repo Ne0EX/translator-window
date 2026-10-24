@@ -14,6 +14,23 @@ Codex on how to resolve them; no fix was started.
 All evidence is local under `.cache/implement-spec/qa/` (copyrighted pages: never publish). Round index:
 `qa/qa-20261024-041252/notes.md`.
 
+### User decisions (2026-10-24)
+
+- **Covering the Japanese, two cases.** Default: erase the Japanese and rebuild the art, screentone included (LaMa).
+  Japanese left visible means an inpainting problem (BLACK). Fallback, only when that erase fails: a white square
+  background that hides the Japanese. This refines "never a white box": a white box is no longer a styling choice for
+  free text, only the cover of last resort, and it still counts as an inpainting defect when grading.
+- **Auto-styling becomes its own full feature**, planned as T18 on top of T10's source evidence, so text style and
+  background overlay are graded together. Base rule outside it: free text is black fill, white outline, transparent
+  background; size follows the shared page body size. Exceptions move into auto-styling: white source lettering
+  (white fill, black outline), coloured lettering (sen 30 yellow banner, sen 31 red emphasis), display lettering scaled
+  to its source (sen 13 褒め言葉), titles, banners, SFX. The erase decides only the art under the Japanese, never
+  the text's look.
+- Codex's plan and Claude's two reviews: `qa/qa-20261024-041252/codex-plan-review{,-2}.md`. Agreed order: diagnose RED
+  (measurement → cluster → group size → fit), classify GREEN (101 `green_items` against `BreakPenalty`), geometry before
+  language rules, measure the OCR-reader wait before decoupling it, instrument dense-render sampling; no planner
+  rewrite yet. Open: whether auto-styling is on by default for readers or opt-in until graded.
+
 ### Evidence and logs
 
 | What | Where |
