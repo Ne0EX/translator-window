@@ -42,6 +42,7 @@ internal static partial class Program
             CheckBoundedCover();
             CheckCancellation();
             CheckCaptionStyles();
+            CheckReadingSettings();
             CheckThaiCharacterAndHierarchy();
             CheckGradientAndHaloEvidence();
             CheckInlineEmphasisContract();
@@ -293,6 +294,85 @@ internal static partial class Program
             int at = (y * width + x) * 4;
             source[at] = source[at + 1] = source[at + 2] = value; source[at + 3] = 255;
         }
+    }
+
+    private static void CheckReadingSettings()
+    {
+        var defaults = new LocalWindowSettings("ja", "th", "python", "model", true, 6);
+        Require(LocalWindowSettings.FirstRunMode(null) == ReadingMode.Fast
+            && LocalWindowSettings.FirstRunMode(7679) == ReadingMode.Fast
+            && LocalWindowSettings.FirstRunMode(7680) == ReadingMode.BestQuality
+            && LocalWindowSettings.FirstRunMode(8188) == ReadingMode.BestQuality,
+            "First-run recommendations must include the 7680 MiB boundary and unreadable fallback.");
+        Require(LocalWindowSettings.ParseNvidiaSmi("8188\r\n") == 8188, "Parse a single GPU memory value.");
+        foreach (string invalid in new[] { "", "N/A", "0", "8188\n8188\n", "-1", "8188 MiB" })
+            Require(LocalWindowSettings.ParseNvidiaSmi(invalid) is null, "Unreadable or multiple GPUs must default to Fast.");
+        int probes = 0;
+        var first = LocalWindowSettings.FirstRun(defaults, () => { probes++; return 8188; });
+        Require(probes == 1 && first is { Mode: "BestQuality", CustomInpainting: true, CustomAutoStyling: true,
+            SettingsVersion: 1, ModeNoticeShown: false }, "First run seeds Custom without a migration notice.");
+        var unknown = LocalWindowSettings.FirstRun(defaults, () => null);
+        Require(unknown is { Mode: "Fast", CustomInpainting: false, CustomAutoStyling: false }, "An unreadable first run uses Fast.");
+        Require((defaults with { Mode = "Fast" }).Session() == new ReadingSessionOptions(false, false)
+            && (defaults with { Mode = "BestQuality" }).Session() == new ReadingSessionOptions(true, true)
+            && (defaults with { Mode = "unknown" }).Session() == new ReadingSessionOptions(false, false),
+            "Modes own the effective session switches.");
+        foreach (var pair in new[] { (false, false), (false, true), (true, false), (true, true) })
+        {
+            var custom = defaults with { Mode = "Custom", CustomInpainting = pair.Item1, CustomAutoStyling = pair.Item2 };
+            Require(custom.Session() == new ReadingSessionOptions(pair.Item1, pair.Item2), "Custom passes each switch independently.");
+            var fast = custom with { Mode = "Fast" };
+            var best = fast with { Mode = "BestQuality" };
+            Require(fast.Session() == new ReadingSessionOptions(false, false) && best.Session() == new ReadingSessionOptions(true, true)
+                && (best with { Mode = "Custom" }) == custom, "Returning to Custom preserves both remembered switches.");
+            Require(custom.SessionCaptionStyle() == custom.CaptionChoices()
+                && fast.SessionCaptionStyle() == new CaptionStyleOptions(CaptionRole.Auto)
+                && best.SessionCaptionStyle() == new CaptionStyleOptions(CaptionRole.Auto), "Only Custom applies saved caption overrides.");
+        }
+
+        (LocalWindowSettings Settings, bool ShowNotice) Migrate(string json, long? memory)
+        {
+            using var document = JsonDocument.Parse(json);
+            probes = 0;
+            var result = document.RootElement.Deserialize<LocalWindowSettings>()!.Migrate(
+                document.RootElement.EnumerateObject().Select(p => p.Name).ToHashSet(StringComparer.Ordinal),
+                () => { probes++; return memory; });
+            Require(probes == 1, "Legacy settings probe once.");
+            return result;
+        }
+        var absent = Migrate("""{"Source":"ja","Target":"th","Python":"python","Model":"model","Overwrite":true,"Padding":6}""", 6144);
+        Require(absent.ShowNotice && absent.Settings is { Mode: "Fast", CustomInpainting: false, CustomAutoStyling: false,
+            SettingsVersion: 1, CaptionStyleVersion: 1, ModeNoticeShown: true }, "Absent caption fields are not explicit defaults.");
+        var legacyAuto = Migrate("""{"CaptionRole":"Auto","CaptionWeight":"Normal","CaptionForeground":"#FF000000","CaptionEffect":"Outline"}""", 12288);
+        Require(legacyAuto.ShowNotice && legacyAuto.Settings is { Mode: "BestQuality", CustomInpainting: true, CustomAutoStyling: true,
+            CaptionWeight: "Auto", CaptionForeground: "Auto", CaptionEffect: "Auto" }, "v0 Auto keeps compatibility interpretation and uses the probe.");
+        var allAuto = Migrate("""{"CaptionStyleVersion":1,"CaptionRole":"Auto","CaptionTypeface":"Auto","CaptionWeight":"Auto","CaptionForeground":"Auto","CaptionEffect":"Auto"}""", 8188);
+        Require(allAuto.ShowNotice && allAuto.Settings.Mode == "BestQuality", "All-Auto legacy settings use the GPU mode with notice.");
+        var explicitStyle = Migrate("""{"CaptionStyleVersion":1,"CaptionRole":"Auto","CaptionTypeface":"Tahoma","CaptionWeight":"Normal","CaptionForeground":"#FF000000","CaptionEffect":"None"}""", 6144);
+        Require(explicitStyle.ShowNotice && explicitStyle.Settings is { Mode: "Custom", CustomInpainting: false, CustomAutoStyling: true,
+            CaptionStyleVersion: 1, SettingsVersion: 1, CaptionTypeface: "Tahoma", CaptionWeight: "Normal", CaptionForeground: "#FF000000", CaptionEffect: "None" }
+            && explicitStyle.Settings.CaptionChoices() == new CaptionStyleOptions(CaptionRole.Auto, "Tahoma", CaptionWeight.Normal, "#FF000000", CaptionEffect.None),
+            "Explicit black/Normal/no-effect survive migration unchanged.");
+        foreach (string field in new[] { "\"CaptionWeight\":\"Normal\"", "\"CaptionForeground\":\"#FF000000\"", "\"CaptionEffect\":\"None\"" })
+            Require(Migrate("{\"CaptionStyleVersion\":1,\"CaptionRole\":\"Auto\"," + field + "}", null).Settings.Mode == "Custom",
+                "Each present explicit field independently selects Custom.");
+        var dialogue = Migrate("""{"CaptionStyleVersion":1,"CaptionRole":"Dialogue","CaptionTypeface":"Auto","CaptionWeight":"Auto","CaptionForeground":"Auto","CaptionEffect":"Auto"}""", 12288);
+        Require(dialogue.Settings is { Mode: "Custom", CustomInpainting: true, CustomAutoStyling: false, CaptionRole: "Dialogue" },
+            "An explicit role keeps its previous automatic-styling behavior.");
+        var roundTrip = JsonSerializer.Deserialize<LocalWindowSettings>(JsonSerializer.Serialize(explicitStyle.Settings))!;
+        Require(roundTrip == explicitStyle.Settings && roundTrip.CaptionStyleVersion == 1 && roundTrip.SettingsVersion == 1,
+            "The new settings shape round-trips both independent versions and all choices.");
+        var again = roundTrip.Migrate(new System.Collections.Generic.HashSet<string>(), () => throw new Exception("Must not probe migrated settings."));
+        Require(again.Settings == roundTrip && !again.ShowNotice, "Persisted migration notice is shown only once.");
+        var v2 = explicitStyle.Settings with { SettingsVersion = 2 };
+        var v2RoundTrip = JsonSerializer.Deserialize<LocalWindowSettings>(JsonSerializer.Serialize(v2))!;
+        Require(v2RoundTrip == v2 && v2RoundTrip.CaptionStyleVersion == 1
+            && v2RoundTrip.Migrate(new System.Collections.Generic.HashSet<string>(),
+                () => throw new Exception("Must not probe v2 settings.")) == (v2, false),
+            "v2 settings round-trip without another migration or notice.");
+        var alreadyShown = Migrate("""{"ModeNoticeShown":true}""", null);
+        Require(!alreadyShown.ShowNotice && alreadyShown.Settings.ModeNoticeShown, "A previously shown notice is not repeated during migration.");
+        Console.WriteLine("PASS reading settings: migration/presence/versions/notice/session combinations/Custom memory/GPU recommendation.");
     }
 
     private static void CheckCaptionStyles()
