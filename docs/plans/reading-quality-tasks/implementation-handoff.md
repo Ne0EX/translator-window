@@ -1,10 +1,94 @@
 # Reading quality handoff
 
-Updated 2026-10-23, Asia/Bangkok. The current checkpoint below takes precedence over the earlier, interrupted and historical checkpoints.
+Updated 2026-10-24, Asia/Bangkok. The current checkpoint below takes precedence over the earlier, interrupted and historical checkpoints.
 
 QA practice is now indexed in [Reading QA practice](../../agents/reading-qa/README.md): workflow, replay/CLI commands, live recording, evidence, specialist grading and delegation. Use that guide for procedure and this handoff for current status and user decisions.
 
-## Current checkpoint (2026-10-23): live speed fixed, GPU memory reduction next
+## Current checkpoint (2026-10-24): live QA and Sonnet 5.5 comparison; consult with Codex on time, RED and GREEN
+
+Product `implement/reading-product` at `012973c` (docs on top of `d3c5177`), not pushed. The user's reading of this
+round: apart from translation intelligence (Hy-MT2 vs Sonnet), the main problems are **time** and Thai lettering
+defects, especially **RED** (small text / wasted space) and **GREEN** (bad Thai line breaks). The user will consult
+Codex on how to resolve them; no fix was started.
+
+All evidence is local under `.cache/implement-spec/qa/` (copyrighted pages: never publish). Round index:
+`qa/qa-20261024-041252/notes.md`.
+
+### Evidence and logs
+
+| What | Where |
+|---|---|
+| Live runs (build `d3c5177`, Hy-MT2, Comet, LaMa on) | `qa/live-20261024a` (古事記 pages 1-13, 12 views), `b` (comic-days, 26), `c` (senmanga, 34 incl. 2 duplicates) |
+| Live raw logs per run | `driver.log`, `flicker-trace-*.jsonl` (pipeline events), `metrics.csv` (RAM/GPU samples), `live-metrics.json`, per view `*.json` / `.source.png` / `.rendered.png` / `.layer.png` |
+| Live frames and timings | each run's `judge/manifest.json` (`tests/read-scorecard.py frames`) |
+| Live specialist Q-grade (9 graders) | `qa/live-20261024-qgrade.md`; per screen `<run>/judge-qgrade/<manga>-{ja,th,layout}.json` |
+| Replay scenes from the live sources | `qa/live24-ty` (10 used + `live24-ty-excluded` v02, v06), `qa/live24-cd` (26), `qa/live24-sen` (32) |
+| Replays, same build `012973c` | `out-q24-hy` (Hy-MT2) and `out-q24-sonnet` (Sonnet 5.5) in each set: `report.json`, `replay.log`, `sequence.json`, `trial-*` |
+| Sonnet request/reply logs | `qa/qa-20261024-041252/sonnet-live24-{ty,cd}.jsonl` |
+| Paired grades (6 graders) | `qa/qa-20261024-041252/{ty,cd}-judge/{ja,th,layout}.json`, sheets `NN.jpg` (source / Hy / Sonnet) |
+
+### Time (live pipeline events, judged views)
+
+| Run | Median first caption | Median whole page | p90 | Worst |
+|---|---|---|---|---|
+| 古事記 | 4.2 s | 9.2 s | 25.3 s | 29.2 s |
+| comic-days | 3.8 s | 9.6 s | 15.1 s | 38.1 s |
+| senmanga | 2.8 s | 4.7 s | 7.1 s | 13.7 s |
+
+GPU, device-wide, with the starting baseline normalised to run p's 1.10 GB: peaks 4.97 / 4.94 / 4.87 GB (raw 5.84 /
+5.56 / 5.49 GB; other apps held 0.6-0.9 GB more at start). Background on the bottleneck (OCR + LaMa vs Hy-MT2 on one
+6 GB GPU): [live-gpu-bottleneck.md](implementation-evidence/live-gpu-bottleneck.md).
+
+### RED and GREEN counts
+
+| Evidence | 古事記 RED / GREEN | comic-days RED / GREEN | senmanga RED / GREEN |
+|---|---|---|---|
+| Live (Hy-MT2) | 12 / 44 | 20 / 35 | 31 / 62 |
+| Replay Hy-MT2 | 8 / 28 | 4 / 32 | not run |
+| Replay Sonnet 5.5 | 7 / 35 | 5 / 32 | not run |
+
+GREEN is about the same with either translator, so it is a line-breaking/layout problem, not the model's. Sonnet's
+longer royal names stack syllable by syllable in narrow ty columns (`นางะ/เมะ/ฮิเมะ/โนะ/มิโค/โตะ`); other patterns:
+one-word stacks (`ไม่/สามารถ/นอน/หลับได้`, sen 08), breaks inside names and compounds (`โอตา / เคย์`,
+`แห่งเมีย/วเจียง`, `ใช้ชีวิตเรื่อย / เปื่อยไปสี่ปี`), ครับ/นะครับ at line starts. RED: one short line in a tall
+balloon (cd 08, 12, 15, 21; `45 คะแนน!` cd 04), `・・・` shrunk to one dot, 12-13 px afterword in big freed columns
+(ty 5). Concrete bounds are in the layout/th JSON notes. The Thai graders read mostly `captions[].lines`, not pixels.
+
+### Scores (model graders; overall = mean of 11 scores)
+
+| Evidence | 古事記 | comic-days | senmanga |
+|---|---|---|---|
+| Live Hy-MT2 | 6.08 | 7.69 | 6.81 |
+| Replay Hy-MT2 | 6.47 (10 screens) | 7.70 | not run |
+| Replay Sonnet 5.5 | 7.62 (10 screens) | 8.63 | not run |
+
+Meaning: Hy 3.1 vs Sonnet 7.9 (ty), 5.69 vs 8.73 (cd). Layout is nearly identical across translators (same engine).
+Hy-MT2 still reverses propositions (ty 同母 → different mothers, 大日下王 executed → executioner, 待つには待たじ;
+cd まずい → ไม่อร่อย), translates names word by word and leaked Vietnamese `gì` (ty 11). Series term sheets are
+inactive in replay, so both translators miss อาคากิ there.
+
+### Replay outcomes (from `report.json`)
+
+- live24-ty, both tags: not succeeded. view-08 (ty 10/27): association badges 15 and 17 overlap at
+  [1639-1683,1196-1225] over the unerased 大雀天皇 column. v02 (ty 3) and v06 (ty 8 tree) were excluded: the offline
+  full render throws `SubtitleLayoutException` from `RenderWorkBudget.SampleBackgroundRow`
+  (`MaxBackgroundPixelSamples` 32M); live renders incrementally and does not hit it.
+- live24-cd: Hy succeeded 26/26. Sonnet not succeeded only on view-13's browser address bar (web UI), caused by a
+  QA-only change: `qa/tools/sonnet_worker.py` now fills an item Sonnet leaves empty (web-UI OCR garbage) with its
+  source after 3 tries; the Japanese tail is then stripped at render.
+- live24-sen: Hy stopped at view-23 (23/32 rendered) when the primary display changed from 3840 wide to 2560x1440;
+  `the synthetic captured view must fit the primary display`. Sonnet not run. Needs the 4K display.
+
+### Other defects seen this round
+
+- senmanga: Japanese left visible under Thai on dark or screentone art (13, 07/08, 12, 16, 17, 21); white boxes over
+  art for free text (02/03, 08, 09, 11, 17, 27, 28), against the user's bare-text rule.
+- comic-days: missed bubbles on a dark end page (…はい / ありがとうございます / それでは); title logos smeared; about 225
+  web-UI regions translated (live), side-box items are all web UI.
+- 古事記: family trees (side box 2 + 9), table of contents reflowed away from page numbers, cover title under a white
+  rectangle, ghost residue on pages 2 and 5.
+
+## Previous checkpoint (2026-10-23): live speed fixed, GPU memory reduction next
 
 The project is now called **Tsuzuki** (formerly Translumo Local); code, assemblies and paths keep the old names until
 the user asks. Product `implement/reading-product` at `322e843` (plus this documentation), not pushed. The full check
