@@ -161,9 +161,10 @@ internal static class ScrollAlignment
         var newData = current.LockBits(new Rectangle(0, 0, current.Width, current.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
         try
         {
+            var (top, bottom) = FixedBands(oldData, newData, previous.Height);
             var points = new List<(int X, int Y, byte Luma)>();
             int sampleStep = Math.Max(4, (int)Math.Ceiling(Math.Max(previous.Width, previous.Height) / 320.0));
-            for (int y = 2; y < previous.Height - 2; y += sampleStep)
+            for (int y = Math.Max(2, top + 1); y < Math.Min(previous.Height - 2, bottom - 1); y += sampleStep)
                 for (int x = 2; x < previous.Width - 2; x += sampleStep)
                 {
                     byte center = Luma(oldData, x, y);
@@ -184,34 +185,30 @@ internal static class ScrollAlignment
 
             int best = 0;
             double bestScore = 0, runnerUpScore = 0;
-            void Consider(int dy)
+            // Fixed browser chrome is excluded; up to 3/4 of the scrolling band keeps a quarter of it overlapping.
+            int maxShift = (bottom - top) * 3 / 4;
+            for (int dy = -maxShift; dy <= maxShift; dy++)
             {
+                if (Math.Abs(dy) < 4) continue;
                 int matches = 0, compared = 0;
                 foreach (var point in points)
                 {
                     int y = point.Y + dy;
-                    if ((uint)y >= (uint)current.Height) continue;
+                    if (y < top || y >= bottom) continue;
                     compared++;
                     if (Math.Abs(point.Luma - Luma(newData, point.X, y)) <= 20)
                         matches++;
                 }
-                if (compared < Math.Max(24, points.Count * 0.45)) return;
+                if (compared < Math.Max(24, points.Count * 0.3)) continue;
                 double score = matches / (double)compared;
                 if (score > bestScore)
                 {
-                    runnerUpScore = bestScore;
+                    if (Math.Abs(dy - best) > 4) runnerUpScore = bestScore;
                     bestScore = score;
                     best = dy;
                 }
-                else if (score > runnerUpScore) runnerUpScore = score;
+                else if (score > runnerUpScore && Math.Abs(dy - best) > 4) runnerUpScore = score;
             }
-            // ponytail: a half-screen jump uses normal OCR; this covers one high-DPI wheel step.
-            int maxShift = Math.Min(360, previous.Height / 2);
-            for (int dy = -maxShift; dy <= maxShift; dy += 4)
-                if (Math.Abs(dy) >= 4) Consider(dy);
-            int coarseBest = best;
-            for (int dy = Math.Max(-maxShift, coarseBest - 3); dy <= Math.Min(maxShift, coarseBest + 3); dy++)
-                if (Math.Abs(dy) >= 4 && dy % 4 != 0) Consider(dy);
             if (bestScore < 0.9 || bestScore - runnerUpScore < 0.08)
                 return false;
             shift = best;
@@ -222,6 +219,24 @@ internal static class ScrollAlignment
             previous.UnlockBits(oldData);
             current.UnlockBits(newData);
         }
+    }
+
+    // Rows byte-identical at the same position, scanned inward from the top and bottom: the non-scrolling chrome.
+    private static (int Top, int Bottom) FixedBands(BitmapData a, BitmapData b, int height)
+    {
+        int rowBytes = Math.Abs(a.Stride) < Math.Abs(b.Stride) ? Math.Abs(a.Stride) : Math.Abs(b.Stride);
+        var rowA = new byte[rowBytes];
+        var rowB = new byte[rowBytes];
+        bool Same(int y)
+        {
+            Marshal.Copy(IntPtr.Add(a.Scan0, y * a.Stride), rowA, 0, rowBytes);
+            Marshal.Copy(IntPtr.Add(b.Scan0, y * b.Stride), rowB, 0, rowBytes);
+            return rowA.AsSpan().SequenceEqual(rowB);
+        }
+        int top = 0, bottom = height;
+        while (top < height && Same(top)) top++;
+        while (bottom > top && Same(bottom - 1)) bottom--;
+        return (top, bottom);
     }
 
     internal static bool RegionsMatchAfterShift(Bitmap previous, Bitmap current,
@@ -237,6 +252,14 @@ internal static class ScrollAlignment
         var image = new Rectangle(0, 0, current.Width, current.Height);
         var keptRegions = new List<TextRegion>();
         var keptIndices = new List<int>();
+        int top = 0, bottom = current.Height;
+        if (shift != 0)
+        {
+            var oldData = previous.LockBits(image, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            var newData = current.LockBits(image, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try { (top, bottom) = FixedBands(oldData, newData, current.Height); }
+            finally { previous.UnlockBits(oldData); current.UnlockBits(newData); }
+        }
         for (int i = 0; i < regions.Count; i++)
         {
             var region = regions[i];
@@ -245,6 +268,10 @@ internal static class ScrollAlignment
             newBounds.Offset(0, shift);
             if (oldBounds.Width <= 0 || oldBounds.Height <= 0 || !image.Contains(oldBounds)) return false;
             if (!image.Contains(newBounds)) continue;
+            // A padded OCR crop touching fixed chrome (old or new position) cannot be proven, so treat it as off-screen.
+            var oldCrop = Rectangle.Inflate(oldBounds, ComicCropPadding, ComicCropPadding);
+            var newCrop = Rectangle.Inflate(newBounds, ComicCropPadding, ComicCropPadding);
+            if (oldCrop.Top < top || oldCrop.Bottom > bottom || newCrop.Top < top || newCrop.Bottom > bottom) continue;
             if (!RegionHash(previous, oldBounds).AsSpan().SequenceEqual(RegionHash(current, newBounds)))
                 return false;
             Rectangle? evidenceBounds = region.SourceEvidenceBounds;
