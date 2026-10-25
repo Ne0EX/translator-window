@@ -520,6 +520,20 @@ internal static partial class Program
         }
         Require(SourceStyleCache.Analyze(gradient, width, height).Foreground is null,
             "Unqualified gradient/noise paper must not supply dominant ink.");
+        foreach (bool white in new[] { true, false })
+        {
+            var overArt = Make(white ? (byte)255 : (byte)0, white ? (byte)0 : (byte)255);
+            for (int y = 0; y < height; y++) for (int x = 0; x < width; x++)
+            {
+                int at = (y * width + x) * 4;
+                if (overArt[at] == 100) overArt[at] = overArt[at + 1] = overArt[at + 2] = (byte)(140 + x / 4 + y % 2 * 18);
+            }
+            var isolated = SourceStyleCache.MeasureGlyphs(overArt, width, height);
+            Require(isolated.Foreground is { } ink && (white ? ink.R >= 224 : ink.R < 128),
+                "Repeated isolated glyph cores on textured art must supply their own polarity.");
+        }
+        Require(SourceStyleCache.MeasureGlyphs(mixedPixels, width, height).Foreground is null,
+            "Conflicting isolated glyph polarities must stay unknown.");
         var artwork = Make(255, 0); for (int y = 0; y < height; y++)
         { int at = (y * width + 10) * 4; artwork[at] = artwork[at + 1] = artwork[at + 2] = 0; }
         Require(SourceStyleCache.Analyze(artwork, width, height).Foreground is null,

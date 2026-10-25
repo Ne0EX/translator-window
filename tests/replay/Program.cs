@@ -420,6 +420,16 @@ internal static partial class Program
             if (fixture.Background == "colored-ink") VerifySourceInkPreservation(fixture, diagnostics);
             if (fixture.Background == "display-band")
             {
+                var assessedRegions = fixture.Regions.Select(region => new TextRegion(region.RecognizedText, region.Bounds.Drawing,
+                    TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation,
+                    MembershipConfidence: PassageMembershipConfidence.Confirmed) {
+                    Cover = region.Id == "headline" ? RegionCover.Single(new CoverPart(new(0, 0, region.Bounds.Width, region.Bounds.Height),
+                        new(-6, -6, region.Bounds.Width + 12, region.Bounds.Height + 12), new PatchState.Delivered("unavailable"))) : RegionCover.Unassessed
+                }).ToArray();
+                var assessed = Replay(fixture, frame, observedRegions: assessedRegions, reading: new ReadingSessionOptions(true, true));
+                Require(assessed.Outcomes[0] is { CoverKind: "erased", CoverReason: "display" }
+                    && assessed.RenderHash == first.RenderHash,
+                    "A qualified display-band rebuild must survive the worker's art-patch assessment.");
                 int halo = (196 * fixture.Width + 333) * 4;
                 Require(Pixels(first.Rendered)[halo + 1] > 220,
                     "Heading cover must remove the old red glyph halo beyond the detection rectangle.");

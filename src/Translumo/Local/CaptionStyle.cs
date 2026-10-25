@@ -176,6 +176,24 @@ public static class CaptionStyles
         return selected;
     }
 
+    internal static CaptionStyleProfile OnCover(CaptionStyleProfile selected, Color background)
+    {
+        if (!selected.AutoStyling || !selected.SourceForegroundQualified || selected.ForegroundExplicit) return selected;
+        static double Luma(Color c) => .299 * c.R + .587 * c.G + .114 * c.B;
+        bool vanishes = Math.Abs(Luma(selected.Foreground) - Luma(background)) < 60
+            || selected.Gradient is { } gradient && (Math.Abs(Luma(gradient.Top) - Luma(background)) < 60
+                || Math.Abs(Luma(gradient.Bottom) - Luma(background)) < 60);
+        if (vanishes)
+        {
+            var ink = Contrast(background);
+            return selected with { Foreground = ink, Gradient = null,
+                EffectColor = selected.EffectExplicit ? selected.EffectColor
+                    : Math.Abs(Luma(ink) - Luma(selected.Foreground)) >= 90 ? selected.Foreground : Contrast(ink) };
+        }
+        return !selected.EffectExplicit && Math.Abs(Luma(selected.Foreground) - Luma(selected.EffectColor)) < 90
+            ? selected with { EffectColor = Contrast(selected.Foreground) } : selected;
+    }
+
     private static Color Contrast(Color foreground)
         => 0.299 * foreground.R + 0.587 * foreground.G + 0.114 * foreground.B < 145
             ? Colors.White : Colors.Black;

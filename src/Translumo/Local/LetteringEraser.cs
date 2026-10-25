@@ -9,7 +9,7 @@ namespace Translumo.Local;
 // Lettering over artwork, tone or gradients: the background under the text is rebuilt from the surrounding ring, only the
 // pixels that differ from it (the lettering and its outline) are replaced, and the lettering's own fill and outline colors
 // are read back so the translation can be lettered the same way. Coordinates are capture-local.
-// FlatBackground: the ring is plain paper, where the paper-style analysis already applies and its "unknown" stands.
+// FlatBackground: original ring pixels support a constant fill or a gentle smooth band, without texture.
 internal sealed record ErasedLettering(Rectangle Bounds, byte[] Patch, Color Fill, Color? Outline, Color Background, bool FlatBackground);
 
 internal static class LetteringEraser
@@ -78,15 +78,19 @@ internal static class LetteringEraser
                     Math.Abs(pixels[at + 2] - paper.R))) <= 8) flatCount++;
             }
         // Smoothed edges hide screentone and pale art; only the original paper samples can qualify a flat erase.
-        bool flat = rawCount > 0 && flatCount >= rawCount * .9;
+        bool uniform = rawCount > 0 && flatCount >= rawCount * .9;
+        var ramp = uniform ? null : SmoothBand();
+        bool flat = uniform || ramp is not null;
         var background = new byte[w * h * 3];
         for (int y = 0; y < h; y++)
             for (int x = 0; x < w; x++)
             {
-                if (flat)
+                if (uniform || ramp is not null)
                 {
                     int flatAt = (y * w + x) * 3;
-                    background[flatAt] = (byte)paper.B; background[flatAt + 1] = (byte)paper.G; background[flatAt + 2] = (byte)paper.R;
+                    background[flatAt] = ramp is null ? (byte)paper.B : ramp[y * 3];
+                    background[flatAt + 1] = ramp is null ? (byte)paper.G : ramp[y * 3 + 1];
+                    background[flatAt + 2] = ramp is null ? (byte)paper.R : ramp[y * 3 + 2];
                     continue;
                 }
                 double u = w == 1 ? 0 : x / (double)(w - 1), v = h == 1 ? 0 : y / (double)(h - 1);
@@ -99,6 +103,51 @@ internal static class LetteringEraser
                     background[(y * w + x) * 3 + c] = (byte)Math.Clamp(Math.Round(value), 0, 255);
                 }
             }
+
+        byte[]? SmoothBand()
+        {
+            var rows = new double[h, 3];
+            var samples = new List<byte>();
+            for (int y = 0; y < h; y++)
+            {
+                token.ThrowIfCancellationRequested();
+                for (int c = 0; c < 3; c++)
+                {
+                    samples.Clear();
+                    for (int x = 0; x < w; x++)
+                        if (!text.Contains(bounds.Left + x, bounds.Top + y)) samples.Add(pixels[At(bounds.Left + x, bounds.Top + y) + c]);
+                    if (samples.Count == 0) return null;
+                    samples.Sort(); rows[y, c] = samples[samples.Count / 2];
+                }
+            }
+            int first = h / 4, last = h * 3 / 4, radius = Math.Max(1, h / 16);
+            var result = new byte[h * 3];
+            var band = new List<double>();
+            double Sample(int row, int channel)
+            {
+                band.Clear();
+                for (int y = Math.Max(0, row - radius); y <= Math.Min(h - 1, row + radius); y++) band.Add(rows[y, channel]);
+                band.Sort(); return band[band.Count / 2];
+            }
+            double change = 0;
+            for (int c = 0; c < 3; c++)
+            {
+                double start = Sample(first, c), end = Sample(last, c), slope = (end - start) / (last - first);
+                change = Math.Max(change, Math.Abs(slope) * (h - 1));
+                for (int y = 0; y < h; y++) result[y * 3 + c] = (byte)Math.Clamp(Math.Round(start + (y - first) * slope), 0, 255);
+            }
+            if (change < 8 || change > 64) return null;
+            int supported = 0;
+            for (int y = 0; y < h; y++) for (int x = 0; x < w; x++)
+            {
+                if (text.Contains(bounds.Left + x, bounds.Top + y)) continue;
+                int at = At(bounds.Left + x, bounds.Top + y), row = y * 3;
+                if (Math.Max(Math.Abs(pixels[at] - result[row]), Math.Max(Math.Abs(pixels[at + 1] - result[row + 1]),
+                    Math.Abs(pixels[at + 2] - result[row + 2]))) <= 8) supported++;
+            }
+            // Small border/outline intrusions may cross the ring; screentone must still fail on its original pixels.
+            return rawCount > 0 && supported >= rawCount * .85 ? result : null;
+        }
 
         double Luma(byte b, byte g, byte r) => 0.299 * r + 0.587 * g + 0.114 * b;
         var ink = new sbyte[w * h]; // -1 darker than the background, +1 lighter, 0 background

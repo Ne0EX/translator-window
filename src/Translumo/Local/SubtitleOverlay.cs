@@ -70,10 +70,10 @@ internal static class CoverPolicy
             PatchState.Missing missing => missing.Reason,
             _ => null
         };
+        if (eraser == EraserVerdict.Flat) return new ResolvedCover.Erased("eraser");
         if (patch is PatchState.Delivered && artFound) return new ResolvedCover.Inpainted();
         if (failure is { } reason)
-            return eraser == EraserVerdict.Flat ? new ResolvedCover.Erased("eraser")
-                : new ResolvedCover.FallbackSquare(fallback.Bounds, reason, fallback.Complete);
+            return new ResolvedCover.FallbackSquare(fallback.Bounds, reason, fallback.Complete);
         if (eraser != EraserVerdict.None) return new ResolvedCover.Erased("eraser");
         if (paperMaskAllowed) return new ResolvedCover.Erased("paper-mask");
         return new ResolvedCover.None(patch is PatchState.Pending ? "pending" : "no-cover");
@@ -666,12 +666,7 @@ public sealed class SubtitleOverlay : Window
         sourceStyles.BeginFrame(frame?.IsFrozen == true ? frame : null);
         var regionEvidence = regions.Select(region => {
             if (!captionStyle.AutoStyling || backgroundPixels is null) return null;
-            var evidence = sourceStyles.Get(backgroundPixels, captureBounds.Width, captureBounds.Height, region.Bounds, cancellationToken);
-            if (evidence.Foreground is not null || evidence.ForegroundGradient is not null) return evidence;
-            // Lettering over tone, speed lines or art: read its fill and outline against the rebuilt background instead.
-            if (ErasedFor(backgroundPixels, captureBounds, region.Bounds, frame, cancellationToken).Value is not { FlatBackground: false } erased)
-                return evidence;
-            return evidence with { Foreground = erased.Fill, Outline = erased.Outline, OutlineRatio = erased.Outline is null ? null : 0.08 };
+            return sourceStyles.Get(backgroundPixels, captureBounds.Width, captureBounds.Height, region.Bounds, cancellationToken);
         }).ToArray();
         var regionStyles = CaptionStyles.ForPassages(captionStyle, regionEvidence, regions.Select(region => region.PassageId).ToArray(),
             translations, InstalledFamilies.Value, out var styleNotes);
@@ -1043,7 +1038,8 @@ public sealed class SubtitleOverlay : Window
                     int w = Math.Max(source.Width, (int)Math.Ceiling((text.DesiredSize.Width + 8) / scaleX));
                     int h = Math.Max(source.Height, (int)Math.Ceiling((text.DesiredSize.Height + 8) / scaleY));
                     var bounds = new Drawing.Rectangle(source.Left + source.Width / 2 - w / 2, source.Top + source.Height / 2 - h / 2, w, h);
-                    if (captureBounds.Contains(bounds) && !others.Any(other => other.IntersectsWith(bounds))) result = (text, bounds);
+                    if (captureBounds.Contains(bounds) && StaysInPanel(index, bounds)
+                        && !others.Any(other => other.IntersectsWith(bounds))) result = (text, bounds);
                 }
                 return measurements[(size, factor)] = result;
             }
@@ -1335,6 +1331,18 @@ public sealed class SubtitleOverlay : Window
             return false;
         }
 
+        bool StaysInPanel(int index, Drawing.Rectangle bounds)
+        {
+            if (!displaySizes.ContainsKey(index) && !ChapterHeading.IsMatch(regions[index].Text)) return true;
+            if (!captureBounds.Contains(bounds)) return false;
+            if (backgroundPixels is null) return true;
+            var local = bounds; local.Offset(-captureBounds.X, -captureBounds.Y);
+            var source = sources[index]; source.Offset(-captureBounds.X, -captureBounds.Y);
+            offPage ??= ReadablePlacement.OffPageColumns(backgroundPixels, captureBounds.Width, captureBounds.Height);
+            return !CrossesFrameLine(bounds, sources[index], Colors.White)
+                && !RuleThroughOutside(local, source) && !ReadablePlacement.CoversOffPage(offPage, local);
+        }
+
         // Lines of a few visible glyphs read as a broken column.
         static double Narrow(string wrapped)
         {
@@ -1617,6 +1625,7 @@ public sealed class SubtitleOverlay : Window
                 {
                     workBudget.CheckPlacement();
                     if (!permitted.Contains(candidate)) return false;
+                    if (!StaysInPanel(index, candidate)) return false;
                     background = BackgroundBrush(candidate, masks[index], captureBounds, backgroundPixels, frame,
                         style, sourceCover?.Caption, sourceCover?.Bounds, sourceCover?.Background,
                         workBudget, cancellationToken, plan);
@@ -1765,6 +1774,7 @@ public sealed class SubtitleOverlay : Window
                     int height = (int)Math.Ceiling((text.DesiredSize.Height + 4) / scaleY);
                     var bounds = new Drawing.Rectangle(source.Left, source.Top + (source.Height - height) / 2,
                         source.Width, height);
+                    if (!StaysInPanel(i, bounds)) continue;
                     if (sources.Where((_, index) => index != i).Concat(placed).Any(other => other.IntersectsWith(bounds))) continue;
                     var heading = new Border { Tag = i, Uid = captionStyle.AutoStyling ? "caption-display" : "caption-outline", Background = Brushes.Transparent,
                         Padding = new Thickness(2), Child = text };
@@ -1794,6 +1804,7 @@ public sealed class SubtitleOverlay : Window
                     continue;
                 }
                 else if (previous.Caption is not null && previous.Badge is null
+                    && StaysInPanel(i, previous.Bounds)
                     && (!hasContainer || placementArea.Contains(previous.Bounds)))
                 {
                     var cachedBackground = BackgroundBrush(previous.Bounds, cover, captureBounds, backgroundPixels,
@@ -1927,6 +1938,7 @@ public sealed class SubtitleOverlay : Window
                                 workBudget.CheckPlacement();
                                 if (style == SubtitleStyle.Overwrite && !permittedLocalArea.Contains(candidate))
                                     return false;
+                                if (style == SubtitleStyle.Overwrite && !StaysInPanel(i, candidate)) return false;
                                 if (style == SubtitleStyle.Overwrite
                                     && !hasContainer
                                     && Math.Abs(candidate.Left + candidate.Width / 2 - (source.Left + source.Width / 2)) > Math.Max(32, source.Width / 2))
@@ -2023,13 +2035,16 @@ public sealed class SubtitleOverlay : Window
         bool OnPaper(int index, Drawing.Rectangle bounds) => sourceCovers[index] is
             { Plan.Classification: SourceCoverClass.Plain } own && Drawing.Rectangle.Inflate(own.Bounds, 2, 2).Contains(bounds);
         var nearBlackGround = new HashSet<int>();
+        var coverContrast = new HashSet<int>();
         foreach (var (border, bounds) in visuals)
             if (style == SubtitleStyle.Overwrite && border.Tag is int index && border.Child is OutlinedTextBlock text
-                && border.Uid is not ("association-badge" or "caption-box" or "caption-rotated" or "caption-stack" or "caption-paper" or "caption-display")
-                && (border.Uid == "caption-outline" || !OnPaper(index, bounds)))
+                && border.Uid != "association-badge")
             {
-                var bareStyle = regionStyles[index];
-                if (backgroundPixels is not null && !bareStyle.ForegroundExplicit && !bareStyle.SourceForegroundQualified)
+                bool bare = border.Uid is not ("caption-box" or "caption-rotated" or "caption-stack" or "caption-paper" or "caption-display")
+                    && (border.Uid == "caption-outline" || !OnPaper(index, bounds));
+                var bareStyle = border.Uid == "caption-display" && displayStyles[index] is { } lettering
+                    ? CaptionStyles.FromSource(regionStyles[index], DisplayLettering.Evidence(lettering)) : regionStyles[index];
+                if (bare && backgroundPixels is not null && !bareStyle.ForegroundExplicit && !bareStyle.SourceForegroundQualified)
                 {
                     int textWidth = Math.Min(bounds.Width, (int)Math.Ceiling(text.DesiredSize.Width / scaleX));
                     int textHeight = Math.Min(bounds.Height, (int)Math.Ceiling(text.DesiredSize.Height / scaleY));
@@ -2041,7 +2056,37 @@ public sealed class SubtitleOverlay : Window
                         nearBlackGround.Add(index);
                     }
                 }
-                BaseBare(border, text, bareStyle);
+                if (backgroundPixels is not null && bareStyle.AutoStyling && bareStyle.SourceForegroundQualified)
+                {
+                    var ground = border.Background is SolidColorBrush { Color.A: 255 } plate
+                        ? .299 * plate.Color.R + .587 * plate.Color.G + .114 * plate.Color.B
+                        : ReadablePlacement.Underlay(Patched(visuals, backgroundPixels, captureBounds, bounds, border),
+                            bounds.Width, bounds.Height, new Drawing.Rectangle(0, 0, bounds.Width, bounds.Height)).Mean;
+                    var shade = (byte)Math.Clamp(Math.Round(ground), 0, 255);
+                    var background = Color.FromRgb(shade, shade, shade);
+                    if (sourceCovers[index]?.Resolved is ResolvedCover.FallbackSquare square)
+                    {
+                        var fallback = square.Bounds; fallback.Offset(captureBounds.Location);
+                        if (fallback.IntersectsWith(bounds)) background = Colors.White;
+                    }
+                    var adjusted = CaptionStyles.OnCover(bareStyle, background);
+                    if (adjusted != bareStyle)
+                    {
+                        coverContrast.Add(index);
+                        if (!bare)
+                        {
+                            text.Foreground = CaptionAppearance(adjusted).Foreground;
+                            if (!adjusted.EffectExplicit)
+                            {
+                                if (text.StrokeWidth > 0) text.SetStroke(new SolidColorBrush(adjusted.EffectColor), text.StrokeWidth);
+                                if (text.Effect is DropShadowEffect effect)
+                                { var corrected = effect.Clone(); corrected.Color = adjusted.EffectColor; corrected.Freeze(); text.Effect = corrected; }
+                            }
+                        }
+                    }
+                    bareStyle = adjusted;
+                }
+                if (bare) BaseBare(border, text, bareStyle);
             }
         if (backgroundPixels is not null) EnsureReadable(visuals, backgroundPixels, captureBounds,
             (index, bounds) => index >= 0 && index < regionStyles.Length && !regionStyles[index].ForegroundExplicit
@@ -2168,6 +2213,7 @@ public sealed class SubtitleOverlay : Window
                         if (!used.WeightExplicit && text.FontWeight != captionStyle.Weight)
                             evidence.Add("weight:" + text.FontWeight);
                         if (display) evidence.Add("display-scale");
+                        if (coverContrast.Contains(index)) evidence.Add("cover-contrast");
                         if (evidence.Count > 0) branch = "auto:" + (display ? "display" : branch == "framed"
                             ? "framed-narration" : branch == "balloon-paper" ? "dialogue" : "free");
                     }
@@ -3034,6 +3080,7 @@ public sealed class SubtitleOverlay : Window
                 if (frame?.IsFrozen == true && !budgetDenied) sourcePlanCache[key] = (plan, footprint);
             }
             originalPlan = plan;
+            bool closedContainer = plan is { Classification: SourceCoverClass.Plain } && !ReferenceEquals(plan, footprint);
             if (plan is not null)
             {
                 if (passageSources is { Length: > 1 })
@@ -3085,8 +3132,10 @@ public sealed class SubtitleOverlay : Window
             bool letteringComplete = plan is not null && (footprint is not null
                 && plan.ContainsFootprint(footprint, workBudget.SampleBackgroundRow, cancellationToken)
                 || plan.ContainsLettering(pixels, capture.Width, localSource, workBudget.SampleBackgroundRow, cancellationToken));
-            // A partial paper footprint is not a cover. Assessed art uses the patch policy even if paper was found nearby.
+            // A qualified closed container protects its outline even when the worker requested a rectangular art patch.
             if (region.Cover.Parts.Count > 0 && (!letteringComplete || region.Cover.Parts.Any(part => part.Patch is not PatchState.NotNeeded)
+                && display is null
+                && !closedContainer
                 && ErasedFor(pixels, capture, localSource, frame, cancellationToken).Value is not { FlatBackground: true }))
                 plan = null;
             if (plan is null)

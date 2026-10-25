@@ -14,7 +14,7 @@ using Translumo.Local;
 using Drawing = System.Drawing;
 using Forms = System.Windows.Forms;
 
-internal static class Program
+internal static partial class Program
 {
     // Outlined lettering whose pale halo meets pale art at the box edge: the halo and the glyph it holds are kept as art,
     // so the eraser rebuilds the whole box instead of leaving that glyph beside the Thai.
@@ -68,6 +68,7 @@ internal static class Program
                      (pending, false, EraserVerdict.Textured, false, new ResolvedCover.Erased("eraser")),
                      (pending, false, EraserVerdict.None, false, new ResolvedCover.None("pending")),
                      (delivered, true, EraserVerdict.Textured, false, new ResolvedCover.Inpainted()),
+                     (delivered, true, EraserVerdict.Flat, false, new ResolvedCover.Erased("eraser")),
                      (delivered, false, EraserVerdict.Textured, false,
                          new ResolvedCover.FallbackSquare(new(100, 100, 40, 120), PatchFailure.ArtUnavailable, true)),
                      (delivered, false, EraserVerdict.Flat, false, new ResolvedCover.Erased("eraser")),
@@ -491,6 +492,7 @@ internal static class Program
         CheckThaiWrapping();
         CheckErasedHalo();
         CheckCoverPolicy();
+        CheckRound2();
         SubtitleLayout.SelfCheck();
         ReadablePlacement.SelfCheck();
         InpaintedArt.SelfCheck();

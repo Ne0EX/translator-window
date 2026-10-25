@@ -74,7 +74,10 @@ internal sealed class SourceStyleCache
         if (!proofs.TryGetValue(key, out var evidence))
         {
             evidence = Analyze(copy, crop.Width, crop.Height, token);
-            evidence = evidence with { LetterHeight = MeasureLetterHeight(copy, crop.Width, crop.Height, token) ?? evidence.LetterHeight };
+            var glyphs = MeasureGlyphs(copy, crop.Width, crop.Height, token);
+            // Ambiguous cores on qualified paper stay unknown; an unqualified ground can still contain isolated glyphs.
+            if (evidence == SourceStyleEvidence.Unknown) evidence = glyphs;
+            evidence = evidence with { LetterHeight = glyphs.LetterHeight ?? evidence.LetterHeight };
             AnalysisCount++; AnalyzedPixels += area;
             while (proofs.Count >= MaxEntries) proofs.Remove(order.Dequeue());
             proofs.Add(key, evidence); order.Enqueue(key);
@@ -88,12 +91,21 @@ internal sealed class SourceStyleCache
     }
 
     // Ruby and disconnected strokes must not vote down the scale of repeated full-size glyphs.
-    // This establishes scale only; neither polarity nor colour follows from these components.
+    // Scale is independent of the separate, unanimous core-colour check below.
     internal static double? MeasureLetterHeight(byte[] pixels, int width, int height, CancellationToken token = default)
+        => MeasureGlyphs(pixels, width, height, token).LetterHeight;
+
+    internal static SourceStyleEvidence MeasureGlyphs(byte[] pixels, int width, int height, CancellationToken token = default)
     {
         int length = checked(width * height);
-        if (length > MaxRegionPixels || pixels.Length != length * 4) return null;
+        if (length > MaxRegionPixels || pixels.Length != length * 4) return SourceStyleEvidence.Unknown;
+        for (int i = 0; i < length; i++)
+        {
+            if ((i & 4095) == 0) token.ThrowIfCancellationRequested();
+            if (pixels[i * 4 + 3] != 255) return SourceStyleEvidence.Unknown;
+        }
         double? measured = null;
+        var candidates = new List<(bool Light, Rectangle Bounds, int Area, Color Ink)>();
         foreach (bool light in new[] { false, true })
         {
             var seen = new bool[length]; var queue = new int[length];
@@ -118,6 +130,13 @@ internal sealed class SourceStyleCache
                 if (left == 0 || top == 0 || right == width - 1 || bottom == height - 1 || tail < 16 || Math.Min(w, h) < 6
                     || w > h * 2 || h > w * 2.5 || Math.Max(w, h) >= Math.Max(width, height) * .8 || tail < w * h * .12) continue;
                 glyphs.Add((h, tail));
+                long r = 0, g = 0, b = 0;
+                int coreCount = Math.Max(1, tail / 3);
+                foreach (int i in queue.Take(tail).OrderBy(i => (light ? -1 : 1)
+                             * (pixels[i * 4] + pixels[i * 4 + 1] + pixels[i * 4 + 2])).Take(coreCount))
+                { int at = i * 4; b += pixels[at]; g += pixels[at + 1]; r += pixels[at + 2]; }
+                candidates.Add((light, new Rectangle(left, top, w, h), tail,
+                    Color.FromRgb((byte)(r / coreCount), (byte)(g / coreCount), (byte)(b / coreCount))));
             }
             if (glyphs.Count < 3) continue;
             int largest = glyphs.Max(g => g.Area);
@@ -127,7 +146,27 @@ internal sealed class SourceStyleCache
             if (heights.Length >= 3)
                 measured = Math.Max(measured ?? 0, heights[heights.Length * 4 / 5]);
         }
-        return measured;
+        if (candidates.Count > 128) return new(LetterHeight: measured);
+        // Nested opposite components are halos/counters, not independent votes for the glyph's fill.
+        var cores = candidates.Where(c => !candidates.Any(other => other.Light != c.Light
+            && c.Bounds.Contains(other.Bounds))).ToArray();
+        bool nestedCounters = candidates.Any(c => candidates.Any(inner => inner.Light != c.Light && c.Bounds.Contains(inner.Bounds)
+            && candidates.Any(outer => outer.Light != c.Light && outer.Bounds.Contains(c.Bounds))));
+        Color? foreground = null;
+        if (!nestedCounters && cores.Length >= 3)
+        {
+            int largest = cores.Max(c => c.Area);
+            var substantial = cores.Where(c => c.Area >= largest / 4.0).ToArray();
+            int tallest = substantial.Max(c => c.Bounds.Height);
+            var repeated = substantial.Where(c => c.Bounds.Height >= tallest / 1.8).ToArray();
+            // shortcut: isolated dark/light cores only; other colours over texture need a separately qualified glyph mask.
+            if (repeated.Length >= 3 && repeated.All(c => c.Light == repeated[0].Light
+                && Math.Abs(c.Ink.R - repeated[0].Ink.R) <= 24 && Math.Abs(c.Ink.G - repeated[0].Ink.G) <= 24
+                && Math.Abs(c.Ink.B - repeated[0].Ink.B) <= 24))
+                foreground = Color.FromRgb((byte)repeated.Average(c => c.Ink.R),
+                    (byte)repeated.Average(c => c.Ink.G), (byte)repeated.Average(c => c.Ink.B));
+        }
+        return new(Foreground: foreground, LetterHeight: measured);
     }
 
     internal static SourceStyleEvidence Analyze(byte[] pixels, int width, int height, CancellationToken token = default)
