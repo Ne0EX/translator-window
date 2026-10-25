@@ -55,7 +55,7 @@ misses end the flow without an exception. It navigates after the final requested
 too. Count accepted unique views and check chapter end; requesting 26 steps does not
 prove that 26 pages were translated.
 
-`record-read.ps1` accepts only `Out`, `Window` and `Flow`. It records the desktop to
+`record-read.ps1` accepts only `Out`, `Window`, `Flow` and `Mode` (`Fast`, `Best quality` or `Custom`, selected in the settings window before Start; omit it to keep the saved mode). It records the desktop to
 `screen.mkv`, writes `ffmpeg.log`, and runs the driver into `recording/run/`. It asks
 for 30 fps; measure actual output rather than assuming that rate was sustained.
 The wrapper does not reliably propagate every driver/recorder failure. Inspect

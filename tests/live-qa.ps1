@@ -3,7 +3,7 @@
 # -Window attaches to an already open source application (for example a browser) instead of the local viewer.
 # -AppRoot runs another checkout's build (for example a baseline) under the same driver; metrics.csv samples resources each second.
 param([string]$Pages, [Parameter(Mandatory)][string]$Out, [string]$Window, [string]$AppRoot, [string]$Evidence,
-      [string]$Steps = "wait:25,pgdn,wait:12,pgup,wait:12,right,wait:25", [int]$Stationary = 0)
+      [string]$Steps = "wait:25,pgdn,wait:12,pgup,wait:12,right,wait:25", [int]$Stationary = 0, [string]$Mode)
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
 Add-Type @"
@@ -139,6 +139,7 @@ try {
     $isSource = { param($n) $n -eq $viewerTitle -or (-not $Window -and $n -like "*Local manga source viewer*") }
     Select-Item (Window-Combo $app $isSource) $isSource
     Select-Item (Combo $app "Subtitle style") { param($n) $n -like "*overwrite*" }
+    if ($Mode) { Select-Item (Combo $app "Reading mode") { param($n) $n -eq $Mode } }
     New-Item -ItemType File -Force (Join-Path $evidence "request"), (Join-Path $evidence "trace-request") | Out-Null
     (Named $app "Start translation").GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
     Note "started"
