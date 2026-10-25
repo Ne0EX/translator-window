@@ -336,6 +336,49 @@ def check_long_column_glyph_gap():
     print("PASS: a long column keeps one crop and independent membership across a glyph-internal gap; a real separator still splits.")
 
 
+def without_source_evidence(regions):
+    import worker
+    for region in regions:
+        worker.passage_metadata(region)
+    return [{key: value for key, value in region.items() if key != 'sourceEvidenceBounds'} for region in regions]
+
+
+def check_independent_evidence():
+    import cv2
+    import numpy as np
+    import worker
+
+    image = np.full((300, 240, 3), 100, np.uint8)
+    cv2.rectangle(image, (80, 80), (180, 299), (0, 0, 0), -1)
+    image[83:280, 83:178] = 255
+    image[280:] = 0  # Fixed chrome closes the visible part of a cropped balloon.
+    region = dict(x=110, y=220, width=20, height=40)
+    image[225:233, 115:122] = 0
+    image[245:253, 115:122] = 0
+    original = image.copy()
+    observed = worker.visual_regions(image, [region])
+    assert without_source_evidence(observed) == [region], observed
+    x, y, width, height = observed[0]['sourceEvidenceBounds']
+    assert y < region['y'] and y+height == 280 > region['y']+region['height'], observed
+    assert np.array_equal(image, original)
+
+    unqualified = np.full_like(image, 100)
+    edge_region = dict(x=100, y=245, width=30, height=35)
+    observed = worker.visual_regions(unqualified, [edge_region])
+    assert without_source_evidence(observed) == [edge_region], observed
+    x, y, width, height = observed[0]['sourceEvidenceBounds']
+    assert x < edge_region['x'] and y < edge_region['y'] and y+height == image.shape[0], observed
+
+    large = np.full((1600, 2000, 3), 100, np.uint8)
+    folded = dict(x=400, y=400, width=1040, height=600, foldColumn=True)
+    observed = worker.visual_regions(large, [folded])
+    assert without_source_evidence(observed) == [folded]
+    qualified = worker.annotate_source_evidence(large, observed)
+    x, y, width, height = qualified[0]['sourceEvidenceBounds']
+    assert (width+16)*(height+16) <= 2_000_000, qualified
+    print('PASS: independent regions retain cropped-container support and unqualified context within the padded restore-proof budget.')
+
+
 def check_visual_blocks():
     from types import SimpleNamespace
     import cv2
@@ -369,7 +412,7 @@ def check_visual_blocks():
         separate = worker.visual_regions(disconnected, [region])
         assert len(separate) == count and not any('passageId' in block for block in separate), separate
         folded = dict(region, foldColumn=True)
-        assert worker.visual_regions(image, [folded]) == [folded]
+        assert without_source_evidence(worker.visual_regions(image, [folded])) == [folded]
         # A narration box can have the same recognition gaps without a lobe neck.
         box = np.full_like(image, 100)
         box[40:region['y']+region['height']+50, 155:286] = 0
@@ -377,7 +420,7 @@ def check_visual_blocks():
         for block in blocks:
             top, stop = block['y'], block['y']+block['height']
             box[top:stop, 195:245] = original[top:stop, 195:245]
-        assert worker.visual_regions(box, [region]) == [region]
+        assert without_source_evidence(worker.visual_regions(box, [region])) == [region]
         horizontal = cv2.rotate(original, cv2.ROTATE_90_CLOCKWISE)
         horizontal_region = dict(x=original.shape[0]-region['y']-region['height'], y=region['x'],
                                  width=region['height'], height=region['width'])
@@ -434,14 +477,14 @@ def check_visual_blocks():
     assert np.array_equal(enlarged[600:1860, 600:2100], cv2.resize(original, (1500, 1260), interpolation=cv2.INTER_NEAREST))
     bridged = original.copy()
     cv2.line(bridged, (250, 185), (285, 150), (0, 0, 0), 3)
-    assert worker.visual_regions(bridged, [region]) == [region], 'Never cut lettering across a neck.'
+    assert without_source_evidence(worker.visual_regions(bridged, [region])) == [region], 'Never cut lettering across a neck.'
     narration = np.full_like(original, 100)
     narration[40:335, 100:345] = 0
     narration[43:332, 103:342] = 255
     narration[80:270, 145:325] = original[80:270, 145:325]
     # Copy only the lettering into a convex narration box, not the former bubble borders.
     narration[80:270, 145:325][silhouette[80:270, 145:325] == 0] = 255
-    assert worker.visual_regions(narration, [region]) == [region]
+    assert without_source_evidence(worker.visual_regions(narration, [region])) == [region]
     tailed = silhouette.copy()
     cv2.fillPoly(tailed, [np.array([(135, 170), (65, 150), (120, 200)], np.int32)], 255)
     tailed_image = np.full_like(original, 100)
@@ -459,7 +502,7 @@ def check_visual_blocks():
             (285, 85*stretch, 29, 45*stretch), (150, 205*stretch, 69, 45*stretch)]
         assert np.array_equal(image, saved)
         cv2.line(image, (250, 185*stretch), (285, 150*stretch), (0, 0, 0), 3)
-        assert worker.visual_regions(image, [bounds]) == [bounds], 'A tail must not supply a false neck through lettering.'
+        assert without_source_evidence(worker.visual_regions(image, [bounds])) == [bounds], 'A tail must not supply a false neck through lettering.'
     single = np.zeros_like(silhouette)
     cv2.ellipse(single, (220, 185), (130, 160), 0, 0, 360, 255, -1)
     cv2.fillPoly(single, [np.array([(115, 170), (65, 150), (105, 210)], np.int32)], 255)
@@ -468,7 +511,7 @@ def check_visual_blocks():
     image[cv2.erode(single, np.ones((5, 5), np.uint8)) != 0] = 255
     for left, top in [(285, 85), (305, 85), (150, 205), (180, 205), (210, 205)]:
         image[top:top+45, left:left+9] = 0
-    assert worker.visual_regions(image, [region]) == [region], 'A tail alone is not a lobe neck.'
+    assert without_source_evidence(worker.visual_regions(image, [region])) == [region], 'A tail alone is not a lobe neck.'
     cloud = np.zeros_like(silhouette)
     cv2.ellipse(cloud, (220, 185), (120, 150), 0, 0, 360, 255, -1)
     for angle in range(0, 360, 30):
@@ -478,7 +521,7 @@ def check_visual_blocks():
     image[cv2.erode(cloud, np.ones((5, 5), np.uint8)) != 0] = 255
     for left, top in [(285, 85), (305, 85), (150, 205), (180, 205), (210, 205)]:
         image[top:top+45, left:left+9] = 0
-    assert worker.visual_regions(image, [region]) == [region], 'Offset columns of one scalloped thought cloud are not lobes.'
+    assert without_source_evidence(worker.visual_regions(image, [region])) == [region], 'Offset columns of one scalloped thought cloud are not lobes.'
     shallow = np.zeros_like(silhouette)
     for center in (175, 285):
         cv2.ellipse(shallow, (center, 200), (80, 120), 0, 0, 360, 255, -1)
@@ -529,7 +572,7 @@ def check_visual_blocks():
         'A narrow box stacked on a wider one steps at its edge: two blocks, not a taper.'
     from unittest.mock import patch
     with patch.object(worker.cv2, 'convexityDefects', side_effect=cv2.error('non-monotonic hull')):
-        assert worker.visual_regions(original, [region]) == [region], 'Invalid contours must preserve the unsplit source region.'
+        assert without_source_evidence(worker.visual_regions(original, [region])) == [region], 'Invalid contours must preserve the unsplit source region.'
     assert np.array_equal(diagonal, original)
     print('PASS: vertical, right-to-left and offset two/three-lobe chains keep ordered visual blocks; independent bubbles, narration and folded crops stay distinct.')
 
@@ -818,27 +861,27 @@ def check_visual_paragraphs():
     assert len(ruby_blocks) == 2 and ruby_blocks[1]['x']+ruby_blocks[1]['width'] == 163, ruby_blocks
     for top in range(100, 250, 28):
         ruby[top:top+20, 220:300] = 255
-    assert worker.visual_regions(ruby, [region]) == [region], 'Ruby beside one body group is not a paragraph.'
+    assert without_source_evidence(worker.visual_regions(ruby, [region])) == [region], 'Ruby beside one body group is not a paragraph.'
 
     bridged = original.copy()
     bridged[170:173, 140:230] = 0
-    assert worker.visual_regions(bridged, [region]) == [region], 'A paragraph separator cannot cross lettering.'
+    assert without_source_evidence(worker.visual_regions(bridged, [region])) == [region], 'A paragraph separator cannot cross lettering.'
     even = balloon(range(70, 300, 30), range(100, 250, 28))
-    assert worker.visual_regions(even, [region]) == [region], 'Ordinary column spacing is not a paragraph.'
+    assert without_source_evidence(worker.visual_regions(even, [region])) == [region], 'Ordinary column spacing is not a paragraph.'
     punctuation = balloon((70, 100, 130), range(100, 250, 28))
     punctuation[110:118, 220:228] = 0
     punctuation[140:148, 220:228] = 0
-    assert worker.visual_regions(punctuation, [region]) == [region], 'A punctuation island is not a paragraph.'
+    assert without_source_evidence(worker.visual_regions(punctuation, [region])) == [region], 'A punctuation island is not a paragraph.'
     for key, value in [('foldColumn', True), ('recognitionPerspective', np.eye(3).tolist()),
                        ('recognitionAffine', [[1, 0, 0], [0, 1, 0]])]:
         transformed = dict(region, **{key: value}, recognitionSize=[245, 190])
-        assert worker.visual_regions(original, [transformed]) == [transformed]
+        assert without_source_evidence(worker.visual_regions(original, [transformed])) == [transformed]
     opened = original.copy()
     opened[:105, 165:205] = 255
-    assert worker.visual_regions(opened, [region]) == [region], 'Open page paper cannot confirm paragraph membership.'
+    assert without_source_evidence(worker.visual_regions(opened, [region])) == [region], 'Open page paper cannot confirm paragraph membership.'
     clipped = original[90:]
     clipped_region = dict(region, y=0)
-    assert worker.visual_regions(clipped, [clipped_region]) == [clipped_region], 'A clipped container cannot confirm paragraphs.'
+    assert without_source_evidence(worker.visual_regions(clipped, [clipped_region])) == [clipped_region], 'A clipped container cannot confirm paragraphs.'
 
     horizontal = balloon((), ())
     for columns, rows in [((160, 190), (80, 108, 136)), ((130, 160), (220, 248, 276, 304))]:
@@ -850,9 +893,9 @@ def check_visual_paragraphs():
     assert [tuple(b[key] for key in ('x', 'y', 'width', 'height')) for b in blocks] == [
         (160, 80, 50, 76), (130, 220, 50, 104)], blocks
     ordinary = balloon((130, 160, 190), range(80, 310, 28))
-    assert worker.visual_regions(ordinary, [horizontal_region]) == [horizontal_region]
+    assert without_source_evidence(worker.visual_regions(ordinary, [horizontal_region])) == [horizontal_region]
     single_column = balloon((160,), (80, 108, 136, 220, 248, 276, 304))
-    assert worker.visual_regions(single_column, [horizontal_region]) == [horizontal_region], 'A pause in one column is not a paragraph.'
+    assert without_source_evidence(worker.visual_regions(single_column, [horizontal_region])) == [horizontal_region], 'A pause in one column is not a paragraph.'
     stepped = np.full((420, 360, 3), 100, np.uint8)
     containers = [(100, 30, 200, 190), (80, 180, 220, 380)]
     for left, top, right, bottom in containers:
@@ -1278,6 +1321,7 @@ def main():
         check_joined_crops()
         check_long_column_glyph_gap()
         check_open_balloon_independent()
+        check_independent_evidence()
         check_visual_blocks()
         check_membership_matrix()
         check_paragraph_refinement()

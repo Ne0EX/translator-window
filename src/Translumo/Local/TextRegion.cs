@@ -252,6 +252,7 @@ internal static class ScrollAlignment
         var image = new Rectangle(0, 0, current.Width, current.Height);
         var keptRegions = new List<TextRegion>();
         var keptIndices = new List<int>();
+        var visibleIndices = new HashSet<int>();
         int top = 0, bottom = current.Height;
         if (shift != 0)
         {
@@ -266,19 +267,34 @@ internal static class ScrollAlignment
             var oldBounds = region.Bounds;
             var newBounds = oldBounds;
             newBounds.Offset(0, shift);
+            if (newBounds.IntersectsWith(Rectangle.FromLTRB(0, top, image.Right, bottom))) visibleIndices.Add(i);
             if (oldBounds.Width <= 0 || oldBounds.Height <= 0 || !image.Contains(oldBounds)) return false;
             if (!image.Contains(newBounds)) continue;
-            // A padded OCR crop touching fixed chrome (old or new position) cannot be proven, so treat it as off-screen.
-            var oldCrop = Rectangle.Inflate(oldBounds, ComicCropPadding, ComicCropPadding);
-            var newCrop = Rectangle.Inflate(newBounds, ComicCropPadding, ComicCropPadding);
-            if (oldCrop.Top < top || oldCrop.Bottom > bottom || newCrop.Top < top || newCrop.Bottom > bottom) continue;
+            // The lettering may fit while its observed container or a sibling lobe is cut by the capture.
+            var evidence = Rectangle.Union(oldBounds, region.SourceEvidenceBounds ?? oldBounds);
+            var oldCrop = Rectangle.Inflate(evidence, ComicCropPadding, ComicCropPadding);
+            var newCrop = oldCrop;
+            newCrop.Offset(0, shift);
+            if (region.TextCompleteness == SourceCompleteness.Incomplete
+                || region.ContainerCompleteness == SourceCompleteness.Incomplete
+                || oldCrop.Left <= 0 || oldCrop.Right >= image.Right
+                || oldCrop.Top <= top || oldCrop.Bottom >= bottom || newCrop.Top <= top || newCrop.Bottom >= bottom) continue;
             if (!RegionHash(previous, oldBounds).AsSpan().SequenceEqual(RegionHash(current, newBounds)))
                 return false;
             Rectangle? evidenceBounds = region.SourceEvidenceBounds;
-            if (evidenceBounds is { } evidence) { evidence.Offset(0, shift); evidenceBounds = evidence; }
+            if (evidenceBounds is { } proof) { proof.Offset(0, shift); evidenceBounds = proof; }
             keptRegions.Add(region with { Bounds = newBounds, SourceEvidenceBounds = evidenceBounds });
             keptIndices.Add(i);
         }
+        var accepted = keptIndices.ToHashSet();
+        foreach (var group in regions.Select((region, index) => (region, index)).GroupBy(item =>
+                     (item.region.PassageId, Evidence: item.region.PassageId is null ? item.region.SourceEvidenceBounds : null,
+                         Single: item.region.PassageId is null && item.region.SourceEvidenceBounds is null ? item.index : -1)))
+            // Fully departed lobes keep their verified passage context; a partly visible rejected lobe vetoes the group.
+            if (group.Any(item => visibleIndices.Contains(item.index) && !accepted.Contains(item.index)))
+                foreach (var item in group) accepted.Remove(item.index);
+        for (int i = keptIndices.Count - 1; i >= 0; i--)
+            if (!accepted.Contains(keptIndices[i])) { keptRegions.RemoveAt(i); keptIndices.RemoveAt(i); }
         if (keptRegions.Count == 0) return false;
         retained = keptRegions.ToArray();
         indices = keptIndices.ToArray();

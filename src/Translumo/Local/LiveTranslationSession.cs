@@ -665,6 +665,8 @@ public sealed class LiveTranslationSession
                     textCompleteness = region.TextCompleteness.ToString(), containerCompleteness = region.ContainerCompleteness.ToString(),
                     membershipEvidence = region.MembershipEvidence.ToString(), membershipConfidence = region.MembershipConfidence.ToString(),
                     sourceAssociationId = region.SourceAssociationId, contentRevision = region.ContentRevision,
+                    sourceEvidenceBounds = region.SourceEvidenceBounds is { } evidence
+                        ? new[] { evidence.X, evidence.Y, evidence.Width, evidence.Height } : null,
                     coverOutcome = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].Cover : "unreviewed",
                     coverKind = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].CoverKind : "unreviewed",
                     coverReason = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].CoverReason : null,
@@ -865,6 +867,14 @@ public sealed class LiveTranslationSession
                 || !provisionalCurrent(frame)) return;
             // A rescan repaints provisionally only for passages the displayed result does not already hold.
             if (reusableTranslation?.CanonicalPassages is { } displayed && canonicalPassages.All(displayed.Contains)) return;
+            // Keep the restored layer until all held passages are ready; changed recognition waits for the final render.
+            if (reusableTranslation?.CanonicalPassages is { } held)
+            {
+                var remapped = RemapCanonical(held, currentRegions);
+                if (remapped.Count != held.Count || held.Any(old => !remapped.Any(current =>
+                        current.Translation == old.Translation && current.AssociationId == old.AssociationId))
+                    || remapped.Any(passage => !canonicalPassages.Contains(passage))) return;
+            }
             int ready = canonicalPassages.SelectMany(passage => passage.RegionIndices).Distinct().Count();
             if (ready == lastRenderedCount || !force && lastProvisionalRender != 0
                 && Stopwatch.GetElapsedTime(lastProvisionalRender) < TimeSpan.FromMilliseconds(100)) return;

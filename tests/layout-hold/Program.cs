@@ -24,6 +24,7 @@ internal static class Program
             {
                 if (args.Contains("--atomic-publication-only")) await CheckAtomicPublication();
                 else if (args.Contains("--incomplete-passage-only")) await CheckIncompleteFinalPassages();
+                else if (args.Contains("--restored-progress-only")) await CheckRestoredProgress();
                 else await Check();
             }
             catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }
@@ -962,7 +963,81 @@ internal static class Program
             stopOverlay.Close();
             ScreenCapture.ScrollOffset = 0;
         }
+        await CheckRestoredProgress();
         await CheckIncompleteFinalPassages();
+    }
+
+    static async Task CheckRestoredProgress(bool redetected = false)
+    {
+        var overlay = new SubtitleOverlay();
+        var statuses = new List<string>();
+        UIElement[]? restoredVisuals = null;
+        var firstReuse = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var remainingReuse = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cancellation = new CancellationTokenSource();
+        ScreenCapture.Marker = 8;
+        ScreenCapture.ScrollOffset = 0;
+        var running = new LiveTranslationSession(new LocalTranslator(), overlay, status => {
+            statuses.Add(status);
+            if (status.StartsWith("Captions restored after scrolling", StringComparison.Ordinal))
+                restoredVisuals = ((Canvas)overlay.Content).Children.Cast<UIElement>().ToArray();
+        }).RunAsync(() => new Rectangle(80, 60, 640, 480), "ja", "th", SubtitleStyle.Overwrite, 6,
+            cancellation.Token, hideOriginals: true);
+        try
+        {
+            await Until(() => statuses.Any(status => status.Contains("2 translated blocks")), running);
+            LocalTranslator.RescanProgressDelivered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            LocalTranslator.RescanFinalGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            SpatialOcr.RedetectScrollRegion = redetected;
+            LocalTranslator.DeliverPassage = async (passage, publish) => {
+                if (passage.Translation.Source.SourceText == "8-C") await Task.Delay(120, cancellation.Token);
+                await publish(passage);
+                if (passage.Translation.Source.SourceText == "8-A")
+                {
+                    Require(passage.RegionIndices.SequenceEqual(new[] { 1 }),
+                        "The rescan fixture must remap a restored passage after newly detected text.");
+                    firstReuse.TrySetResult();
+                    await remainingReuse.Task.WaitAsync(cancellation.Token);
+                }
+            };
+            ScreenCapture.ScrollOffset = 120;
+            await Until(() => firstReuse.Task.IsCompleted, running);
+            await overlay.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+            var partial = ((Canvas)overlay.Content).Children.Cast<UIElement>().ToArray();
+            Require(overlay.IsVisible && restoredVisuals is { Length: 4 }
+                && partial.SequenceEqual(restoredVisuals),
+                "A partial rescan reuse callback must keep both restored captions and covers visible until their replacements are ready.");
+            remainingReuse.TrySetResult();
+            await Until(() => LocalTranslator.RescanProgressDelivered.Task.IsCompleted, running);
+            var captions = ((Canvas)overlay.Content).Children.OfType<Border>()
+                .Where(border => border.Child is TextBlock).Select(border => ((TextBlock)border.Child).Text).OrderBy(text => text).ToArray();
+            Require(captions.SequenceEqual(redetected ? new[] { "Known A", "Known B" } : new[] { "Known A", "Known B", "New C" }),
+                "A rescan must retain every held caption until its replacement is ready, including when source recognition changes.");
+            LocalTranslator.RescanFinalGate.TrySetResult();
+            await Until(() => statuses.Any(status => status.Contains("3 translated blocks")), running);
+            var final = ((Canvas)overlay.Content).Children.OfType<Border>()
+                .Where(border => border.Child is TextBlock).Select(border => ((TextBlock)border.Child).Text).OrderBy(text => text).ToArray();
+            Require(final.SequenceEqual(redetected ? new[] { "Known A", "New B", "New C" } : new[] { "Known A", "Known B", "New C" }),
+                "Final rescan publication must replace any redetected passage and include the newly translated caption.");
+            Console.WriteLine(redetected
+                ? "PASS: a redetected held passage stays visible until final replacement, alongside newly translated text."
+                : "PASS: remapped rescan progress preserves both restored captions/covers until replacement and publishes newly translated text before completion.");
+        }
+        finally
+        {
+            remainingReuse.TrySetResult();
+            LocalTranslator.RescanFinalGate?.TrySetResult();
+            cancellation.Cancel();
+            try { await running; } catch (OperationCanceledException) { }
+            overlay.Close();
+            LocalTranslator.DeliverPassage = null;
+            LocalTranslator.RescanProgressDelivered = null;
+            LocalTranslator.RescanFinalGate = null;
+            SpatialOcr.RedetectScrollRegion = false;
+            ScreenCapture.Marker = 1;
+            ScreenCapture.ScrollOffset = 0;
+        }
+        if (!redetected) await CheckRestoredProgress(redetected: true);
     }
 
     static async Task CheckIncompleteFinalPassages()
@@ -1535,7 +1610,7 @@ namespace Translumo.Local
                 : text switch {
                     "1" => "First translated caption", "2" => new string('W', 5000),
                     "3" => "Recovered caption", "5" => "Colored caption",
-                    "8-A" => "Known A", "8-B" => "Known B", "8-C" => "New C",
+                    "8-A" => "Known A", "8-B" => "Known B", "8-B-new" => "New B", "8-C" => "New C",
                     "9-A" => "Progress 1", "9-B" => "Progress 2", "9-C" => "Progress 3",
                     "9-D" => "Progress 4", "9-E" => "Progress 5", _ => ""
                 }).ToArray();
@@ -1552,7 +1627,7 @@ namespace Translumo.Local
                 : text switch {
                     "1" => "First translated caption", "2" => new string('W', 5000),
                     "3" => "Recovered caption", "5" => "Colored caption",
-                    "8-A" => "Known A", "8-B" => "Known B", "8-C" => "New C",
+                    "8-A" => "Known A", "8-B" => "Known B", "8-B-new" => "New B", "8-C" => "New C",
                     "9-A" => "Progress 1", "9-B" => "Progress 2", "9-C" => "Progress 3",
                     "9-D" => "Progress 4", "9-E" => "Progress 5", _ => ""
                 };
@@ -1630,6 +1705,7 @@ namespace Translumo.Local
         public WorkerShutdown? Shutdown { get; private set; }
         public static List<string[]> KnownRequests { get; } = new();
         public static int RecognizeCalls;
+        public static bool RedetectScrollRegion;
         public static TaskCompletionSource? FirstProgressiveChunk;
         public static TaskCompletionSource? NextProgressiveChunk;
         public static TaskCompletionSource? SecondProgressiveChunk;
@@ -1686,11 +1762,11 @@ namespace Translumo.Local
                 : ScreenCapture.Marker == 7
                     ? Enumerable.Range(0, 5).Select(i => new TextRegion($"7-{i}", new Rectangle(25 + i * 110, 100, 80, 40), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed)).ToArray()
                     : ScreenCapture.Marker == 8
-                        ? new[] {
+                        ? (ScreenCapture.ScrollOffset == 0 ? Array.Empty<TextRegion>()
+                            : new[] { new TextRegion("8-C", new Rectangle(420, 250, 80, 40), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) }).Concat(new[] {
                             new TextRegion("8-A", new Rectangle(50, 50 + ScreenCapture.ScrollOffset, 80, 40), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed),
-                            new TextRegion("8-B", new Rectangle(250, 120 + ScreenCapture.ScrollOffset, 80, 40), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed)
-                        }.Concat(ScreenCapture.ScrollOffset == 0 ? Array.Empty<TextRegion>()
-                            : new[] { new TextRegion("8-C", new Rectangle(420, 250, 80, 40), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) }).ToArray()
+                            new TextRegion(RedetectScrollRegion ? "8-B-new" : "8-B", new Rectangle(250, 120 + ScreenCapture.ScrollOffset, 80, 40), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed)
+                        }).ToArray()
                     : new[] { new TextRegion(bitmap.GetPixel(0, 0).R.ToString(),
                         new Rectangle(200, 100, ScreenCapture.Marker == 5 ? 40 : 150, 60), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) };
         private static TextRegion[] PassageRegions(int marker)

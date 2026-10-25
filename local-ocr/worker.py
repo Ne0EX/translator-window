@@ -1268,17 +1268,20 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
     for region in regions:
         x, y, width, height = (region[key] for key in ('x', 'y', 'width', 'height'))
         pad = max(32, min(width, height)*2)
-        # Keep the detector bounds intact; excessive context must not disable a valid contour at larger zoom.
+        # Keep detector bounds intact and budget the context with its eight-pixel OCR proof border.
         while True:
             x0, y0 = max(0, x-pad), max(0, y-pad)
             x1, y1 = min(image.shape[1], x+width+pad), min(image.shape[0], y+height+pad)
-            if (x1-x0)*(y1-y0) <= 2_000_000 or pad == 32:
+            if (x1-x0+16)*(y1-y0+16) <= 2_000_000 or pad == 32:
                 break
             pad = max(32, pad//2)
+        # Restore must prove the context used to judge an independent region, including any clipped continuation.
+        if (x1-x0+16)*(y1-y0+16) <= 2_000_000:
+            region = dict(region, sourceEvidenceBounds=[x0, y0, x1-x0, y1-y0])
         if _paper_clip is None and width >= height*1.5 and not any(key in region for key in
                 ('foldColumn', 'recognitionPerspective', 'recognitionAffine')):
             # Reuse the same contour test for horizontal chains; rotate only a bounded geometry crop.
-            if (x1-x0)*(y1-y0) <= 2_000_000:
+            if (x1-x0+16)*(y1-y0+16) <= 2_000_000:
                 rotated = cv2.rotate(image[y0:y1, x0:x1], cv2.ROTATE_90_CLOCKWISE)
                 children = visual_regions(rotated, [dict(x=y1-y-height, y=x-x0, width=height, height=width)])
                 if len(children) > 1 and 'passageId' not in children[0]:
@@ -1304,7 +1307,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
             result.append(region)
             continue
         # ponytail: bounded, neutral-paper contours; dark and open chains remain unsplit.
-        if (x1-x0)*(y1-y0) > 2_000_000:
+        if (x1-x0+16)*(y1-y0+16) > 2_000_000:
             result.append(region)
             continue
         while True:
@@ -1334,10 +1337,11 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
             # treating it as an open container, within the same pixel budget.
             grown = (max(0, x-pad*2), max(0, y-pad*2), min(image.shape[1], x+width+pad*2), min(image.shape[0], y+height+pad*2))
             if (not open_support or _paper_clip is not None or grown == (x0, y0, x1, y1)
-                    or (grown[2]-grown[0])*(grown[3]-grown[1]) > 2_000_000):
+                    or (grown[2]-grown[0]+16)*(grown[3]-grown[1]+16) > 2_000_000):
                 break
             pad *= 2
             x0, y0, x1, y1 = grown
+        region = dict(region, sourceEvidenceBounds=[x0, y0, x1-x0, y1-y0])
         if not label or len(set(selected)) != 1:
             # One detector box over lettering in separate balloons (no paper joins them): one region per balloon.
             if _paper_clip is None and (pieces := paper_pieces(image, region, labels, x0, y0)):
@@ -1355,6 +1359,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
         ink = ((image[y:y+height, x:x+width].min(axis=2) < 220)
                & (silhouette[y-y0:y-y0+height, x-x0:x-x0+width] != 0))
         source_closed = not open_support and (_paper_clip is None or _paper_clip[3])
+        region = contain_lettering(dict(region, sourceEvidenceBounds=list(map(int, [x0+sx, y0+sy, sw, sh]))))
         paragraphs = _paragraph_bounds(ink) if source_closed else None
         stepped = source_closed and not paragraphs and stepped_columns(ink)
         if not diagonal:
