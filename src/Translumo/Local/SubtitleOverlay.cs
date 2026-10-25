@@ -1065,6 +1065,7 @@ public sealed class SubtitleOverlay : Window
         PlannedCaption? Sticker(int index, string value)
         {
             var source = sources[index];
+            var anchor = sourceCovers[index] is { Resolved: ResolvedCover.FallbackSquare } fallback ? fallback.Bounds : source;
             if (string.IsNullOrWhiteSpace(value) || value.Length > MaxCaptionLength || source.Width <= 0 || source.Height <= 0) return null;
             var appearance = CaptionAppearance(regionStyles[index],
                 sourceCovers[index] is { Plan.Classification: SourceCoverClass.Plain } paperCover ? paperCover.Background : null);
@@ -1073,6 +1074,18 @@ public sealed class SubtitleOverlay : Window
             // Captions planned for the other blocks (a passage's other lobes) are obstacles too, not only placed ones.
             var others = sources.Where((_, other) => other != index).Concat(placed)
                 .Concat(autoPlans.Where(plan => plan.Key != index && plan.Value is not null).Select(plan => plan.Value!.Bounds)).ToArray();
+            int maximumWidth = int.MaxValue;
+            if (sourceCovers[index]?.Resolved is ResolvedCover.FallbackSquare)
+            {
+                int centerX = anchor.Left + anchor.Width / 2, centerY = anchor.Top + anchor.Height / 2;
+                var minimum = new Drawing.Rectangle(centerX - source.Width / 2, centerY - source.Height / 2, source.Width, source.Height);
+                if (!captureBounds.Contains(minimum) || others.Any(other => other.IntersectsWith(minimum))) return null;
+                // Every fit contains this minimum-height strip; neighbours bound its width before expensive wrapping.
+                maximumWidth = Math.Min(2 * (centerX - captureBounds.Left) + 1, 2 * (captureBounds.Right - centerX));
+                foreach (var other in others.Where(other => other.Top < minimum.Bottom && other.Bottom > minimum.Top))
+                    maximumWidth = Math.Min(maximumWidth, other.Right <= minimum.Left
+                        ? 2 * (centerX - other.Right) + 1 : 2 * (other.Left - centerX));
+            }
             // Unmeasured print still sizes its own fallback from its glyphs; the box alone overstates column text.
             double? glyphs = plannedSizes.ContainsKey(index) || letterHeights.ContainsKey(index) || backgroundPixels is null
                 || !PrintLike(source, Colors.White) ? null : SourceCover.EstimateLetterHeight(backgroundPixels, captureBounds.Width,
@@ -1085,10 +1098,12 @@ public sealed class SubtitleOverlay : Window
             paper.Freeze();
             // Each width option fixes the wrap width, so the box only grows with the font: every acceptance rule below is
             // monotone in size and a binary search per width finds the largest fitting size. Measurements are shared by tiers.
-            var measurements = new Dictionary<(int Size, double Factor), (TextBlock Text, Drawing.Rectangle Bounds)?>();
+            var measurements = new Dictionary<(int Size, double Width), (TextBlock Text, Drawing.Rectangle Bounds)?>();
             (TextBlock Text, Drawing.Rectangle Bounds)? Measure(int size, double factor)
             {
-                if (measurements.TryGetValue((size, factor), out var known)) return known;
+                double widthDip = Math.Min(maximumWidth * scaleX,
+                    Math.Max(source.Width * scaleX, Math.Max(source.Width, source.Height) * scaleX * factor / 3));
+                if (measurements.TryGetValue((size, widthDip), out var known)) return known;
                 cancellationToken.ThrowIfCancellationRequested();
                 workBudget.CheckPlacement();
                 var text = new OutlinedTextBlock { Text = value, FontFamily = appearance.Font, FontWeight = appearance.Weight,
@@ -1096,7 +1111,6 @@ public sealed class SubtitleOverlay : Window
                     Foreground = appearance.Foreground, Effect = appearance.Effect, Padding = appearance.Padding,
                     TextWrapping = TextWrapping.NoWrap, TextAlignment = TextAlignment.Center,
                     VerticalAlignment = VerticalAlignment.Center };
-                double widthDip = Math.Max(source.Width * scaleX, Math.Max(source.Width, source.Height) * scaleX * factor / 3);
                 (TextBlock, Drawing.Rectangle)? result = null;
                 if (Wrap(text, words, Math.Max(1, widthDip - 8),
                     Widths(size, appearance.Font, appearance.Weight, thai)))
@@ -1104,11 +1118,15 @@ public sealed class SubtitleOverlay : Window
                     text.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
                     int w = Math.Max(source.Width, (int)Math.Ceiling((text.DesiredSize.Width + 8) / scaleX));
                     int h = Math.Max(source.Height, (int)Math.Ceiling((text.DesiredSize.Height + 8) / scaleY));
-                    var bounds = new Drawing.Rectangle(source.Left + source.Width / 2 - w / 2, source.Top + source.Height / 2 - h / 2, w, h);
+                    var bounds = new Drawing.Rectangle(anchor.Left + anchor.Width / 2 - w / 2, anchor.Top + anchor.Height / 2 - h / 2, w, h);
+                    var local = bounds; local.Offset(-captureBounds.X, -captureBounds.Y);
                     if (captureBounds.Contains(bounds) && StaysInPanel(index, bounds)
+                        && (sourceCovers[index]?.Resolved is not ResolvedCover.FallbackSquare || backgroundPixels is null
+                            || !ReadablePlacement.CoversOffPage(offPage ??= ReadablePlacement.OffPageColumns(
+                                backgroundPixels, captureBounds.Width, captureBounds.Height), local))
                         && !others.Any(other => other.IntersectsWith(bounds))) result = (text, bounds);
                 }
-                return measurements[(size, factor)] = result;
+                return measurements[(size, widthDip)] = result;
             }
             bool printLike = PrintLike(source, paperColor);
             bool Accept(int tier, Drawing.Rectangle bounds) => tier switch {
@@ -1470,6 +1488,11 @@ public sealed class SubtitleOverlay : Window
         }
         double? pagePitch = null;
 
+        bool CenteredOnCover(int index, Drawing.Rectangle bounds)
+            => sourceCovers[index] is { } cover
+                && Math.Abs(bounds.Left + bounds.Width / 2d - cover.Bounds.Left - cover.Bounds.Width / 2d) <= 1
+                && Math.Abs(bounds.Top + bounds.Height / 2d - cover.Bounds.Top - cover.Bounds.Height / 2d) <= 1;
+
         PlannedCaption? Choose(int index, string value, PlannedCaption? fitted)
         {
             var source = sources[index];
@@ -1547,6 +1570,9 @@ public sealed class SubtitleOverlay : Window
             stickerPatches.Remove(index);
             if (candidates.Count == 0) return null;
             var best = candidates.MinBy(candidate => candidate.Cost);
+            // shortcut: when no centred fit clears neighbours, retain the existing placement until margin policy changes.
+            if (sourceCovers[index]?.Resolved is ResolvedCover.FallbackSquare && !CenteredOnCover(index, best.Caption.Bounds)
+                && Sticker(index, value) is { } centered) return centered;
             if (best.Patch is { } chosenPatch) stickerPatches[index] = chosenPatch;
             return best.Caption;
         }
@@ -2126,6 +2152,14 @@ public sealed class SubtitleOverlay : Window
             }
             // A fit broken into a narrow column (an open balloon whose flood stopped near the lettering) competes with the
             // other treatments, like an auto fit; a roomy fit stays as it is.
+            if (style == SubtitleStyle.Overwrite && sourceCovers[i]?.Resolved is ResolvedCover.FallbackSquare
+                && !canonicalByRegion.ContainsKey(i) && (position is not { } currentBounds || !CenteredOnCover(i, currentBounds))
+                && Sticker(i, translation) is { } centeredFallback)
+            {
+                caption = centeredFallback.Caption; position = centeredFallback.Bounds;
+                selectedFontSize = centeredFallback.FontSize; displayText = centeredFallback.Text;
+                stickered = true;
+            }
             if (caption is not null && position is { } fitBounds && style == SubtitleStyle.Overwrite && thai
                 && !canonicalByRegion.ContainsKey(i) && Narrow(displayText) > 0
                 && sourceCovers[i] is { Plan.Classification: SourceCoverClass.Plain } fitCover && Balloon(fitCover.Bounds, source)

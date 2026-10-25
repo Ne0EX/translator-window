@@ -173,6 +173,34 @@ internal static partial class Program
                 (int)Math.Round(Canvas.GetTop(square) / device.M22) + desktop.Y,
                 (int)Math.Round(square.Width / device.M11), (int)Math.Round(square.Height / device.M22));
             Require(drawn == lettering, $"The fallback square covers the lettering outline and no more (got {drawn}).");
+            void CheckFallbackCenter()
+            {
+                var borders = ((Canvas)overlay.Content).Children.OfType<Border>().ToArray();
+                var cover = borders.Single(border => border.Uid == "cover-fallback");
+                var caption = borders.Single(border => Equals(border.Tag, 0) && border.Child is TextBlock);
+                Require(Math.Abs(Canvas.GetLeft(caption) + caption.Width / 2 - Canvas.GetLeft(cover) - cover.Width / 2) <= device.M11
+                    && Math.Abs(Canvas.GetTop(caption) + caption.Height / 2 - Canvas.GetTop(cover) - cover.Height / 2) <= device.M22,
+                    $"A fallback cover and its transparent caption must share one centre: caption={Canvas.GetLeft(caption)},{Canvas.GetTop(caption)},{caption.Width},{caption.Height}; cover={Canvas.GetLeft(cover)},{Canvas.GetTop(cover)},{cover.Width},{cover.Height}.");
+            }
+            CheckFallbackCenter();
+            overlay.Render(new Drawing.Rectangle(0, 0, width, height), new[] {
+                    Region(new PatchState.Missing(PatchFailure.Disabled)) with {
+                        Cover = RegionCover.Single(new CoverPart(new(0, 0, 40, 120), new(-5, -5, 80, 130),
+                            new PatchState.Missing(PatchFailure.Disabled))) },
+                    new TextRegion("pending", new Drawing.Rectangle(330, 90, 20, 120)) }, new[] { "ดี", "" },
+                SubtitleStyle.Overwrite, 6, frame, japaneseToThai: true,
+                captionStyle: CaptionStyles.ResolveInstalled(new CaptionStyleOptions(CaptionRole.Auto)), allowMissingTranslations: true);
+            CheckFallbackCenter();
+
+            overlay.Render(new Drawing.Rectangle(0, 0, width, height), new[] {
+                    Region(new PatchState.Missing(PatchFailure.Disabled)) with {
+                        Bounds = new Drawing.Rectangle(280, 90, 60, 120),
+                        Cover = new RegionCover(new[] {
+                            new CoverPart(new(0, 0, 40, 120), new(-5, -5, 50, 130), new PatchState.Missing(PatchFailure.Disabled)),
+                            new CoverPart(new(40, 0, 20, 120), new(35, -5, 30, 130), new PatchState.Missing(PatchFailure.Disabled)) }) } },
+                new[] { "ดี" }, SubtitleStyle.Overwrite, 6, frame, japaneseToThai: true,
+                captionStyle: CaptionStyles.ResolveInstalled(new CaptionStyleOptions(CaptionRole.Auto)));
+            CheckFallbackCenter();
 
             var flat = Render(Frame(Page(flat: true)), new PatchState.Missing(PatchFailure.Disabled));
             Require(flat.Outcome.CoverKind == "erased" && flat.Fallbacks.Length == 0,

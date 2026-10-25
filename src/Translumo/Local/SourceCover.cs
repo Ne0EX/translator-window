@@ -32,6 +32,7 @@ public sealed class SourceCoverPlan
     public int CoveredPixelCount { get; }
     // Open-paper plans keep the original paper pixels; their sampled paper color decides white-paper calibration.
     internal bool WhitePaper { get; init; }
+    internal Rectangle ClippedLettering { get; init; }
 
     internal bool IsPlainWhite(CancellationToken token)
     {
@@ -124,7 +125,7 @@ public sealed class SourceCoverPlan
                 token.ThrowIfCancellationRequested(); sampleRow(fringe.Width);
                 for (int x = fringe.Left; x < fringe.Right; x++)
                 {
-                    if (lettering.Contains(x, y) || !Covers(x, y)) continue;
+                    if (lettering.Contains(x, y) || ClippedLettering.Contains(x, y) || !Covers(x, y)) continue;
                     int at = (y * width + x) * 4;
                     int shade = Math.Min(pixels[at], Math.Min(pixels[at + 1], pixels[at + 2]));
                     if (Math.Max(pixels[at], Math.Max(pixels[at + 1], pixels[at + 2])) - shade <= 16) continue;
@@ -225,7 +226,7 @@ public sealed class SourceCoverPlan
             }
         }
         return new SourceCoverPlan(Classification, image, PermittedArea,
-            FootprintBounds, combined, reconstruction, covered);
+            FootprintBounds, combined, reconstruction, covered) { ClippedLettering = ClippedLettering };
 
         void Visit(int index)
         {
@@ -261,7 +262,7 @@ public sealed class SourceCoverPlan
             }
         }
         return covered == 0 ? null : new SourceCoverPlan(Classification, image, PermittedArea,
-            FootprintBounds, clipped, reconstruction, covered);
+            FootprintBounds, clipped, reconstruction, covered) { ClippedLettering = ClippedLettering };
     }
 
     internal SourceCoverPlan? Within(Rectangle area, Action<int> sampleRow, CancellationToken token)
@@ -283,7 +284,7 @@ public sealed class SourceCoverPlan
             }
         }
         return covered == 0 ? null : new SourceCoverPlan(Classification, image, PermittedArea,
-            bounds, clipped, reconstruction, covered);
+            bounds, clipped, reconstruction, covered) { ClippedLettering = ClippedLettering };
     }
 
     /// <summary>Bounds of covered pixels that visibly differ from the reconstruction: the source lettering to replace.</summary>
@@ -635,7 +636,8 @@ public static class SourceCover
         bool coloredFrame = !whitePaper && covered >= (long)bounds.Width * bounds.Height * .9;
         bool exteriorPaperReady = false;
         // Recover edge-attached lettering only inside the measured paper span. The contour itself stays outside it.
-        for (int y = bounds.Top; y < bounds.Bottom; y++)
+        int letteringFringe = Math.Clamp(Math.Min(text.Width, text.Height) / 8, 6, 16);
+        for (int y = Math.Max(bounds.Top, text.Top - letteringFringe); y < Math.Min(bounds.Bottom, text.Bottom + letteringFringe); y++)
         {
             int left = bounds.Left, right = bounds.Right - 1;
             while (left <= right && !inside[(y - search.Top) * search.Width + left - search.Left]) left++;
@@ -649,6 +651,11 @@ public static class SourceCover
                 holes[index] = true; ink++;
             }
         }
+        var clippedLettering = Rectangle.Empty;
+        bool clippedTop = whitePaper && text.Height > text.Width && text.Top < text.Width && CaptureEdge(bounds.Top - 1, -1);
+        bool clippedBottom = whitePaper && text.Height > text.Width && height - text.Bottom < text.Width && CaptureEdge(bounds.Bottom, 1);
+        if (clippedTop || clippedBottom)
+            RecoverClippedLettering();
         if (!containsText && !coloredFrame || covered > maximumArea || ink < 4 || ink > covered * (coloredFrame ? .5 : .35)
             || HasLargeNonTextComponent(holes, search, bounds, ink, cancellationToken, text, letteringAreas)) return null;
         // OCR corners can cross the exterior of offset joined bubbles; only the qualified contour is painted.
@@ -661,7 +668,7 @@ public static class SourceCover
             reconstruction[i * 4 + 2] = reconstructionFill.R; reconstruction[i * 4 + 3] = 255;
         }
         var plan = new SourceCoverPlan(SourceCoverClass.Plain, new Rectangle(0, 0, width, height),
-            search, bounds, inside, reconstruction, covered);
+            search, bounds, inside, reconstruction, covered) { ClippedLettering = clippedLettering };
         if (whitePaper && !relaxedPaper && UncoveredInk() && !plan.ContainsLettering(pixels, width, text, _ => { }, cancellationToken, contour: true))
         {
             var retry = TryCreateBubble(pixels, width, height, text, originalSearch, footprint, letteringAreas, reserveFlood,
@@ -686,6 +693,90 @@ public static class SourceCover
             return retry?.Excluding(contour, _ => { }, cancellationToken) ?? plan;
         }
         return plan;
+
+        bool CaptureEdge(int start, int direction)
+        {
+            // A full-width neutral strip is captured chrome; a nearby balloon's own outline is not a capture edge.
+            for (int y = start; y >= 0 && y < height; y += direction)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                int center = (y * width + width / 2) * 4, matching = 0, sampled = 0;
+                for (int x = 0; x < width; x += Math.Max(1, width / 64))
+                {
+                    int at = (y * width + x) * 4;
+                    int high = Math.Max(pixels[at], Math.Max(pixels[at + 1], pixels[at + 2]));
+                    sampled++;
+                    if (high < 96 && high - Math.Min(pixels[at], Math.Min(pixels[at + 1], pixels[at + 2])) <= 16
+                        && Math.Max(Math.Abs(pixels[at] - pixels[center]), Math.Max(Math.Abs(pixels[at + 1] - pixels[center + 1]),
+                            Math.Abs(pixels[at + 2] - pixels[center + 2]))) <= 12) matching++;
+                }
+                if (matching < sampled * .9) return false;
+            }
+            return true;
+        }
+
+        void RecoverClippedLettering()
+        {
+            // A glyph cut by the capture edge is connected to the exterior, unlike a closed lettering hole.
+            var fringe = Rectangle.Intersect(new Rectangle(search.Left, bounds.Top, search.Width, bounds.Height),
+                Rectangle.Inflate(text, letteringFringe, text.Width));
+            var seen = new bool[count];
+            for (int y = fringe.Top; y < fringe.Bottom; y++)
+            for (int x = fringe.Left; x < fringe.Right; x++)
+            {
+                int seed = (y - search.Top) * search.Width + x - search.Left;
+                if (seen[seed] || !GlyphInk(x, y)) continue;
+                head = tail = 0;
+                int left = x, right = x, top = y, bottom = y;
+                bool touchesText = false;
+                Add(x, y);
+                while (head < tail)
+                {
+                    if ((head & 255) == 0) cancellationToken.ThrowIfCancellationRequested();
+                    int index = pending[head++], px = index % search.Width + search.Left, py = index / search.Width + search.Top;
+                    left = Math.Min(left, px); right = Math.Max(right, px);
+                    top = Math.Min(top, py); bottom = Math.Max(bottom, py);
+                    touchesText |= text.Contains(px, py);
+                    for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) Add(px + dx, py + dy);
+                }
+                if (!touchesText || tail < 4
+                    || !(clippedTop && top <= bounds.Top || clippedBottom && bottom >= bounds.Bottom - 1)
+                    || left == fringe.Left || right == fringe.Right - 1
+                    || right - left >= text.Width * 1.5 || bottom - top >= text.Width * 1.5) continue;
+                for (int n = 0; n < tail; n++)
+                {
+                    int px = pending[n] % search.Width + search.Left, py = pending[n] / search.Width + search.Top;
+                    for (int dy = -2; dy <= 2; dy++) for (int dx = -2; dx <= 2; dx++)
+                    {
+                        if (!fringe.Contains(px + dx, py + dy)) continue;
+                        int index = (py + dy - search.Top) * search.Width + px + dx - search.Left;
+                        int at = ((py + dy) * width + px + dx) * 4;
+                        // Keep bright colored decoration; the nearby darker fringe belongs to the glyph's antialiasing.
+                        if (inside[index] || Math.Max(pixels[at], Math.Max(pixels[at + 1], pixels[at + 2])) >= 248) continue;
+                        inside[index] = true; covered++;
+                        holes[index] = true; ink++;
+                    }
+                }
+                var glyph = Rectangle.Intersect(fringe, Rectangle.Inflate(Rectangle.FromLTRB(left, top, right + 1, bottom + 1), 2, 2));
+                bounds = Rectangle.Union(bounds, glyph);
+                clippedLettering = clippedLettering.IsEmpty ? glyph : Rectangle.Union(clippedLettering, glyph);
+
+                void Add(int px, int py)
+                {
+                    if (!fringe.Contains(px, py)) return;
+                    int index = (py - search.Top) * search.Width + px - search.Left;
+                    if (seen[index]) return;
+                    seen[index] = true;
+                    if (GlyphInk(px, py)) pending[tail++] = index;
+                }
+            }
+            bool GlyphInk(int x, int y)
+            {
+                int at = (y * width + x) * 4;
+                int high = Math.Max(pixels[at], Math.Max(pixels[at + 1], pixels[at + 2]));
+                return high < 192 || high < 224 && high - Math.Min(pixels[at], Math.Min(pixels[at + 1], pixels[at + 2])) <= 16;
+            }
+        }
 
         bool UncoveredInk()
         {

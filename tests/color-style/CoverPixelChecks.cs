@@ -51,6 +51,34 @@ internal static partial class Program
             && jaggedPlan.ContainsLettering(jagged, Width, jaggedText, _ => { }, default, contour: true),
             "Recovering edge lettering must retain an inward outline tip between two paper spans.");
 
+        var shortText = new Rectangle(23, 10, 34, 16);
+        var lowerArt = Frame((x, y) => x < 14 || x >= 66 || y < 6 || y >= 44
+            || x >= 30 && x < 34 && (y >= 35 || y >= 13 && y < 22)
+            ? System.Drawing.Color.Black : System.Drawing.Color.White);
+        var shortPlan = SourceCover.TryCreateBubble(lowerArt, Width, Height, shortText,
+            new Rectangle(0, 0, Width, Height), null, new[] { shortText }, _ => true, default);
+        Require(shortPlan is not null && shortPlan.Covers(31, 17) && !shortPlan.Covers(31, 37),
+            "Lettering recovery must not extend its source-width strip into dark art below the text fringe.");
+
+        var clippedText = new Rectangle(28, 8, 20, 26);
+        var clippedGlyph = Frame((x, y) => x < 10 || x >= 70 || y < 4 || y >= 44
+            ? System.Drawing.Color.FromArgb(25, 26, 26)
+            : x >= 33 && (x < 39 && y >= 29 || x < 35 && y >= 12 && y < 22)
+                ? System.Drawing.Color.FromArgb(130, 124, 80) : System.Drawing.Color.White);
+        Set(clippedGlyph, 35, 41, System.Drawing.Color.FromArgb(255, 255, 100));
+        var edgePlan = SourceCover.TryCreateBubble(clippedGlyph, Width, Height, clippedText,
+            new Rectangle(0, 0, Width, Height), null, new[] { clippedText }, _ => true, default);
+        Require(edgePlan is not null && edgePlan.Covers(34, 42) && !edgePlan.Covers(35, 41) && !edgePlan.Covers(34, 44)
+            && edgePlan.ContainsLettering(clippedGlyph, Width, clippedText, _ => { }, default, contour: true),
+            $"A clipped glyph keeps its tinted core, bright decoration and the captured content boundary distinct: {edgePlan?.FootprintBounds}; ink={edgePlan?.Covers(34, 42)}, decoration={edgePlan?.Covers(35, 41)}, boundary={edgePlan?.Covers(34, 44)}, complete={edgePlan?.ContainsLettering(clippedGlyph, Width, clippedText, _ => { }, default, contour: true)}.");
+        var localBalloon = (byte[])clippedGlyph.Clone();
+        for (int y = 0; y < Height; y++) for (int x = 0; x < Width; x++)
+            if (x < 9 || x >= 71 || y >= 45) Set(localBalloon, x, y, System.Drawing.Color.White);
+        var localPlan = SourceCover.TryCreateBubble(localBalloon, Width, Height, clippedText,
+            new Rectangle(0, 0, Width, Height), null, new[] { clippedText }, _ => true, default);
+        Require(localPlan is not null && !localPlan.Covers(34, 42),
+            "A fully visible balloon near the capture bottom must keep its attached outline/art below the lettering fringe.");
+
         const int width = 180, height = 200;
         var pixels = new byte[width * height * 4];
         for (int y = 0; y < height; y++) for (int x = 0; x < width; x++)
