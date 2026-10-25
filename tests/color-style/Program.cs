@@ -310,10 +310,11 @@ internal static partial class Program
     {
         var defaults = new LocalWindowSettings("ja", "th", "python", "model", true, 6);
         Require(LocalWindowSettings.FirstRunMode(null) == ReadingMode.Fast
-            && LocalWindowSettings.FirstRunMode(7679) == ReadingMode.Fast
-            && LocalWindowSettings.FirstRunMode(7680) == ReadingMode.BestQuality
+            && LocalWindowSettings.FirstRunMode(4096) == ReadingMode.Fast
+            && LocalWindowSettings.FirstRunMode(5999) == ReadingMode.Fast
+            && LocalWindowSettings.FirstRunMode(6144) == ReadingMode.BestQuality
             && LocalWindowSettings.FirstRunMode(8188) == ReadingMode.BestQuality,
-            "First-run recommendations must include the 7680 MiB boundary and unreadable fallback.");
+            "First-run recommendations must put 6 GB cards on Best quality and keep the unreadable fallback.");
         Require(LocalWindowSettings.ParseNvidiaSmi("8188\r\n") == 8188, "Parse a single GPU memory value.");
         foreach (string invalid in new[] { "", "N/A", "0", "8188\n8188\n", "-1", "8188 MiB" })
             Require(LocalWindowSettings.ParseNvidiaSmi(invalid) is null, "Unreadable or multiple GPUs must default to Fast.");
@@ -350,7 +351,7 @@ internal static partial class Program
             Require(probes == 1, "Legacy settings probe once.");
             return result;
         }
-        var absent = Migrate("""{"Source":"ja","Target":"th","Python":"python","Model":"model","Overwrite":true,"Padding":6}""", 6144);
+        var absent = Migrate("""{"Source":"ja","Target":"th","Python":"python","Model":"model","Overwrite":true,"Padding":6}""", 4096);
         Require(absent.ShowNotice && absent.Settings is { Mode: "Fast", CustomInpainting: false, CustomAutoStyling: false,
             SettingsVersion: 1, CaptionStyleVersion: 1, ModeNoticeShown: true }, "Absent caption fields are not explicit defaults.");
         var legacyAuto = Migrate("""{"CaptionRole":"Auto","CaptionWeight":"Normal","CaptionForeground":"#FF000000","CaptionEffect":"Outline"}""", 12288);
@@ -358,7 +359,7 @@ internal static partial class Program
             CaptionWeight: "Auto", CaptionForeground: "Auto", CaptionEffect: "Auto" }, "v0 Auto keeps compatibility interpretation and uses the probe.");
         var allAuto = Migrate("""{"CaptionStyleVersion":1,"CaptionRole":"Auto","CaptionTypeface":"Auto","CaptionWeight":"Auto","CaptionForeground":"Auto","CaptionEffect":"Auto"}""", 8188);
         Require(allAuto.ShowNotice && allAuto.Settings.Mode == "BestQuality", "All-Auto legacy settings use the GPU mode with notice.");
-        var explicitStyle = Migrate("""{"CaptionStyleVersion":1,"CaptionRole":"Auto","CaptionTypeface":"Tahoma","CaptionWeight":"Normal","CaptionForeground":"#FF000000","CaptionEffect":"None"}""", 6144);
+        var explicitStyle = Migrate("""{"CaptionStyleVersion":1,"CaptionRole":"Auto","CaptionTypeface":"Tahoma","CaptionWeight":"Normal","CaptionForeground":"#FF000000","CaptionEffect":"None"}""", 4096);
         Require(explicitStyle.ShowNotice && explicitStyle.Settings is { Mode: "Custom", CustomInpainting: false, CustomAutoStyling: true,
             CaptionStyleVersion: 1, SettingsVersion: 1, CaptionTypeface: "Tahoma", CaptionWeight: "Normal", CaptionForeground: "#FF000000", CaptionEffect: "None" }
             && explicitStyle.Settings.CaptionChoices() == new CaptionStyleOptions(CaptionRole.Auto, "Tahoma", CaptionWeight.Normal, "#FF000000", CaptionEffect.None),

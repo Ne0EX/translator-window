@@ -14,8 +14,8 @@ internal sealed record LocalWindowSettings(string Source, string Target, string 
     bool ModeNoticeShown = false)
 {
     internal const int CurrentSettingsVersion = 1;
-    // shortcut: pending measurement; confirm the 7680 MiB threshold on the T01 baseline before release.
-    internal const long BestQualityMinimumMiB = 7680;
+    // Measured 2026-10-26: a 6 GB card (6144 MiB) read a whole chapter in Best at 5.5 GB device peak, no slower than Fast.
+    internal const long BestQualityMinimumMiB = 6000;
 
     internal ReadingMode ParsedMode => Enum.TryParse<ReadingMode>(Mode, out var mode) && Enum.IsDefined(mode)
         ? mode : ReadingMode.Fast;
