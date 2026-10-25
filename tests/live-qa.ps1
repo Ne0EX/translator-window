@@ -180,7 +180,8 @@ try {
                 $until = (Get-Date).AddSeconds(40)
                 # A 'restored' export consumes the request; ask again so the rescan's complete view is kept too.
                 while ((Get-Date) -lt $until -and (Complete) -eq $before) {
-                    if (-not (Test-Path (Join-Path $evidence "request"))) { New-Item -ItemType File -Force (Join-Path $evidence "request") | Out-Null }
+                    # The app may be deleting the request at this moment; retry on the next poll.
+                    try { if (-not (Test-Path (Join-Path $evidence "request"))) { New-Item -ItemType File -Force (Join-Path $evidence "request") | Out-Null } } catch { }
                     Start-Sleep -Milliseconds 100
                 }
                 if ((Complete) -eq $before) {
