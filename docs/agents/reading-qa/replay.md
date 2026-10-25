@@ -94,6 +94,25 @@ series-specific term sheets or editor corrections. Keep their visible name error
 in the grades and report this context limit. A title-qualified live check is separate
 evidence; do not silently add series data to a frozen comparison halfway through.
 
+## Model-free saved-view layout benchmark
+
+```powershell
+$env:DOTNET_TieredCompilation = '0' # Use the same JIT policy for every compared build.
+& $dotnet $replayDll --layout-bench "$qa/t18-r3/out-sen-fast" --layout-scenes "$qa/live24d-sen" --reading fast --layout-report "$evidence/layout.json"
+# On the candidate, append --layout-baseline <round2-layout.json> --layout-expect <head-layout.json>.
+```
+
+This renders saved regions, translations and pixels through `SubtitleOverlay` with
+matching scene DPI/settings, without OCR or models. Each view gets one warmup,
+three fresh-overlay samples (`--layout-samples` overrides this), and an untimed
+profile of fit/wrap/segmentation calls, budgeted background samples and inclusive
+stage times. Reports retain font/line digests and save after every view. Comparisons
+enforce <=1.2x baseline median and exact digests; cleanup and raster export are
+outside timing. Saved exports omit canonical passage text and inpainting bytes:
+joined lobes use their published text and delivered patches remain unavailable.
+Use identical inputs/mode on both builds; this qualifies layout, not redistribution
+or inpainting, and leaves frozen expectations untouched.
+
 ## Sonnet comparison and cache provenance
 
 Use the same build and scene set as the Hy-MT2 run. Set a fresh tag and log:

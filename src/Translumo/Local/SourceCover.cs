@@ -50,12 +50,17 @@ public sealed class SourceCoverPlan
     internal bool Covers(int x, int y) => PermittedArea.Contains(x, y)
         && mask[(y - PermittedArea.Top) * PermittedArea.Width + x - PermittedArea.Left];
 
+    internal bool CoversRow(int x, int y, int width) => width >= 0 && y >= PermittedArea.Top && y < PermittedArea.Bottom
+        && x >= PermittedArea.Left && x <= PermittedArea.Right - width
+        && !mask.AsSpan((y - PermittedArea.Top) * PermittedArea.Width + x - PermittedArea.Left, width).Contains(false);
+
     internal bool ContainsFootprint(SourceCoverPlan footprint, Action<int> sampleRow, CancellationToken token)
     {
         for (int y = footprint.FootprintBounds.Top; y < footprint.FootprintBounds.Bottom; y++)
         {
             token.ThrowIfCancellationRequested();
             sampleRow(footprint.FootprintBounds.Width);
+            if (CoversRow(footprint.FootprintBounds.Left, y, footprint.FootprintBounds.Width)) continue;
             for (int x = footprint.FootprintBounds.Left; x < footprint.FootprintBounds.Right; x++)
                 if (footprint.Covers(x, y) && !Covers(x, y)) return false;
         }
@@ -124,6 +129,7 @@ public sealed class SourceCoverPlan
         {
             cancellationToken.ThrowIfCancellationRequested();
             sampleRow(overlap.Width);
+            if (CoversRow(overlap.Left, y, overlap.Width)) continue;
             for (int x = overlap.Left; x < overlap.Right; x++)
             {
                 if (Covers(x, y) || !footprint.Covers(x, y)) continue;

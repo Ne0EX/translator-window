@@ -14,6 +14,14 @@ internal static partial class Program
 
     private static void VerifySizeContinuity()
     {
+        foreach (int length in new[] { 0, 1, 7, 8, 9, 17, 65 })
+        {
+            var common = Enumerable.Range(0, length).Select(x => x % 3 != 0).ToArray();
+            var row = Enumerable.Range(0, length).Select(x => x % 2 == 0).ToArray();
+            var expected = common.Zip(row, (left, right) => left && right).ToArray();
+            SubtitleOverlay.IntersectContourRows(common, row);
+            Require(common.SequenceEqual(expected), "Contour intersection must preserve partial words and false pixels.");
+        }
         const int width = 1200, height = 700;
         (TextRegion[] Regions, BitmapSource Frame) View(int[] heights, int shift = 0, double dpi = 144)
         {

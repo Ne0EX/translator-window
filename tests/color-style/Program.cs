@@ -95,6 +95,12 @@ internal static partial class Program
         var clipped = plan.Excluding(new[] { (TextRegion, (SourceCoverPlan?)null) }, _ => { }, CancellationToken.None);
         Require(clipped is null || !clipped.ContainsFootprint(plan, _ => { }, CancellationToken.None),
             "Clipping identified lettering must report an incomplete cover independently of caption fit.");
+        foreach (var cover in new[] { plan, restricted, clipped }.Where(cover => cover is not null))
+        foreach (int y in new[] { Permitted.Top - 1, TextRegion.Top, TextRegion.Bottom, Permitted.Bottom })
+        foreach (int x in new[] { Permitted.Left - 1, TextRegion.Left, TextRegion.Right - 3 })
+        foreach (int count in new[] { 1, 7, 8, 9, Permitted.Width })
+            Require(cover!.CoversRow(x, y, count) == Enumerable.Range(x, count).All(at => cover.Covers(at, y)),
+                "A cover row must match individual pixels at boundaries and clipped holes.");
         Require(Permitted.Contains(plan!.FootprintBounds) && TextRegion.Contains(plan.FootprintBounds),
             "The automatic footprint must stay inside the permitted lettering area.");
         byte[] result = plan!.Apply(source, Width, Height, Stride);

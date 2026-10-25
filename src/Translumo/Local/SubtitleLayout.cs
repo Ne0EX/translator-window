@@ -154,6 +154,7 @@ internal static class SubtitleLayout
     // as one word ("โค|จิกิ", (ขบวน|ศพ)).
     internal static double BreakPenalty(IReadOnlyList<string> words, int end)
     {
+        if (SubtitleOverlay.MeasuredWork is { } work) work.BreakPenaltyCalls++;
         double pair = BreakPenalty(words[end], words[end + 1]);
         // Closing punctuation is never a line of its own (ให้ได้|...!); a drawn-out tail may be (แฮ่ก|~~~...).
         if (pair >= 1 || end + 2 == words.Count && !words[^1].Any(character => char.IsLetterOrDigit(character)

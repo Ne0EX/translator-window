@@ -42,6 +42,7 @@ internal static partial class Program
         try
         {
             _reading = args.Contains("--reading") ? ParseReading(Value(args, "--reading") ?? "") : null;
+            if (Value(args, "--layout-bench") is { } savedViews) { RunLayoutBench(args, savedViews); return 0; }
             if (args.Contains("--layout-continuity-only")) { VerifySizeContinuity(); return 0; }
             if (Value(args, "--fixed-stack-export") is { } stackExport)
             {
@@ -2023,7 +2024,7 @@ internal static partial class Program
         bool allowMissing = false, bool allowLayoutRejection = false, int? pendingRegionIndex = null,
         CaptionStyleProfile? overrideStyle = null, IReadOnlyList<CanonicalPassageResult>? canonical = null,
         IReadOnlyList<TextRegion>? observedRegions = null, ReadingSessionOptions? reading = null, bool pendingPatches = false,
-        Action<string>? placementTrace = null)
+        Action<string>? placementTrace = null, Action<double>? layoutMeasured = null)
     {
         var screen = Forms.Screen.PrimaryScreen?.Bounds ?? throw new InvalidOperationException("No primary display is available.");
         Require(fixture.Width <= screen.Width && fixture.Height <= screen.Height,
@@ -2110,6 +2111,7 @@ internal static partial class Program
             }
             overlay.UpdateLayout();
             firstRender.Stop();
+            layoutMeasured?.Invoke(firstRender.Elapsed.TotalMilliseconds);
             _processingMeasurement?.Record("wpf-render-layout-complete", new { durationTicks = firstRender.ElapsedTicks, durationMilliseconds = firstRender.Elapsed.TotalMilliseconds });
             if (measurement is not null) measurement.FirstRenderMilliseconds = firstRender.Elapsed.TotalMilliseconds;
             if (performance)
@@ -2198,6 +2200,8 @@ internal static partial class Program
                         + string.Join(",", covered.AsSpan(pixel, 4).ToArray()));
                 }
             }
+            // The saved-view benchmark needs the live layout and digest, without another full-resolution raster.
+            if (layoutMeasured is not null) return new ReplayResult(items, "", frame, outcomes);
             var rendered = RenderCapturedView(frame, visuals, items, fixture.Width, fixture.Height);
             if (pendingRegionIndex is not null)
             {

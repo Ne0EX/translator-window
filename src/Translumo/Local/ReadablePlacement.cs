@@ -257,15 +257,15 @@ internal static class ReadablePlacement
             for (int x = area.Left; x < area.Right; x++)
             {
                 int count = 0;
-                for (int y = area.Top; y < area.Bottom; y++) if (Thin((y * width + x) * 4, 12)) count++;
-                if (count >= needY) return true;
+                for (int y = area.Top; y < area.Bottom && count + area.Bottom - y >= needY; y++)
+                    if (Thin((y * width + x) * 4, 12) && ++count >= needY) return true;
             }
         if (area.Width >= needX)
             for (int y = area.Top; y < area.Bottom; y++)
             {
                 int count = 0;
-                for (int x = area.Left; x < area.Right; x++) if (Thin((y * width + x) * 4, width * 12)) count++;
-                if (count >= needX) return true;
+                for (int x = area.Left; x < area.Right && count + area.Right - x >= needX; x++)
+                    if (Thin((y * width + x) * 4, width * 12) && ++count >= needX) return true;
             }
         return false;
     }
@@ -385,6 +385,20 @@ internal static class ReadablePlacement
         Require(RuleThrough(page, width, height, Rectangle.FromLTRB(10, 30, 40, 95)),
             "A frame's side rule runs through an area that spans it.");
         Require(!RuleThrough(page, width, height, Rectangle.FromLTRB(24, 30, 56, 95)), "The frame's interior has no rule.");
+        foreach (bool vertical in new[] { false, true })
+        foreach (int ink in new[] { 47, 48, 49 })
+        {
+            var threshold = new byte[120 * 120 * 4];
+            Array.Fill(threshold, (byte)255);
+            // Put the rule at the end of the scan: early rejection must still allow exactly 60% late ink.
+            for (int at = 100 - ink; at < 100; at++)
+            {
+                int offset = (vertical ? at * 120 + 60 : 60 * 120 + at) * 4;
+                threshold[offset] = threshold[offset + 1] = threshold[offset + 2] = 0;
+            }
+            Require(RuleThrough(threshold, 120, 120, new Rectangle(20, 20, 80, 80)) == (ink >= 48),
+                "Rule scanning must preserve the exact horizontal/vertical threshold after early termination.");
+        }
         Require(RectangleFrame(page, width, height, Rectangle.FromLTRB(70, 22, 110, 100)) is null,
             "Open paper has no frame.");
         Require(Detail(page, width, height, Rectangle.FromLTRB(70, 22, 110, 100), Rectangle.Empty) == 0,
