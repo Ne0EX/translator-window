@@ -505,6 +505,8 @@ internal static partial class Program
             finally { verticalApp.Shutdown(); }
             return;
         }
+        CheckBackgroundBudget();
+        CheckUnsafeMarginFallback();
         if (!args.Contains("--visual")) return;
         if (args.Contains("--margin-preview"))
         {
@@ -517,7 +519,6 @@ internal static partial class Program
         CheckColoredOverwrite();
         CheckGradientOverwrite();
         CheckTexturedOverwrite();
-        CheckUnsafeMarginFallback();
         CheckDenseMarginFallback();
         CheckReadableVerticalCaption();
         CheckVerticalIndex();

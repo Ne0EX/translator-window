@@ -2334,12 +2334,7 @@ public sealed class SubtitleOverlay : Window
         cancellationToken.ThrowIfCancellationRequested();
         var margins = PlainMarginsForFrame(capture, masks, pixels, frame, workBudget, cancellationToken);
         if (margins.Length == 0) return false;
-        var safeMargins = margins.Select(margin => (Margin: margin,
-                Background: BackgroundBrush(margin, Drawing.Rectangle.Empty, capture, pixels, null,
-                    SubtitleStyle.Overwrite, null, null, null, workBudget, cancellationToken)))
-            .Where(candidate => candidate.Background is not null).ToArray();
-        if (safeMargins.Length == 0) return false;
-        margins = safeMargins.Select(candidate => candidate.Margin).ToArray();
+        // PlainMarginsForFrame already checks every pixel with BackgroundBrush before accepting a margin.
         var placed = new List<(Border Border, Drawing.Rectangle Bounds)>();
         var readingOrder = overflow
             .OrderByDescending(i => sources[i].Left + sources[i].Width / 2)
