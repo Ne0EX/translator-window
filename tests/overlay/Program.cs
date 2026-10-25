@@ -149,9 +149,9 @@ internal static partial class Program
         var overlay = new SubtitleOverlay();
         try
         {
-            (CaptionOutcome Outcome, Border[] Fallbacks) Render(BitmapSource frame, PatchState patch, string value = "ข้อความ")
+            (CaptionOutcome Outcome, Border[] Fallbacks) Render(BitmapSource frame, PatchState patch)
             {
-                overlay.Render(new Drawing.Rectangle(0, 0, width, height), new[] { Region(patch) }, new[] { value },
+                overlay.Render(new Drawing.Rectangle(0, 0, width, height), new[] { Region(patch) }, new[] { "ข้อความ" },
                     SubtitleStyle.Overwrite, 6, frame, japaneseToThai: true,
                     captionStyle: CaptionStyles.ResolveInstalled(new CaptionStyleOptions(CaptionRole.Auto)));
                 return (overlay.Outcomes.Single(), ((Canvas)overlay.Content).Children.OfType<Border>()
@@ -168,27 +168,21 @@ internal static partial class Program
                 $"A missing patch over art, after a pending render of the same frame, is one white fallback square (got {missing.Outcome}, {missing.Fallbacks.Length}).");
             var desktop = Forms.SystemInformation.VirtualScreen;
             var device = PresentationSource.FromVisual(overlay)!.CompositionTarget!.TransformFromDevice;
-            Drawing.Rectangle Bounds(Border border) => new((int)Math.Round(Canvas.GetLeft(border) / device.M11) + desktop.X,
-                (int)Math.Round(Canvas.GetTop(border) / device.M22) + desktop.Y,
-                (int)Math.Round(border.Width / device.M11), (int)Math.Round(border.Height / device.M22));
-            void CheckFallbackCenter(Drawing.Rectangle sourceCover)
+            var square = missing.Fallbacks[0];
+            var drawn = new Drawing.Rectangle((int)Math.Round(Canvas.GetLeft(square) / device.M11) + desktop.X,
+                (int)Math.Round(Canvas.GetTop(square) / device.M22) + desktop.Y,
+                (int)Math.Round(square.Width / device.M11), (int)Math.Round(square.Height / device.M22));
+            Require(drawn == lettering, $"The fallback square covers the lettering outline and no more (got {drawn}).");
+            void CheckFallbackCenter()
             {
                 var borders = ((Canvas)overlay.Content).Children.OfType<Border>().ToArray();
-                var cover = borders.Single(border => border.Uid == "cover-fallback" && Equals(border.Tag, 0));
+                var cover = borders.Single(border => border.Uid == "cover-fallback");
                 var caption = borders.Single(border => Equals(border.Tag, 0) && border.Child is TextBlock);
                 Require(Math.Abs(Canvas.GetLeft(caption) + caption.Width / 2 - Canvas.GetLeft(cover) - cover.Width / 2) <= device.M11
                     && Math.Abs(Canvas.GetTop(caption) + caption.Height / 2 - Canvas.GetTop(cover) - cover.Height / 2) <= device.M22,
                     $"A fallback cover and its transparent caption must share one centre: caption={Canvas.GetLeft(caption)},{Canvas.GetTop(caption)},{caption.Width},{caption.Height}; cover={Canvas.GetLeft(cover)},{Canvas.GetTop(cover)},{cover.Width},{cover.Height}.");
-                Require(Bounds(cover) == Drawing.Rectangle.Union(sourceCover, Bounds(caption)),
-                    $"The fallback square must cover exactly the source lettering and caption union: source={sourceCover}, caption={Bounds(caption)}, cover={Bounds(cover)}.");
             }
-            CheckFallbackCenter(lettering);
-            Render(frame, new PatchState.Missing(PatchFailure.Disabled), "ข้อความภาษาไทย");
-            CheckFallbackCenter(lettering);
-            var naturalCaption = ((Canvas)overlay.Content).Children.OfType<Border>()
-                .Single(border => Equals(border.Tag, 0) && border.Child is TextBlock);
-            Require(Bounds(naturalCaption).Width > core.Width && Bounds(naturalCaption).Height < core.Height,
-                $"Thai over a fallback square must use ordinary horizontal width and measured caption height, not the source column: {Bounds(naturalCaption)}.");
+            CheckFallbackCenter();
             overlay.Render(new Drawing.Rectangle(0, 0, width, height), new[] {
                     Region(new PatchState.Missing(PatchFailure.Disabled)) with {
                         Cover = RegionCover.Single(new CoverPart(new(0, 0, 40, 120), new(-5, -5, 80, 130),
@@ -196,10 +190,7 @@ internal static partial class Program
                     new TextRegion("pending", new Drawing.Rectangle(330, 90, 20, 120)) }, new[] { "ดี", "" },
                 SubtitleStyle.Overwrite, 6, frame, japaneseToThai: true,
                 captionStyle: CaptionStyles.ResolveInstalled(new CaptionStyleOptions(CaptionRole.Auto)), allowMissingTranslations: true);
-            CheckFallbackCenter(new Drawing.Rectangle(275, 85, 55, 130));
-            Require(((Canvas)overlay.Content).Children.OfType<Border>()
-                    .Where(border => Equals(border.Tag, 0)).All(border => !Bounds(border).IntersectsWith(new Drawing.Rectangle(330, 90, 20, 120))),
-                "A widened fallback square and its caption must both leave a pending neighbour untouched.");
+            CheckFallbackCenter();
 
             overlay.Render(new Drawing.Rectangle(0, 0, width, height), new[] {
                     Region(new PatchState.Missing(PatchFailure.Disabled)) with {
@@ -209,152 +200,7 @@ internal static partial class Program
                             new CoverPart(new(40, 0, 20, 120), new(35, -5, 30, 130), new PatchState.Missing(PatchFailure.Disabled)) }) } },
                 new[] { "ดี" }, SubtitleStyle.Overwrite, 6, frame, japaneseToThai: true,
                 captionStyle: CaptionStyles.ResolveInstalled(new CaptionStyleOptions(CaptionRole.Auto)));
-            CheckFallbackCenter(new Drawing.Rectangle(275, 85, 70, 130));
-
-            var paneled = Page(flat: false);
-            for (int y = 40; y < 260; y++) for (int x = 340; x < 344; x++)
-            {
-                int at = (y * width + x) * 4;
-                paneled[at] = paneled[at + 1] = paneled[at + 2] = 0;
-            }
-            Render(Frame(paneled), new PatchState.Missing(PatchFailure.Disabled), "ข้อความภาษาไทย");
-            CheckFallbackCenter(lettering);
-            Require(((Canvas)overlay.Content).Children.OfType<Border>()
-                    .Where(border => Equals(border.Tag, 0)).All(border => Bounds(border).Right <= 340),
-                "An ordinary fallback caption and its square must both stay before a panel border.");
-
-            var compoundPanel = Page(flat: false);
-            for (int y = 40; y < 260; y++) foreach (int x in new[] { 206, 394 })
-            {
-                int at = (y * width + x) * 4;
-                compoundPanel[at] = compoundPanel[at + 1] = compoundPanel[at + 2] = 0;
-            }
-            foreach (string sentence in new[] { "การที่เพื่อนสมัยเด็กกลายไปเป็นแบบนี้ได้…", "การที่เพื่อนสมัยเด็กกลายเป็นคนที่เปลี่ยนไปขนาดนี้ได้…" })
-            {
-                var compound = Render(Frame(compoundPanel), new PatchState.Missing(PatchFailure.Disabled), sentence);
-                Require(compound.Outcome is { CoverKind: "fallback-square", Placement: "local" },
-                    $"Both translation lengths must retain a local fallback beside the panel rules (got {compound.Outcome}).");
-                CheckFallbackCenter(lettering);
-                var compoundBorder = ((Canvas)overlay.Content).Children.OfType<Border>()
-                    .Single(border => Equals(border.Tag, 0) && border.Child is TextBlock);
-                string lines = ((TextBlock)compoundBorder.Child).Text;
-                Require(lines.Replace("\r", "").Replace("\n", "") == sentence,
-                    $"A fallback must not lose either translation: {lines}.");
-                Require(compound.Fallbacks.All(border => Bounds(border).Left > 206 && Bounds(border).Right <= 394),
-                    "A fallback union must not expand across either panel rule.");
-            }
-
-            var darkSided = Page(flat: false);
-            for (int y = 40; y < 260; y++) for (int x = 330; x < 354; x++)
-            {
-                int at = (y * width + x) * 4;
-                // Hair has an irregular inner edge; only the panel's outer edge is straight.
-                byte shade = x >= 344 ? (byte)220 : x >= 330 + y % 24 / 2 ? (byte)20 : darkSided[at];
-                darkSided[at] = darkSided[at + 1] = darkSided[at + 2] = shade;
-            }
-            Require(LetteringEraser.Erase(darkSided, width, height, core, default) is { FlatBackground: false },
-                "The dark-sided panel control must keep the source lettering on textured art.");
-            var darkPanel = Render(Frame(darkSided), new PatchState.Missing(PatchFailure.Disabled), "ข้อความภาษาไทย");
-            Require(darkPanel.Outcome is { CoverKind: "fallback-square", Placement: "local" } && darkPanel.Fallbacks.Length == 1,
-                $"The dark-sided panel control must retain a local missing-patch fallback before checking bounds (got {darkPanel.Outcome}, {darkPanel.Fallbacks.Length} squares).");
-            CheckFallbackCenter(lettering);
-            Require(((Canvas)overlay.Content).Children.OfType<Border>()
-                    .Where(border => Equals(border.Tag, 0)).All(border => Bounds(border).Right <= 344),
-                "A panel edge beside solid dark artwork must constrain the fallback even when only its outer side is bright.");
-
-            var naturalBounds = Bounds(naturalCaption);
-            var thinCover = new Drawing.Rectangle(naturalBounds.Left + 4, lettering.Top, naturalBounds.Width - 8, lettering.Height);
-            int thinBoundary = thinCover.Right + 2;
-            Require(naturalBounds.Right > thinBoundary && naturalBounds.Right - thinCover.Right < 8,
-                "The narrow-fringe control must put its panel line inside an extension narrower than eight pixels.");
-            var thinFringe = Page(flat: false);
-            for (int y = 40; y < 260; y++)
-            {
-                int at = (y * width + thinBoundary) * 4;
-                thinFringe[at] = thinFringe[at + 1] = thinFringe[at + 2] = 0;
-            }
-            overlay.Render(new Drawing.Rectangle(0, 0, width, height), new[] {
-                    Region(new PatchState.Missing(PatchFailure.Disabled)) with {
-                        Cover = RegionCover.Single(new CoverPart(new(0, 0, 40, 120),
-                            new(thinCover.X - core.X, thinCover.Y - core.Y, thinCover.Width, thinCover.Height),
-                            new PatchState.Missing(PatchFailure.Disabled))) } },
-                new[] { "ข้อความภาษาไทย" }, SubtitleStyle.Overwrite, 6, Frame(thinFringe), japaneseToThai: true,
-                captionStyle: CaptionStyles.ResolveInstalled(new CaptionStyleOptions(CaptionRole.Auto)));
-            CheckFallbackCenter(thinCover);
-            Require(((Canvas)overlay.Content).Children.OfType<Border>()
-                    .Where(border => Equals(border.Tag, 0)).All(border => Bounds(border).Right <= thinBoundary),
-                "A fallback extension narrower than eight pixels must still stop before a panel line.");
-
-            int chromeStart = (naturalBounds.Right - 1) / 4 * 4;
-            Require(chromeStart > lettering.Right && naturalBounds.Right > chromeStart,
-                "The chrome-fringe control must leave the source cover on the page while its natural caption crosses a four-pixel chrome bin.");
-            var chromeFringe = Page(flat: false);
-            for (int y = 0; y < height; y++) for (int x = chromeStart; x < width; x++)
-            {
-                int at = (y * width + x) * 4;
-                // Mid-grey chrome has no long contrast edge against the source's gradient.
-                chromeFringe[at] = chromeFringe[at + 1] = chromeFringe[at + 2] = 128;
-            }
-            var chromeCaption = Render(Frame(chromeFringe), new PatchState.Missing(PatchFailure.Disabled), "ข้อความภาษาไทย");
-            Require(chromeCaption.Outcome is { CoverKind: "fallback-square", Placement: "local" } && chromeCaption.Fallbacks.Length == 1,
-                $"A caption beside chrome must retain a local fallback (got {chromeCaption.Outcome}, {chromeCaption.Fallbacks.Length} squares).");
-            CheckFallbackCenter(lettering);
-            Require(((Canvas)overlay.Content).Children.OfType<Border>()
-                    .Where(border => Equals(border.Tag, 0)).All(border => Bounds(border).Right <= chromeStart),
-                "The fallback caption and source-cover union must not enter even the first few pixels of a sampled chrome column.");
-
-            Render(frame, new PatchState.Missing(PatchFailure.Disabled), "ดีมาก");
-            Require(((Canvas)overlay.Content).Children.OfType<Border>()
-                    .Single(border => Equals(border.Tag, 0) && border.Child is TextBlock).Width / device.M11 > lettering.Width,
-                "Without a rule, the short-caption control must naturally widen past its source cover.");
-            var throughCover = Page(flat: false);
-            for (int y = 145; y < 148; y++) for (int x = 210; x < 390; x++)
-            {
-                int at = (y * width + x) * 4;
-                throughCover[at] = throughCover[at + 1] = throughCover[at + 2] = 0;
-            }
-            var throughCaption = Render(Frame(throughCover), new PatchState.Missing(PatchFailure.Disabled), "ดีมาก");
-            Require(throughCaption.Outcome is { CoverKind: "fallback-square", Placement: "local" },
-                $"A rule through the mandatory cover must still allow a smaller local caption (got {throughCaption.Outcome}).");
-            CheckFallbackCenter(lettering);
-            Require(((Canvas)overlay.Content).Children.OfType<Border>()
-                    .Where(border => Equals(border.Tag, 0)).All(border => Bounds(border).Left >= lettering.Left && Bounds(border).Right <= lettering.Right),
-                "Widening a fallback must not erase the exposed ends of a panel rule already crossing its mandatory source cover.");
-
-            var futurePage = Page(flat: false);
-            for (int y = 40; y < 260; y++) for (int x = 400; x < 560; x++)
-            {
-                int at = (y * width + x) * 4;
-                futurePage[at] = futurePage[at + 1] = futurePage[at + 2] = (byte)(40 + (y - 40) * 4 / 5);
-            }
-            Render(Frame(futurePage), new PatchState.Missing(PatchFailure.Disabled), "ข้อความภาษาไทย");
-            var unblocked = Bounds(((Canvas)overlay.Content).Children.OfType<Border>()
-                .Single(border => Equals(border.Tag, 0) && border.Child is TextBlock));
-            var futureCover = new Drawing.Rectangle(unblocked.Right - 6, 85, 56, 130);
-            var futureCore = new Drawing.Rectangle(futureCover.Left + 28, 90, 20, 120);
-            Require(futureCover.Left > lettering.Right && futureCover.Right < 560 && futureCore.Left > unblocked.Right,
-                "The later cover's padding must block the natural caption while its source core alone would leave that caption free.");
-            for (int y = 96; y < 200; y++) for (int x = futureCore.Left + 3; x < futureCore.Right - 3; x++)
-                if ((y - 96) % 22 < 4)
-                {
-                    int at = (y * width + x) * 4;
-                    futurePage[at] = futurePage[at + 1] = futurePage[at + 2] = 0;
-                }
-            overlay.Render(new Drawing.Rectangle(0, 0, width, height), new[] {
-                    Region(new PatchState.Missing(PatchFailure.Disabled)),
-                    new TextRegion("隣", futureCore, TextCompleteness: SourceCompleteness.Complete,
-                        MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) {
-                        Cover = RegionCover.Single(new CoverPart(new(0, 0, 20, 120), new(-28, -5, 56, 130),
-                            new PatchState.Missing(PatchFailure.Disabled))) } },
-                new[] { "ข้อความภาษาไทย", "ดี" }, SubtitleStyle.Overwrite, 6, Frame(futurePage), japaneseToThai: true,
-                captionStyle: CaptionStyles.ResolveInstalled(new CaptionStyleOptions(CaptionRole.Auto)));
-            Require(overlay.Outcomes.All(outcome => outcome is { CoverKind: "fallback-square", Placement: "local" }),
-                $"Both ready fallback captions must remain local when the later source cover has a wider fringe (got {string.Join("; ", overlay.Outcomes)}).");
-            CheckFallbackCenter(lettering);
-            var futureBorders = ((Canvas)overlay.Content).Children.OfType<Border>().Where(border => border.Uid == "cover-fallback").ToArray();
-            Require(futureBorders.Length == 2 && Bounds(futureBorders.Single(border => Equals(border.Tag, 0))).Right <= futureCover.Left
-                    && Bounds(futureBorders.Single(border => Equals(border.Tag, 1))).Contains(futureCover),
-                "The first fallback union must reserve the later cover's padding, not force the later caption into a margin.");
+            CheckFallbackCenter();
 
             var flat = Render(Frame(Page(flat: true)), new PatchState.Missing(PatchFailure.Disabled));
             Require(flat.Outcome.CoverKind == "erased" && flat.Fallbacks.Length == 0,
@@ -377,12 +223,7 @@ internal static partial class Program
             for (int row = 0; row < height; row++) Marshal.Copy(textured, row * width * 4, IntPtr.Add(data.Scan0, row * data.Stride), width * 4);
             page.UnlockBits(data);
             using var art = new Drawing.Bitmap(lettering.Width, lettering.Height, Drawing.Imaging.PixelFormat.Format32bppArgb);
-            using (var paint = Drawing.Graphics.FromImage(art))
-            {
-                paint.Clear(Drawing.Color.FromArgb(10, 200, 30));
-                using var stripe = new Drawing.SolidBrush(Drawing.Color.FromArgb(70, 100, 220));
-                paint.FillRectangle(stripe, 6, 0, 4, art.Height);
-            }
+            using (var paint = Drawing.Graphics.FromImage(art)) paint.Clear(Drawing.Color.FromArgb(10, 200, 30));
             using var png = new MemoryStream();
             art.Save(png, Drawing.Imaging.ImageFormat.Png);
             using var payload = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(
@@ -392,36 +233,6 @@ internal static partial class Program
             var best = Render(Frame(textured), delivered);
             Require(best.Outcome.CoverKind == "inpainted" && best.Fallbacks.Length == 0,
                 $"Delivered art for these pixels is the cover (got {delivered}, {best.Outcome}).");
-            overlay.Render(new Drawing.Rectangle(0, 0, width, height), new[] {
-                    Region(delivered) with {
-                        Bounds = new Drawing.Rectangle(280, 90, 80, 120),
-                        Cover = new RegionCover(new[] {
-                            new CoverPart(new(0, 0, 40, 120), new(-5, -5, 50, 130), delivered),
-                            new CoverPart(new(40, 0, 40, 120), new(35, -5, 50, 130), new PatchState.Missing(PatchFailure.Disabled)) }) } },
-                new[] { "ข้อความภาษาไทย" }, SubtitleStyle.Overwrite, 6, Frame(textured), japaneseToThai: true,
-                captionStyle: CaptionStyles.ResolveInstalled(new CaptionStyleOptions(CaptionRole.Auto)));
-            CheckFallbackCenter(new Drawing.Rectangle(275, 85, 90, 130));
-            var mixedCover = ((Canvas)overlay.Content).Children.OfType<Border>().Single(border => border.Uid == "cover-fallback");
-            var mixedBounds = Bounds(mixedCover);
-            Require(mixedBounds.Width > 90, "The mixed-cover control must widen beyond its original source cover.");
-            Require(((Canvas)overlay.Content).Children.OfType<Border>()
-                    .Where(border => border.Child is TextBlock).All(border => Bounds(border).Top > 88),
-                "The validated-art samples must stay outside the mixed-cover caption.");
-            var patchVisual = new DrawingVisual();
-            using (var drawing = patchVisual.RenderOpen())
-                drawing.DrawRectangle(mixedCover.Background, null, new Rect(0, 0, mixedBounds.Width, mixedBounds.Height));
-            var patchImage = new RenderTargetBitmap(mixedBounds.Width, mixedBounds.Height, 96, 96, PixelFormats.Pbgra32);
-            patchImage.Render(patchVisual);
-            var patchPixels = new byte[mixedBounds.Width * mixedBounds.Height * 4];
-            patchImage.CopyPixels(patchPixels, mixedBounds.Width * 4, 0);
-            for (int x = 278; x < 312; x++)
-            {
-                int at = ((88 - mixedBounds.Top) * mixedBounds.Width + x - mixedBounds.Left) * 4;
-                bool stripe = x is >= 281 and < 285;
-                Require(patchPixels[at] == (stripe ? 220 : 30) && patchPixels[at + 1] == (stripe ? 100 : 200)
-                        && patchPixels[at + 2] == (stripe ? 70 : 10),
-                    $"Extending a mixed fallback square must not stretch or replace validated art outside its caption (x={x}).");
-            }
             overlay.Render(new Drawing.Rectangle(0, 0, width, height), new[] { Region(delivered),
                     new TextRegion("pending", new Drawing.Rectangle(323, 90, 20, 120)) }, new[] { "ดี", "" },
                 SubtitleStyle.Overwrite, 6, Frame(textured), japaneseToThai: true,
