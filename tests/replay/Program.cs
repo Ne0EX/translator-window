@@ -42,6 +42,12 @@ internal static partial class Program
         try
         {
             _reading = args.Contains("--reading") ? ParseReading(Value(args, "--reading") ?? "") : null;
+            if (args.Contains("--layout-continuity-only")) { VerifySizeContinuity(); return 0; }
+            if (Value(args, "--fixed-stack-export") is { } stackExport)
+            {
+                VerifySavedStack(stackExport, Value(args, "--fixed-stack-source")!, Value(args, "--diagnostics"));
+                return 0;
+            }
             if (args.Contains("--reading-combinations-only"))
             {
                 VerifyReadingCombinations(Value(args, "--diagnostics"));
@@ -378,6 +384,7 @@ internal static partial class Program
     private static void RunFixed(string fixturePath, string? diagnostics, bool performance, bool sourceScaleOnly)
     {
         var suite = Read<ReplaySuite>(fixturePath);
+        if (!sourceScaleOnly && !performance) VerifySizeContinuity();
         if (!sourceScaleOnly && !performance) VerifyReadingCombinations(diagnostics);
         if (sourceScaleOnly) suite = suite with { Cases = suite.Cases.Where(fixture => fixture.Background == "bubble").ToArray() };
         Require(suite.SchemaVersion == 1 && suite.Cases.Length > 0, "Replay fixture schema is unsupported or empty.");
@@ -2005,7 +2012,8 @@ internal static partial class Program
     private static ReplayResult Replay(ReplayCase fixture, BitmapSource frame, bool performance = false,
         bool allowMissing = false, bool allowLayoutRejection = false, int? pendingRegionIndex = null,
         CaptionStyleProfile? overrideStyle = null, IReadOnlyList<CanonicalPassageResult>? canonical = null,
-        IReadOnlyList<TextRegion>? observedRegions = null, ReadingSessionOptions? reading = null, bool pendingPatches = false)
+        IReadOnlyList<TextRegion>? observedRegions = null, ReadingSessionOptions? reading = null, bool pendingPatches = false,
+        Action<string>? placementTrace = null)
     {
         var screen = Forms.Screen.PrimaryScreen?.Bounds ?? throw new InvalidOperationException("No primary display is available.");
         Require(fixture.Width <= screen.Width && fixture.Height <= screen.Height,
@@ -2014,7 +2022,7 @@ internal static partial class Program
         var regions = observedRegions?.ToArray() ?? fixture.Regions.Select(region => new TextRegion(region.RecognizedText, region.Bounds.Drawing,
             region.PassageId, region.PassageOrder, region.PassageCount, region.TextCompleteness, region.ContainerCompleteness,
             region.MembershipEvidence, region.MembershipConfidence, region.SourceAssociationId, region.SourceEvidenceBounds?.Drawing)).ToArray();
-        var overlay = new SubtitleOverlay();
+        var overlay = new SubtitleOverlay { PlacementTrace = placementTrace };
         try
         {
             bool japaneseToThai = fixture.SourceLanguage.StartsWith("ja", StringComparison.OrdinalIgnoreCase)

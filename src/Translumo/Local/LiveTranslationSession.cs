@@ -780,7 +780,7 @@ public sealed class LiveTranslationSession
             && ScrollAlignment.ValidateOcrProofs(bitmap, frame.Regions, frame.OcrProofs).Length == expected;
     }
 
-    private static bool TryApplyScroll(TranslatedFrame source, ScrollAnalysis analysis,
+    private bool TryApplyScroll(TranslatedFrame source, ScrollAnalysis analysis,
         out TranslatedFrame updated)
     {
         updated = source;
@@ -815,6 +815,8 @@ public sealed class LiveTranslationSession
             CanonicalPassages = RemapCanonical(source.CanonicalPassages, regions),
             UnreadableCount = regions.Count(region => string.IsNullOrWhiteSpace(region.Text)),
             RegionFingerprints = analysis.Fingerprints, OcrProofs = analysis.OcrProofs };
+        _overlay.RetainSizeCalibration(source.Frame, analysis.Frame,
+            analysis.Indices.Select(index => source.Regions[index]).ToArray(), regions);
         return true;
     }
 
@@ -1007,6 +1009,11 @@ public sealed class LiveTranslationSession
                 0, null, 0, FingerprintRegions(bitmap, regions), ocrProofs, frameHash, scanStarted);
         }
         frame ??= await Task.Run(() => Snapshot(bitmap));
+        if (reusableTranslation?.Frame is { } previousFrame && knownRegions.Length > 0)
+            await _overlay.Dispatcher.InvokeAsync(() => {
+                if (version == _version && !token.IsCancellationRequested)
+                    _overlay.RetainSizeCalibration(previousFrame, frame, knownRegions, knownRegions);
+            });
         if (!progressiveManga && renderProvisionalMasks)
         {
             await _overlay.Dispatcher.InvokeAsync(() =>

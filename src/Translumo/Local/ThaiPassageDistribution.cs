@@ -178,7 +178,8 @@ internal static class ThaiPassageDistribution
 
     internal static T[]? Fit<T>(CanonicalTranslation canonical, IReadOnlyList<int> indices, double baseline,
         Func<int, string, double, T?> fit, CancellationToken token, out CanonicalDistribution? accepted,
-        out int measured, CanonicalDistribution? previous = null, IReadOnlyList<string>? protectedUnits = null) where T : class
+        out int measured, CanonicalDistribution? previous = null, IReadOnlyList<string>? protectedUnits = null,
+        Func<T, bool>? preferred = null) where T : class
     {
         accepted = null; measured = 0;
         // A connected passage is one utterance translated whole, so a balanced word break beats one lobe holding it all.
@@ -200,7 +201,7 @@ internal static class ThaiPassageDistribution
                 if (order == 0 && ++count > MaximumMeasuredDistributions) return null;
                 if (count > MaximumMeasuredDistributions) return null;
                 return fit(index, LayoutText(spans[order].Slice(canonical.Text)), size);
-            }, token);
+            }, token, preferred);
             measured = Math.Min(count, MaximumMeasuredDistributions);
             if (plan is not null)
             {
