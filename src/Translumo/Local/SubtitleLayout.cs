@@ -180,10 +180,11 @@ internal static class SubtitleLayout
         || last == '"' && (text.Length == 1 || char.IsWhiteSpace(text[^2])));
 
     internal static T[]? PlanGroup<T>(IReadOnlyList<int> blocks, double baseline,
-        Func<int, double, T?> fit, CancellationToken cancellationToken = default) where T : class
+        Func<int, double, T?> fit, CancellationToken cancellationToken = default, Func<T, bool>? preferred = null) where T : class
     {
         if (!double.IsFinite(baseline) || baseline < 12 || blocks.Count == 0)
             throw new ArgumentOutOfRangeException(nameof(baseline));
+        T[]? fallback = null;
         for (double size = baseline; size >= Math.Max(12, Math.Ceiling(baseline * .8)); size--)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -194,9 +195,13 @@ internal static class SubtitleLayout
                 if (caption is null) break;
                 plan[block] = caption;
             }
-            if (plan.All(caption => caption is not null)) return plan;
+            if (plan.All(caption => caption is not null))
+            {
+                if (preferred is null || plan.All(preferred)) return plan;
+                fallback ??= plan;
+            }
         }
-        return null;
+        return fallback;
     }
 
     internal static T[]? Grow<T>(IReadOnlyList<int> blocks, double size, double ceiling,
