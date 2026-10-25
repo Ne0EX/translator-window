@@ -113,6 +113,11 @@ joined lobes use their published text and delivered patches remain unavailable.
 Use identical inputs/mode on both builds; this qualifies layout, not redistribution
 or inpainting, and leaves frozen expectations untouched.
 
+`--diagnostics <directory>` additionally exports an untimed saved-pixel render and
+caption bounds after each view. On memory-constrained hosts, pass one `trial-*`
+directory per process and run processes sequentially; compare the same inputs and
+JIT policy. Check a task's stricter timing limit separately (T18 uses 1.10x).
+
 ## Sonnet comparison and cache provenance
 
 Use the same build and scene set as the Hy-MT2 run. Set a fresh tag and log:

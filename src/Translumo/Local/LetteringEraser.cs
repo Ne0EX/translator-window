@@ -209,7 +209,15 @@ internal static class LetteringEraser
         int insideBefore = InkInsideText();
         // Ink connected to the box edge runs past the lettering (a balloon outline, a panel border, art): keep it.
         var edgeQueue = new Queue<int>();
-        void Release(int i) { if (ink[i] != 0) { ink[i] = 0; inkCount--; edgeQueue.Enqueue(i); } }
+        var protectedArt = new bool[w * h];
+        var releasedInk = flat ? new sbyte[w * h] : null;
+        int releasedPolarities = 0;
+        void Release(int i)
+        {
+            if (ink[i] == 0) return;
+            if (releasedInk is not null) { releasedInk[i] = ink[i]; releasedPolarities |= ink[i] < 0 ? 1 : 2; }
+            ink[i] = 0; protectedArt[i] = true; inkCount--; edgeQueue.Enqueue(i);
+        }
         for (int x = 0; x < w; x++) { Release(x); Release((h - 1) * w + x); }
         for (int y = 0; y < h; y++) { Release(y * w); Release(y * w + w - 1); }
         while (edgeQueue.Count > 0)
@@ -217,6 +225,53 @@ internal static class LetteringEraser
             int i = edgeQueue.Dequeue(), x = i % w, y = i / w;
             if (x > 0) Release(i - 1); if (x + 1 < w) Release(i + 1);
             if (y > 0) Release(i - w); if (y + 1 < h) Release(i + w);
+        }
+        if (flat)
+        {
+            if (inkCount < 12) Array.Clear(protectedArt);
+            else if (releasedPolarities == 3)
+            {
+                int dark = 0, light = 0;
+                foreach (sbyte sign in ink) { if (sign < 0) dark++; else if (sign > 0) light++; }
+                int polarity = dark >= light ? -1 : 1;
+                var seen = new bool[w * h];
+                for (int seed = 0; seed < seen.Length; seed++)
+                {
+                    if (seed % w == 0) token.ThrowIfCancellationRequested();
+                    if (seen[seed] || !protectedArt[seed] || releasedInk![seed] != polarity) continue;
+                    int count = 0; bool edge = false, inText = false;
+                    Visit(seed);
+                    while (edgeQueue.Count > 0)
+                    {
+                        if ((count++ & 255) == 0) token.ThrowIfCancellationRequested();
+                        int i = edgeQueue.Dequeue(), x = i % w, y = i / w;
+                        edge |= x == 0 || x + 1 == w || y == 0 || y + 1 == h;
+                        inText |= text.Contains(bounds.Left + x, bounds.Top + y);
+                        if (x > 0) Visit(i - 1); if (x + 1 < w) Visit(i + 1);
+                        if (y > 0) Visit(i - w); if (y + 1 < h) Visit(i + w);
+                    }
+                    // A trapped core matching the other glyphs makes its edge-connected surround a halo, not art.
+                    if (edge || !inText || count < 4) continue;
+                    Unprotect(seed);
+                    while (edgeQueue.Count > 0)
+                    {
+                        if ((count++ & 255) == 0) token.ThrowIfCancellationRequested();
+                        int i = edgeQueue.Dequeue(), x = i % w, y = i / w;
+                        if (x > 0) Unprotect(i - 1); if (x + 1 < w) Unprotect(i + 1);
+                        if (y > 0) Unprotect(i - w); if (y + 1 < h) Unprotect(i + w);
+                    }
+                }
+                void Visit(int i)
+                { if (!seen[i] && releasedInk![i] == polarity) { seen[i] = true; edgeQueue.Enqueue(i); } }
+                void Unprotect(int i)
+                { if (protectedArt[i]) { protectedArt[i] = false; edgeQueue.Enqueue(i); } }
+            }
+            var fringe = (bool[])protectedArt.Clone();
+            for (int y = 0; y < h; y++) for (int x = 0; x < w; x++)
+                if (protectedArt[y * w + x])
+                    for (int dy = -2; dy <= 2; dy++) for (int dx = -2; dx <= 2; dx++)
+                        if (x + dx >= 0 && x + dx < w && y + dy >= 0 && y + dy < h) fringe[(y + dy) * w + x + dx] = true;
+            protectedArt = fringe;
         }
         // Busy background (speed lines, hatching, tone through the lettering): the glyphs cannot be separated from the art.
         // Clean the whole text box with the smooth background rebuilt from its ring instead, so no Japanese survives
@@ -279,7 +334,7 @@ internal static class LetteringEraser
                 {
                     int i = y * w + x, at = At(bounds.Left + x, bounds.Top + y);
                     double edge = Math.Min(Math.Min(x, w - 1 - x), Math.Min(y, h - 1 - y));
-                    double t = Math.Clamp(edge / feather, 0, 1);
+                    double t = flat && protectedArt[i] ? 0 : Math.Clamp(edge / feather, 0, 1);
                     for (int c = 0; c < 3; c++)
                         whole[i * 4 + c] = (byte)Math.Round(background[i * 3 + c] * t + pixels[at + c] * (1 - t));
                     whole[i * 4 + 3] = 255;
@@ -335,7 +390,7 @@ internal static class LetteringEraser
         bool Kept(int x, int y)
         {
             int i = y * w + x, at = At(bounds.Left + x, bounds.Top + y), bg = i * 3;
-            return !covered[i] && Math.Max(Math.Abs(pixels[at] - background[bg]),
+            return !(flat && protectedArt[i]) && !covered[i] && Math.Max(Math.Abs(pixels[at] - background[bg]),
                 Math.Max(Math.Abs(pixels[at + 1] - background[bg + 1]), Math.Abs(pixels[at + 2] - background[bg + 2]))) >= 40;
         }
         int kept = 0;
@@ -348,6 +403,7 @@ internal static class LetteringEraser
             for (int x = 0; x < w; x++)
             {
                 int i = y * w + x, at = At(bounds.Left + x, bounds.Top + y);
+                if (flat && protectedArt[i]) covered[i] = false;
                 for (int c = 0; c < 3; c++) patch[i * 4 + c] = covered[i] ? background[i * 3 + c] : pixels[at + c];
                 patch[i * 4 + 3] = 255;
             }

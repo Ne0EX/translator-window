@@ -28,9 +28,11 @@ internal static partial class Program
     {
         try
         {
+            if (args.Length == 2 && args[0] == "--saved-covers") { CheckSavedCovers(args[1]); return; }
             CheckPlainCover();
             CheckWhitePaperShading();
             CheckSealedGapBubble();
+            CheckEdgeLetteringAndArt();
             CheckBodyLetteringScale();
             CheckGradientCover();
             CheckOutlinedDarkCover();
@@ -129,6 +131,8 @@ internal static partial class Program
             new[] { TextRegion }, _ => true, CancellationToken.None);
         Require(plan is not null && plan.ContainsLettering(source, Width, TextRegion, _ => { }, CancellationToken.None),
             "Smooth light shading inside a closed white bubble must conceal all lettering without a flank footprint.");
+        Require(plan!.ContainsLettering(source, Width, TextRegion, _ => { }, CancellationToken.None, contour: true),
+            "Smooth tinted shading must remain qualified by the contour proof, unlike narrow artwork strokes.");
         byte[] covered = plan!.Apply(source, Width, Height, Stride);
         for (int y = 0; y < Height; y++)
         for (int x = 0; x < Width; x++)

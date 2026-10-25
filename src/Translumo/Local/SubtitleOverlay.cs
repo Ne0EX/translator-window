@@ -907,6 +907,7 @@ public sealed class SubtitleOverlay : Window
         double BreakCost(string value, string wrapped) => breakCosts.TryGetValue((value, wrapped), out double cost)
             ? cost : breakCosts[(value, wrapped)] = LineBreakPenalty(value, wrapped, Words(value), boundaryPenalties);
         bool[]? offPage = null;
+        var pageAreas = new Dictionary<int, Drawing.Rectangle>();
         if (captionStyle.Role == CaptionRole.Auto && style == SubtitleStyle.Overwrite
             && backgroundPixels is not null && frame is not null)
         {
@@ -1340,7 +1341,7 @@ public sealed class SubtitleOverlay : Window
                             // Every box costs at least .4 + shared: one that cannot win skips the pixel work.
                             if (best is { } leader && .4 + shared >= leader.Cost || onPaper && !interior.Contains(box)) continue;
                             var screen = box; screen.Offset(captureBounds.Location);
-                            if (CrossesFrameLine(screen, seedScreen, Colors.White) || RuleThroughOutside(box, seed))
+                            if (!StaysInPanel(index, screen) || CrossesFrameLine(screen, seedScreen, Colors.White) || RuleThroughOutside(box, seed))
                             {
                                 PlacementTrace?.Invoke($"region={index} wider candidate size={size} bounds={box} rejected=panel-rule");
                                 continue;
@@ -1430,8 +1431,10 @@ public sealed class SubtitleOverlay : Window
             if (backgroundPixels is null) return true;
             var local = bounds; local.Offset(-captureBounds.X, -captureBounds.Y);
             var source = sources[index]; source.Offset(-captureBounds.X, -captureBounds.Y);
+            if (!pageAreas.TryGetValue(index, out var page))
+                pageAreas[index] = page = ReadablePlacement.PageArea(backgroundPixels, captureBounds.Width, captureBounds.Height, source);
             offPage ??= ReadablePlacement.OffPageColumns(backgroundPixels, captureBounds.Width, captureBounds.Height);
-            return !CrossesFrameLine(bounds, sources[index], Colors.White)
+            return page.Contains(local) && !CrossesFrameLine(bounds, sources[index], Colors.White)
                 && !RuleThroughOutside(local, source) && !ReadablePlacement.CoversOffPage(offPage, local);
         }
 
@@ -3275,7 +3278,7 @@ public sealed class SubtitleOverlay : Window
             }
             bool letteringComplete = plan is not null && (footprint is not null
                 && plan.ContainsFootprint(footprint, workBudget.SampleBackgroundRow, cancellationToken)
-                || plan.ContainsLettering(pixels, capture.Width, localSource, workBudget.SampleBackgroundRow, cancellationToken));
+                || plan.ContainsLettering(pixels, capture.Width, localSource, workBudget.SampleBackgroundRow, cancellationToken, closedContainer));
             // A qualified closed container protects its outline even when the worker requested a rectangular art patch.
             if (region.Cover.Parts.Count > 0 && (!letteringComplete || region.Cover.Parts.Any(part => part.Patch is not PatchState.NotNeeded)
                 && display is null

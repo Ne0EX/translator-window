@@ -56,6 +56,42 @@ internal static class ReadablePlacement
         return false;
     }
 
+    internal static Rectangle PageArea(byte[] pixels, int width, int height, Rectangle source)
+    {
+        // White gutters disappear in the viewer-chrome test. Require a sustained blank strip beside the source.
+        int top = Math.Max(0, source.Top - 32), bottom = Math.Min(height, source.Bottom + 32);
+        int left = 0, right = width, start = -1;
+        for (int x = 0; x < width + 4; x += 4)
+        {
+            bool blank = x < width;
+            for (int y = top; blank && y < bottom; y += 2)
+            {
+                int at = (y * width + x) * 4;
+                blank = Math.Min(pixels[at], Math.Min(pixels[at + 1], pixels[at + 2])) >= 248;
+            }
+            if (blank) { if (start < 0) start = x; continue; }
+            if (start >= 0 && x - start >= 12)
+            {
+                if (x <= source.Left && Rule(start - 8, start)) left = x;
+                if (start >= source.Right && Rule(x, x + 8)) right = Math.Min(right, start);
+            }
+            start = -1;
+        }
+        return Rectangle.FromLTRB(left, 0, right, height);
+
+        bool Rule(int from, int to)
+        {
+            for (int x = Math.Max(0, from); x < Math.Min(width, to); x++)
+            {
+                int dark = 0, samples = 0;
+                for (int y = top; y < bottom; y += 2)
+                { samples++; if (Luma(pixels, (y * width + x) * 4) < 128) dark++; }
+                if (samples >= 40 && dark >= samples * .95) return true;
+            }
+            return false;
+        }
+    }
+
     // A rectangular caption frame: every side of the interior is bordered by a rule darker than the paper. Returns the
     // rule's thickness, color and outer edge, or null for an open area or a rounded balloon (whose corners are not
     // inked). The interior may already include the rule (cover bounds often do), so each side is searched from 5 px
@@ -326,6 +362,15 @@ internal static class ReadablePlacement
         const int width = 120, height = 120;
         var page = new byte[width * height * 4];
         Array.Fill(page, (byte)255);
+        Require(PageArea(page, width, height, new Rectangle(20, 20, 20, 60)).Width == width,
+            "White page paper without a separating gutter must remain usable.");
+        var spread = (byte[])page.Clone();
+        for (int y = 0; y < height; y++) for (int x = 0; x < width; x++)
+            if (x < 48 || x >= 64)
+                for (int c = 0; c < 3; c++) spread[(y * width + x) * 4 + c] = x is 47 or 64 ? (byte)0 : (byte)220;
+        Require(PageArea(spread, width, height, new Rectangle(28, 32, 16, 50)).Right == 48
+            && PageArea(spread, width, height, new Rectangle(72, 32, 16, 50)).Left == 64,
+            "Captions on either page of a spread must stop at the white gutter.");
         void Ink(int x, int y) { int at = (y * width + x) * 4; page[at] = page[at + 1] = page[at + 2] = 0; }
         for (int x = 20; x <= 60; x++) { Ink(x, 20); Ink(x, 21); Ink(x, 100); Ink(x, 101); }
         for (int y = 20; y <= 101; y++) { Ink(20, y); Ink(21, y); Ink(59, y); Ink(60, y); }

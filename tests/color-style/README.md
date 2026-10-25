@@ -6,6 +6,18 @@ Run the deterministic plain/gradient/fallback and preset checks:
 .\.tools\dotnet\dotnet.exe run --project tests\color-style\ColorStyleCheck.csproj -c Release
 ```
 
+`--saved-covers <manifest.json>` runs the same cover, eraser and source-style code
+against private saved PNG crops without models. Each manifest entry supplies
+`id`, `image` (relative to the manifest), `region: [x,y,w,h]`, and `kind`
+(`container`, `eraser`, or `polarity`). Optional `samples: [[x,y,r,g,b], ...]`
+checks reconstructed pixels within 8 levels, `preserve: [[x,y], ...]` requires
+exact source pixels, and `darkFill` checks glyph-fill polarity. Container cases
+must cover their lettering; eraser cases must qualify as flat. Outputs are
+`<id>.after.png` beside the manifest; keep private crops and annotations outside
+the repository. Default synthetic checks cover edge-attached letters, concave
+outline tips, flood-budget exhaustion, colored strokes beside lettering, and art
+intruding into a flat text band.
+
 The optional SRC01 probe uses a local BMP decoded from the ignored reader-supplied
 original. It does not copy the source into the repository:
 
