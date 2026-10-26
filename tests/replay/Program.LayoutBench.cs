@@ -99,7 +99,12 @@ internal static partial class Program
             }
             finally { SubtitleOverlay.MeasuredWork = null; }
             if (Value(args, "--diagnostics") is { } diagnostics)
-                WriteDiagnostics(diagnostics, fixture, frame, Replay(fixture, frame, observedRegions: observed), "saved-layout");
+            {
+                var trace = new List<string>();
+                WriteDiagnostics(diagnostics, fixture, frame, Replay(fixture, frame, observedRegions: observed,
+                    placementTrace: trace.Add), "saved-layout");
+                File.WriteAllLines(Path.Combine(diagnostics, id + ".placement-trace.txt"), trace);
+            }
             var ordered = elapsed.Order().ToArray();
             double median = (ordered[(ordered.Length - 1) / 2] + ordered[ordered.Length / 2]) / 2;
             bool matches = expected == Encode(Digest(saved));

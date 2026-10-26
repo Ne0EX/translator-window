@@ -45,7 +45,87 @@ internal static partial class Program
         CheckContainerPatch(automatic);
         CheckContainerFringe();
         CheckColoredFrame();
+        CheckContourAnchor();
+        CheckLargeFreeLabel(automatic);
         Console.WriteLine("PASS round-2: decided-cover contrast, smooth dark band, texture rejection and closed container protection.");
+    }
+
+    private static void CheckLargeFreeLabel(CaptionStyleProfile automatic)
+    {
+        const int width = 900, height = 420;
+        using var bitmap = new Drawing.Bitmap(width, height);
+        using (var g = Drawing.Graphics.FromImage(bitmap))
+        {
+            g.Clear(Drawing.Color.Gray);
+            for (int y = 0; y < height; y += 6) g.FillRectangle(Drawing.Brushes.LightGray, 0, y, width, 2);
+            g.FillRectangle(Drawing.Brushes.Black, 278, 40, 3, 320);
+            for (int i = 0; i < 3; i++)
+            {
+                g.FillEllipse(Drawing.Brushes.White, 500 + i * 125, 40, 110, 230);
+                for (int y = 80; y < 220; y += 28) g.FillRectangle(Drawing.Brushes.Black, 545 + i * 125, y, 18, 18);
+            }
+            for (int y = 100; y < 260; y += 40) g.FillRectangle(Drawing.Brushes.Black, 310, y, 30, 30);
+        }
+        using var png = new MemoryStream(); bitmap.Save(png, Drawing.Imaging.ImageFormat.Png); png.Position = 0;
+        var frame = BitmapFrame.Create(png, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad); frame.Freeze();
+        var evidence = new Drawing.Rectangle(250, 60, 200, 280);
+        TextRegion Region(string text, Drawing.Rectangle bounds, Drawing.Rectangle? area = null) => new(text, bounds,
+            TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation,
+            MembershipConfidence: PassageMembershipConfidence.Confirmed, SourceEvidenceBounds: area);
+        var regions = Enumerable.Range(0, 3).Select(i => Region("普通の文字", new(545 + i * 125, 80, 18, 140)))
+            .Append(Region("大きい文字", new(305, 95, 40, 170), evidence) with {
+                Cover = RegionCover.Single(new CoverPart(new(0, 0, 40, 170), new(-4, -4, 48, 178),
+                    new PatchState.Missing(PatchFailure.Disabled))) }).ToArray();
+        var overlay = new SubtitleOverlay();
+        try
+        {
+            overlay.Render(new Drawing.Rectangle(0, 0, width, height), regions,
+                new[] { "ข้อความ", "ข้อความ", "ข้อความ", "ภูเขาของกษัตริย์" }, SubtitleStyle.Overwrite, 6, frame,
+                japaneseToThai: true, captionStyle: automatic);
+            var captions = ((Canvas)overlay.Content).Children.OfType<Border>()
+                .Where(border => border.Child is TextBlock && border.Uid != "association-badge").ToDictionary(border => (int)border.Tag);
+            var label = captions[3];
+            var dpi = VisualTreeHelper.GetDpi(overlay);
+            var desktop = System.Windows.Forms.SystemInformation.VirtualScreen;
+            var bounds = new Drawing.Rectangle((int)Math.Round(Canvas.GetLeft(label) * dpi.DpiScaleX) + desktop.Left,
+                (int)Math.Round(Canvas.GetTop(label) * dpi.DpiScaleY) + desktop.Top,
+                (int)Math.Round(label.Width * dpi.DpiScaleX), (int)Math.Round(label.Height * dpi.DpiScaleY));
+            double body = captions.Where(item => item.Key != 3).Select(item => ((TextBlock)item.Value.Child).FontSize).Order().ElementAt(1);
+            Require(((TextBlock)label.Child).FontSize >= body * 1.2
+                && evidence.Contains(bounds) && bounds.Left > 280
+                && (long)bounds.Width * bounds.Height <= 8L * regions[3].Bounds.Width * regions[3].Bounds.Height,
+                $"Large free lettering must try page size within its evidence, clear of the panel rule and area cap: size={((TextBlock)label.Child).FontSize}, body={body}, bounds={bounds}.");
+        }
+        finally { overlay.Close(); }
+    }
+
+    private static void CheckContourAnchor()
+    {
+        var area = new Drawing.Rectangle(0, 0, 200, 200);
+        var mask = Enumerable.Repeat(true, area.Width * area.Height).ToArray();
+        SourceCoverPlan Plan() => new(SourceCoverClass.Plain, area, area, area, mask,
+            new byte[mask.Length * 4], mask.Count(covered => covered));
+        var source = new Drawing.Point(50, 80);
+        Require(SubtitleOverlay.ContourAnchor(new[] { Plan() }, area, area, source, _ => { }, default)
+            == new Drawing.Point(98, 98), "An off-centre source moves toward the measured contour centroid.");
+        Require(SubtitleOverlay.ContourAnchor(new[] { Plan() }, area, area, source, _ => { }, default, maximumShift: 3)
+            == new Drawing.Point(53, 83), "A tiny source bounds the shift even inside a large shared contour.");
+        for (int y = 0; y < 200; y++) for (int x = 80; x < 92; x++) mask[y * 200 + x] = false;
+        var held = SubtitleOverlay.ContourAnchor(new[] { Plan() }, area, area, source, _ => { }, default);
+        Require(held.X < 77, "A caption anchor must not cross an uncovered neck to reach another lobe.");
+        var group = SubtitleOverlay.ContourAnchor(new[] { Plan(), Plan() }, area, area,
+            new Drawing.Point(85, 80), _ => { }, default);
+        Require(group.X > 92, "A shared passage's centre can cross the empty partition between its individually checked blocks.");
+        Array.Fill(mask, false);
+        Require(SubtitleOverlay.ContourAnchor(new[] { Plan() }, area, area, source, _ => { }, default) == source,
+            "Missing contour evidence keeps the Japanese-box anchor.");
+        const string compound = "พระมหากษัตริย์";
+        var relaxed = SubtitleOverlay.ThaiWords(compound, allowCompoundBreaks: true);
+        Require(string.Concat(relaxed) == compound && relaxed.Length > 1
+            && Enumerable.Range(0, relaxed.Length - 1).Any(at => SubtitleLayout.BreakPenalty(relaxed, at) >= .5),
+            "A narrow balloon can expose penalised dictionary breaks without changing its Thai compound.");
+        Require(SubtitleOverlay.ThaiWords(compound, new[] { compound }, allowCompoundBreaks: true).SequenceEqual(new[] { compound }),
+            "Emergency compound breaks must preserve protected target units.");
     }
 
     private static void CheckContainerPatch(CaptionStyleProfile automatic)

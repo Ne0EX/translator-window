@@ -22,8 +22,9 @@ CANONICAL_PROMPT_REVISION = 'canonical-passage-v5'
 CANONICAL_CONTEXT_TOKENS = 2048
 
 LANGUAGES = {'ja': 'Japanese', 'ko': 'Korean', 'en': 'English', 'th': 'Thai'}
-# Thai output never carries Japanese kana or kanji, CJK punctuation (。「」〜) or Korean Hangul (편집 slipped in once).
-THAI_MANGA_GRAMMAR = r'root ::= [^\u3000-\u303f\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]+'
+# Thai manga excludes source scripts and accented Latin leakage while retaining ASCII names and handles.
+THAI_MANGA_GRAMMAR_REVISION = 'thai-manga-v3'
+THAI_MANGA_GRAMMAR = r'root ::= [^\u00c0-\u024f\u1e00-\u1eff\u3000-\u303f\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]+'
 
 
 class Translator:
@@ -197,7 +198,7 @@ class Translator:
                          'backend': 'native' if self.using_native else 'compatibility',
                          'cuda': self.using_cuda, 'context': CANONICAL_CONTEXT_TOKENS,
                          'temperature': 0, 'topP': 0.6, 'topK': 20, 'repeatPenalty': 1.05,
-                         'promptRevision': CANONICAL_PROMPT_REVISION, 'grammarRevision': 'thai-manga-v2',
+                         'promptRevision': CANONICAL_PROMPT_REVISION, 'grammarRevision': THAI_MANGA_GRAMMAR_REVISION,
                          'glossary': names.identity()}
         return hashlib.sha256(json.dumps(configuration, sort_keys=True).encode('utf-8')).hexdigest().upper()
 

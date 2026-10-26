@@ -359,6 +359,20 @@ internal static class SubtitleLayout
         return second is null ? new[] { first.Value } : new[] { first.Value, second.Value };
     }
 
+    // An overlapping detection cannot make its neighbor's own lettering unavailable.
+    internal static Rectangle[] Excluding(Rectangle obstacle, Rectangle own)
+    {
+        if (obstacle.Width <= 0 || obstacle.Height <= 0) return [];
+        var overlap = Rectangle.Intersect(obstacle, own);
+        if (overlap.Width <= 0 || overlap.Height <= 0) return [obstacle];
+        return new[] {
+            Rectangle.FromLTRB(obstacle.Left, obstacle.Top, obstacle.Right, overlap.Top),
+            Rectangle.FromLTRB(obstacle.Left, overlap.Bottom, obstacle.Right, obstacle.Bottom),
+            Rectangle.FromLTRB(obstacle.Left, overlap.Top, overlap.Left, overlap.Bottom),
+            Rectangle.FromLTRB(overlap.Right, overlap.Top, obstacle.Right, overlap.Bottom)
+        }.Where(part => part.Width > 0 && part.Height > 0).ToArray();
+    }
+
     internal static Rectangle? Place(Rectangle source, Size size, Rectangle screen,
         IReadOnlyList<Rectangle> blockers, bool beside, int gap, Func<Rectangle, bool>? accepts = null)
     {
@@ -402,6 +416,25 @@ internal static class SubtitleLayout
 
     internal static void SelfCheck()
     {
+        var ownFootprint = new Rectangle(-80, -30, 40, 50);
+        foreach (var obstacle in new[] {
+            new Rectangle(-100, -50, 80, 90), new Rectangle(-70, -20, 10, 10),
+            new Rectangle(-100, -20, 40, 20), new Rectangle(-60, -20, 40, 20),
+            new Rectangle(-70, -50, 20, 40), new Rectangle(-70, 0, 20, 40),
+            new Rectangle(-120, -30, 40, 50), new Rectangle(0, 0, 20, 20)
+        })
+        {
+            var parts = Excluding(obstacle, ownFootprint);
+            var overlap = Rectangle.Intersect(obstacle, ownFootprint);
+            Require(parts.All(part => obstacle.Contains(part) && !part.IntersectsWith(ownFootprint))
+                && parts.Sum(part => part.Width * part.Height) == obstacle.Width * obstacle.Height
+                    - Math.Max(0, overlap.Width) * Math.Max(0, overlap.Height)
+                && !parts.Where((part, index) => parts.Skip(index + 1).Any(part.IntersectsWith)).Any(),
+                "Clipped source obstacles must preserve all neighbor area outside our footprint, without overlap or empty pieces.");
+        }
+        Require(Excluding(ownFootprint, ownFootprint).Length == 0
+            && Excluding(Rectangle.Empty, ownFootprint).Length == 0,
+            "An entirely owned or empty obstacle cannot block local lettering.");
         Require(CentredFit(new[] { (false, 13, 22.2), (true, 9, 33.0) }, 13) == 1,
             "A block centred on the source with half the margin stays there over a cheaper shifted one.");
         Require(CentredFit(new[] { (false, 13, 22.0), (true, 2, 30.0) }, 13) == 0,
