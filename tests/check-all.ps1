@@ -42,5 +42,12 @@ if (-not $SkipPython) {
     Step ocr-contract { & $Python -B local-ocr/check.py --device-self-check }
     Step unreadable { Run tests/unreadable/UnreadableCheck.csproj unreadable @() }
     Step evaluation { & $Python tests/replay/check-evaluation.py --self-check }
+    Step style-evaluation {
+        & $Python -B tests/style-eval.py --self-check
+        if ($LASTEXITCODE -ne 0) { return }
+        & $Python -B tests/style-metrics.py --self-check
+        if ($LASTEXITCODE -ne 0) { return }
+        & $Python -B tests/style-sheets.py --self-check
+    }
 }
 if ($results.Values | Where-Object { $_ -ne "pass" }) { exit 1 }

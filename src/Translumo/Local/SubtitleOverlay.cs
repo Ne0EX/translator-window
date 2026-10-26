@@ -2782,7 +2782,7 @@ public sealed class SubtitleOverlay : Window
         };
         effect?.Freeze();
         var padding = style.Effect == CaptionEffect.Outline && style.EffectRatio > 0 ? new Thickness(Math.Ceiling(glow)) : new Thickness();
-        return (new FontFamily(style.Typeface), style.Weight, foreground, effect, padding);
+        return (ThaiFonts.Family(style.Typeface), style.Weight, foreground, effect, padding);
     }
 
     private static string SafeThaiTranslation(string value)

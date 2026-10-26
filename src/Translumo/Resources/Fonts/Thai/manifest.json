@@ -1,0 +1,252 @@
+{
+  "schemaVersion": 1,
+  "source": {
+    "repository": "https://github.com/google/fonts",
+    "commit": "e7db6ca603fd4862010383ff17ffd6cc4ffac1c0"
+  },
+  "measurementStatus": "Pending T19 unit 6",
+  "faces": [
+    {
+      "family": "Chakra Petch",
+      "file": "ChakraPetch/ChakraPetch-Bold.ttf",
+      "byteLength": 78384,
+      "sha256": "65fbf76d95651697275e19db4d717c0e95a789ddd3476478b05292104db278a0",
+      "weight": 700,
+      "style": "Normal",
+      "measuredVector": null,
+      "allowedRoles": [
+        "Display",
+        "Title",
+        "Banner",
+        "Heading",
+        "Credit"
+      ],
+      "minimumPixelSize": 18,
+      "markHeightPerEm": null
+    },
+    {
+      "family": "Chakra Petch",
+      "file": "ChakraPetch/ChakraPetch-Regular.ttf",
+      "byteLength": 78488,
+      "sha256": "98fcd638baa5c81ff0316b7538ce330ee3b23b1302726de3526d5933a8ecf986",
+      "weight": 400,
+      "style": "Normal",
+      "measuredVector": null,
+      "allowedRoles": [
+        "Display",
+        "Title",
+        "Banner",
+        "Heading",
+        "Credit"
+      ],
+      "minimumPixelSize": 18,
+      "markHeightPerEm": null
+    },
+    {
+      "family": "Fahkwang",
+      "file": "Fahkwang/Fahkwang-Bold.ttf",
+      "byteLength": 87808,
+      "sha256": "f44512b78dae665290e0bcbc0b5198462694c894d3300019b69a30d87341f042",
+      "weight": 700,
+      "style": "Normal",
+      "measuredVector": null,
+      "allowedRoles": [
+        "Title",
+        "Banner",
+        "Heading"
+      ],
+      "minimumPixelSize": 24,
+      "markHeightPerEm": null
+    },
+    {
+      "family": "Fahkwang",
+      "file": "Fahkwang/Fahkwang-Regular.ttf",
+      "byteLength": 88168,
+      "sha256": "ce596ef9da1e40d894a1f6dbaca54aab3c699763e2715a649a8146e6ef32fb2b",
+      "weight": 400,
+      "style": "Normal",
+      "measuredVector": null,
+      "allowedRoles": [
+        "Title",
+        "Banner",
+        "Heading"
+      ],
+      "minimumPixelSize": 24,
+      "markHeightPerEm": null
+    },
+    {
+      "family": "Kanit",
+      "file": "Kanit/Kanit-Black.ttf",
+      "byteLength": 176856,
+      "sha256": "5d290c2cc9926764bd782aa6abc47a8f55bd64641d0afb56e115ee522698ee7e",
+      "weight": 900,
+      "style": "Normal",
+      "measuredVector": null,
+      "allowedRoles": [
+        "Display",
+        "Title",
+        "Banner",
+        "Heading",
+        "Credit"
+      ],
+      "minimumPixelSize": 18,
+      "markHeightPerEm": null
+    },
+    {
+      "family": "Kanit",
+      "file": "Kanit/Kanit-Bold.ttf",
+      "byteLength": 176136,
+      "sha256": "5dec5b080dab13de9d2295437c0ff3ec05c9e75587dfc31358c005eb4efa5e70",
+      "weight": 700,
+      "style": "Normal",
+      "measuredVector": null,
+      "allowedRoles": [
+        "Display",
+        "Title",
+        "Banner",
+        "Heading",
+        "Credit"
+      ],
+      "minimumPixelSize": 18,
+      "markHeightPerEm": null
+    },
+    {
+      "family": "Kanit",
+      "file": "Kanit/Kanit-Regular.ttf",
+      "byteLength": 173148,
+      "sha256": "27170c049660b2f962d3ed28441fd20f4c743503ca031fec9c2b4542d6c52736",
+      "weight": 400,
+      "style": "Normal",
+      "measuredVector": null,
+      "allowedRoles": [
+        "Display",
+        "Title",
+        "Banner",
+        "Heading",
+        "Credit"
+      ],
+      "minimumPixelSize": 18,
+      "markHeightPerEm": null
+    },
+    {
+      "family": "Mitr",
+      "file": "Mitr/Mitr-Regular.ttf",
+      "byteLength": 222416,
+      "sha256": "3763923ca8d860f9c06f483f663cd3d8d94e9ed8c2f35a7ce35bb6b13e1219fd",
+      "weight": 400,
+      "style": "Normal",
+      "measuredVector": null,
+      "allowedRoles": [
+        "Display",
+        "Title",
+        "Banner",
+        "Heading",
+        "Credit"
+      ],
+      "minimumPixelSize": 18,
+      "markHeightPerEm": null
+    },
+    {
+      "family": "Mitr",
+      "file": "Mitr/Mitr-SemiBold.ttf",
+      "byteLength": 225796,
+      "sha256": "257e8612923ed13838b2f0a0f9b25527aa83513c657df049a5ee608e6d4a059d",
+      "weight": 600,
+      "style": "Normal",
+      "measuredVector": null,
+      "allowedRoles": [
+        "Display",
+        "Title",
+        "Banner",
+        "Heading",
+        "Credit"
+      ],
+      "minimumPixelSize": 18,
+      "markHeightPerEm": null
+    },
+    {
+      "family": "Sriracha",
+      "file": "Sriracha/Sriracha-Regular.ttf",
+      "byteLength": 319896,
+      "sha256": "c3128c30cb21e8724b792586c87059d1b5eceae10d9957ba2ab26c80bbed3669",
+      "weight": 400,
+      "style": "Normal",
+      "measuredVector": null,
+      "allowedRoles": [
+        "Title",
+        "Banner",
+        "Heading"
+      ],
+      "minimumPixelSize": 24,
+      "markHeightPerEm": null
+    },
+    {
+      "family": "Trirong",
+      "file": "Trirong/Trirong-Bold.ttf",
+      "byteLength": 201896,
+      "sha256": "5f763f2ab302d0d81f8e0435db073bfb50a447d52dc1a060594f3dc3420ba8ae",
+      "weight": 700,
+      "style": "Normal",
+      "measuredVector": null,
+      "allowedRoles": [
+        "Display",
+        "Title",
+        "Banner",
+        "Heading",
+        "Credit"
+      ],
+      "minimumPixelSize": 18,
+      "markHeightPerEm": null
+    },
+    {
+      "family": "Trirong",
+      "file": "Trirong/Trirong-Regular.ttf",
+      "byteLength": 197960,
+      "sha256": "3cd19b35a24df5fcf12c1f917324cf821d5aa582f7ea36fb0d2a91ba5e8ccd05",
+      "weight": 400,
+      "style": "Normal",
+      "measuredVector": null,
+      "allowedRoles": [
+        "Display",
+        "Title",
+        "Banner",
+        "Heading",
+        "Credit"
+      ],
+      "minimumPixelSize": 18,
+      "markHeightPerEm": null
+    }
+  ],
+  "notices": [
+    {
+      "file": "ChakraPetch/OFL.txt",
+      "byteLength": 4396,
+      "sha256": "13831d02389d917d22fcfa6c79f98f8acbf61d230add0e73a4d4dc5f3bfb9e56"
+    },
+    {
+      "file": "Fahkwang/OFL.txt",
+      "byteLength": 4390,
+      "sha256": "f2c0dfa02d6f5c444b4babd7bc0b43be77ea85706e8524342516bc41e43c2f01"
+    },
+    {
+      "file": "Kanit/OFL.txt",
+      "byteLength": 4383,
+      "sha256": "eb998cc5a685b240cdb46a0b5747e70334c8c57bbd7b1f6b044d75719358df67"
+    },
+    {
+      "file": "Mitr/OFL.txt",
+      "byteLength": 4382,
+      "sha256": "427ae4ac208b3cb1930bc2398141bed5880f0c057af4d2fc91b2f7ba8dcffb7d"
+    },
+    {
+      "file": "Sriracha/OFL.txt",
+      "byteLength": 4436,
+      "sha256": "1f00d1f970b4ea469b6936e599b599bb217edaab792e586658ef2e71cf438685"
+    },
+    {
+      "file": "Trirong/OFL.txt",
+      "byteLength": 4452,
+      "sha256": "1d08c63944e639bbfe8a1b81e3c6a63836806c126b3573b9cda0db83fd27ffe9"
+    }
+  ]
+}

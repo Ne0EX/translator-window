@@ -15,6 +15,9 @@
     <Compile Include="../../src/Translumo/Local/SubtitleLayout.cs" />
     <Compile Include="../../src/Translumo/Local/CaptionStyle.cs" />
     <Compile Include="../../src/Translumo/Local/ThaiTypefaces.cs" />
+    <Compile Include="../../src/Translumo/Local/ThaiFonts.cs" />
+    <Compile Include="../color-style/FontChecks.cs" />
+    <Content Include="../../src/Translumo/Resources/Fonts/Thai/**/*" Link="Resources/Fonts/Thai/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="../../src/Translumo/Local/SourceCover.cs" />
     <Compile Include="../../src/Translumo/Local/TextRegion.cs" />
     <Compile Include="../../src/Translumo/Local/DisplayLettering.cs" />

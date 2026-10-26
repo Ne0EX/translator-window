@@ -57,7 +57,7 @@ public static class CaptionStyles
                 Colors.Black, CaptionEffect.Outline, Colors.White)
         };
         string requested = string.IsNullOrWhiteSpace(options.Typeface) ? preset.Typeface : options.Typeface.Trim();
-        string typeface = installed.FirstOrDefault(name => name.Equals(requested, StringComparison.OrdinalIgnoreCase))
+        string typeface = ThaiFonts.IsBundled(requested) ? requested : installed.FirstOrDefault(name => name.Equals(requested, StringComparison.OrdinalIgnoreCase))
             ?? installed.FirstOrDefault(name => name.Equals("Leelawadee UI", StringComparison.OrdinalIgnoreCase))
             ?? installed.FirstOrDefault(name => name.Equals("Tahoma", StringComparison.OrdinalIgnoreCase))
             ?? installed.FirstOrDefault(name => name.Equals("Microsoft Sans Serif", StringComparison.OrdinalIgnoreCase))

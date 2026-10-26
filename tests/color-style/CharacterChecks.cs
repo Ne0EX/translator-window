@@ -8,7 +8,6 @@ using MediaColor = System.Windows.Media.Color;
 using Brush = System.Windows.Media.Brush;
 using Brushes = System.Windows.Media.Brushes;
 using Color = System.Windows.Media.Color;
-using FontFamily = System.Windows.Media.FontFamily;
 
 internal static partial class Program
 {
@@ -21,7 +20,7 @@ internal static partial class Program
         {
             drawing.DrawRectangle(Brushes.White, null, new Rect(0, 0, width, height));
             drawing.DrawText(new FormattedText(value, System.Globalization.CultureInfo.GetCultureInfo("th-TH"), FlowDirection.LeftToRight,
-                new Typeface(new FontFamily(family), FontStyles.Normal, weight, FontStretches.Normal), 36, Brushes.Black, 1),
+                new Typeface(ThaiFonts.Family(family), FontStyles.Normal, weight, FontStretches.Normal), 36, Brushes.Black, 1),
                 new System.Windows.Point(20, 30));
         }
         var bitmap = new System.Windows.Media.Imaging.RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
@@ -45,8 +44,10 @@ internal static partial class Program
             "The readable default is the verified Leelawadee UI face.");
         Require(heavy is { Family: "Leelawadee UI", Matched: true } && heavy.Weight == FontWeights.Bold,
             "The heavy display category uses the installed verified bold Thai face.");
-        Require(ThaiTypefaces.Pick(ThaiTypefaceCategory.Handwritten, Installed) is { Family: "Leelawadee UI", Matched: false },
-            "A category with no installed face falls back to the readable default.");
+        Require(ThaiTypefaces.Pick(ThaiTypefaceCategory.Handwritten, Installed) is { Family: "Sriracha", Matched: true },
+            "A bundled category face works without an installed copy.");
+        Require(ThaiTypefaces.Pick(ThaiTypefaceCategory.Handwritten, Installed, covers: (family, _, _) => family == "Leelawadee UI")
+            is { Family: "Leelawadee UI", Matched: false }, "An unusable category face falls back to the readable default.");
         Require(ThaiTypefaces.Pick(ThaiTypefaceCategory.Rounded, new[] { "Mitr", "Leelawadee UI" }, covers: (_, _, _) => true) is { Family: "Mitr", Matched: true },
             "An installed verified rounded face is used for the rounded category.");
         Require(ThaiTypefaces.Pick(ThaiTypefaceCategory.Rounded, new[] { "Mitr", "Tahoma" }, covers: (family, _, _) => family != "Mitr")
@@ -90,7 +91,7 @@ internal static partial class Program
         Require(CaptionStyles.ForPassages(dialogue, evidence, new string?[8], new string?[8], Installed, out _)[3] == dialogue,
             "A fixed dialogue role ignores source hierarchy.");
         var categorized = CaptionStyles.ForHierarchy(auto, CaptionHierarchy.Body, new SourceStyleEvidence(FontCategory: ThaiTypefaceCategory.Handwritten), Installed);
-        Require(categorized.Typeface == "Leelawadee UI", "A missing category falls back to the readable face.");
+        Require(categorized.Typeface == "Sriracha", "A measured category resolves its bundled face without an installed copy.");
 
         var uniform = CaptionStyles.ForPassages(auto, evidence, new string?[] { "p", "p", "p", null, null, null, null, null }, new string?[8], Installed, out var uniformNotes);
         Require(uniformNotes[0] == "body" && uniform[0].Weight == FontWeights.Normal, "A passage whose blocks share one treatment keeps it.");

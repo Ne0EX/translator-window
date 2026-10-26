@@ -18,6 +18,8 @@ internal static class Program
     [STAThread] static void Main(string[] args)
     {
         SetProcessDpiAwarenessContext(new nint(-4));
+        ThaiFontChecks.Run();
+        if (args.Contains("--check-fonts")) return;
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         app.Startup += async (_, _) => {
             try
