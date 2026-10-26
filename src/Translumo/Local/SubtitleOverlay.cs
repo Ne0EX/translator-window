@@ -1066,7 +1066,8 @@ public sealed class SubtitleOverlay : Window
                 if (moved.Where((caption, at) => caption.Caption.Child is not TextBlock text
                     || !LinesFitCover(text, caption.Bounds, captureBounds, covers[at], covers.Where((_, other) => other != at).ToArray(),
                         scaleX, scaleY, caption.Caption.Padding.Top, workBudget, cancellationToken,
-                        measuredHeight: double.IsNaN(text.LineHeight) ? null : text.LineHeight * text.Text.Split('\n').Length)).Any()) continue;
+                        measuredHeight: double.IsNaN(text.LineHeight) ? null : text.LineHeight * text.Text.Split('\n').Length,
+                        clearance: 3)).Any()) continue;
                 PlacementTrace?.Invoke($"passage={string.Join(',', indices)} centered shift={dx},{dy}");
                 return moved;
             }
@@ -3506,12 +3507,11 @@ public sealed class SubtitleOverlay : Window
                     if (closedContainer && otherCover is null && region.Cover.Parts.Count == 0
                         && (region.SourceEvidenceBounds is not { } extent || extent == region.Bounds || !extent.Contains(region.Bounds))
                         && other.IntersectsWith(localSource) && Conflicts(other, null)) return null;
-                    foreach (var protectedArea in otherCover is not null ? new[] { otherCover.FootprintBounds }
-                                 : display is not null ? new[] { other } : SubtitleLayout.Excluding(other, localMask))
+                    foreach (var protectedArea in otherCover is not null ? new[] { otherCover.FootprintBounds } : new[] { other })
                     {
                         if (!Conflicts(protectedArea, otherCover)) continue;
                         if (display is not null) return null;
-                        // Keep neighboring lettering outside our own footprint protected until its cover is ready.
+                        // Our OCR footprint may include a neighbour's still-visible lettering.
                         (exclusions ??= new()).Add((protectedArea, otherCover));
                     }
                 }
@@ -3549,7 +3549,7 @@ public sealed class SubtitleOverlay : Window
             {
                 var others = sources.Where(other => other != source).Select(other => {
                     other.Offset(-capture.X, -capture.Y); return other;
-                }).SelectMany(other => SubtitleLayout.Excluding(other, localMask)).ToArray();
+                }).ToArray();
                 var whole = localSource;
                 whole.Offset(-region.Bounds.X, -region.Bounds.Y);
                 // Unassessed (native OCR, fixtures): the source box itself, as lettering that needs no patch.
@@ -3558,6 +3558,8 @@ public sealed class SubtitleOverlay : Window
                 var fills = new List<(Brush Brush, Drawing.Rectangle Bounds)>();
                 var decisions = new List<ResolvedCover>();
                 Brush? paperMask = null;
+                var paperArea = CoverPolicy.Fallback(localMask, localSource,
+                    new Drawing.Rectangle(0, 0, capture.Width, capture.Height), others);
                 foreach (var part in parts)
                 {
                     var core = part.Core; core.Offset(region.Bounds.Location);
@@ -3573,7 +3575,8 @@ public sealed class SubtitleOverlay : Window
                         new Drawing.Rectangle(0, 0, capture.Width, capture.Height), others) : default;
                     if (artArea.Bounds.IsEmpty) art = null;
                     var decision = CoverPolicy.Decide(part.Patch, art is not null, eraser,
-                        eraser == EraserVerdict.None && CanUseLegacyMonochromeCover(source, mask, capture, pixels, cancellationToken),
+                        eraser == EraserVerdict.None && paperArea.Complete
+                            && CanUseLegacyMonochromeCover(source, mask, capture, pixels, cancellationToken),
                         CoverPolicy.Fallback(lettering, core, new Drawing.Rectangle(0, 0, capture.Width, capture.Height), others));
                     if (decision is ResolvedCover.Inpainted) decision = new ResolvedCover.Inpainted(artArea.Complete);
                     decisions.Add(decision);
@@ -3581,7 +3584,8 @@ public sealed class SubtitleOverlay : Window
                     {
                         case ResolvedCover.Erased { Source: "eraser" }: fills.Add((erased.Brush!, erased.Value!.Bounds)); break;
                         case ResolvedCover.Erased when paperMask is null:
-                            fills.Add((paperMask = MaskBrushForFrame(mask, capture, pixels, frame, cancellationToken), localMask)); break;
+                            var safeMask = paperArea.Bounds; safeMask.Offset(capture.Location);
+                            fills.Add((paperMask = MaskBrushForFrame(safeMask, capture, pixels, frame, cancellationToken), paperArea.Bounds)); break;
                         case ResolvedCover.Inpainted: fills.Add((PatchBrush(art!.Value.Bgra, art.Value.Bounds, artArea.Bounds), artArea.Bounds)); break;
                         case ResolvedCover.FallbackSquare { Bounds.IsEmpty: false } square: fills.Add((Brushes.White, square.Bounds)); break;
                     }
@@ -3677,12 +3681,31 @@ public sealed class SubtitleOverlay : Window
         if (plans.Length > 1) return target;
         var accepted = source;
         int steps = Math.Max(Math.Abs(target.X - source.X), Math.Abs(target.Y - source.Y));
+        bool horizontal = Math.Abs(target.X - source.X) >= Math.Abs(target.Y - source.Y);
+        int Span(int x, int y)
+        {
+            int span = 1;
+            for (int direction = -1; direction <= 1; direction += 2)
+                for (int distance = 1; ; distance++)
+                {
+                    token.ThrowIfCancellationRequested();
+                    sampleRow(1);
+                    if (!Covered(x + (horizontal ? 0 : direction * distance),
+                        y + (horizontal ? direction * distance : 0))) break;
+                    span++;
+                }
+            return span;
+        }
+        int previousSpan = Span(source.X, source.Y);
         // Do not cross an outline or neck to reach the centroid of a distant lobe.
         for (int step = 1; step <= steps; step++)
         {
             int x = source.X + (target.X - source.X) * step / steps, y = source.Y + (target.Y - source.Y) * step / steps;
             sampleRow(5);
             if (!Covered(x, y) || !Covered(x - 3, y) || !Covered(x + 3, y) || !Covered(x, y - 3) || !Covered(x, y + 3)) break;
+            int span = Span(x, y);
+            if (span < previousSpan) break;
+            previousSpan = span;
             accepted = new(x, y);
         }
         return accepted;
@@ -3968,7 +3991,8 @@ public sealed class SubtitleOverlay : Window
     private static bool LinesFitCover(TextBlock text, Drawing.Rectangle bounds, Drawing.Rectangle capture,
         SourceCoverPlan plan, SourceCoverPlan[] neighbors, double scaleX, double scaleY, double insetY,
         RenderWorkBudget workBudget, CancellationToken cancellationToken,
-        Func<Drawing.Rectangle, bool>? plainLine = null, double? measuredHeight = null, Dictionary<string, double>? widths = null)
+        Func<Drawing.Rectangle, bool>? plainLine = null, double? measuredHeight = null, Dictionary<string, double>? widths = null,
+        int clearance = 0)
     {
         // A bubble's rounded corners need not contain the empty corners of a centered text block.
         var lines = text.Text.Replace("\r", "").Split('\n');
@@ -3989,6 +4013,10 @@ public sealed class SubtitleOverlay : Window
             int left = bounds.Left + (bounds.Width - width) / 2 + (int)Math.Round(offset / scaleX);
             int top = bounds.Top + (int)Math.Floor((insetY + line * lineHeight) / scaleY);
             int bottom = bounds.Top + (int)Math.Ceiling((insetY + (line + 1) * lineHeight) / scaleY);
+            left -= clearance;
+            width += 2 * clearance;
+            top -= clearance;
+            bottom += clearance;
             if (plainLine is not null)
             {
                 if (!plainLine(new Drawing.Rectangle(left, top, width, bottom - top))) return false;

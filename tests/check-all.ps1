@@ -11,10 +11,10 @@ function Out([string]$project) { if ($OutRoot) { "--property:OutDir=$(Join-Path 
 # dotnet run ignores a redirected OutDir when choosing what to launch; build there and launch that assembly instead.
 function Run([string]$project, [string]$name, [string[]]$arguments, [switch]$NoBuild) {
     if (-not $OutRoot) {
-        if ($NoBuild) { & $Dotnet run --project $project -c Release --no-build -- @arguments } else { & $Dotnet run --project $project -c Release -- @arguments }
+        if ($NoBuild) { & $Dotnet run --project $project -c Release --no-build -- @arguments } else { & $Dotnet run --project $project -c Release -p:UseSharedCompilation=false -- @arguments }
         return
     }
-    if (-not $NoBuild) { & $Dotnet build $project -c Release --nologo -v q (Out $name); if ($LASTEXITCODE -ne 0) { return } }
+    if (-not $NoBuild) { & $Dotnet build $project -c Release --nologo -v q -p:UseSharedCompilation=false (Out $name); if ($LASTEXITCODE -ne 0) { return } }
     & $Dotnet (Join-Path (Join-Path $OutRoot $name) ([IO.Path]::GetFileNameWithoutExtension($project) + ".dll")) @arguments
 }
 function Step([string]$name, [scriptblock]$body) {
@@ -25,7 +25,7 @@ function Step([string]$name, [scriptblock]$body) {
     $results[$name] = if ($LASTEXITCODE -eq 0) { "pass" } else { "FAIL ($LASTEXITCODE) see $log" }
     Write-Host ("{0,-22} {1} {2:n1}s" -f $name, $results[$name], $watch.Elapsed.TotalSeconds)
 }
-Step build { & $Dotnet build src/Translumo/Translumo.csproj -c Release --nologo (Out app) }
+Step build { & $Dotnet build src/Translumo/Translumo.csproj -c Release --nologo -p:UseSharedCompilation=false (Out app) }
 Step overlay { Run tests/overlay/OverlayCheck.csproj overlay @() }
 Step overlay-vertical { Run tests/overlay/OverlayCheck.csproj overlay @("--vertical") -NoBuild }
 Step layout-hold { Run tests/layout-hold/LayoutHoldCheck.csproj layout-hold @() }

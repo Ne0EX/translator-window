@@ -23,8 +23,8 @@ CANONICAL_CONTEXT_TOKENS = 2048
 
 LANGUAGES = {'ja': 'Japanese', 'ko': 'Korean', 'en': 'English', 'th': 'Thai'}
 # Thai manga excludes source scripts and accented Latin leakage while retaining ASCII names and handles.
-THAI_MANGA_GRAMMAR_REVISION = 'thai-manga-v3'
-THAI_MANGA_GRAMMAR = r'root ::= [^\u00c0-\u024f\u1e00-\u1eff\u3000-\u303f\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]+'
+THAI_MANGA_GRAMMAR_REVISION = 'thai-manga-v4'
+THAI_MANGA_GRAMMAR = r'root ::= [^\u00c0-\u024f\u0300-\u036f\u1e00-\u1eff\u3000-\u303f\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]+'
 
 
 class Translator:

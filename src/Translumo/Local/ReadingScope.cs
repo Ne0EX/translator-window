@@ -22,7 +22,7 @@ internal interface IReadingScopeProvider
 
 internal static class ReadingScope
 {
-    // A large image is page evidence; a canvas beside it may be absent from accessibility entirely.
+    // A large image is page evidence; a separate graphics group can establish a mixed canvas reader.
     internal const double PageShare = 0.4;
     internal const int MinImageSide = 200;
 
@@ -49,14 +49,22 @@ internal static class ReadingScope
         var view = Rectangle.Intersect(document.Bounds, frame);
         // A truncated read may have missed the story's images; the document alone still removes browser chrome.
         if (!complete) return new[] { view };
-        var images = Descendants(document).Where(node => node.ControlType == "Image" && !node.Offscreen
+        var content = Descendants(document).ToArray();
+        var images = content.Where(node => node.ControlType == "Image" && !node.Offscreen
                 && Math.Min(node.Bounds.Width, node.Bounds.Height) >= MinImageSide && node.Bounds.IntersectsWith(view))
             .ToArray();
         // Without a page-sized image (canvas readers, only ads) the story may be elsewhere in the document.
         bool page = images.Any(node => node.Bounds.Height >= document.Bounds.Height * PageShare
             || node.Bounds.Width >= document.Bounds.Width * PageShare);
         var mask = images.Select(node => Rectangle.Intersect(node.Bounds, view)).Distinct().ToArray();
-        return page && UnionArea(mask) >= Area(view) * .65 ? mask : new[] { view };
+        long largestImage = mask.Select(Area).DefaultIfEmpty().Max();
+        bool canvas = content.Any(node => node.ControlType is "Canvas" or "Custom" or "Group" && !node.Offscreen
+            && Math.Min(node.Bounds.Width, node.Bounds.Height) >= MinImageSide
+            && !Descendants(node).Any(images.Contains)
+            && Area(Rectangle.Intersect(node.Bounds, view)) >= largestImage / 2
+            && UnionArea(mask.Select(image => Rectangle.Intersect(image, node.Bounds)).Where(area => !area.IsEmpty).ToArray())
+                * 2 < Area(Rectangle.Intersect(node.Bounds, view)));
+        return page && !canvas ? mask : new[] { view };
     }
 
     /// <summary>Drops capture-local regions outside the desktop scope; a passage stays whole if any part is inside.</summary>
@@ -136,7 +144,9 @@ internal sealed class UiaReadingScope : IReadingScopeProvider
         var request = new CacheRequest { TreeScope = TreeScope.Subtree, AutomationElementMode = AutomationElementMode.None,
             TreeFilter = new OrCondition(
                 new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document),
-                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Image)) };
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Image),
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Group),
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Custom)) };
         request.Add(AutomationElement.ControlTypeProperty);
         request.Add(AutomationElement.BoundingRectangleProperty);
         request.Add(AutomationElement.IsOffscreenProperty);
