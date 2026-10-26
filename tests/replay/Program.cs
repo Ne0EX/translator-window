@@ -1974,9 +1974,11 @@ internal static partial class Program
                 RegionId = processingRegions.FirstOrDefault(region => SameSourceText(region.RecognizedText, passage.SourceText))?.Id
             }).ToArray(), false, false, detected ?? Array.Empty<Box>(), AutoStyle: input.AutoStyle);
         ReplayResult result;
+        var placementTrace = diagnostics is null ? null : new List<string>();
         _processingMeasurement?.Begin("replay-call");
         var layoutClock = System.Diagnostics.Stopwatch.StartNew();
-        try { result = Replay(fixture, frame, canonical: canonical, observedRegions: regions); _processingMeasurement?.End("replay-call", true); }
+        try { result = Replay(fixture, frame, canonical: canonical, observedRegions: regions,
+            placementTrace: placementTrace is null ? null : placementTrace.Add); _processingMeasurement?.End("replay-call", true); }
         catch (SubtitleLayoutException error)
         {
             _processingMeasurement?.End("replay-call", false);
@@ -1984,6 +1986,11 @@ internal static partial class Program
             WriteFailureDiagnostics(diagnostics, input, frame, detected, regions, translations,
                 "caption-placement", error);
             throw;
+        }
+        finally
+        {
+            if (placementTrace is not null)
+                File.WriteAllLines(Path.Combine(diagnostics!, input.Id + ".placement-trace.txt"), placementTrace);
         }
         layoutClock.Stop();
         _processingMeasurement?.End("processing", true);

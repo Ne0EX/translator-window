@@ -3,6 +3,7 @@
 import argparse
 import io
 import json
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -14,7 +15,7 @@ import urllib.parse
 
 import native_server
 from native_server import NativeServer, NativeServerError
-from worker import Translator, serve
+from worker import THAI_MANGA_GRAMMAR, Translator, serve
 
 
 def command(model):
@@ -543,9 +544,16 @@ def main():
 
 
 def check_manga_output_language():
+    allowed = re.compile(THAI_MANGA_GRAMMAR.split('::=', 1)[1].strip())
+    for start, end in ((0x00c0, 0x024f), (0x1e00, 0x1eff)):
+        assert all(allowed.fullmatch(chr(code)) is None for code in range(start, end + 1))
+    assert allowed.fullmatch(''.join(chr(code) for code in range(32, 127)))
+    assert allowed.fullmatch('ไทย “ASCII @name 123”♥')
+    assert all(allowed.fullmatch(char) is None for char in '。「」〜あア漢한')
     class Native:
         def tokenize(self, text): return [1, 2]
         def complete_many(self, jobs, grammar=None):
+            assert grammar is None or grammar == THAI_MANGA_GRAMMAR
             for key, _, _ in jobs:
                 yield key, 'กด “ชอบ♥”' if grammar else 'กด “いいね♥”'
 
@@ -570,7 +578,7 @@ def check_manga_output_language():
     probe.cache.clear()
     with mock.patch.dict(sys.modules, {'llama_cpp': types.SimpleNamespace(LlamaGrammar=Grammar)}):
         probe.translate(request)
-    assert len(captured) == 1 and '\\u3040-\\u30ff' in captured[0]
+    assert captured == [THAI_MANGA_GRAMMAR]
     print('PASS: Japanese manga to Thai constrains both native and legacy generation before caching; normal text stays unchanged.')
 
 
@@ -628,6 +636,8 @@ def check_canonical_protocol():
             assert proof['finishReason'] == 'stop' and proof['promptTokens'] + output_limit <= 2048
             assert len(proof['configurationIdentity']) == 64
         original_identity = probe.reply_metadata[0]['configurationIdentity']
+        with mock.patch('worker.THAI_MANGA_GRAMMAR_REVISION', 'thai-manga-v2'):
+            assert probe._configuration_identity() != original_identity, 'Old grammar must not reuse canonical translations'
         probe.translate(request)
         assert len(native.calls) == 6, 'Worker canonical cache must be disabled; host owns cancellation-safe reuse'
         output = io.StringIO()
