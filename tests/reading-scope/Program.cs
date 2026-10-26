@@ -52,9 +52,10 @@ var reader = Browser(Node("Group", 1065, 189, 1689, 1200,
         Node("Image", pages[1].X, pages[1].Y, pages[1].Width, pages[1].Height)),
     Node("Button", 1800, 1400, 60, 40, Node("Image", 1805, 1405, 24, 24)), thumbnail);
 var imageScope = ReadingScope.Resolve(reader, true, window);
-Require(imageScope!.SequenceEqual(new[] { document }),
-    "Images covering a minority of the document cannot establish where all source content is.");
-Census("images", imageScope, false);
+Require(imageScope!.SequenceEqual(new[] { new Rectangle(1065, 189, 845, 1200),
+        new Rectangle(1910, 189, 844, 1200), new Rectangle(1172, 1672, 364, 202) }),
+    "A spread on a wide display must use its images even when they occupy less than 65% of the document.");
+Census("images", imageScope, true);
 
 var mixed = Browser(new ScopeNode("Group", pages[0], Array.Empty<ScopeNode>()),
     new ScopeNode("Image", pages[1], Array.Empty<ScopeNode>()), thumbnail);
@@ -63,10 +64,22 @@ Require(mixedScope!.SequenceEqual(new[] { document }),
     "A canvas story beside a promotion image must keep the document, not mask the story.");
 Census("mixed", mixedScope, false);
 Require(ReadingScope.Resolve(Browser(new ScopeNode("Image", pages[1], Array.Empty<ScopeNode>())), true, window)!
-        .SequenceEqual(new[] { document }), "A canvas omitted by accessibility must also survive a lone promotion image.");
+        .SequenceEqual(new[] { new Rectangle(1910, 189, 844, 1200) }),
+    "A portrait image alone is positive page evidence even on a wide document.");
+foreach (string graphicsType in new[] { "Canvas", "Custom", "Group" })
+{
+    var canvasAndPromo = Browser(Node(graphicsType, 1065, 189, 845, 1200),
+        Node("Image", 2300, 200, 600, 900));
+    Require(ReadingScope.Resolve(canvasAndPromo, true, window)!.SequenceEqual(new[] { new Rectangle(0, 188, 3840, 1900) }),
+        $"An unmasked {graphicsType} beside a page-sized promotion must keep the canvas story.");
+    var canvasWithIcon = Browser(Node(graphicsType, 1065, 189, 845, 1200, Node("Image", 1100, 200, 24, 24)),
+        Node("Image", 2300, 200, 600, 900));
+    Require(ReadingScope.Resolve(canvasWithIcon, true, window)!.SequenceEqual(new[] { new Rectangle(0, 188, 3840, 1900) }),
+        $"A small toolbar icon inside {graphicsType} cannot mask its canvas story to the neighbouring promotion.");
+}
 var duplicated = Browser(Enumerable.Range(0, 5).Select(_ => Node("Image", 0, 188, 1920, 1900)).ToArray());
-Require(ReadingScope.Resolve(duplicated, true, window)!.SequenceEqual(new[] { document }),
-    "Nested or duplicate image coverage must count once, not manufacture a majority.");
+Require(ReadingScope.Resolve(duplicated, true, window)!.SequenceEqual(new[] { new Rectangle(0, 188, 1920, 1900) }),
+    "Duplicate images must produce one page mask.");
 
 // Canvas reader: no image nodes, so only browser chrome is removed.
 var canvas = Browser(Node("Group", 1065, 189, 1689, 1200), Node("Button", 1800, 1400, 60, 40));
@@ -101,22 +114,24 @@ var tabs = Node("Window", 0, 0, 3840, 2088,
     new ScopeNode("Document", document, true, new[] { Node("Image", 0, 200, 1000, 1500) }),
     Node("Document", document.X, document.Y, document.Width, document.Height,
         Node("Image", 1000, 200, 800, 1300), Node("Document", 2000, 200, 800, 1000, Node("Image", 2000, 200, 800, 1000))));
-Require(ReadingScope.Resolve(tabs, true, window)!.SequenceEqual(new[] { document }),
-    "Sparse images in the active document, including framed ones, must keep document scope.");
+Require(ReadingScope.Resolve(tabs, true, window)!.SequenceEqual(new[] { new Rectangle(1000, 200, 800, 1300),
+        new Rectangle(2000, 200, 800, 1000) }),
+    "Images in the active document, including framed ones, give the page mask.");
 
 // Nested and overlapping images, and a page partly scrolled out: the visible part only, judged by its full size.
 var overlapping = Browser(Node("Image", 1000, 100, 900, 1300, Node("Image", 1200, 300, 300, 300)),
     Node("Image", 1700, 1000, 900, 1400));
 var overlapScope = ReadingScope.Resolve(overlapping, true, window)!;
-Require(overlapScope.SequenceEqual(new[] { document }), "Sparse overlapping images must keep document scope.");
+Require(overlapScope.SequenceEqual(new[] { new Rectangle(1000, 188, 900, 1212),
+    new Rectangle(1200, 300, 300, 300), new Rectangle(1700, 1000, 900, 1088) }),
+    "Overlapping images must keep their visible page extents.");
 var probe = new[] {
     new TextRegion("on overlapping pages", new Rectangle(1850, 1300, 100, 200)),
     new TextRegion("between pages", new Rectangle(2000, 400, 300, 60)),
     new TextRegion("edge lettering", new Rectangle(1865, 600, 100, 100)),
     new TextRegion("passage head", new Rectangle(1100, 400, 50, 200), "p", 0, 2),
     new TextRegion("passage tail outside", new Rectangle(2700, 400, 50, 200), "p", 1, 2) };
-var probeKept = ReadingScope.Keep(probe, new[] { new Rectangle(1000, 188, 900, 1212),
-    new Rectangle(1200, 300, 300, 300), new Rectangle(1700, 1000, 900, 1088) }, window);
+var probeKept = ReadingScope.Keep(probe, overlapScope, window);
 Require(probeKept.Select(region => region.Text).SequenceEqual(new[] { "on overlapping pages", "edge lettering", "passage head", "passage tail outside" }),
     "UI between images must drop while edge lettering and whole passages stay.");
 
@@ -143,7 +158,9 @@ Require(await hung.ScopeAsync(window, CancellationToken.None) is null && watch.E
 Require(await hung.ScopeAsync(window, CancellationToken.None) is null && reads == 1, "A hung read must not be stacked with another.");
 release.Set();
 await Task.Delay(100);
-Require((await hung.ScopeAsync(window, CancellationToken.None))!.SequenceEqual(new[] { document }) && reads == 2, "A finished read must allow the next.");
+Require((await hung.ScopeAsync(window, CancellationToken.None))!.SequenceEqual(new[] {
+    new Rectangle(1065, 189, 845, 1200), new Rectangle(1910, 189, 844, 1200), new Rectangle(1172, 1672, 364, 202) })
+    && reads == 2, "A finished read must allow the next.");
 var failing = new UiaReadingScope(1, _ => throw new System.Runtime.InteropServices.COMException("element gone"));
 Require(await failing.ScopeAsync(window, CancellationToken.None) is null, "An accessibility error must fail open.");
 using var canceled = new CancellationTokenSource();

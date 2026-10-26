@@ -545,10 +545,13 @@ def main():
 
 def check_manga_output_language():
     allowed = re.compile(THAI_MANGA_GRAMMAR.split('::=', 1)[1].strip())
-    for start, end in ((0x00c0, 0x024f), (0x1e00, 0x1eff)):
+    for start, end in ((0x00c0, 0x024f), (0x0300, 0x036f), (0x1e00, 0x1eff)):
         assert all(allowed.fullmatch(chr(code)) is None for code in range(start, end + 1))
     assert allowed.fullmatch(''.join(chr(code) for code in range(32, 127)))
     assert allowed.fullmatch('ไทย “ASCII @name 123”♥')
+    assert allowed.fullmatch('gi\u0300') is None
+    assert allowed.fullmatch('gi\u034f\u036f') is None
+    assert allowed.fullmatch('กี่ น้ำ Thai gi') is not None
     assert all(allowed.fullmatch(char) is None for char in '。「」〜あア漢한')
     class Native:
         def tokenize(self, text): return [1, 2]

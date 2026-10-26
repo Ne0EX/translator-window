@@ -40,6 +40,28 @@ def resolve_detector_model(model):
     return model
 
 
+def same_strip_lettering(image, candidate, existing):
+    shared = overlap(candidate, existing)
+    smaller = min(candidate[2]*candidate[3], existing[2]*existing[3])
+    if shared > .8*smaller:
+        return True
+    if shared < .6*smaller:
+        return False
+    x, y, width, height = candidate
+    ox, oy, ow, oh = existing
+    left, top = min(x, ox), min(y, oy)
+    right, bottom = max(x+width, ox+ow), max(y+height, oy+oh)
+    gray = image[top:bottom, left:right].min(axis=2)
+    _, ink = cv2.threshold(gray, 0, 1, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    if ink.sum() > ink.size/2:
+        ink = 1-ink
+    candidate_ink = np.count_nonzero(ink[y-top:y+height-top, x-left:x+width-left])
+    shared_ink = np.count_nonzero(ink[max(y, oy)-top:min(y+height, oy+oh)-top,
+                                    max(x, ox)-left:min(x+width, ox+ow)-left])
+    # Padding may disagree while the strip contributes no new lettering to the full-context box.
+    return candidate_ink >= 4 and shared_ink >= .9*candidate_ink
+
+
 class Detector:
     def __init__(self, model):
         self.full_model_path = str(model)
@@ -70,8 +92,8 @@ class Detector:
                         continue  # A clipped strip-edge box must be supplied by the overlapping strip.
                     candidate = dict(region, x=region['x'] + left)
                     box = [candidate[key] for key in ('x', 'y', 'width', 'height')]
-                    if not any(overlap(box, [other[key] for key in ('x', 'y', 'width', 'height')])
-                               > .8 * min(box[2] * box[3], other['width'] * other['height']) for other in regions):
+                    if not any(same_strip_lettering(image, box,
+                               [other[key] for key in ('x', 'y', 'width', 'height')]) for other in regions):
                         regions.append(candidate)
         try:
             recovered = self.refine_regions(image, regions)
@@ -1306,8 +1328,12 @@ def recover_lobe_lettering(image, region, silhouette, x0, y0, regions):
         if any(left < other['x']+other['width'] and right > other['x']
                and top < other['y']+other['height'] and bottom > other['y'] for other in regions):
             continue
-        # Small hollow marks are decoration; repeated compact dots can form a lettering run.
-        if max(bw, bh) <= max(12, min(width, height)/4) and (area < .55*bw*bh or min(bw, bh) < .5*max(bw, bh)):
+        # Without OCR proof, only symmetric compact punctuation dots qualify; hearts and drops are artwork.
+        blob = ink[by:by+bh, bx:bx+bw]
+        if (max(bw, bh) > max(4, min(width, height)/4) or area < .65*bw*bh
+                or min(bw, bh) < .75*max(bw, bh)
+                or np.count_nonzero(blob != blob[::-1]) > .2*area
+                or np.count_nonzero(blob != blob[:, ::-1]) > .2*area):
             continue
         if bx < 2 or by < 2 or bx+bw+2 > ink.shape[1] or by+bh+2 > ink.shape[0]:
             continue
@@ -1322,7 +1348,19 @@ def recover_lobe_lettering(image, region, silhouette, x0, y0, regions):
                     or (blob[1] < other[3] and other[1] < blob[3] and blob[0] <= other[2]+reach and other[0] <= blob[2]+reach))
         near = [group for group in groups if any(nearby(other) for other in group)]
         groups = [group for group in groups if group not in near] + [[blob] + [other for group in near for other in group]]
-    recovered = [blob for group in groups if len(group) >= 3 for blob in group]
+    recovered = []
+    for group in groups:
+        if not 3 <= len(group) <= 12:
+            continue
+        sizes = np.asarray([(right-left, bottom-top) for left, top, right, bottom in group])
+        centers = np.asarray([((left+right)/2, (top+bottom)/2) for left, top, right, bottom in group])
+        along = int(np.argmax(np.ptp(centers, axis=0)))
+        gaps = np.diff(np.sort(centers[:, along]))
+        if (np.any(sizes.max(axis=0) > 1.5*sizes.min(axis=0))
+                or np.ptp(centers[:, 1-along]) > .5*np.median(sizes[:, 1-along])
+                or gaps.min() < 1.4*sizes[:, along].max() or gaps.max() > 1.5*gaps.min()):
+            continue
+        recovered.extend(group)
     if not recovered:
         return None
     left, top = min(x, min(box[0] for box in recovered)), min(y, min(box[1] for box in recovered))
@@ -1900,7 +1938,7 @@ def start_reader(stream, stop):
     def read():
         try:
             for line in stream:
-                if line.strip() == '{"unload":true}':
+                if line.strip() in ('{"unload":true}', '{"cancel":true}'):
                     stop.set()
                 requests.put(line)
         finally:
@@ -1916,6 +1954,9 @@ def serve(requests, emit, handle, inpainting):
             return
         if line.strip() == '{"unload":true}':
             emit({"unloaded": inpainting.unload()})
+        elif line.strip() == '{"cancel":true}':
+            inpainting.stop.clear()
+            emit({"canceled": True})
         else:
             try:
                 reply = handle(line)

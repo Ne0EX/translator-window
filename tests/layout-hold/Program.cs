@@ -1629,25 +1629,59 @@ internal static class Program
 
     private static async Task CheckFrameValidation()
     {
+        using (var frozen = new Bitmap(640, 360, PixelFormat.Format32bppArgb))
+        {
+            using (var paint = Graphics.FromImage(frozen)) paint.Clear(Color.White);
+            var snapshot = (BitmapSource)typeof(LiveTranslationSession).GetMethod("Snapshot", BindingFlags.Static | BindingFlags.NonPublic)!
+                .Invoke(null, new object[] { frozen })!;
+            var evidence = new[] { new Rectangle(0, 0, 400, 190) };
+            var lettering = new[] { new Rectangle(200, 100, 150, 60) };
+            foreach (var (change, expected) in new[] {
+                (new Rectangle(10, 10, 12, 12), false), // Animation inside the large container.
+                (new Rectangle(500, 300, 12, 12), true), // New text outside all rejected evidence.
+                (new Rectangle(230, 130, 12, 12), true),
+                (new Rectangle(230, 130, 1, 1), false) })
+            {
+                using var current = (Bitmap)frozen.Clone();
+                using (var paint = Graphics.FromImage(current)) paint.FillRectangle(Brushes.Black, change);
+                Require(LiveTranslationSession.RetryLimitChanged(snapshot, current, evidence, lettering) == expected,
+                    $"Frozen-page change at {change} must release={expected}.");
+            }
+            using var newText = (Bitmap)frozen.Clone();
+            using (var paint = Graphics.FromImage(newText)) paint.FillRectangle(Brushes.Black, 500, 300, 12, 12);
+            Require(!LiveTranslationSession.RetryLimitChanged(snapshot, frozen, Array.Empty<Rectangle>(), Array.Empty<Rectangle>())
+                && LiveTranslationSession.RetryLimitChanged(snapshot, newText, Array.Empty<Rectangle>(), Array.Empty<Rectangle>()),
+                "An empty rejected result must stay frozen only until the frame meaningfully changes.");
+        }
         foreach (var (glyphChanged, independent) in new[] { (false, true), (true, true), (true, false) })
         {
             var overlay = new SubtitleOverlay();
             var statuses = new List<string>();
             using var cancellation = new CancellationTokenSource();
             int phase = 0;
+            bool outsideText = false;
             TaskCompletionSource? captured = null;
             ScreenCapture.Marker = independent ? 19 : 1;
+            SpatialOcr.FrameValidationEvidence = new Rectangle(0, 0, 400, 190);
             SpatialOcr.RecognizeCalls = 0;
             int scans = 0;
+            int backgroundFrame = 0;
             ScreenCapture.CaptureObserver = bitmap => {
                 if (Volatile.Read(ref phase) % 2 != 0)
                     bitmap.SetPixel(230, 130, glyphChanged ? Color.Black : Color.FromArgb(127, 254, 254, 254));
+                if (outsideText)
+                    using (var paint = Graphics.FromImage(bitmap)) paint.FillRectangle(Brushes.Black, 500, 300, 12, 12);
                 captured?.TrySetResult();
             };
             LocalTranslator.DeliverPassage = async (passage, progress) => {
                 await progress(passage);
                 if (passage.Translation.Source.SourceText != (independent ? "3" : "1")) return;
                 Interlocked.Increment(ref scans);
+                if (glyphChanged && !independent && scans == 1)
+                {
+                    ScreenCapture.BackgroundBounds = new Rectangle(10, 10, 80, 60);
+                    ScreenCapture.BackgroundProvider = () => Interlocked.Increment(ref backgroundFrame) % 2 == 0 ? 30 : 220;
+                }
                 var nextCapture = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 captured = nextCapture;
                 Interlocked.Increment(ref phase);
@@ -1670,24 +1704,29 @@ internal static class Program
                 {
                     await Until(() => statuses.Any(status => status.Contains("retry limit")), running);
                     int stopped = scans;
-                    int backgroundFrame = 0;
                     ScreenCapture.BackgroundProvider = () => Interlocked.Increment(ref backgroundFrame) % 2 == 0 ? 30 : 220;
                     await Task.Delay(1400);
                     var captions = ((Canvas)overlay.Content).Children.OfType<Border>()
                         .Select(border => (border.Child as TextBlock)?.Text).Where(text => text is not null).ToArray();
-                    Require(stopped == 3 && scans == stopped && overlay.IsVisible == independent
-                        && captions.SequenceEqual(independent ? new[] { "Recovered caption" } : Array.Empty<string>()),
-                        "One changed glyph pixel must reject its whole passage, retain only independent passages, and stop after two retries.");
+                    Require(stopped == 3 && scans == stopped && SpatialOcr.RecognizeCalls == 3 && overlay.IsVisible
+                        && captions.SequenceEqual(independent ? new[] { "Recovered caption" } : new[] { "First translated caption" }),
+                        "Container animation during processing must still stop after three scans and retain verified captions or the last complete result.");
+                    Require(statuses.Last() == (independent
+                        ? "Source pixels changed during processing; retry limit reached. Verified captions remain; watching for changes."
+                        : "Source pixels changed during processing; retry limit reached. Last complete result shown; current pixels are unverified. Watching for changes."),
+                        "The retry-limit status must distinguish verified captions from the unverified last complete result.");
                     ScreenCapture.BackgroundProvider = null;
                     LocalTranslator.DeliverPassage = null;
                     if (independent) ScreenCapture.IndependentSourceChanged = true;
-                    else Interlocked.Increment(ref phase);
+                    else outsideText = true;
                     await Until(() => statuses.Any(status => status.StartsWith(independent ? "3 translated blocks" : "1 translated blocks")), running);
                     if (independent)
                         Require(((Canvas)overlay.Content).Children.OfType<Border>()
                             .Any(border => border.Child is TextBlock { Text: "Read new" }),
                             "A changed retained passage must release the retry cap, run fresh OCR, and replace its stale caption.");
-                    Console.WriteLine($"PASS: changed glyph rejects its passage (independent={independent}), caps retries despite unrelated animation, then refreshes changed retained or rejected source.");
+                    else Require(SpatialOcr.RecognizeCalls == 4,
+                        "New text outside frozen evidence must release the cap and trigger exactly one fresh scan.");
+                    Console.WriteLine($"PASS: changed glyph rejects its passage (independent={independent}), retains captions with truthful status, caps container animation, then rescans changed lettering or new outside text.");
                 }
             }
             finally
@@ -1697,7 +1736,9 @@ internal static class Program
                 LocalTranslator.DeliverPassage = null;
                 ScreenCapture.CaptureObserver = null;
                 ScreenCapture.BackgroundProvider = null;
+                ScreenCapture.BackgroundBounds = new Rectangle(10, 10, 12, 12);
                 ScreenCapture.IndependentSourceChanged = false;
+                SpatialOcr.FrameValidationEvidence = null;
                 ScreenCapture.Marker = 1;
                 overlay.Close();
             }
@@ -1959,6 +2000,7 @@ namespace Translumo.Local
         public WorkerShutdown? Shutdown { get; private set; }
         public static List<string[]> KnownRequests { get; } = new();
         public static int RecognizeCalls;
+        public static Rectangle? FrameValidationEvidence;
         public static bool RedetectScrollRegion;
         public static TaskCompletionSource? FirstProgressiveChunk;
         public static TaskCompletionSource? NextProgressiveChunk;
@@ -2013,7 +2055,9 @@ namespace Translumo.Local
             LastBitmap = bitmap;
             Interlocked.Increment(ref RecognizeCalls);
             KnownRequests.Add(knownRegions.Select(region => region.Text).ToArray());
-            return Task.FromResult(((IReadOnlyList<TextRegion>)TextRegion.RetainVerifiedAssociations(Regions(bitmap), knownRegions), true));
+            var regions = Regions(bitmap).Select(region => FrameValidationEvidence is { } evidence && region.Bounds.Top < 180
+                ? region with { SourceEvidenceBounds = evidence } : region).ToArray();
+            return Task.FromResult(((IReadOnlyList<TextRegion>)TextRegion.RetainVerifiedAssociations(regions, knownRegions), true));
         }
         internal async Task<(IReadOnlyList<TextRegion> Regions, bool HasOcrInputProof)> RecognizeFrameProgressiveAsync(
             Bitmap bitmap, string language, CancellationToken token, IReadOnlyList<TextRegion> knownRegions,
