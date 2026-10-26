@@ -78,6 +78,7 @@ public sealed class LiveTranslationSession
         int resultMismatchRetries = 0;
         BitmapSource? retryLimitFrame = null;
         Rectangle[] retryLimitRegions = Array.Empty<Rectangle>();
+        Rectangle[] retryLimitTextRegions = Array.Empty<Rectangle>();
         Task<TranslatedFrame?>? pending = null;
         CancellationTokenSource? pendingCancellation = null;
         // The pending scan borrows its frame; it stays lastScanFrame afterwards unless that was replaced meanwhile.
@@ -209,8 +210,8 @@ public sealed class LiveTranslationSession
                             && (navigationAfterCapture.Generation != navigationGeneration || navigationAfterCapture.IsActive)) continue;
                         var hash = capture.Hash;
                         bool boundsChanged = previousHash is not null && bounds.Value != previousBounds;
-                        if (retryLimitFrame is not null && (boundsChanged || !FrameRegionsMatch(retryLimitFrame, bitmap,
-                                retryLimitRegions)))
+                        if (retryLimitFrame is not null && (boundsChanged || RetryLimitChanged(retryLimitFrame, bitmap,
+                                retryLimitRegions, retryLimitTextRegions)))
                         {
                             retryLimitFrame = null;
                             resultMismatchRetries = 0;
@@ -224,6 +225,12 @@ public sealed class LiveTranslationSession
                             ? stableRegions.Length == 0 || !RegionsMatch(bitmap, stableRegions, stableTranslation?.Frame)
                             : recognizedFrame is not null ? !RegionsMatch(bitmap, recognizedFrame.RegionFingerprints, recognizedFrame.Frame)
                             : pending is null || lastScanHash is not null && !hash.AsSpan().SequenceEqual(lastScanHash));
+                        var observedText = stableRegions ?? recognizedFrame?.RegionFingerprints;
+                        // Background animation must not turn a sub-threshold lettering change into navigation.
+                        if (textChanged && !boundsChanged && previousFrame is not null && observedText is { Length: > 0 }
+                            && !observedText.Any(region => MeaningfullyDifferent(previousFrame, bitmap,
+                                region: Rectangle.Intersect(new Rectangle(0, 0, bitmap.Width, bitmap.Height), region.Bounds))))
+                            textChanged = false;
                         if (retryLimitFrame is not null) textChanged = false;
                         // A small change (a flashing tab title, a blinking cursor) is not motion: scrolling or a page turn
                         // shifts the whole page. Shown captions stay; the background rescan picks up any real text change,
@@ -434,6 +441,7 @@ public sealed class LiveTranslationSession
                                 var evidence = Rectangle.Union(region.Bounds, region.SourceEvidenceBounds ?? region.Bounds);
                                 return index < result.OcrProofs.Length ? Rectangle.Union(evidence, result.OcrProofs[index].CropBounds) : evidence;
                             }).ToArray() ?? Array.Empty<Rectangle>();
+                            var resultTextBounds = result?.Regions.Select(region => region.Bounds).ToArray() ?? Array.Empty<Rectangle>();
                             if (result is not null && result.Version == _version && !resultMatches && result.Frame is not null)
                             {
                                 int expectedVersion = _version;
@@ -532,9 +540,20 @@ public sealed class LiveTranslationSession
                             {
                                 if (!resultMatches)
                                 {
-                                    stableRegions = null;
-                                    stableTranslation = null;
-                                    _overlay.Clear();
+                                    // Keep the completed page visible while retrying; its original proofs stay unverified.
+                                    try
+                                    {
+                                        if (!captionsSuppressedForMotion)
+                                        {
+                                            _overlay.Render(result.Bounds, result.Regions, result.Translations, style, padding,
+                                                result.Frame, source.Split('-', 2)[0] == "ja" && target == "th",
+                                                captionStyle: captionProfile, cancellationToken: token, canonicalPassages: result.CanonicalPassages);
+                                            _overlay.ConfirmRender();
+                                        }
+                                        stableTranslation = result;
+                                        stableRegions = FingerprintRegions(bitmap, result.Regions);
+                                    }
+                                    catch (SubtitleLayoutException) { _overlay.RestorePrevious(); }
                                 }
                                 if (!captionsSuppressedForMotion) motionTranslation = null;
                                 recognizedFrame = null;
@@ -549,8 +568,13 @@ public sealed class LiveTranslationSession
                                 {
                                     retryLimitFrame = Snapshot(bitmap);
                                     retryLimitRegions = resultEvidenceBounds;
+                                    retryLimitTextRegions = resultTextBounds;
                                     TraceFlicker("result-pixels-retry-limit");
-                                    _status("Source pixels changed during processing; retry limit reached. Verified captions remain; watching for changes.");
+                                    _status("Source pixels changed during processing; retry limit reached. "
+                                        + (stableTranslation?.TranslatedBlockCount > 0 && _overlay.IsVisible
+                                            ? resultMatches ? "Verified captions remain; watching for changes."
+                                                : "Last complete result shown; current pixels are unverified. Watching for changes."
+                                            : "No captions available; watching for changes."));
                                 }
                             }
                         }
@@ -1267,7 +1291,8 @@ public sealed class LiveTranslationSession
         && MeaningfullyDifferent(before, after, after.Width * after.Height / 10);
 
     // ponytail: Ignore fewer than 128 visibly changed pixels; lower this if tiny readable glyph edits are missed.
-    internal static bool MeaningfullyDifferent(Bitmap first, Bitmap second, int threshold = 128, Rectangle? region = null)
+    internal static bool MeaningfullyDifferent(Bitmap first, Bitmap second, int threshold = 128, Rectangle? region = null,
+        IReadOnlyList<Rectangle>? excluded = null)
     {
         if (first.Size != second.Size) return true;
         var bounds = region ?? new Rectangle(0, 0, first.Width, first.Height);
@@ -1287,6 +1312,16 @@ public sealed class LiveTranslationSession
             {
                 Marshal.Copy(IntPtr.Add(a.Scan0, y * a.Stride), left, 0, rowLength);
                 Marshal.Copy(IntPtr.Add(b.Scan0, y * b.Stride), right, 0, rowLength);
+                if (excluded is not null)
+                    foreach (var rectangle in excluded)
+                    {
+                        if (bounds.Y + y < rectangle.Top || bounds.Y + y >= rectangle.Bottom) continue;
+                        int start = Math.Max(bounds.Left, rectangle.Left) - bounds.Left;
+                        int end = Math.Min(bounds.Right, rectangle.Right) - bounds.Left;
+                        if (end <= start) continue;
+                        left.AsSpan(start * 4, (end - start) * 4).Clear();
+                        right.AsSpan(start * 4, (end - start) * 4).Clear();
+                    }
                 for (int x = 0; x < rowLength; x += 4)
                     if (Math.Abs(left[x] - right[x]) >= 16 || Math.Abs(left[x + 1] - right[x + 1]) >= 16
                         || Math.Abs(left[x + 2] - right[x + 2]) >= 16)
@@ -1352,6 +1387,17 @@ public sealed class LiveTranslationSession
         var image = new Rectangle(0, 0, current.Width, current.Height);
         return before.Size == current.Size && regions.All(region =>
             !MeaningfullyDifferent(before, current, 1, Rectangle.Intersect(image, region)));
+    }
+
+    internal static bool RetryLimitChanged(BitmapSource previous, Bitmap current,
+        IReadOnlyList<Rectangle> evidence, IReadOnlyList<Rectangle> lettering)
+    {
+        using var before = BitmapFromSnapshot(previous);
+        if (before.Size != current.Size) return true;
+        var image = new Rectangle(0, 0, current.Width, current.Height);
+        // Container animation cannot restart a frozen page; new lettering or content outside it can.
+        return lettering.Any(region => MeaningfullyDifferent(before, current, region: Rectangle.Intersect(image, region)))
+            || MeaningfullyDifferent(before, current, excluded: evidence);
     }
 
     private sealed record ScrollAnalysis(bool Equivalent, int Shift, Rectangle[] SourceBounds,

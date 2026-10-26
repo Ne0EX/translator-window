@@ -97,6 +97,19 @@ def check_wide_detection():
         duplicate = dict(existing, x=82, width=198)
         with patch.object(detector, '_detect_regions', side_effect=[[existing], [partial, duplicate], []]):
             assert detector.detect(image) == [existing, partial], 'Partial overlap is not proof that a new text block was detected already.'
+        existing = dict(x=100, y=20, width=100, height=100, vertical=True)
+        lettering = np.full((160, 3000, 3), 255, np.uint8)
+        lettering[40:90, 165:175] = 0
+        for left in (140, 135, 125):  # 60%, 65% and 75% smaller-box overlap, identical lettering.
+            shifted = dict(existing, x=left)
+            with patch.object(detector, '_detect_regions', side_effect=[[existing], [shifted], []]):
+                assert detector.detect(lettering) == [existing], 'Padding differences must not duplicate lettering.'
+        shifted = dict(existing, x=140)
+        with patch.object(detector, '_detect_regions', side_effect=[[existing], [shifted], []]):
+            assert detector.detect(255-lettering) == [existing], 'Light lettering uses the same agreement test.'
+        lettering[40:90, 220:230] = 0
+        with patch.object(detector, '_detect_regions', side_effect=[[existing], [shifted], []]):
+            assert detector.detect(lettering) == [existing, shifted], 'A strip with new lettering must survive.'
     print('PASS: wide captures recover small text once, preserve full-context blocks and map overlapping strips without source changes.')
 
 
@@ -478,8 +491,25 @@ def check_missing_lobe_lettering():
         sweat[top:top+5, 229] = 0
     opened = image.copy()
     opened[:95, 215:225] = 255
-    for control in (outside, lone, attached, sweat, opened):
+    tone = empty.copy()
+    for top in range(95, 132, 7):
+        for left in (211, 218, 225):
+            tone[top:top+3, left:left+3] = 0
+    hearts = empty.copy()
+    drops = empty.copy()
+    large_marks = empty.copy()
+    for top in (80, 104, 128):
+        cv2.circle(hearts, (223, top+2), 2, (0, 0, 0), -1)
+        cv2.circle(hearts, (227, top+2), 2, (0, 0, 0), -1)
+        cv2.fillPoly(hearts, [np.array([[221, top+3], [229, top+3], [225, top+9]])], (0, 0, 0))
+        cv2.fillPoly(drops, [np.array([[225, top], [221, top+8], [225, top+11], [229, top+8]])], (0, 0, 0))
+        large_marks[top:top+17, 216:233] = 0
+    for control in (outside, lone, attached, sweat, opened, tone, hearts, drops, large_marks):
         assert len(worker.visual_regions(control, [region])) == 1, 'Unqualified marks must not create a lobe.'
+    irregular = empty.copy()
+    for top in (80, 87, 100, 107):
+        irregular[top:top+3, 225:228] = 0
+    assert len(worker.visual_regions(irregular, [region])) == 1, 'Scattered dots are not punctuation.'
     known = dict(x=225, y=95, width=3, height=38)
     independent = worker.visual_regions(image, [region, known])
     assert len(independent) == 2 and not any('passageId' in block for block in independent), independent
@@ -1359,6 +1389,70 @@ def check_inpaint_only():
     print('PASS: inpaint-only validates flags and known regions, preserves source order/evidence, skips OCR, and leaves Fast unchanged.')
 
 
+def check_warm_inpainting():
+    import io
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import Mock, patch
+    import numpy as np
+    import worker
+
+    class JsonStream(io.StringIO):
+        def reconfigure(self, **kwargs):
+            pass
+
+    encoded = base64.b64encode(worker.cv2.imencode('.png', np.full((64, 64, 3), 255, np.uint8))[1]).decode('ascii')
+    warm = dict(image=encoded, language='ja', warm=True)
+    recognize = Mock(return_value=[''])
+    model = SimpleNamespace(patches=Mock(side_effect=AssertionError('Warmup has no lettering to patch.')))
+    loader = Mock(return_value=model)
+    with tempfile.NamedTemporaryFile() as weights:
+        owner = worker.Inpainting(weights.name, 'cpu', threading.Event())
+        def run(requests):
+            replies = JsonStream()
+            with patch.object(sys, 'argv', ['worker.py', '--model', 'unused']), \
+                    patch.object(sys, 'stdin', JsonStream(''.join(json.dumps(request)+'\n' for request in requests))), \
+                    patch.object(sys, 'stdout', replies), \
+                    patch.object(worker, 'Detector', return_value=SimpleNamespace(detect=lambda _: [])), \
+                    patch.object(worker, 'Inpainting', return_value=owner), \
+                    patch.dict(sys.modules, {'inpainter': SimpleNamespace(Inpainter=loader), 'torch': None,
+                        'manga_recognizer': SimpleNamespace(MangaRecognizer=lambda *a, **k: SimpleNamespace(recognize=recognize))}):
+                worker.main()
+            return [json.loads(line) for line in replies.getvalue().splitlines()]
+
+        assert run([warm]) == [{'regions': [], 'reused': 0}]
+        assert loader.call_count == 0 and owner.model is None, 'Fast warmup must not load LaMa.'
+        assert run([dict(warm, inpaint=True), dict(warm, inpaint=True)]) == [
+            {'regions': [], 'reused': 0}, {'regions': [], 'reused': 0}]
+        assert loader.call_count == 1 and owner.model is model, 'Best warmup must load and reuse LaMa before a page.'
+        assert recognize.call_count == 3
+    print('PASS: Best warmup preloads LaMa once before any page; Fast warmup keeps it unloaded.')
+
+
+def check_cancel_protocol():
+    import io
+    import threading
+    import worker
+
+    stop = threading.Event()
+    owner = worker.Inpainting('unused', 'cpu', stop)
+    model = owner.model = object()
+    owner.cache['kept'] = 'patch'
+    replies = []
+    def handle(line):
+        if line == 'page\n':
+            assert stop.wait(5)
+            raise worker.Cancelled()
+        assert line == 'next\n' and not stop.is_set()
+        assert owner.model is model and owner.cache == {'kept': 'patch'}
+        return {'regions': [], 'reused': 0}
+    worker.serve(worker.start_reader(io.StringIO('page\n{"cancel":true}\nnext\n'), stop),
+                 replies.append, handle, owner)
+    assert replies == [{'error': 'cancelled'}, {'canceled': True}, {'regions': [], 'reused': 0}]
+    assert owner.model is model and owner.cache == {'kept': 'patch'} and not stop.is_set()
+    print('PASS: cooperative cancellation acknowledges after the page and reuses the loaded model/cache on the next page.')
+
+
 def check_unload_protocol():
     import io
     import threading
@@ -1660,6 +1754,8 @@ def main():
         check_stepped_lobes()
         check_patch_outcomes()
         check_inpaint_only()
+        check_warm_inpainting()
+        check_cancel_protocol()
         check_unload_protocol()
         check_ownership()
         check_inpainting()

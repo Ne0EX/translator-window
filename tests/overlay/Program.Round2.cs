@@ -46,6 +46,8 @@ internal static partial class Program
         CheckContainerFringe();
         CheckColoredFrame();
         CheckContourAnchor();
+        CheckPendingNeighbourCover();
+        CheckPassageClearance();
         CheckLargeFreeLabel(automatic);
         Console.WriteLine("PASS round-2: decided-cover contrast, smooth dark band, texture rejection and closed container protection.");
     }
@@ -119,6 +121,22 @@ internal static partial class Program
         Array.Fill(mask, false);
         Require(SubtitleOverlay.ContourAnchor(new[] { Plan() }, area, area, source, _ => { }, default) == source,
             "Missing contour evidence keeps the Japanese-box anchor.");
+        var neckArea = new Drawing.Rectangle(0, 0, 240, 120);
+        var neckMask = new bool[240 * 120];
+        for (int y = 0; y < 120; y++) for (int x = 0; x < 240; x++)
+            neckMask[y * 240 + x] = x < 80 ? y is >= 20 and < 100 : x < 100 ? y is >= 50 and < 70 : true;
+        var neck = new SourceCoverPlan(SourceCoverClass.Plain, neckArea, neckArea, neckArea, neckMask,
+            new byte[neckMask.Length * 4], neckMask.Count(covered => covered));
+        Require(SubtitleOverlay.ContourAnchor(new[] { neck }, neckArea, neckArea, new Drawing.Point(60, 58), _ => { }, default)
+                == new Drawing.Point(79, 58),
+            "A wide traversable neck must stop the anchor where its lobe narrows, before reaching the neck's centre.");
+        var uprightArea = new Drawing.Rectangle(0, 0, 120, 240);
+        var uprightMask = new bool[120 * 240];
+        for (int y = 0; y < 240; y++) for (int x = 0; x < 120; x++) uprightMask[y * 120 + x] = neckMask[x * 240 + y];
+        var upright = new SourceCoverPlan(SourceCoverClass.Plain, uprightArea, uprightArea, uprightArea, uprightMask,
+            new byte[uprightMask.Length * 4], uprightMask.Count(covered => covered));
+        Require(SubtitleOverlay.ContourAnchor(new[] { upright }, uprightArea, uprightArea, new Drawing.Point(58, 60), _ => { }, default)
+                == new Drawing.Point(58, 79), "The same narrowing rule must protect a vertical balloon neck.");
         const string compound = "พระมหากษัตริย์";
         var relaxed = SubtitleOverlay.ThaiWords(compound, allowCompoundBreaks: true);
         Require(string.Concat(relaxed) == compound && relaxed.Length > 1
@@ -126,6 +144,80 @@ internal static partial class Program
             "A narrow balloon can expose penalised dictionary breaks without changing its Thai compound.");
         Require(SubtitleOverlay.ThaiWords(compound, new[] { compound }, allowCompoundBreaks: true).SequenceEqual(new[] { compound }),
             "Emergency compound breaks must preserve protected target units.");
+    }
+
+    private static void CheckPendingNeighbourCover()
+    {
+        const int width = 240, height = 240;
+        var pixels = Enumerable.Repeat((byte)255, width * height * 4).ToArray();
+        void Ink(int left, int top, int right, int bottom)
+        {
+            for (int y = top; y < bottom; y++) for (int x = left; x < right; x++)
+            { int at = (y * width + x) * 4; pixels[at] = pixels[at + 1] = pixels[at + 2] = 0; }
+        }
+        Ink(84, 90, 92, 160);
+        Ink(133, 110, 140, 130);
+        var frame = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, pixels, width * 4);
+        frame.Freeze();
+        var overlay = new SubtitleOverlay();
+        try
+        {
+            var regions = new[] {
+                new TextRegion("ready", new Drawing.Rectangle(70, 70, 80, 100),
+                    TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation,
+                    MembershipConfidence: PassageMembershipConfidence.Confirmed, SourceEvidenceBounds: new Drawing.Rectangle(60, 60, 110, 130)),
+                new TextRegion("pending", new Drawing.Rectangle(130, 100, 20, 40),
+                    TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation,
+                    MembershipConfidence: PassageMembershipConfidence.Confirmed) };
+            overlay.Render(new Drawing.Rectangle(0, 0, width, height), regions,
+                new[] { "Ready", "" }, SubtitleStyle.Overwrite, 6, frame, allowMissingTranslations: true);
+            var covers = ((Canvas)overlay.Content).Children.OfType<Border>().Where(border => border.Child is null).ToArray();
+            Require(covers.Length == 1 && Equals(covers[0].Tag, 0),
+                $"Only the translated source has a painted cover: covers={covers.Length}, outcomes={string.Join(';', overlay.Outcomes)}.");
+            var cover = covers[0];
+            var dpi = VisualTreeHelper.GetDpi(overlay);
+            var desktop = System.Windows.Forms.SystemInformation.VirtualScreen;
+            var drawing = new DrawingVisual();
+            using (var context = drawing.RenderOpen()) context.DrawRectangle(cover.Background, null,
+                new Rect(Canvas.GetLeft(cover) * dpi.DpiScaleX + desktop.Left, Canvas.GetTop(cover) * dpi.DpiScaleY + desktop.Top,
+                    cover.Width * dpi.DpiScaleX, cover.Height * dpi.DpiScaleY));
+            var painted = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
+            painted.Render(drawing);
+            var result = new byte[pixels.Length]; painted.CopyPixels(result, width * 4, 0);
+            Require(result[(115 * width + 135) * 4 + 3] == 0 && result[(94 * width + 86) * 4 + 3] == 255,
+                "The ready cover must erase its own glyph and leave the overlapping pending neighbour's glyph uncovered.");
+            regions[0] = regions[0] with { Cover = RegionCover.Single(new CoverPart(new(0, 0, 80, 100), new(0, 0, 80, 100), new PatchState.Pending())) };
+            overlay.Render(new Drawing.Rectangle(0, 0, width, height), regions, new[] { "Ready", "" },
+                SubtitleStyle.Overwrite, 6, frame, allowMissingTranslations: true);
+            Require(((Canvas)overlay.Content).Children.OfType<Border>().Count(border => border.Child is null) == 0,
+                "An incomplete assessed cover cannot replace clipped lettering with a paper mask over a pending neighbour.");
+        }
+        finally { overlay.Close(); }
+        Require(SubtitleLayout.Excluding(new Drawing.Rectangle(130, 100, 20, 40), new Drawing.Rectangle(64, 64, 92, 112)).Length == 0,
+            "Placement obstacles still exclude the caption's own footprint, independently of cover safety.");
+    }
+
+    private static void CheckPassageClearance()
+    {
+        var area = new Drawing.Rectangle(0, 0, 100, 100);
+        var mask = new bool[100 * 100];
+        for (int y = 10; y < 90; y++) for (int x = 10; x < 90; x++) mask[y * 100 + x] = true;
+        var plan = new SourceCoverPlan(SourceCoverClass.Plain, area, area, area, mask, new byte[40000], 6400);
+        var budgetType = typeof(SubtitleOverlay).GetNestedType("RenderWorkBudget", System.Reflection.BindingFlags.NonPublic)!;
+        var budget = Activator.CreateInstance(budgetType, new object[] { 10000L })!;
+        var fit = typeof(SubtitleOverlay).GetMethod("LinesFitCover", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+        var text = new TextBlock { Text = "ink", FontSize = 16, Foreground = Brushes.Black };
+        bool Fits(Drawing.Rectangle bounds, int clearance) => (bool)fit.Invoke(null, new object?[] {
+            text, bounds, area, plan, Array.Empty<SourceCoverPlan>(), 1d, 1d, 0d, budget,
+            default(System.Threading.CancellationToken), null, 10d,
+            new System.Collections.Generic.Dictionary<string, double> { ["ink"] = 20 }, clearance })!;
+        Require(Fits(new Drawing.Rectangle(12, 20, 22, 10), 0)
+            && !Fits(new Drawing.Rectangle(12, 20, 22, 10), 3)
+            && Fits(new Drawing.Rectangle(13, 20, 22, 10), 3),
+            "A moved passage line needs three pixels of horizontal clearance, not merely covered ink.");
+        Require(!Fits(new Drawing.Rectangle(20, 12, 22, 10), 3)
+            && Fits(new Drawing.Rectangle(20, 13, 22, 10), 3),
+            "The passage clearance also protects the outline above the moved line.");
     }
 
     private static void CheckContainerPatch(CaptionStyleProfile automatic)
