@@ -16,6 +16,7 @@ import queue
 import re
 import sys
 import threading
+import time
 
 import cv2
 import numpy as np
@@ -75,11 +76,13 @@ class Detector:
                                       os.environ.get("LOCAL_OCR_DETECTOR_DEVICE", "cpu"))
         self.input_name = self.session.get_inputs()[0].name
 
-    def detect(self, image):
+    def detect(self, image, ownership=False):
         height, width = image.shape[:2]
         if min(height, width) < 4 or max(height, width) > 20000 or height * width > 100_000_000:
             raise ValueError("Image dimensions must be 4..20000 pixels and at most 100 megapixels.")
-        regions = self._detect_regions(image)
+        self.frame_segmentation = None
+        self.ownership_detection_seconds = 0
+        regions = self._detect_regions(image, ownership)
         if width > 2048:
             # Keep full-context paragraphs; overlapping strips recover lettering lost at desktop scale.
             count = (width + 2047) // 2048
@@ -110,7 +113,7 @@ class Detector:
             print(f"Narrow container recovery unavailable; keeping detected text: {error}", file=sys.stderr, flush=True)
             return recovered
 
-    def _detect_regions(self, image):
+    def _detect_regions(self, image, ownership=False):
         height, width = image.shape[:2]
         scale = 1024 / max(height, width)
         scaled_width, scaled_height = max(1, round(width * scale)), max(1, round(height * scale))
@@ -118,8 +121,25 @@ class Detector:
         canvas = np.zeros((1024, 1024, 3), dtype=np.uint8)
         canvas[:scaled_height, :scaled_width] = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
         blob = np.ascontiguousarray(canvas.transpose(2, 0, 1)[None], dtype=np.float32) / 255
+        predictions = None
+        if ownership:
+            started = time.perf_counter()
+            try:
+                if self.line_session is None:
+                    self.line_session = ort.InferenceSession(self.full_model_path, self.options,
+                                                            providers=["CPUExecutionProvider"])
+                blocks, seg = self.line_session.run(["blk", "seg"],
+                    {self.line_session.get_inputs()[0].name: blob})
+                predictions = blocks[0]
+                # Keep only the detector-sized plane; resize each bounded crop, never the entire 4K frame.
+                self.frame_segmentation = (seg[0, 0, :scaled_height, :scaled_width].copy(), width, height)
+            except Exception as error:
+                print(f"Ownership segmentation unavailable; keeping block detection: {error}", file=sys.stderr, flush=True)
+            finally:
+                self.ownership_detection_seconds = time.perf_counter() - started
         try:
-            predictions = self.session.run(["blk"], {self.input_name: blob})[0][0]
+            if predictions is None:
+                predictions = self.session.run(["blk"], {self.input_name: blob})[0][0]
         except Exception:
             if "CUDAExecutionProvider" not in self.session.get_providers():
                 raise
@@ -169,22 +189,6 @@ class Detector:
                 regions.append({"x": left, "y": top, "width": right - left, "height": bottom - top,
                                 "vertical": bool(box_height > box_width * 0.8)})
         return regions
-
-    def segmentation(self, image):
-        from ownership import REGION_PIXELS
-        height, width = image.shape[:2]
-        if min(height, width) < 3 or height * width > REGION_PIXELS:
-            raise ValueError("Ownership crop exceeds the region budget.")
-        scale = 1024 / max(height, width)
-        sw, sh = max(1, round(width * scale)), max(1, round(height * scale))
-        canvas = np.zeros((1024, 1024, 3), np.uint8)
-        canvas[:sh, :sw] = cv2.cvtColor(cv2.resize(image, (sw, sh)), cv2.COLOR_BGR2RGB)
-        tensor = np.ascontiguousarray(canvas.transpose(2, 0, 1)[None], dtype=np.float32) / 255
-        if self.line_session is None:
-            self.line_session = ort.InferenceSession(self.full_model_path, self.options,
-                                                    providers=["CPUExecutionProvider"])
-        seg = self.line_session.run(["seg"], {self.line_session.get_inputs()[0].name: tensor})[0][0, 0]
-        return cv2.resize(seg[:sh, :sw], (width, height))
 
     def refine_regions(self, image, regions, focused=False):
         # Narrow the existing text span rather than lowering the block cutoff
@@ -1874,6 +1878,9 @@ def classify_patch_need(image, regions):
 def attach_ownership(image, regions, candidates, detector, used=0, stop=None):
     from ownership import FRAME_PIXELS, REGION_PIXELS, ownership_mask, touches_edge
     height, width = image.shape[:2]
+    cache = getattr(detector, "ownership_cache", None)
+    if cache is None:
+        detector.ownership_cache = cache = {}
     for region in candidates:
         if stop is not None and stop.is_set():
             raise Cancelled()
@@ -1891,16 +1898,48 @@ def attach_ownership(image, regions, candidates, detector, used=0, stop=None):
         if used + w * h > FRAME_PIXELS:
             continue
         used += w * h
+        rotation = None
+        key = None
         try:
+            quad = region.get("sourceQuad")
+            if quad is not None:
+                dx, dy = np.asarray(quad[1]) - np.asarray(quad[0])
+                rotation = float(np.degrees(np.arctan2(dy, dx)))
             crop = image[top:bottom, left:right]
-            probability = detector.segmentation(crop)
             protected = []
             for other in regions:
                 if other is region:
                     continue
                 ox, oy, ow, oh = (other[key] for key in ("x", "y", "width", "height"))
-                protected.append((ox, oy, ow, oh))
+                if overlap((min(x, left), min(y, top), max(x + w, right) - min(x, left),
+                            max(y + h, bottom) - min(y, top)), (ox, oy, ow, oh)) > 0:
+                    protected.append((ox, oy, ow, oh))
+            geometry = (crop.shape, x - left, y - top, w, h,
+                        sorted((ox - left, oy - top, ow, oh) for ox, oy, ow, oh in protected))
+            key = hashlib.sha256(crop.tobytes() + repr(geometry).encode()).digest()
+            if key in cache:
+                detector.ownership_cache_hits = getattr(detector, "ownership_cache_hits", 0) + 1
+                png = cache[key][1]
+                if png is not None:
+                    region["ownership"] = {"png": png}
+                    region["maskKind"] = "glyph"
+                continue
+            frame = getattr(detector, "frame_segmentation", None)
+            if frame is None:
+                continue
+            probability, frame_width, frame_height = frame
+            if (frame_width, frame_height) != (width, height):
+                continue
+            scale_x, scale_y = width / probability.shape[1], height / probability.shape[0]
+            transform = np.float32([[scale_x, 0, (scale_x - 1) / 2 - left],
+                                    [0, scale_y, (scale_y - 1) / 2 - top]])
+            probability = cv2.warpAffine(probability, transform, (right - left, bottom - top),
+                                         flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            for ox, oy, ow, oh in protected:
                 probability[max(0, oy - top):max(0, oy + oh - top), max(0, ox - left):max(0, ox + ow - left)] = 0
+            if len(cache) >= 128 or sum(entry[0] for entry in cache.values()) + w * h > FRAME_PIXELS:
+                cache.clear()
+            cache[key] = (w * h, None)
             layers = ownership_mask(crop, probability)
             if layers is None:
                 continue
@@ -1916,14 +1955,15 @@ def attach_ownership(image, regions, candidates, detector, used=0, stop=None):
                 mask[max(0, oy-y):max(0, oy+oh-y), max(0, ox-x):max(0, ox+ow-x)] = 5
             encoded, png = cv2.imencode(".png", mask)
             if encoded:
-                region["ownership"] = {"png": base64.b64encode(png).decode("ascii")}
+                cache[key] = (w * h, base64.b64encode(png).decode("ascii"))
+                region["ownership"] = {"png": cache[key][1]}
                 region["maskKind"] = "glyph"
-                quad = region.get("sourceQuad")
-                if quad is not None:
-                    dx, dy = np.asarray(quad[1]) - np.asarray(quad[0])
-                    region["rotationDeg"] = float(np.degrees(np.arctan2(dy, dx)))
         except Exception as error:
+            cache.pop(key, None)
             print(f"Ownership unavailable; keeping recognized text: {error}", file=sys.stderr, flush=True)
+        finally:
+            if "ownership" in region and rotation is not None:
+                region["rotationDeg"] = rotation
     return used
 
 
@@ -2043,9 +2083,29 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
         raise ValueError("Inpaint-only must be a boolean.")
     if type(ownership) is not bool:
         raise ValueError("Ownership must be a boolean.")
+    detector.ownership_cache_hits = 0
+    ownership_seconds = 0
+    ownership_used = 0
+
+    def attach(candidates):
+        nonlocal ownership_seconds, ownership_used
+        started = time.perf_counter()
+        ownership_used = attach_ownership(image, regions, candidates, detector, ownership_used, stop)
+        ownership_seconds += time.perf_counter() - started
+
+    def complete():
+        if finish is not None:
+            finish(image, regions)
+        if ownership:
+            shared = getattr(detector, "ownership_detection_seconds", 0) if not inpaint_only else 0
+            print(f"Ownership timing: {(ownership_seconds + shared) * 1000:.1f} ms "
+                  f"(shared detection {shared * 1000:.1f} ms, {len(regions)} regions, "
+                  f"{detector.ownership_cache_hits} cache hits)", file=sys.stderr, flush=True)
+        return {"regions": regions, "reused": reused}
+
     regions = []
     if not inpaint_only:
-        regions = detector.detect(image)
+        regions = detector.detect(image, ownership=True) if ownership else detector.detect(image)
         if language == "ja":
             regions = split_chart_regions(image, regions)
             regions = visual_regions(image, regions)
@@ -2054,19 +2114,19 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
     regions, reused = reconcile_known_regions(regions, known, width, height)
     validate_passages(regions)
     classify_patch_need(image, regions)
-    ownership_used = attach_ownership(image, regions, [region for region in regions if "text" in region],
-                                     detector, stop=stop) if ownership else 0
+    if ownership:
+        attach([region for region in regions if "text" in region])
     if progress and not inpaint_only:
         detected = [{**region, "vertical": region.get(
             "vertical", bool(region["height"] > region["width"] * 0.8),
         )} for region in regions]
         emit({"detected": detected})
+        for region in regions:
+            region.pop("ownership", None)
     if language == "ja" and regions and not inpaint_only:
         pending = [(index, region) for index, region in enumerate(regions) if "text" not in region]
         if not pending:
-            if finish is not None:
-                finish(image, regions)
-            return {"regions": regions, "reused": reused}
+            return complete()
         recognizer = get_recognizer()
         crops = [recognition_images(image, region) for _, region in pending]
         batch_size = 8 if progress else 32  # At most two crops per region; recognizer accepts 64.
@@ -2087,7 +2147,7 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
                 if text.strip():
                     region["text"] = text
                     if ownership:
-                        ownership_used = attach_ownership(image, regions, [region], detector, ownership_used, stop)
+                        attach([region])
                     item = {"index": index, "text": text}
                     if "ownership" in region:
                         item.update(ownership=region["ownership"], letteringBounds=region["letteringBounds"],
@@ -2095,11 +2155,11 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
                         if "rotationDeg" in region:
                             item["rotationDeg"] = region["rotationDeg"]
                     recognized.append(item)
+                    if progress:
+                        region.pop("ownership", None)
             if progress and recognized:
                 emit({"recognized": recognized})
-    if finish is not None:
-        finish(image, regions)
-    return {"regions": regions, "reused": reused}
+    return complete()
 
 
 def main():

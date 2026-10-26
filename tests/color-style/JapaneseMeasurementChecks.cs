@@ -77,6 +77,19 @@ internal static partial class Program
         Require(SourceStyleMeasurements.Measure(insufficientNormals.Pixels, insufficientNormals.Width, insufficientNormals.Height,
             insufficientNormals.Labels, rotation: double.NaN).RotationDeg is null,
             "A non-finite worker angle never survives validation as evidence.");
+        int unknown = 0, probes = 0;
+        foreach (string family in new[] { "Yu Gothic", "Yu Mincho", "Meiryo" })
+            foreach (string text in new[] { "日本語ー゛、文学", "春夏秋冬山川草木天地自然" })
+            {
+                var raster = JapanesePaintRaster(new Typeface(family), "solid", text, 800, 64, 80);
+                var measured = SourceStyleMeasurements.Measure(raster.Pixels, raster.Width, raster.Height, raster.Labels);
+                probes++; if (measured.Fill is null) unknown++;
+                Require(measured.Fill is { Stops.Length: 1 } && measured.Fill.Stops[0] == Color.FromRgb(40, 160, 205)
+                    && measured.Outlines is { Length: 0 },
+                    $"{family}/{text}: punctuation and a long multi-kanji line retain their literal cyan fill with no outline; {string.Join(',', measured.UnknownReasons ?? Array.Empty<string>())}.");
+            }
+        Require(unknown == 0 && probes == 6, "The six Japanese punctuation/long-line probes have a literal 0/6 Unknown fill rate.");
+        Console.WriteLine($"PASS check-measure: Japanese punctuation/long-line Unknown fill rate {unknown}/{probes} ({100d * unknown / probes:F1}%).");
         Console.WriteLine($"PASS check-measure: 15 independent WPF Japanese paint/ground cases, median DeltaE00={errors[errors.Count / 2]:F3}, p95={errors[(int)Math.Ceiling(errors.Count * .95) - 1]:F3}; insufficient contour normals abstain.");
 
         void ColorCheck(Color actual, Color expected, string description)
@@ -86,11 +99,10 @@ internal static partial class Program
         }
     }
 
-    private static MeasuredRaster JapanesePaintRaster(Typeface face, string treatment)
+    private static MeasuredRaster JapanesePaintRaster(Typeface face, string treatment, string content = "日 日 日 日", int width = 512, double fontSize = 96, int height = 128)
     {
-        const int width = 512, height = 128;
-        var text = new FormattedText("日 日 日 日", CultureInfo.GetCultureInfo("ja-JP"), FlowDirection.LeftToRight,
-            face, 96, Brushes.White, 1);
+        var text = new FormattedText(content, CultureInfo.GetCultureInfo("ja-JP"), FlowDirection.LeftToRight,
+            face, fontSize, Brushes.White, 1);
         Geometry geometry = text.BuildGeometry(new Point(12, -6));
         bool outlines = treatment == "gradient3-outlines2", effect = treatment.StartsWith("glow", StringComparison.Ordinal) || treatment == "shadow";
         BitmapSource Render(Action<DrawingContext> paint)

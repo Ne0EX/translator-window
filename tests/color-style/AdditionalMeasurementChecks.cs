@@ -21,6 +21,7 @@ internal static partial class Program
             && effects.Count(effect => Math.Sqrt(effect.Dx * effect.Dx + effect.Dy * effect.Dy) >= 1.5) == 1,
             "A known orange glow plus a displaced blue shadow must preserve both effects.");
         Console.WriteLine("PASS check-measure: positive square/rounded/pointed/brush endpoints and concurrent glow/shadow.");
+        CheckMeasurementRegressionsAndTiming();
     }
 
     private static MeasuredRaster TerminalMeasurementRaster(Terminal terminal)

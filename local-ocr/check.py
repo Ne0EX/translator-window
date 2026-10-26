@@ -1636,11 +1636,8 @@ def check_ownership():
     recovered = ownership.ownership_mask(halo, halo_probability)
     assert recovered is not None and np.array_equal(recovered, halo_expected), 'A decaying halo is label 4.'
 
-    calls = []
-    def segmentation(crop):
-        calls.append(crop.shape[:2])
-        return np.float32(np.any(crop != (45, 80, 110), axis=2)) * .9
-    detector = SimpleNamespace(segmentation=segmentation)
+    frame_probability = np.float32(np.any(image != (45, 80, 110), axis=2)) * .9
+    detector = SimpleNamespace(frame_segmentation=(frame_probability, 220, 80))
     region = dict(x=10, y=10, width=200, height=60, vertical=False, text='日本語')
     protected = dict(x=200, y=20, width=5, height=10, text='Latin')
     worker.classify_patch_need(image, [region])
@@ -1658,31 +1655,30 @@ def check_ownership():
     paper_region = dict(x=10, y=10, width=200, height=60, vertical=False, text='日本語')
     worker.classify_patch_need(paper, [paper_region])
     assert paper_region['needsPatch'] is False
-    paper_detector = SimpleNamespace(segmentation=lambda crop: np.float32(np.any(crop != 255, axis=2)) * .9)
+    paper_detector = SimpleNamespace(frame_segmentation=(np.float32(np.any(paper != 255, axis=2)) * .9, 220, 80))
     worker.attach_ownership(paper, [paper_region], [paper_region], paper_detector)
     assert paper_region['maskKind'] == 'glyph', 'Flat paper still needs fill geometry for style measurements.'
     bad = dict(region, text='kept')
-    worker.attach_ownership(image, [bad], [bad], SimpleNamespace(segmentation=lambda _: np.zeros((3, 3), np.float32)))
+    worker.attach_ownership(image, [bad], [bad], SimpleNamespace(frame_segmentation=(frame_probability, 219, 80)))
     assert bad['text'] == 'kept' and bad['maskKind'] == 'rect' and 'ownership' not in bad
     failed = dict(region, text='kept')
-    def unavailable(_):
-        raise RuntimeError('simulated segmentation failure')
-    worker.attach_ownership(image, [failed], [failed], SimpleNamespace(segmentation=unavailable))
+    worker.attach_ownership(image, [failed], [failed], SimpleNamespace(frame_segmentation=None))
     assert failed['text'] == 'kept' and failed['maskKind'] == 'rect' and 'ownership' not in failed
 
-    calls.clear()
     large_image = np.full((600, 600, 3), (45, 80, 110), np.uint8)
     bounded = dict(x=50, y=50, width=400, height=300, text='kept', needsPatch=True,
                    letteringBounds=[0, 0, 500, 400])
-    used = worker.attach_ownership(large_image, [], [dict(bounded) for _ in range(7)], detector)
-    assert used == 1_000_000 and len(calls) == 5, 'The frame budget must stop before a sixth inference.'
-    calls.clear()
-    worker.attach_ownership(large_image, [], [dict(bounded, letteringBounds=[0, 0, 513, 512])], detector)
-    assert calls == [], 'An oversized region must be rejected before segmentation allocates a tensor.'
+    large_detector = SimpleNamespace(frame_segmentation=(np.zeros((600, 600), np.float32), 600, 600))
+    with patch.object(ownership, 'ownership_mask', wraps=ownership.ownership_mask) as measure:
+        used = worker.attach_ownership(large_image, [], [dict(bounded) for _ in range(7)], large_detector)
+        assert used == 1_000_000 and measure.call_count == 1, 'Five bounded masks share one crop computation; the sixth exceeds the frame budget.'
+        measure.reset_mock()
+        worker.attach_ownership(large_image, [], [dict(bounded, letteringBounds=[0, 0, 513, 512])], large_detector)
+        assert measure.call_count == 0, 'An oversized region must be rejected before allocating ownership pixels.'
 
     events = []
     detected = dict(x=10, y=10, width=200, height=60, vertical=False)
-    detector.detect = lambda _: [detected.copy()]
+    detector.detect = lambda _, ownership=False: [detected.copy()]
     recognizer = SimpleNamespace(recognize=lambda _: ['日本語'])
     with patch.object(worker, 'split_chart_regions', side_effect=lambda _, rows: rows), \
             patch.object(worker, 'visual_regions', side_effect=lambda _, rows: rows), \
@@ -1693,15 +1689,17 @@ def check_ownership():
         item = events[1]['recognized'][0]
         assert item['index'] == 0 and item['text'] == '日本語' and item['vertical'] is False
         assert item['letteringBounds'] == [3, 3, 214, 74]
-        assert item['ownership'] == final['regions'][0]['ownership']
+        assert 'ownership' not in final['regions'][0] and final['regions'][0]['maskKind'] == 'glyph'
+        assert sum('ownership' in row for event in events for rows in event.values() for row in rows) == 1
         events.clear()
         reused = worker.process_image(image, 'ja', [dict(detected, text='日本語')], detector, lambda: recognizer,
             progress=True, emit=lambda event: events.append(json.loads(json.dumps(event))), ownership=True)
         assert events[0]['detected'][0]['text'] == '日本語'
-        assert events[0]['detected'][0]['ownership'] == reused['regions'][0]['ownership'], 'Reused text must arrive with its ownership proof.'
-        calls.clear()
-        worker.process_image(image, 'ja', None, detector, lambda: recognizer, ownership=False)
-        assert calls == [], 'Off mode must never load segmentation.'
+        assert 'ownership' in events[0]['detected'][0] and 'ownership' not in reused['regions'][0], 'Reused text delivers ownership once, in its detected header.'
+        final_only = worker.process_image(image, 'ja', None, detector, lambda: recognizer, ownership=True)
+        assert final_only['regions'][0]['ownership'] == item['ownership'], 'Final-only clients still receive ownership.'
+        with patch.object(worker, 'attach_ownership', side_effect=AssertionError('Off mode computed ownership.')):
+            worker.process_image(image, 'ja', None, detector, lambda: recognizer, ownership=False)
         for value in (None, 0, 1, 'true', [], {}):
             try:
                 worker.process_image(image, 'ja', None, detector, lambda: recognizer, ownership=value)
@@ -1709,7 +1707,91 @@ def check_ownership():
                 pass
             else:
                 raise AssertionError('Ownership flag must be boolean.')
-    print('PASS: check-ownership recovers nested layers and halo, abstains on art/noise/clipping, bounds allocation, preserves OCR and transports transient PNGs.')
+    check_ownership_frame_budget(image, expected, frame_probability)
+    print('PASS: check-ownership recovers nested layers and halo, abstains on art/noise/clipping, bounds allocation, preserves OCR and sends each transient PNG once.')
+
+
+def check_ownership_frame_budget(tile, expected, probability):
+    from contextlib import redirect_stderr
+    from io import StringIO
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import time
+    import cv2
+    import numpy as np
+    import ownership
+    import worker
+
+    calls = []
+    def infer(outputs, _inputs):
+        calls.append(outputs)
+        return [np.array([[[512, 512, 100, 100, .9, 1]]], np.float32),
+                np.full((1, 1, 1024, 1024), .75, np.float32)]
+    detector = worker.Detector.__new__(worker.Detector)
+    detector.line_session = SimpleNamespace(run=infer, get_inputs=lambda: [SimpleNamespace(name='image')])
+    detector.session = SimpleNamespace(run=lambda *_: (_ for _ in ()).throw(AssertionError('Duplicate block inference.')))
+    detector.input_name = 'image'
+    with patch.object(detector, 'refine_regions', side_effect=lambda _, rows: rows), \
+            patch.object(worker, 'outlined_regions', return_value=[]), \
+            patch.object(worker, 'narrow_container_regions', return_value=[]):
+        regions = detector.detect(np.full((1024, 1024, 3), 255, np.uint8), ownership=True)
+    assert calls == [['blk', 'seg']], 'Ownership uses the same frame inference as block detection.'
+    assert len(regions) == 1 and detector.frame_segmentation[0].shape == (1024, 1024)
+    assert float(detector.frame_segmentation[0][700, 700]) == .75
+    detector.session = SimpleNamespace(run=lambda outputs, _: [np.array([[[512, 512, 100, 100, .9, 1]]], np.float32)])
+    with patch.object(detector, 'refine_regions', side_effect=lambda _, rows: rows), \
+            patch.object(worker, 'outlined_regions', return_value=[]), \
+            patch.object(worker, 'narrow_container_regions', return_value=[]):
+        detector.detect(np.full((1024, 1024, 3), 255, np.uint8))
+        assert calls == [['blk', 'seg']] and detector.frame_segmentation is None, 'Off mode does not request segmentation.'
+        detector.line_session.run = lambda *_: (_ for _ in ()).throw(RuntimeError('simulated head failure'))
+        assert len(detector.detect(np.full((1024, 1024, 3), 255, np.uint8), ownership=True)) == 1
+        assert detector.frame_segmentation is None, 'Unavailable segmentation must preserve block detection.'
+
+    page = np.tile(tile, (6, 5, 1))
+    page_probability = np.tile(probability, (6, 5))
+    boxes = []
+    for index in range(30):
+        x, y = index % 5 * 220, index // 5 * 80
+        crop = page[y:y+80, x:x+220]
+        crop[np.all(crop == (45, 80, 110), axis=2)] = (45 + index, 80, 110)
+        boxes.append(dict(x=x+10, y=y+10, width=200, height=60, vertical=False))
+    detector = SimpleNamespace(frame_segmentation=(page_probability, 1100, 480),
+                               ownership_detection_seconds=.025)
+    detector.detect = lambda _, ownership=False: [box.copy() for box in boxes]
+    recognizer = SimpleNamespace(recognize=lambda crops: ['日本語'] * len(crops))
+    events = []
+    log = StringIO()
+    with patch.object(worker, 'split_chart_regions', side_effect=lambda _, rows: rows), \
+            patch.object(worker, 'visual_regions', side_effect=lambda _, rows: rows), \
+            patch.object(worker, 'recognition_images', return_value=[tile]), \
+            patch.object(ownership, 'ownership_mask', wraps=ownership.ownership_mask) as measure, redirect_stderr(log):
+        started = time.perf_counter()
+        final = worker.process_image(page, 'ja', None, detector, lambda: recognizer,
+            progress=True, emit=events.append, ownership=True)
+        cold_ms = (time.perf_counter() - started) * 1000
+        assert cold_ms < 3000, f'30-balloon ownership must finish within 3000 ms; got {cold_ms:.1f} ms.'
+        assert measure.call_count == 30, 'Each distinct crop is measured once without per-region inference.'
+        delivered = [row for event in events for rows in event.values() for row in rows if 'ownership' in row]
+        assert len(delivered) == 30 and all('ownership' not in row for row in final['regions'])
+        for row in delivered:
+            mask = cv2.imdecode(np.frombuffer(base64.b64decode(row['ownership']['png']), np.uint8), cv2.IMREAD_UNCHANGED)
+            assert np.array_equal(mask, expected[3:77, 3:217]), 'All 30 masks retain literal fill/outline labels.'
+        measure.reset_mock()
+        events.clear()
+        started = time.perf_counter()
+        worker.process_image(page, 'ja', [dict(box, text='日本語') for box in boxes], detector, lambda: recognizer,
+            progress=True, emit=events.append, ownership=True)
+        reused_ms = (time.perf_counter() - started) * 1000
+        assert reused_ms < 300, f'30 reused ownership masks must finish within 300 ms; got {reused_ms:.1f} ms.'
+        assert measure.call_count == 0 and detector.ownership_cache_hits == 30
+        assert len(events) == 1 and sum('ownership' in row for row in events[0]['detected']) == 30
+        assert sum(entry[0] for entry in detector.ownership_cache.values()) == 475080
+        page[5, 5] = (44, 80, 110)
+        worker.process_image(page, 'ja', [dict(box, text='日本語') for box in boxes], detector, lambda: recognizer, ownership=True)
+        assert measure.call_count == 1 and detector.ownership_cache_hits == 29, 'Changed crop pixels invalidate only their mask.'
+    assert 'shared detection 25.0 ms, 30 regions, 30 cache hits' in log.getvalue()
+    print(f'PASS: 30-balloon ownership {cold_ms:.1f} ms cold / {reused_ms:.1f} ms reused; budgets 3000 / 300 ms; one shared detector inference, 30 cache hits.')
 
 
 def main():

@@ -328,6 +328,8 @@ internal static class Program
         }
 
         var backgroundOverlay = new SubtitleOverlay();
+        SpatialOcr.FreshOwnership = true;
+        SpatialOcr.OwnershipMasksCreated = 0;
         var backgroundStatuses = new List<string>();
         using var backgroundCancellation = new CancellationTokenSource();
         ScreenCapture.Marker = 1;
@@ -355,6 +357,8 @@ internal static class Program
             Require(stableVisuals.Length == visualsAfterRescan.Length
                 && stableVisuals.Zip(visualsAfterRescan).All(pair => ReferenceEquals(pair.First, pair.Second)),
                 "A background-only rescan must not repaint an unchanged caption layer.");
+            Require(SpatialOcr.OwnershipMasksCreated >= 2,
+                "The unchanged-caption check must compare independently delivered ownership planes across OCR cycles.");
             completedBeforeAnimation = backgroundStatuses.Count(status => status.Contains("translated blocks"));
             callsBeforeAnimation = Volatile.Read(ref SpatialOcr.RecognizeCalls);
             ScreenCapture.BackgroundBounds = new Rectangle(180, 110, 12, 12);
@@ -375,6 +379,7 @@ internal static class Program
             ScreenCapture.BackgroundProvider = null;
             ScreenCapture.BackgroundBounds = new Rectangle(10, 10, 12, 12);
             backgroundCancellation.Cancel();
+            SpatialOcr.FreshOwnership = false;
             try { await backgroundRun; } catch (OperationCanceledException) { } catch (InvalidOperationException) { }
             backgroundOverlay.Close();
         }
@@ -1053,7 +1058,7 @@ internal static class Program
             var fingerprintType = typeof(LiveTranslationSession).GetNestedType("RegionFingerprint", BindingFlags.NonPublic)!;
             var accepted = Activator.CreateInstance(frameType, new object?[] { 0, bounds, regions, new[] { "Readable caption" },
                 0L, 0L, 0L, frame, 0, Array.CreateInstance(fingerprintType, 0), Array.Empty<OcrRegionProof>(),
-                Array.Empty<byte>(), 0L, null })!;
+                Array.Empty<byte>(), 0L, null, null })!;
             File.WriteAllText(Path.Combine(directory, "request"), "");
             Export("verified-partial", accepted: accepted);
             await Flush();
@@ -2009,6 +2014,8 @@ namespace Translumo.Local
         public static Bitmap? LastBitmap;
         public static bool DeferredPatchScenario;
         public static int InpaintCalls;
+        public static bool FreshOwnership;
+        public static int OwnershipMasksCreated;
         public static TaskCompletionSource? InpaintStarted, InpaintGate;
         public Task WarmAsync(CancellationToken token) => Task.CompletedTask;
         public Task<IReadOnlyList<TextRegion>> RecognizeAsync(Bitmap bitmap, string language, CancellationToken token)
@@ -2057,6 +2064,10 @@ namespace Translumo.Local
             KnownRequests.Add(knownRegions.Select(region => region.Text).ToArray());
             var regions = Regions(bitmap).Select(region => FrameValidationEvidence is { } evidence && region.Bounds.Top < 180
                 ? region with { SourceEvidenceBounds = evidence } : region).ToArray();
+            if (FreshOwnership) regions = regions.Select(region => {
+                Interlocked.Increment(ref OwnershipMasksCreated);
+                return region with { Ownership = new OwnershipMask(region.Bounds, new byte[region.Bounds.Width * region.Bounds.Height]) };
+            }).ToArray();
             return Task.FromResult(((IReadOnlyList<TextRegion>)TextRegion.RetainVerifiedAssociations(regions, knownRegions), true));
         }
         internal async Task<(IReadOnlyList<TextRegion> Regions, bool HasOcrInputProof)> RecognizeFrameProgressiveAsync(

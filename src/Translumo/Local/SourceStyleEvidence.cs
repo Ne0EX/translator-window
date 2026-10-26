@@ -26,7 +26,8 @@ internal sealed record SourceStyleEvidence(Color? Foreground = null, Color? Outl
     Paint? Fill = null, Stroke[]? Outlines = null, Halo[]? Effects = null, double? Weight = null,
     double? Contrast = null, double? SlantDeg = null, Terminal? Terminals = null, double? Irregularity = null,
     double? RotationDeg = null, bool? Vertical = null, System.Windows.Rect? Footprint = null, LetteringRole? Role = null,
-    string[]? UnknownReasons = null, int SampleStride = 1, string? RoleCue = null)
+    string[]? UnknownReasons = null, int SampleStride = 1, string? RoleCue = null,
+    bool WeightIsRelative = false, bool GlyphOwnership = false)
 {
     internal SourceStyleConfidence GradientConfidence => ForegroundGradient is null ? SourceStyleConfidence.Unknown : SourceStyleConfidence.Qualified;
     internal SourceStyleConfidence ForegroundConfidence => Foreground is null ? SourceStyleConfidence.Unknown : SourceStyleConfidence.Qualified;
@@ -49,11 +50,12 @@ internal sealed class SourceStyleCache
     internal const int MaxFramePixels = 1_048_576;
     internal const int MaxEntries = 256;
     private object? frame;
-    private readonly Dictionary<Rectangle, SourceStyleEvidence> current = new();
+    private readonly Dictionary<(Rectangle Identity, Rectangle Source, OwnershipMask? Ownership), SourceStyleEvidence> current = new();
     private readonly Dictionary<string, SourceStyleEvidence> proofs = new();
     private readonly Queue<string> order = new();
     private int remaining;
     internal int AnalysisCount { get; private set; }
+    internal int AnalysisThreadId { get; private set; }
     internal long AnalyzedPixels { get; private set; }
     internal int ProofCount => proofs.Count;
     // Only fixed-size hashes and scalar/color evidence survive an analysis; no masks/pixels.
@@ -105,11 +107,13 @@ internal sealed class SourceStyleCache
                 && footprint.Width + measured.Effects.Max(effect => 2 * effect.Radius + Math.Abs(effect.Dx)) > regions[i].Bounds.Width * .7;
             if (bands[i] || wideStack) { roles[i] = LetteringRole.Banner; cues[i] = bands[i] ? "display-band" : "wide-fill-halo-stack"; }
         }
-        var weights = evidence.Where((value, index) => roles[index] == LetteringRole.Body && value?.Weight is > 0)
+        var weights = evidence.Where((value, index) => roles[index] == LetteringRole.Body && value is { Weight: > 0, WeightIsRelative: false })
             .Select(value => value!.Weight!.Value).Order().ToArray();
         double? bodyWeight = weights.Length >= 3 ? weights[weights.Length / 2] : null;
         return evidence.Select((value, index) => value is null ? null : value with {
-            Role = roles[index], RoleCue = cues[index], Weight = bodyWeight is { } reference ? value.Weight / reference : value.Weight,
+            Role = roles[index], RoleCue = cues[index],
+            Weight = !value.WeightIsRelative && bodyWeight is { } reference ? value.Weight / reference : value.Weight,
+            WeightIsRelative = value.WeightIsRelative || value.Weight is not null && bodyWeight is not null,
             UnknownReasons = roles[index] is null ? (value.UnknownReasons ?? Array.Empty<string>()).Append("role:no-source-cue").ToArray() : value.UnknownReasons
         }).ToArray();
     }
@@ -124,17 +128,18 @@ internal sealed class SourceStyleCache
         OwnershipMask? ownership, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        if (current.TryGetValue(identity, out var cached)) { ownership?.TakeLabels(); return cached; }
+        var currentKey = (identity, source, ownership);
+        if (current.TryGetValue(currentKey, out var cached)) { ownership?.TakeLabels(); return cached; }
         var image = new Rectangle(0, 0, width, height);
-        if (source.Width <= 0 || source.Height <= 0 || !image.Contains(source)) return Remember(SourceStyleEvidence.Unknown);
+        if (source.Width <= 0 || source.Height <= 0 || !image.Contains(source)) return SourceStyleEvidence.Unknown;
         int margin = Math.Max(6, (int)Math.Ceiling(source.Height * .15));
         var crop = Rectangle.Intersect(image, Rectangle.Inflate(source, margin, margin));
         int stride = 1;
         while ((long)((crop.Width + stride - 1) / stride) * ((crop.Height + stride - 1) / stride) > MaxRegionPixels) stride++;
         int sampledWidth = (crop.Width + stride - 1) / stride, sampledHeight = (crop.Height + stride - 1) / stride;
         int area = sampledWidth * sampledHeight;
-        if (area > remaining || pixels.LongLength < (long)width * height * 4 || !image.Contains(crop))
-            return Remember(SourceStyleEvidence.Unknown);
+        if (area > remaining || pixels.LongLength < (long)width * height * 4)
+            return SourceStyleEvidence.Unknown;
         remaining -= area;
         var copy = new byte[area * 4];
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -148,10 +153,16 @@ internal sealed class SourceStyleCache
                     (y / stride * sampledWidth + x) * 4, 4);
         }
         // Complete source/context bytes prove scroll reuse; coordinates and readiness are absent.
-        string key = crop.Width + ":" + crop.Height + ":" + Convert.ToHexString(hash.GetHashAndReset())
-            + (ownership is null ? "" : $":{ownership.Hash}:{ownership.Bounds.X - crop.X}:{ownership.Bounds.Y - crop.Y}:{ownership.Bounds.Width}:{ownership.Bounds.Height}:{ownership.Vertical}:{ownership.RotationDeg}");
+        string pixelsKey = crop.Width + ":" + crop.Height + ":" + Convert.ToHexString(hash.GetHashAndReset());
+        string key = pixelsKey + (ownership is null ? "" : $":{ownership.Hash}:{ownership.Bounds.X - crop.X}:{ownership.Bounds.Y - crop.Y}:{ownership.Bounds.Width}:{ownership.Bounds.Height}:{ownership.Vertical}:{ownership.RotationDeg}");
         byte[]? labels = ownership?.TakeLabels();
-        if (!proofs.TryGetValue(key, out var evidence))
+        bool hasProof = proofs.TryGetValue(key, out var evidence);
+        if (!hasProof && ownership is not null && labels is null)
+        {
+            key = pixelsKey;
+            hasProof = proofs.TryGetValue(key, out evidence);
+        }
+        if (!hasProof)
         {
             var flat = Analyze(copy, sampledWidth, sampledHeight, token);
             evidence = flat;
@@ -175,26 +186,26 @@ internal sealed class SourceStyleCache
                     Foreground = flat.Foreground ?? measured.Foreground,
                     Outline = flat.Outline ?? measured.Outline,
                     LetterHeight = measured.LetterHeight ?? flat.LetterHeight * stride,
-                    NormalizedStroke = flat.NormalizedStroke ?? measured.NormalizedStroke,
+                    NormalizedStroke = flat.NormalizedStroke,
                     ForegroundGradient = flat.ForegroundGradient ?? measured.ForegroundGradient,
-                    OutlineRatio = flat.OutlineRatio ?? measured.OutlineRatio
+                    OutlineRatio = flat.OutlineRatio ?? measured.OutlineRatio,
+                    GlyphOwnership = true
                 };
             }
             else evidence = evidence with { Fill = evidence.Foreground is { } color ? new Paint(new[] { color }, 0)
                     : evidence.ForegroundGradient is { } gradient ? new Paint(new[] { gradient.Top, gradient.Bottom }, 90) : null,
                 Outlines = evidence.Outline is { } outline && evidence.OutlineRatio is { } ratio ? new[] { new Stroke(outline, ratio) } : null,
                 UnknownReasons = new[] { ownership is null ? "ownership:unknown" : "ownership:consumed" } };
-            AnalysisCount++; AnalyzedPixels += area;
+            AnalysisCount++; AnalyzedPixels += area; AnalysisThreadId = Environment.CurrentManagedThreadId;
             while (proofs.Count >= MaxEntries) proofs.Remove(order.Dequeue());
             proofs.Add(key, evidence); order.Enqueue(key);
         }
-        return Remember(evidence.Footprint is { } footprint ? evidence with {
+        return Remember(evidence!.Footprint is { } footprint ? evidence with {
             Footprint = new System.Windows.Rect(footprint.X + crop.Left, footprint.Y + crop.Top, footprint.Width, footprint.Height)
         } : evidence);
         SourceStyleEvidence Remember(SourceStyleEvidence value)
         {
-            ownership?.TakeLabels();
-            if (current.Count < MaxEntries) current[identity] = value;
+            if (current.Count < MaxEntries && (ownership is null || value.GlyphOwnership)) current[currentKey] = value;
             return value;
         }
     }

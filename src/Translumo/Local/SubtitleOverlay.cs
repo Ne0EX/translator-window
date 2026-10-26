@@ -231,7 +231,15 @@ public sealed class SubtitleOverlay : Window
     private double? bodyCalibration;
     private Dictionary<(Drawing.Rectangle Bounds, string Revision), double> sizeTargets = new();
     private (double? Body, Dictionary<(Drawing.Rectangle, string), double> Targets)? rollbackCalibration;
-    private readonly SourceStyleCache sourceStyles = new();
+    private sealed class StylePreparation
+    {
+        internal readonly SourceStyleCache Cache = new();
+        internal BitmapSource? Frame;
+        internal byte[]? Pixels;
+    }
+    private StylePreparation stylePreparation = new();
+    internal int StyleAnalysisThreadId => stylePreparation.Cache.AnalysisThreadId;
+    internal int StyleAnalysisCount => stylePreparation.Cache.AnalysisCount;
     private Drawing.Rectangle plainMarginCapture;
     private Drawing.Rectangle[]? plainMarginMasks;
     private Drawing.Rectangle[]? plainMargins;
@@ -319,7 +327,7 @@ public sealed class SubtitleOverlay : Window
         bodyCalibration = null;
         sizeTargets.Clear();
         rollbackCalibration = null;
-        sourceStyles.Clear();
+        Interlocked.Exchange(ref stylePreparation, new());
         layoutPixels = null;
         captionFrame = null;
         captionSources = null;
@@ -633,9 +641,55 @@ public sealed class SubtitleOverlay : Window
         CaptionStyleProfile? captionStyle = null, CancellationToken cancellationToken = default,
         IReadOnlyList<CanonicalPassageResult>? canonicalPassages = null, bool reveal = false)
     {
+        Dispatcher.VerifyAccess();
+        cancellationToken.ThrowIfCancellationRequested();
+        ArgumentNullException.ThrowIfNull(regions);
+        ArgumentNullException.ThrowIfNull(translations);
+        if (regions.Count != translations.Count)
+            throw new ArgumentException("Each recognized text region needs one translation.");
+        TextRegion.ValidatePassages(regions);
+        var profile = captionStyle ?? CaptionStyles.ResolveInstalled(new CaptionStyleOptions());
+        // Synchronous callers (offline rendering) share the worker path; live OCR supplies prepared evidence.
+        var evidence = PrepareStyleEvidenceAsync(frame, regions, profile.AutoStyling, cancellationToken).GetAwaiter().GetResult();
+        RenderPrepared(captureBounds, regions, translations, style, evidence, padding, frame, japaneseToThai,
+            allowMissingTranslations, profile, cancellationToken, canonicalPassages, reveal);
+    }
+
+    internal Task<SourceStyleEvidence?[]> PrepareStyleEvidenceAsync(BitmapSource? frame, IReadOnlyList<TextRegion> regions,
+        bool autoStyling, CancellationToken token)
+    {
+        if (!autoStyling || frame is null) return Task.FromResult(new SourceStyleEvidence?[regions.Count]);
+        if (!frame.IsFrozen) { frame = frame.Clone(); frame.Freeze(); }
+        var capture = frame;
+        var preparation = Volatile.Read(ref stylePreparation);
+        return Task.Run(() => {
+            lock (preparation)
+            {
+                token.ThrowIfCancellationRequested();
+                if (!ReferenceEquals(preparation.Frame, capture))
+                {
+                    BitmapSource bgra = capture.Format == PixelFormats.Bgra32 ? capture
+                        : new FormatConvertedBitmap(capture, PixelFormats.Bgra32, null, 0);
+                    preparation.Pixels = new byte[checked(capture.PixelWidth * capture.PixelHeight * 4)];
+                    bgra.CopyPixels(preparation.Pixels, capture.PixelWidth * 4, 0);
+                    preparation.Frame = capture;
+                }
+                preparation.Cache.BeginFrame(capture);
+                return regions.Select(region => string.IsNullOrWhiteSpace(region.Text) ? null
+                    : preparation.Cache.Get(preparation.Pixels!, capture.PixelWidth, capture.PixelHeight, region, token)).ToArray();
+            }
+        }, token);
+    }
+
+    internal void RenderPrepared(Drawing.Rectangle captureBounds, IReadOnlyList<TextRegion> regions,
+        IReadOnlyList<string> translations, SubtitleStyle style, IReadOnlyList<SourceStyleEvidence?> sourceEvidence,
+        int padding = 6, BitmapSource? frame = null, bool japaneseToThai = false, bool allowMissingTranslations = false,
+        CaptionStyleProfile? captionStyle = null, CancellationToken cancellationToken = default,
+        IReadOnlyList<CanonicalPassageResult>? canonicalPassages = null, bool reveal = false)
+    {
         RenderCore(captureBounds, regions, translations, style, padding, frame,
             japaneseToThai, allowMissingTranslations, captionStyle ?? CaptionStyles.ResolveInstalled(new CaptionStyleOptions()),
-            cancellationToken, canonicalPassages, reveal);
+            cancellationToken, canonicalPassages, reveal, sourceEvidence);
         if (canvas.Children.Count == 0) Hide();
         else if (!IsVisible) Show();
     }
@@ -643,7 +697,8 @@ public sealed class SubtitleOverlay : Window
     private void RenderCore(Drawing.Rectangle captureBounds, IReadOnlyList<TextRegion> regions,
         IReadOnlyList<string> translations, SubtitleStyle style, int padding, BitmapSource? frame,
         bool japaneseToThai, bool allowMissingTranslations, CaptionStyleProfile captionStyle,
-        CancellationToken cancellationToken, IReadOnlyList<CanonicalPassageResult>? canonicalPassages, bool reveal)
+        CancellationToken cancellationToken, IReadOnlyList<CanonicalPassageResult>? canonicalPassages, bool reveal,
+        IReadOnlyList<SourceStyleEvidence?> regionEvidence)
     {
         using var timing = MeasuredWork?.Time("renderCore");
         Dispatcher.VerifyAccess();
@@ -652,6 +707,8 @@ public sealed class SubtitleOverlay : Window
         ArgumentNullException.ThrowIfNull(translations);
         if (regions.Count != translations.Count)
             throw new ArgumentException("Each recognized text region needs one translation.");
+        if (regions.Count != regionEvidence.Count)
+            throw new ArgumentException("Each recognized text region needs one style evidence slot.");
         TextRegion.ValidatePassages(regions);
         var canonicalByRegion = new Dictionary<int, CanonicalPassageResult>();
         var canonicalValues = new Dictionary<int, string>();
@@ -806,11 +863,6 @@ public sealed class SubtitleOverlay : Window
                 if (frame.IsFrozen) layoutPixels = backgroundPixels;
             }
         }
-        sourceStyles.BeginFrame(frame?.IsFrozen == true ? frame : null);
-        var regionEvidence = regions.Select(region => {
-            if (!captionStyle.AutoStyling || backgroundPixels is null || string.IsNullOrWhiteSpace(region.Text)) return null;
-            return sourceStyles.Get(backgroundPixels, captureBounds.Width, captureBounds.Height, region, cancellationToken);
-        }).ToArray();
         var regionStyles = CaptionStyles.ForPassages(captionStyle, regionEvidence, regions.Select(region => region.PassageId).ToArray(),
             translations, InstalledFamilies.Value, out var styleNotes);
         var hierarchies = CaptionStyles.Hierarchies(regionEvidence);
@@ -966,8 +1018,9 @@ public sealed class SubtitleOverlay : Window
                 sources, backgroundPixels, desktop, scaleX, scaleY, visuals, regionStyles, cancellationToken))
         {
             rollbackOutcomes ??= Outcomes;
+            var measured = PageEvidence();
             Outcomes = regions.Select((region, index) => new CaptionOutcome("specialized-index", "local",
-                MaskKind: region.MaskKind, MeasuredStyle: regionEvidence[index])).ToArray();
+                MaskKind: measured[index]?.GlyphOwnership == true ? "glyph" : "rect", MeasuredStyle: measured[index])).ToArray();
             ApplyReveals(captureBounds, sources, translations, reveal);
             return;
         }
@@ -2543,23 +2596,24 @@ public sealed class SubtitleOverlay : Window
         ApplyReveals(captureBounds, sources,
             translations.Select((value, index) => canonicalValues.GetValueOrDefault(index, value)).ToArray(), reveal);
 
-        void UpdateOutcomes()
-        {
-            CanonicalOutcomes = canonicalOutcomes;
-            rollbackOutcomes ??= Outcomes;
-            var measured = SourceStyleCache.ForPage(regionEvidence, regions,
+        SourceStyleEvidence?[] PageEvidence() => SourceStyleCache.ForPage(regionEvidence, regions,
                 sourceCovers.Select((cover, index) => cover is { Plan.Classification: SourceCoverClass.Plain }
                     && Balloon(cover.Value.Bounds, sources[index])).ToArray(),
                 sourceDisplayStyles.Select(display => display is not null).ToArray(), captureBounds.Height,
                 style == SubtitleStyle.Overwrite && sourceCovers.All(cover => cover is not null));
+        void UpdateOutcomes()
+        {
+            CanonicalOutcomes = canonicalOutcomes;
+            rollbackOutcomes ??= Outcomes;
+            var measured = PageEvidence();
             Outcomes = Enumerable.Range(0, regions.Count).Select(index => {
                 if (withheld.Contains(index)) return new CaptionOutcome("visible-source", "layout-failed",
-                    MaskKind: regions[index].MaskKind, MeasuredStyle: measured[index]);
+                    MaskKind: measured[index]?.GlyphOwnership == true ? "glyph" : "rect", MeasuredStyle: measured[index]);
                 if (!translationReady[index]) return new CaptionOutcome("visible-source", allowMissingTranslations ? "pending" : "incomplete-source",
-                    MaskKind: regions[index].MaskKind, MeasuredStyle: measured[index]);
+                    MaskKind: measured[index]?.GlyphOwnership == true ? "glyph" : "rect", MeasuredStyle: measured[index]);
                 // The leader carries the complete passage; this member is an explicit local-placement failure.
                 if (passageFollowers.Contains(index)) return new CaptionOutcome("visible-source", "passage-fallback",
-                    MaskKind: regions[index].MaskKind, MeasuredStyle: measured[index]);
+                    MaskKind: measured[index]?.GlyphOwnership == true ? "glyph" : "rect", MeasuredStyle: measured[index]);
                 bool pending = deferredAuto.Contains(index) || string.IsNullOrWhiteSpace(translations[index]) && !canonicalByRegion.ContainsKey(index);
                 int associatedLeader = canonicalFallbacks.FirstOrDefault(group => group.Value.Contains(index)).Key;
                 bool passageMargin = canonicalFallbacks.ContainsKey(associatedLeader) && canonicalFallbacks[associatedLeader].Contains(index)
@@ -2616,7 +2670,7 @@ public sealed class SubtitleOverlay : Window
                 }
                 return new CaptionOutcome(cover, placement, styleNotes[index], decided?.Kind ?? "none", decided?.Cause,
                     decided is not (ResolvedCover.FallbackSquare { Complete: false } or ResolvedCover.Inpainted { Complete: false }), branch,
-                    evidence.Count == 0 ? null : string.Join(";", evidence), regions[index].MaskKind, measured[index]);
+                    evidence.Count == 0 ? null : string.Join(";", evidence), measured[index]?.GlyphOwnership == true ? "glyph" : "rect", measured[index]);
             }).ToArray();
         }
     }

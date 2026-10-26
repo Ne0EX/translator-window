@@ -204,7 +204,12 @@ for line in sys.stdin:
         }
         string progressWorker = Path.Combine(output, "progress_worker.py");
         File.WriteAllText(progressWorker, """
-import json, os, sys, time
+import base64, json, os, struct, sys, time, zlib
+def mask_png():
+    def chunk(kind, data):
+        return struct.pack('>I',len(data))+kind+data+struct.pack('>I',zlib.crc32(kind+data))
+    return base64.b64encode(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',104,44,8,0,0,0,0))
+        +chunk(b'IDAT',zlib.compress((b'\0'+bytes([1])*104)*44))+chunk(b'IEND',b'')).decode()
 for line in sys.stdin:
     request = json.loads(line)
     assert request.get('progress') is True
@@ -217,6 +222,15 @@ for line in sys.stdin:
         print(json.dumps({'detected':[{'x':2147483647,'y':0,'width':2,'height':2,'vertical':False}]}), flush=True)
         continue
     header = {'x':10,'y':10,'width':100,'height':40,'vertical':False}
+    if mode.startswith('ownership'):
+        header.update(needsPatch=False, letteringBounds=[8,8,104,44])
+        print(json.dumps({'detected':[header]}), flush=True)
+        recognized = {'index':0,'text':f'{mode}|{pid}', 'vertical':False,
+            'letteringBounds':[7 if mode == 'ownership-wrong' else 8,8,104,44], 'ownership':{'png':mask_png()}}
+        print(json.dumps({'recognized':[recognized]}), flush=True)
+        if mode == 'ownership-final-moved': header['letteringBounds'] = [7,8,104,44]
+        print(json.dumps({'regions':[dict(header,text=recognized['text'])], 'reused':0}), flush=True)
+        continue
     if mode == 'next':
         reused = {'x':10,'y':10,'width':100,'height':40,'text':f'next|{pid}'}
         print(json.dumps({'detected':[reused]}), flush=True)
@@ -237,7 +251,7 @@ for line in sys.stdin:
         var recognizeProgressive = typeof(SpatialOcr).GetMethod("RecognizeFrameProgressiveAsync",
             BindingFlags.Instance | BindingFlags.NonPublic)!;
         using (var progressOcr = new SpatialOcr(Path.Combine(root, "models/tessdata"),
-            Path.Combine(root, ".venv/Scripts/python.exe"), progressWorker, progressWorker))
+            Path.Combine(root, ".venv/Scripts/python.exe"), progressWorker, progressWorker, new ReadingSessionOptions(false, true)))
         using (var bitmap = new Bitmap(200, 100))
         {
             Task<(IReadOnlyList<TextRegion> Regions, bool HasOcrInputProof)> Start(string mode,
@@ -256,6 +270,22 @@ for line in sys.stdin:
             Require(!earlyTask.IsCompleted, "Progressive OCR did not expose its recognized chunk before the final reply.");
             var earlyResult = await earlyTask;
             int workerPid = int.Parse(earlyResult.Regions[0].Text.Split('|')[1]);
+            foreach (string mode in new[] { "ownership-valid", "ownership-wrong" })
+            {
+                OwnershipMask? progressiveMask = null;
+                var result = await Start(mode, CancellationToken.None, regions => {
+                    progressiveMask = regions[0].Ownership;
+                    return Task.CompletedTask;
+                });
+                Require(result.Regions[0].Text == $"{mode}|{workerPid}",
+                    "An optional ownership rejection must retain recognized text on the same worker.");
+                Require(mode == "ownership-valid"
+                    ? progressiveMask is { Bounds: { X: 8, Y: 8, Width: 104, Height: 44 } }
+                        && result.Regions[0].MaskKind == "glyph"
+                        && ReferenceEquals(progressiveMask, result.Regions[0].Ownership)
+                    : progressiveMask is null && result.Regions[0].Ownership is null,
+                    "Live progress must check established lettering bounds and retain a once-delivered mask through final publication.");
+            }
 
             var callbackReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             using var callbackCancellation = new CancellationTokenSource();
@@ -274,7 +304,7 @@ for line in sys.stdin:
             Require(resumed.Regions[0].Text == $"next|{workerPid}",
                 "A canceled callback failure poisoned the next reply or restarted the detector.");
 
-            foreach (string mode in new[] { "duplicate", "mismatch", "missing-progress", "bad-reused", "ambiguous", "overflow" })
+            foreach (string mode in new[] { "duplicate", "mismatch", "missing-progress", "bad-reused", "ambiguous", "overflow", "ownership-final-moved" })
             {
                 try
                 {
@@ -587,10 +617,24 @@ while (line := lines.get()) is not None:
         await ocr.WarmAsync(CancellationToken.None);
         using (var warm = JsonDocument.Parse(File.ReadAllLines(requests)[0]))
             Require(warm.RootElement.GetProperty("warm").GetBoolean()
-                && warm.RootElement.GetProperty("inpaint").GetBoolean(),
+                && warm.RootElement.GetProperty("inpaint").GetBoolean()
+                && !warm.RootElement.TryGetProperty("ownership", out _),
                 "Best warm-up must request its inpainter before any patch deadline starts.");
         int firstPid = await TextWorker();
+        using (var textRequest = JsonDocument.Parse(File.ReadAllLines(requests)[^1]))
+            Require(textRequest.RootElement.GetProperty("ownership").GetBoolean(),
+                "AutoStyling must request ownership with text recognition.");
         var delivered = await ocr.InpaintFrameAsync(bitmap, regions, CancellationToken.None);
+        using (var paintRequest = JsonDocument.Parse(File.ReadAllLines(requests)[^1]))
+            Require(!paintRequest.RootElement.TryGetProperty("ownership", out _),
+                "The separate inpainting request must not regenerate styling ownership.");
+        using (var cleaningOnly = new SpatialOcr(tessdata, python, worker, worker, new ReadingSessionOptions(true, false)))
+        {
+            await cleaningOnly.RecognizeTextFrameAsync(bitmap, "en-comic", CancellationToken.None, Array.Empty<TextRegion>());
+            using var cleaningRequest = JsonDocument.Parse(File.ReadAllLines(requests)[^1]);
+            Require(!cleaningRequest.RootElement.TryGetProperty("ownership", out _),
+                "Inpainting without AutoStyling must not request ownership before unit 9.");
+        }
         SameOwner(delivered);
         Require(delivered[0].Cover.Parts.Count == 2
             && (delivered[0].Cover.Parts[0] with { Patch = owner.Cover.Parts[0].Patch }) == owner.Cover.Parts[0]

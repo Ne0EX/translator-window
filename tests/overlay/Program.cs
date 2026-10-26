@@ -1781,6 +1781,16 @@ internal static partial class Program
                 && children.Any(border => border.Tag is 4 && border.Child is TextBlock text
                     && text.Text.Contains("แปลไม่สำเร็จ")),
                 "A dense vertical contents page must keep every heading covered and readable in two page columns.");
+            var prepared = regions.Select((_, index) => (SourceStyleEvidence?)new SourceStyleEvidence(
+                LetterHeight: index == 0 ? 40 : 20, Weight: index == 0 ? .2 : .1, GlyphOwnership: true)).ToArray();
+            overlay.RenderPrepared(new Drawing.Rectangle(0, 0, width, height), regions, translations,
+                SubtitleStyle.Overwrite, prepared, 6, frame, japaneseToThai: true);
+            Require(overlay.Outcomes.All(outcome => outcome.Cover == "specialized-index" && outcome.MaskKind == "glyph")
+                && overlay.Outcomes[0].MeasuredStyle is { Role: LetteringRole.Title, RoleCue: "double-body-scale",
+                    Weight: 2, WeightIsRelative: true }
+                && overlay.Outcomes[^1].MeasuredStyle is { Role: LetteringRole.Body, RoleCue: "body-scale",
+                    Weight: 1, WeightIsRelative: true },
+                "The specialized index records page-qualified Title/body roles and literal 2/1 relative weights from prepared evidence.");
         }
         finally { overlay.Close(); }
         Console.WriteLine("Dense vertical index layout passed.");

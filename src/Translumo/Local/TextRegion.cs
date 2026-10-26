@@ -63,7 +63,7 @@ public sealed record TextRegion(string Text, Rectangle Bounds,
     // Not part of ContentRevision: a patch arriving never retranslates.
     internal RegionCover Cover { get; init; } = RegionCover.Unassessed;
     internal OwnershipMask? Ownership { get; init; }
-    internal string MaskKind => Ownership is null ? "rect" : "glyph";
+    internal string MaskKind => Ownership?.HasLabels == true ? "glyph" : "rect";
     public string ContentRevision => Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
         $"{Text}\0{(PassageId is null ? "independent" : "group")}\0{PassageOrder}\0{PassageCount}\0{TextCompleteness}\0{ContainerCompleteness}\0{MembershipEvidence}\0{MembershipConfidence}\0{SourceAssociationId}")));
 

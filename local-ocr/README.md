@@ -29,19 +29,30 @@ recorded in [the implementation measurements](../docs/implementation-plan.md).
 An optional `"progress":true` request emits one `{"detected":[...]}` geometry
 header, followed by `{"recognized":[{"index":0,"text":"..."}]}` chunks after
 each existing eight-crop Japanese recognition batch. The usual `regions`/`reused`
-final response remains unchanged. The app validates indices, geometry, and final
+final response retains geometry and text. The app validates indices, geometry, and final
 text agreement, and starts translating recognized blocks before the final reply.
 Cancellation drains the remaining reply before another request reuses the worker.
 Pages that may need the Windows vertical-column replacement wait for that final
 geometry so captions cannot appear over boxes that will be discarded.
 
 An optional `"ownership":true` adds an 8-bit grayscale PNG at `ownership.png` to
-recognized regions, including reused text in the detected header. Its dimensions
+recognized regions, including reused text in the detected header. Each mask is
+sent once: in `recognized` for fresh text, in `detected` for reused text, or in
+the final reply when progress is disabled. Progressive final regions keep their
+mask metadata; the app carries forward the already validated mask by region index.
+Its dimensions
 match `letteringBounds`; labels are outside (0), fill (1), inner/outer outlines
-(2/3), halo (4), and protected (5). The existing CPU `seg` head supplies bounded
-support, followed by Lab layer nesting. Unknown masks retain OCR and use
+(2/3), halo (4), and protected (5). When ownership is requested, the full-frame
+CPU detector returns `blk` and `seg` together. Bounded crops of that shared
+detector-sized segmentation plane supply support, followed by Lab layer nesting;
+there is no per-region model inference. Encoded masks are reused by crop-pixel
+hash plus relative geometry/protected regions, within the same frame-pixel cache
+budget. Unknown masks retain OCR and use
 `maskKind: rect`. The planes are transient and limited to 262,144 pixels per
-region and 1,048,576 per frame. `python -B local-ocr/check.py --check-ownership`
+region and 1,048,576 per frame. The stderr ownership timing includes shared-frame
+detector inference and layer/mask work, and reports cache hits. The model-free
+30-balloon check enforces 3000 ms cold and 300 ms reused budgets (excluding real
+model inference). `python -B local-ocr/check.py --check-ownership`
 and the overlay harness's `--check-ownership` form the model-free T19 unit check;
 both also run under `check-all`.
 

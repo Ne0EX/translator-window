@@ -11,7 +11,7 @@ using System.Threading;
 
 namespace Translumo.Local;
 
-internal sealed class OwnershipMask
+internal sealed class OwnershipMask : IEquatable<OwnershipMask>
 {
     internal const int MaxRegionPixels = 262_144;
     internal const int MaxFramePixels = 1_048_576;
@@ -21,7 +21,13 @@ internal sealed class OwnershipMask
     internal bool? Vertical { get; }
     internal double? RotationDeg { get; }
     internal string Hash { get; }
+    internal bool HasLabels => Volatile.Read(ref plane.Labels) is not null;
     internal byte[]? TakeLabels() => Interlocked.Exchange(ref plane.Labels, null);
+
+    public bool Equals(OwnershipMask? other) => other is not null && Hash == other.Hash && Bounds == other.Bounds
+        && Vertical == other.Vertical && RotationDeg == other.RotationDeg;
+    public override bool Equals(object? obj) => obj is OwnershipMask other && Equals(other);
+    public override int GetHashCode() => HashCode.Combine(Hash, Bounds, Vertical, RotationDeg);
 
     internal OwnershipMask(Rectangle bounds, byte[] labels, bool? vertical = null, double? rotationDeg = null)
         : this(bounds, new Plane(labels), Convert.ToHexString(SHA256.HashData(labels)), vertical, rotationDeg) { }

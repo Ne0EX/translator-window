@@ -56,8 +56,16 @@ internal static partial class Program
         Require(resolved.Select(value => value!.Role).SequenceEqual(new LetteringRole?[] { LetteringRole.Body, LetteringRole.Body,
             LetteringRole.Body, LetteringRole.Display, LetteringRole.Title, LetteringRole.Heading, LetteringRole.Credit, LetteringRole.Banner }),
             "Source cues distinguish body, display, title, chapter heading, named credit and band.");
-        Require(resolved[0]!.Weight == 1 && resolved[3]!.Weight == 2,
+        Require(resolved[0]!.Weight == 1 && resolved[3]!.Weight == 2
+            && resolved[0]!.WeightIsRelative && resolved[3]!.WeightIsRelative && !resolved[4]!.WeightIsRelative,
             "Three measured body samples normalize fill weight independently of outlines.");
+        var twice = SourceStyleCache.ForPage(resolved, regions, balloons, bands, 600);
+        Require(twice[0]!.Weight == 1 && twice[3]!.Weight == 2 && twice[3]!.WeightIsRelative,
+            "Already relative page weights remain relative without being normalized a second time.");
+        var absolute = SourceStyleCache.ForPage(new SourceStyleEvidence?[] { new(LetterHeight: 20, Weight: .125) },
+            regions.Take(1).ToArray(), new[] { true }, new[] { false }, 600);
+        Require(absolute[0]!.Weight == .125 && !absolute[0]!.WeightIsRelative,
+            "Without three body weights, 0.125 remains an explicitly absolute stroke-to-height ratio.");
         evidence[4] = new SourceStyleEvidence(LetterHeight: 30);
         Require(SourceStyleCache.ForPage(evidence, regions, balloons, bands, 600)[4]!.Role == LetteringRole.Display,
             "A 1.5-times sample cannot claim Title from scale alone when balloons are present.");
@@ -65,6 +73,64 @@ internal static partial class Program
             "Missing container analysis is not evidence that a page has no balloons.");
         Require(SourceStyleCache.ForPage(evidence, regions, new bool[8], bands, 600, containersKnown: true)[4]!.Role == LetteringRole.Title,
             "Top third and no balloons supplies the second title cue.");
-        Console.WriteLine("PASS: check-measure cache: stride 2/60000 samples, transient masks, immutable callbacks, complete proofs, 256 entries; independent source roles and relative weight.");
+        CheckMeasureCacheRecovery();
+        Console.WriteLine("PASS: check-measure cache: stride 2/60000 samples, transient masks, immutable callbacks, complete proofs, 256 entries; independent source roles, relative weight, legacy stroke isolation and mask recovery.");
+    }
+
+    private static void CheckMeasureCacheRecovery()
+    {
+        var raster = MeasurementRaster(background: "gradient");
+        var bounds = new Rectangle(0, 0, raster.Width, raster.Height);
+        TextRegion Region() => new("display", bounds) { Ownership = new OwnershipMask(bounds, (byte[])raster.Labels.Clone()) };
+
+        var cache = new SourceStyleCache(); cache.BeginFrame(new object());
+        var clipped = Region();
+        Require(cache.Get(raster.Pixels, raster.Width - 1, raster.Height, clipped, default) == SourceStyleEvidence.Unknown
+            && cache.AnalysisCount == 0 && cache.ProofCount == 0,
+            "An out-of-frame crop publishes Unknown without a cached proof.");
+        var recovered = cache.Get(raster.Pixels, raster.Width, raster.Height, clipped, default);
+        Require(recovered.GlyphOwnership && recovered.Fill?.Stops[0] == System.Windows.Media.Color.FromRgb(220, 35, 45),
+            "A corrected crop in the same frame still has its unconsumed labels and recovers the literal red fill.");
+        Require(recovered.NormalizedStroke is null && recovered.Weight is > .15 and < .18 && !recovered.WeightIsRelative,
+            "Gradient-ground lettering has no legacy perimeter ratio; its independent ridge weight remains absolute 1/6.");
+        var hierarchy = CaptionStyles.Hierarchies(new SourceStyleEvidence?[] {
+            new(LetterHeight: 20, NormalizedStroke: .05), new(LetterHeight: 20, NormalizedStroke: .05),
+            new(LetterHeight: 20, NormalizedStroke: .05), recovered });
+        Require(hierarchy[3] == CaptionHierarchy.Title,
+            "A 48px display with ridge weight 1/6 cannot become Shout against 20px bodies with legacy ratio 0.05.");
+
+        cache = new SourceStyleCache(); cache.BeginFrame(new object());
+        var shortPixels = Region();
+        Require(cache.Get(Array.Empty<byte>(), raster.Width, raster.Height, shortPixels, default) == SourceStyleEvidence.Unknown,
+            "An incomplete pixel buffer abstains before consuming ownership.");
+        Require(cache.Get(raster.Pixels, raster.Width, raster.Height, shortPixels, default).GlyphOwnership,
+            "A complete replacement pixel buffer can measure the retained labels in the same frame.");
+
+        cache = new SourceStyleCache(); cache.BeginFrame(new object());
+        var consumed = Region(); consumed.Ownership!.TakeLabels();
+        var fallback = cache.Get(raster.Pixels, raster.Width, raster.Height, consumed, default);
+        Require(!fallback.GlyphOwnership && fallback.Weight is null && cache.ProofCount == 1,
+            "A discarded ownership plane gives flat-only evidence and cannot claim a glyph mask.");
+        var fresh = cache.Get(raster.Pixels, raster.Width, raster.Height, Region(), default);
+        Require(fresh.GlyphOwnership && fresh.Weight is > .15 and < .18 && cache.AnalysisCount == 2 && cache.ProofCount == 2,
+            "Fresh labels with the same mask hash replace the flat-only fallback instead of hitting a poisoned mask proof.");
+        cache.BeginFrame(new object());
+        var proved = cache.Get(raster.Pixels, raster.Width, raster.Height, consumed, default);
+        Require(proved.GlyphOwnership && proved.Fill?.Stops[0] == System.Windows.Media.Color.FromRgb(220, 35, 45)
+            && cache.AnalysisCount == 2,
+            "A consumed plane can reuse the exact glyph proof when the source pixels and mask hash are unchanged.");
+
+        cache = new SourceStyleCache(); cache.BeginFrame(new object());
+        var white = Enumerable.Repeat((byte)255, 256 * 256 * 4).ToArray();
+        for (int index = 0; index < 16; index++)
+            cache.Get(white, 256, 256, new TextRegion("budget", new Rectangle(index, 0, 1, 1))
+                { SourceEvidenceBounds = new Rectangle(0, 0, 256, 256) }, default);
+        var deferred = Region();
+        Require(cache.Get(raster.Pixels, raster.Width, raster.Height, deferred, default) == SourceStyleEvidence.Unknown,
+            "Sixteen 65536px samples exhaust the literal 1048576px frame budget.");
+        cache.BeginFrame(new object());
+        var nextFrame = cache.Get(raster.Pixels, raster.Width, raster.Height, deferred, default);
+        Require(nextFrame.GlyphOwnership && nextFrame.Fill?.Stops[0] == System.Windows.Media.Color.FromRgb(220, 35, 45),
+            "A fresh frame budget measures the labels retained by the previous budget early return.");
     }
 }

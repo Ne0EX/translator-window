@@ -50,5 +50,4 @@ if (-not $SkipPython) {
         & $Python -B tests/style-sheets.py --self-check
     }
 }
-& $Dotnet build-server shutdown
 if ($results.Values | Where-Object { $_ -ne "pass" }) { exit 1 }
