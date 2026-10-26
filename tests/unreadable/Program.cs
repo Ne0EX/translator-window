@@ -429,7 +429,7 @@ for line in sys.stdin:
                 "en-comic", "th", SubtitleStyle.Overwrite, 6, CancellationToken.None, true, null!, false,
                 0L, Array.Empty<byte>(), 0L, recognizedCallback,
                 (Func<System.Windows.Media.Imaging.BitmapSource?, bool>)(_ => true), Task.CompletedTask,
-                CaptionStyles.ResolveInstalled(new CaptionStyleOptions()), (Action<string>)(_ => { }) })!;
+                CaptionStyles.ResolveInstalled(new CaptionStyleOptions()), (Action<string, object?>)((_, _) => { }) })!;
             await task;
             return task.GetType().GetProperty("Result")!.GetValue(task);
         }

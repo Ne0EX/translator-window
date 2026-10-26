@@ -511,11 +511,178 @@ internal static partial class Program
         finally { overlay.Close(); controls.Close(); }
     }
 
+    private static void CheckCaptionReveal()
+    {
+        const int width = 700, height = 400;
+        var desktop = Forms.SystemInformation.VirtualScreen;
+        var capture = new Drawing.Rectangle(desktop.X, desktop.Y, width, height);
+        var regions = new[] { (60, 220), (60, 30), (500, 30), (280, 30), (500, 220) }
+            .Select(position => new TextRegion("source", new Drawing.Rectangle(position.Item1, position.Item2, 130, 60),
+                TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation,
+                MembershipConfidence: PassageMembershipConfidence.Confirmed)).ToArray();
+        var pixels = Enumerable.Repeat((byte)255, width * height * 4).ToArray();
+        foreach (var region in regions)
+            for (int y = region.Bounds.Y + 10; y < region.Bounds.Bottom - 10; y++)
+                for (int x = region.Bounds.X + 55; x < region.Bounds.X + 60; x++)
+                {
+                    int at = (y * width + x) * 4;
+                    pixels[at] = pixels[at + 1] = pixels[at + 2] = 0;
+                }
+        var source = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, pixels, width * 4);
+        source.Freeze();
+        var overlay = new SubtitleOverlay { Opacity = 0 };
+        var animationSetting = SubtitleOverlay.ClientAreaAnimation;
+        var clock = SubtitleOverlay.RevealTickCount;
+        long now = 1000;
+        var translations = new[] { "", "", "First", "", "" };
+        SubtitleOverlay.ClientAreaAnimation = () => true;
+        SubtitleOverlay.RevealTickCount = () => now;
+        Border[] Borders(int index) => ((Canvas)overlay.Content).Children.OfType<Border>()
+            .Where(border => Equals(border.Tag, index)).ToArray();
+        bool Animated(Border border) => border.HasAnimatedProperties;
+        void Render(bool reveal = true, BitmapSource? frame = null) => overlay.Render(capture, regions, translations,
+            SubtitleStyle.Overwrite, frame: frame, allowMissingTranslations: true, reveal: reveal);
+        byte[] Layer(bool settled)
+        {
+            overlay.UpdateLayout();
+            var scale = PresentationSource.FromVisual(overlay)!.CompositionTarget!.TransformFromDevice;
+            var bitmap = new RenderTargetBitmap(width, height, 96 / scale.M11, 96 / scale.M22, PixelFormats.Pbgra32);
+            if (settled) overlay.RenderSettledLayer(bitmap); else bitmap.Render((Canvas)overlay.Content);
+            var result = new byte[width * height * 4];
+            bitmap.CopyPixels(result, width * 4, 0);
+            return result;
+        }
+        try
+        {
+            Render(frame: source);
+            Require(overlay.NewCaptions.Select(caption => caption.Index).SequenceEqual(new[] { 2 })
+                && overlay.LastRevealDurationMs == 200 && Borders(2).Length >= 2 && Borders(2).All(Animated),
+                "A first caption reveals its text and source cover together.");
+            overlay.ConfirmRender();
+            now += 250;
+            translations[3] = "Second";
+            Render(frame: source);
+            Require(overlay.NewCaptions.Select(caption => caption.Index).SequenceEqual(new[] { 3 })
+                && Borders(2).All(border => !Animated(border)) && Borders(3).All(Animated),
+                "Adding one caption must not replay the caption already shown on the same frame.");
+            var cached = Borders(3).Single(border => border.Child is TextBlock);
+            now += 100;
+            Render(frame: source);
+            Require(overlay.NewCaptions.Count == 0 && Borders(3).All(Animated)
+                && ReferenceEquals(cached, Borders(3).Single(border => border.Child is TextBlock)),
+                "A cached caption keeps its reveal in progress without becoming new again.");
+            now += 25;
+            Render();
+            Require(overlay.NewCaptions.Count == 0 && Borders(3).All(Animated)
+                && !ReferenceEquals(cached, Borders(3).Single(border => border.Child is TextBlock)),
+                "Rebuilt Borders continue the same caption reveal.");
+            now += 75;
+            Render();
+            Require(Borders(3).All(border => !Animated(border)),
+                "A continued reveal ends 200 ms after its original start, not after the last render.");
+
+            overlay.Clear();
+            now = 2000;
+            translations = new[] { "Lower left", "Upper left", "Upper right", "Upper middle", "Lower right" };
+            Render();
+            Require(overlay.NewCaptions.Select(caption => caption.Index).SequenceEqual(new[] { 2, 3, 1, 4, 0 }),
+                "A batch reveals in capture-height bands, then right-to-left within each band.");
+            foreach (var caption in overlay.NewCaptions)
+            {
+                var expected = regions[caption.Index].Bounds;
+                expected.Offset(capture.Location);
+                Require(caption.Bounds == expected, "Reveal evidence must identify source bounds in desktop pixels.");
+            }
+            var children = ((Canvas)overlay.Content).Children.OfType<Border>().ToArray();
+            Require(children.Where(border => border.Child is null).All(border => Animated(border) && border.RenderTransform.Value.IsIdentity)
+                && children.Where(border => border.Child is TextBlock).All(border => Animated(border)
+                    && border.RenderTransform is ScaleTransform { HasAnimatedProperties: true }
+                    && border.RenderTransformOrigin == new Point(.5, .5)),
+                "Only text scales around its centre; the source cover fades at its full bounds.");
+            now += 100;
+            Render();
+            var settled = Layer(settled: true);
+            Require(children.Length > 0 && ((Canvas)overlay.Content).Children.OfType<Border>().All(Animated),
+                "A settled evidence export must resume the captions' running reveals.");
+            Render(reveal: false);
+            Require(settled.SequenceEqual(Layer(settled: false)),
+                "Settled evidence pixels must equal a render with no reveal, including staggered and resumed captions.");
+            Require(((Canvas)overlay.Content).Children.OfType<Border>().All(border => !Animated(border)),
+                "A non-reveal render settles animations that were already running.");
+
+            overlay.Clear();
+            now = 3000;
+            Render();
+            foreach (var (elapsed, active) in new[] { (200, new[] { 0, 1, 3, 4 }), (250, new[] { 0, 1, 4 }),
+                         (300, new[] { 0, 4 }), (350, Array.Empty<int>()) })
+            {
+                now = 3000 + elapsed;
+                Render();
+                Require(Enumerable.Range(0, regions.Length).All(index => Borders(index).All(border => Animated(border) == active.Contains(index))),
+                    $"Cover and text must share the 50 ms stagger, capped at 150 ms ({elapsed} ms).");
+            }
+            translations[2] = "Changed";
+            Render();
+            Require(overlay.NewCaptions.Select(caption => caption.Index).SequenceEqual(new[] { 2 })
+                && Borders(2).Where(border => border.Child is null).All(border => !Animated(border))
+                && Borders(2).Where(border => border.Child is TextBlock).All(Animated),
+                "A changed caption is new text, but its existing source cover must not fade again.");
+
+            regions = regions.Select(region => region with { Bounds = new Drawing.Rectangle(region.Bounds.X,
+                region.Bounds.Y + 20, region.Bounds.Width, region.Bounds.Height) }).ToArray();
+            Render(reveal: false);
+            Require(overlay.LastRevealDurationMs == 0 && ((Canvas)overlay.Content).Children.OfType<Border>().All(border => !Animated(border)),
+                "Shifted restored or provisional captions appear settled.");
+            Render();
+            Require(overlay.NewCaptions.Count == 0 && ((Canvas)overlay.Content).Children.OfType<Border>().All(border => !Animated(border)),
+                "A restored render seeds the shown captions for subsequent progressive renders.");
+
+            overlay.Clear();
+            SubtitleOverlay.ClientAreaAnimation = () => false;
+            Render();
+            Require(overlay.LastRevealDurationMs == 0
+                && ((Canvas)overlay.Content).Children.OfType<Border>().All(border => !Animated(border)),
+                "Windows reduced motion disables caption reveals.");
+            SubtitleOverlay.ClientAreaAnimation = () => true;
+            Render();
+            Require(overlay.NewCaptions.Count == 0 && ((Canvas)overlay.Content).Children.OfType<Border>().All(border => !Animated(border)),
+                "Enabling animation does not replay captions already shown with reduced motion.");
+
+            overlay.Clear();
+            translations = new[] { "", "", "First", "", "" };
+            Render(reveal: false);
+            overlay.ConfirmRender();
+            translations = new[] { "", "", "", "Second", "" };
+            Render();
+            overlay.RestorePrevious();
+            Require(Borders(2).Length >= 2 && Borders(3).Length == 0,
+                "Rollback restores the previously accepted caption visuals.");
+            now += 400;
+            translations[2] = "First";
+            Render();
+            Require(overlay.NewCaptions.Select(caption => caption.Index).SequenceEqual(new[] { 3 })
+                && Borders(2).All(border => !Animated(border)) && Borders(3).All(Animated),
+                "Rollback must also restore shown-caption identity, so rejected captions remain new.");
+            overlay.Clear();
+            Render();
+            Require(overlay.NewCaptions.Count == 2 && Borders(2).All(Animated) && Borders(3).All(Animated),
+                "After a real clear, the same captions emerge again.");
+            Console.WriteLine("PASS: new captions emerge once, continue across renders, respect reduced motion and rollback, and export settled pixels.");
+        }
+        finally
+        {
+            overlay.Close();
+            SubtitleOverlay.ClientAreaAnimation = animationSetting;
+            SubtitleOverlay.RevealTickCount = clock;
+        }
+    }
+
     [STAThread]
     private static void Main(string[] args)
     {
         SetProcessDpiAwarenessContext(new nint(-4));
         CheckVisibilityCommit();
+        CheckCaptionReveal();
         CheckLargeMaskGradient();
         CheckThaiWrapping();
         CheckErasedHalo();

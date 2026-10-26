@@ -257,7 +257,9 @@ def report_failures(scene, report):
 
 
 def self_check(manifest, root):
+    import runpy
     from unittest.mock import patch
+    runpy.run_path(str(Path(__file__).resolve().parents[1] / "composite-video.py"))["self_check"]()
     cache = root / ".cache"
     cache.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=cache) as folder:
