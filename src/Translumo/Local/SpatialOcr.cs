@@ -50,6 +50,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
 
     public ReadingSessionOptions Reading { get; }
     internal TimeSpan ShutdownDeadline { get; init; } = TimeSpan.FromSeconds(10);
+    internal TimeSpan InpaintDeadline { get; init; } = TimeSpan.FromSeconds(8);
     public WorkerShutdown? Shutdown { get; private set; }
 
     public static IReadOnlyList<OcrLanguage> AvailableLanguages => OcrEngine.AvailableRecognizerLanguages
@@ -76,9 +77,75 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
         => await RecognizeFrameCoreAsync(bitmap, language, token, knownRegions,
             progress ?? throw new ArgumentNullException(nameof(progress)));
 
+    internal Task<(IReadOnlyList<TextRegion> Regions, bool HasOcrInputProof)> RecognizeTextFrameAsync(
+        Bitmap bitmap, string language, CancellationToken token, IReadOnlyList<TextRegion> knownRegions,
+        Func<IReadOnlyList<TextRegion>, Task>? progress = null)
+        => RecognizeFrameCoreAsync(bitmap, language, token, knownRegions, progress, deferInpainting: true);
+
+    internal async Task<IReadOnlyList<TextRegion>> InpaintFrameAsync(Bitmap bitmap,
+        IReadOnlyList<TextRegion> regions, CancellationToken token)
+    {
+        if (!Reading.Inpainting) return regions;
+        var work = regions.SelectMany((region, owner) => region.Cover.Parts.Select((part, index) =>
+            (Region: region, Owner: owner, Part: part, Index: index)))
+            .Where(item => !string.IsNullOrWhiteSpace(item.Region.Text)
+                && item.Part.Patch is PatchState.Pending or PatchState.Missing).ToArray();
+        if (work.Length == 0) return regions;
+        Rectangle Absolute(Rectangle box, Rectangle owner) => new(box.X + owner.X, box.Y + owner.Y, box.Width, box.Height);
+        // A merged OCR region can own several original cores; only those cores request patches.
+        var requests = work.Select(item => new TextRegion(item.Region.Text,
+            Absolute(item.Part.Core, item.Region.Bounds))).ToArray();
+        var covers = regions.Select(region => region.Cover.Parts.ToArray()).ToArray();
+        await recognitionGate.WaitAsync(token);
+        try
+        {
+            using var deadline = new CancellationTokenSource(InpaintDeadline);
+            using var bounded = CancellationTokenSource.CreateLinkedTokenSource(token, deadline.Token);
+            try
+            {
+                var reply = await RecognizeComicAsync(bitmap, "en", false, bounded.Token, requests,
+                    null, inpaintOnly: true);
+                if (reply.Regions.Count != work.Length)
+                    throw new InvalidOperationException("Inpainting changed the requested region count.");
+                for (int index = 0; index < work.Length; index++)
+                {
+                    var item = work[index]; var result = reply.Regions[index];
+                    if (result.Bounds != requests[index].Bounds || result.Text != requests[index].Text
+                        || result.Cover.Parts.Count != 1
+                        || result.Cover.Parts[0].Core != new Rectangle(Point.Empty, requests[index].Bounds.Size)
+                        || Absolute(result.Cover.Parts[0].Lettering, result.Bounds)
+                            != Absolute(item.Part.Lettering, item.Region.Bounds))
+                        throw new InvalidOperationException("Inpainting changed the requested lettering geometry.");
+                    covers[item.Owner][item.Index] = item.Part with { Patch = result.Cover.Parts[0].Patch };
+                }
+            }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested && deadline.IsCancellationRequested)
+            {
+                Missing(PatchFailure.DeadlineExceeded);
+            }
+            catch (Exception error) when (error is InvalidOperationException or IOException or JsonException
+                or KeyNotFoundException or FormatException or ArgumentException)
+            {
+                token.ThrowIfCancellationRequested();
+                // Optional art failure must retain the already translated page and its fitted cover.
+                await StopDetectorAsync();
+                Missing(PatchFailure.InferenceFailed, error.Message);
+            }
+            token.ThrowIfCancellationRequested();
+            return regions.Select((region, index) => region with { Cover = new RegionCover(covers[index]) }).ToArray();
+        }
+        finally { recognitionGate.Release(); }
+
+        void Missing(PatchFailure reason, string? detail = null)
+        {
+            foreach (var item in work)
+                covers[item.Owner][item.Index] = item.Part with { Patch = new PatchState.Missing(reason, detail) };
+        }
+    }
+
     private async Task<(IReadOnlyList<TextRegion> Regions, bool HasOcrInputProof)> RecognizeFrameCoreAsync(
         Bitmap bitmap, string language, CancellationToken token, IReadOnlyList<TextRegion> knownRegions,
-        Func<IReadOnlyList<TextRegion>, Task>? progress)
+        Func<IReadOnlyList<TextRegion>, Task>? progress, bool deferInpainting = false)
     {
         await recognitionGate.WaitAsync(token);
         try
@@ -89,7 +156,8 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
             var ocrLanguage = new Language(baseLanguage);
             if (vertical || language.EndsWith("-comic", StringComparison.OrdinalIgnoreCase))
             {
-                var comic = await RecognizeComicAsync(bitmap, baseLanguage, vertical, token, knownRegions, progress);
+                var comic = await RecognizeComicAsync(bitmap, baseLanguage, vertical, token, knownRegions, progress,
+                    deferInpainting: deferInpainting);
                 return (WithoutContainedDuplicates(comic.Regions), comic.HasOcrInputProof);
             }
             if (!OcrEngine.IsLanguageSupported(ocrLanguage))
@@ -181,7 +249,8 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
 
     private async Task<(IReadOnlyList<TextRegion> Regions, bool HasOcrInputProof)> RecognizeComicAsync(Bitmap bitmap,
         string language, bool verticalJapanese, CancellationToken token, IReadOnlyList<TextRegion> knownRegions,
-        Func<IReadOnlyList<TextRegion>, Task>? progress, bool warm = false)
+        Func<IReadOnlyList<TextRegion>, Task>? progress, bool warm = false, bool deferInpainting = false,
+        bool inpaintOnly = false)
     {
         ThrowIfStopping();
         if (!File.Exists(detectorPython) || !File.Exists(detectorWorker) || !File.Exists(detectorModel))
@@ -227,19 +296,20 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                 process = detectorProcess;
             }
             ComicRequest? request = await Task.Run(() => EncodeComicRequest(bitmap, language, knownRegions,
-                progress is not null, warm, !warm && Reading.Inpainting), token);
+                progress is not null, warm, !warm && Reading.Inpainting && !deferInpainting, inpaintOnly), token);
             ComicReply? response;
             try
             {
                 token.ThrowIfCancellationRequested();
-                await process.StandardInput.WriteLineAsync(request.Payload);
-                await process.StandardInput.FlushAsync();
+                var writeToken = inpaintOnly ? token : CancellationToken.None;
+                await process.StandardInput.WriteLineAsync(request.Payload.AsMemory(), writeToken);
+                await process.StandardInput.FlushAsync(writeToken);
                 Task<ComicReply?> replyTask;
                 lock (detectorLock)
                 {
                     ObjectDisposedException.ThrowIf(disposed, this);
                     replyTask = ReadDetectorReplyAsync(process, request, bitmap.Size,
-                        !verticalJapanese && language == "ja" && OcrEngine.IsLanguageSupported(new Language("ja")),
+                        !inpaintOnly && !verticalJapanese && language == "ja" && OcrEngine.IsLanguageSupported(new Language("ja")),
                         progress, token);
                     pendingDetectorReply = replyTask;
                     request = null; // The response task owns the mapping until this protocol reply is drained.
@@ -277,6 +347,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                     result.Add(ParseProgressRegion(item, bitmap.Size, false) with { Cover = ParseCover(item, detected, bitmap.Size, bitmap) });
                     continue;
                 }
+                if (inpaintOnly) throw new InvalidOperationException("Inpainting omitted the requested source text.");
                 var cropBounds = Rectangle.Intersect(imageBounds, Rectangle.Inflate(detected, 8, 8));
                 using var crop = bitmap.Clone(cropBounds, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
                 var vertical = verticalJapanese && item.GetProperty("vertical").GetBoolean();
@@ -289,7 +360,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                 result.Add(ParseProgressRegion(item, bitmap.Size, false) with { Text = text, Cover = ParseCover(item, detected, bitmap.Size, bitmap) });
             }
             TextRegion.ValidatePassages(result);
-            if (!verticalJapanese && language == "ja" && ShouldTryVerticalComicColumns(result, bitmap.Size)
+            if (!inpaintOnly && !verticalJapanese && language == "ja" && ShouldTryVerticalComicColumns(result, bitmap.Size)
                 && OcrEngine.IsLanguageSupported(new Language("ja")))
             {
                 var columns = VerticalComicColumns(await RecognizeWindowsAsync(bitmap, "ja", token), bitmap.Size);
@@ -302,17 +373,22 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
             ExceptionDispatchInfo.Capture(error.InnerException!).Throw();
             throw;
         }
-        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            if (inpaintOnly) await StopDetectorAsync();
+            throw;
+        }
         catch
         {
-            StopDetector();
+            if (inpaintOnly) await StopDetectorAsync(); else StopDetector();
             token.ThrowIfCancellationRequested();
             throw;
         }
     }
 
     private static ComicRequest EncodeComicRequest(Bitmap bitmap, string language,
-        IReadOnlyList<TextRegion> knownRegions, bool progressive, bool warm = false, bool inpaint = false)
+        IReadOnlyList<TextRegion> knownRegions, bool progressive, bool warm = false, bool inpaint = false,
+        bool inpaintOnly = false)
     {
         if (bitmap.Width < 4 || bitmap.Height < 4 || bitmap.Width > 20000 || bitmap.Height > 20000
             || (long)bitmap.Width * bitmap.Height > 100_000_000)
@@ -359,6 +435,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
             var body = JsonSerializer.SerializeToNode(shape)!.AsObject();
             // The session asked the worker to rebuild the art under lettering over art.
             if (inpaint) body["inpaint"] = true;
+            if (inpaintOnly) body["inpaintOnly"] = true;
             string payload = body.ToJsonString();
             return new ComicRequest(payload, mapped);
         }
@@ -599,6 +676,30 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
     internal static bool ShouldTryVerticalComicColumns(IReadOnlyList<TextRegion> regions, Size image)
         => regions.Count == 0 || regions.Any(region => region.Bounds.Width > image.Width / 6
             && region.Bounds.Height > image.Height / 6);
+
+    private async Task StopDetectorAsync()
+    {
+        Process? process;
+        Task<ComicReply?>? reply;
+        lock (detectorLock)
+        {
+            process = detectorProcess; reply = pendingDetectorReply;
+            detectorProcess = null; pendingDetectorReply = null;
+        }
+        try
+        {
+            if (process is not null)
+            {
+                try { if (!process.HasExited) process.Kill(true); }
+                catch (InvalidOperationException) { }
+                await process.WaitForExitAsync();
+            }
+            // The reader owns the mapped capture. Drain it before the next page can use the GPU.
+            if (reply is not null)
+                try { await reply; } catch (Exception) { }
+        }
+        finally { process?.Dispose(); }
+    }
 
     private void StopDetector()
     {

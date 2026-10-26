@@ -1894,11 +1894,11 @@ internal static partial class Program
         _processingMeasurement?.Begin("ocr-call");
         try
         {
-            regions = ocr.RecognizeProgressiveAsync(bitmap, input.SourceLanguage, cancellation.Token, progress => {
+            regions = ocr.RecognizeTextFrameAsync(bitmap, input.SourceLanguage, cancellation.Token, Array.Empty<TextRegion>(), progress => {
                 detected ??= progress.Select(region => Box.From(region.Bounds)).ToArray();
                 _processingMeasurement?.Record("recognition-progress", new { detectedCount = progress.Count, recognizedIndices = progress.Select((region, index) => (region, index)).Where(item => !string.IsNullOrWhiteSpace(item.region.Text)).Select(item => item.index).ToArray() });
                 return System.Threading.Tasks.Task.CompletedTask;
-            }).GetAwaiter().GetResult();
+            }).GetAwaiter().GetResult().Regions;
         }
         catch (Exception error)
         {
@@ -1940,6 +1940,27 @@ internal static partial class Program
         _processingMeasurement?.End("translation-call", true);
         _processingMeasurement?.TranslationCompleted();
         _processingMeasurement?.Record("translation-runtime", new { observedParallelism = translator.Parallelism, nativeModeObserved = translator.Parallelism == 4 && _processingMeasurement.NativeChildObserved ? (bool?)true : null });
+        if (ocr.Reading.Inpainting)
+        {
+            _processingMeasurement?.Begin("inpaint-call");
+            try
+            {
+                regions = ocr.InpaintFrameAsync(bitmap, regions, cancellation.Token).GetAwaiter().GetResult();
+                _processingMeasurement?.End("inpaint-call", true);
+                _processingMeasurement?.Record("inpaint-outcomes", new {
+                    delivered = regions.SelectMany(region => region.Cover.Parts).Count(part => part.Patch is PatchState.Delivered),
+                    missing = regions.SelectMany(region => region.Cover.Parts).Select(part => part.Patch).OfType<PatchState.Missing>()
+                        .GroupBy(patch => patch.Reason).Select(group => new { reason = group.Key.ToString(), count = group.Count() }).ToArray()
+                });
+            }
+            catch (Exception error)
+            {
+                _processingMeasurement?.End("inpaint-call", false);
+                _processingMeasurement?.End("processing", false);
+                WriteFailureDiagnostics(diagnostics, input, frame, detected, regions, translations, "inpainting", error);
+                throw;
+            }
+        }
         var processingRegions = regions.Select((region, index) => new RegionFixture(index.ToString(), Box.From(region.Bounds),
             region.Text, translations[index], region.PassageId, region.PassageOrder, region.PassageCount,
             region.TextCompleteness, region.ContainerCompleteness, region.MembershipEvidence, region.MembershipConfidence, region.SourceAssociationId,

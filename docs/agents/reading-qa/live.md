@@ -50,10 +50,14 @@ page; positive numeric values scroll that many wheel notches. Tameshiyo used
 not permanent chapter definitions.
 
 The flow waits up to 40 seconds for a new JSON export with `phase: complete`, holds
-one second, then navigates. A `restored` export does not advance it. Two consecutive
-misses end the flow without an exception. It navigates after the final requested view
-too. Count accepted unique views and check chapter end; requesting 26 steps does not
+one second, then navigates when another requested view remains. A `restored` export does
+not advance it. Two consecutive misses end the flow without an exception. The final
+requested view remains visible without an extra navigation key or wheel event.
+Count accepted unique views and check chapter end; requesting 26 steps does not
 prove that 26 pages were translated.
+
+The offline regression checks are `tests/live-tail-check.ps1` and
+`python tests/composite-video-check.py`; they stub navigation and video rendering.
 
 `record-read.ps1` accepts only `Out`, `Window`, `Flow` and `Mode` (`Fast`, `Best quality` or `Custom`, selected in the settings window before Start; omit it to keep the saved mode). It records the desktop to
 `screen.mkv`, writes `ffmpeg.log`, and runs the driver into `recording/run/`. It asks
@@ -145,7 +149,8 @@ if ($LASTEXITCODE -ne 0) { throw 'Video composition failed' }
 
 The overlay is excluded from ordinary screen capture. The compositor helper overlays
 exported `.layer.png` images on `screen.mkv` from their export timestamps until the
-next **flow scroll**, then writes `video.mp4` at width 1080. Its default crop is the
+next **flow scroll**, holding the final exported layer until the recording ends even
+when an older driver log contains an extra final scroll, then writes `video.mp4` at width 1080. Its default crop is the
 whole recording. Capture-local and desktop crops may differ when the window is moved
 or when multiple displays are involved.
 

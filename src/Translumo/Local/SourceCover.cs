@@ -656,8 +656,19 @@ public static class SourceCover
         bool clippedBottom = whitePaper && text.Height > text.Width && height - text.Bottom < text.Width && CaptureEdge(bounds.Bottom, 1);
         if (clippedTop || clippedBottom)
             RecoverClippedLettering();
+        var components = new List<(Rectangle Bounds, int Pixels, int Owner)>();
+        var owners = letteringAreas is { Count: > 0 } ? letteringAreas : new[] { text };
         if (!containsText && !coloredFrame || covered > maximumArea || ink < 4 || ink > covered * (coloredFrame ? .5 : .35)
-            || HasLargeNonTextComponent(holes, search, bounds, ink, cancellationToken, text, letteringAreas)) return null;
+            || HasLargeNonTextComponent(holes, search, bounds, ink, cancellationToken, text, owners,
+                (component, componentPixels, owner) => components.Add((component, componentPixels, owner)))) return null;
+        var anchors = StrokeAnchors().Distinct().GroupBy(c => c.Owner).ToArray();
+        var present = components.Where(c => c.Owner >= 0).Select(c => c.Owner).Distinct().ToArray();
+        var supportContour = anchors.Length > 0 && components.Any(c => c.Owner < 0 && Stem(c.Bounds, c.Pixels))
+            && reserveFlood(count) ? (bool[])inside.Clone() : null;
+        int supportChecks = 0;
+        int[]? rowSpans = null, columnSpans = null;
+        foreach (var component in components.Where(c => c.Owner < 0))
+            if (!SupportedStem(component.Bounds, component.Pixels)) PreserveUnclaimed(component.Bounds);
         // OCR corners can cross the exterior of offset joined bubbles; only the qualified contour is painted.
         // Neutral near-white paper uses white reconstruction; retain the sampled color for qualification and tinted fills.
         var reconstructionFill = whitePaper ? new Pixel(255, 255, 255) : fill;
@@ -693,6 +704,134 @@ public static class SourceCover
             return retry?.Excluding(contour, _ => { }, cancellationToken) ?? plan;
         }
         return plan;
+
+        static bool Stem(Rectangle area, int pixels) => Math.Max(area.Width, area.Height) >= 2.5 * Math.Min(area.Width, area.Height)
+            && pixels >= .8 * area.Width * area.Height;
+
+        List<(Rectangle Bounds, int Owner)> StrokeAnchors()
+        {
+            var result = new List<(Rectangle Bounds, int Owner)>();
+            if (!components.Any(c => c.Owner < 0 && Stem(c.Bounds, c.Pixels))) return result;
+            foreach (var component in components.Where(c => c.Owner >= 0))
+            {
+                if (result.Count >= 128) break;
+                if (Stem(component.Bounds, component.Pixels)) { result.Add((component.Bounds, component.Owner)); continue; }
+                var area = Rectangle.Intersect(component.Bounds, owners[component.Owner]);
+                if (area.IsEmpty || !reserveFlood(area.Width * area.Height)) continue;
+                // Connected known glyphs can supply separate stems; never decompose unclaimed ink into evidence.
+                var active = new Dictionary<(int Top, int Bottom), Rectangle>();
+                for (int x = area.Left; x < area.Right && result.Count < 128; x++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var next = new Dictionary<(int Top, int Bottom), Rectangle>();
+                    for (int y = area.Top; y < area.Bottom;)
+                    {
+                        if (!holes[(y - search.Top) * search.Width + x - search.Left]) { y++; continue; }
+                        int top = y++;
+                        while (y < area.Bottom && holes[(y - search.Top) * search.Width + x - search.Left]) y++;
+                        var key = (top, y);
+                        next[key] = active.TryGetValue(key, out var previous)
+                            ? new Rectangle(previous.Left, top, previous.Width + 1, y - top) : new Rectangle(x, top, 1, y - top);
+                    }
+                    foreach (var pair in active)
+                        if (!next.ContainsKey(pair.Key)) Add(pair.Value);
+                    active = next;
+                }
+                foreach (var run in active.Values) Add(run);
+
+                void Add(Rectangle run)
+                {
+                    if (result.Count < 128 && Stem(run, run.Width * run.Height)) result.Add((run, component.Owner));
+                }
+            }
+            return result;
+        }
+
+        bool SupportedStem(Rectangle component, int componentPixels)
+        {
+            if (supportContour is null || !Stem(component, componentPixels)) return false;
+            // A gap between actual regions has no owner, even when their union encloses it.
+            for (int a = 0; a < present.Length; a++)
+            for (int b = a + 1; b < present.Length; b++)
+                if (Rectangle.Union(owners[present[a]], owners[present[b]]).Contains(component)) return false;
+            foreach (var group in anchors)
+            {
+                if (!owners[group.Key].IntersectsWith(text)) continue;
+                int support = 0;
+                foreach (var anchor in group)
+                {
+                    var area = anchor.Bounds;
+                    int thin = Math.Min(component.Width, component.Height), otherThin = Math.Min(area.Width, area.Height);
+                    int stemLength = Math.Max(area.Width, area.Height);
+                    // Sparse lettering is scaled by its actual source column, not by one disconnected stroke.
+                    int reach = Math.Max(stemLength, 2 * Math.Min(owners[group.Key].Width, owners[group.Key].Height));
+                    int dx = Math.Max(0, Math.Max(component.Left - area.Right, area.Left - component.Right));
+                    int dy = Math.Max(0, Math.Max(component.Top - area.Bottom, area.Top - component.Bottom));
+                    if ((component.Height > component.Width) != (area.Height > area.Width)
+                        || thin > otherThin * 2 || otherThin > thin * 2
+                        || Math.Max(component.Width, component.Height) > stemLength * 2
+                        || (long)dx * dx + (long)dy * dy > (long)reach * reach) continue;
+                    // Bound optional recovery; additional unproven fragments remain visible.
+                    if (++supportChecks > 64) return false;
+                    bool vertical = area.Height > area.Width;
+                    int crossAxis = vertical ? Math.Abs(component.Left + component.Right - area.Left - area.Right)
+                        : Math.Abs(component.Top + component.Bottom - area.Top - area.Bottom);
+                    bool continuation = crossAxis <= 2 * Math.Max(thin, otherThin)
+                        && (vertical ? dy : dx) <= 3 * stemLength;
+                    // shortcut: Solid decoration can resemble matching stems; full glyph segmentation would disambiguate it.
+                    if (SameLobe(component, area, group.Key)
+                        && (++support == 2 || stemLength >= 4 * Math.Max(component.Width, component.Height) || continuation)) return true;
+                }
+            }
+            return false;
+        }
+
+        bool SameLobe(Rectangle component, Rectangle anchor, int owner)
+        {
+            if (rowSpans is null)
+            {
+                // Measure the filled contour once, before exclusions can introduce false necks.
+                rowSpans = new int[search.Height]; columnSpans = new int[search.Width];
+                for (int y = 0; y < search.Height; y++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    for (int x = 0; x < search.Width; x++)
+                        if (supportContour![y * search.Width + x]) { rowSpans[y]++; columnSpans[x]++; }
+                }
+            }
+            int ax = component.Left + component.Width / 2 - search.Left, ay = component.Top + component.Height / 2 - search.Top;
+            int bx = anchor.Left + anchor.Width / 2 - search.Left, by = anchor.Top + anchor.Height / 2 - search.Top;
+            int length = Math.Max(Math.Abs(bx - ax), Math.Abs(by - ay));
+            bool vertical = Math.Abs(by - ay) >= Math.Abs(bx - ax);
+            var spans = vertical ? rowSpans : columnSpans!;
+            int minimum = Math.Min(spans[vertical ? ay : ax], spans[vertical ? by : bx]);
+            var corridor = Rectangle.Union(component, anchor);
+            var separators = owners.Where((area, index) => index != owner && area.IntersectsWith(corridor)).ToArray();
+            for (int step = 0; step <= length; step++)
+            {
+                int x = length == 0 ? ax : ax + (bx - ax) * step / length;
+                int y = length == 0 ? ay : ay + (by - ay) * step / length;
+                if (!supportContour![y * search.Width + x] || spans[vertical ? y : x] < minimum * .75
+                    || separators.Any(area => area.Contains(x + search.Left, y + search.Top))) return false;
+            }
+            return true;
+        }
+
+        void PreserveUnclaimed(Rectangle component)
+        {
+            // Unknown lettering and its antialias fringe are neither erase pixels nor caption space.
+            component.Inflate(2, 2);
+            component.Intersect(search);
+            for (int y = component.Top; y < component.Bottom; y++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                for (int x = component.Left; x < component.Right; x++)
+                {
+                    int index = (y - search.Top) * search.Width + x - search.Left;
+                    if (inside[index]) { inside[index] = false; covered--; }
+                }
+            }
+        }
 
         bool CaptureEdge(int start, int direction)
         {
@@ -1451,7 +1590,7 @@ public static class SourceCover
 
     private static bool HasLargeNonTextComponent(bool[] mask, Rectangle permittedArea,
         Rectangle textRegion, int candidateCount, CancellationToken cancellationToken, Rectangle? letteringArea = null,
-        IReadOnlyList<Rectangle>? letteringAreas = null)
+        IReadOnlyList<Rectangle>? letteringAreas = null, Action<Rectangle, int, int>? inspectComponent = null)
     {
         var seen = new bool[mask.Length];
         var pending = new int[candidateCount];
@@ -1467,6 +1606,7 @@ public static class SourceCover
                 int start = (y - permittedArea.Top) * permittedArea.Width + x - permittedArea.Left;
                 if (!mask[start] || seen[start]) continue;
                 int top = 0, count = 0, minX = x, maxX = x, minY = y, maxY = y;
+                int owner = -1;
                 seen[start] = true;
                 pending[top++] = start;
                 while (top > 0)
@@ -1475,6 +1615,14 @@ public static class SourceCover
                     int current = pending[--top];
                     int currentY = current / permittedArea.Width + permittedArea.Top;
                     int currentX = current % permittedArea.Width + permittedArea.Left;
+                    if (inspectComponent is not null && owner < 0)
+                    {
+                        if ((letteringAreas is null || letteringAreas.Count == 0)
+                            && letteringArea?.Contains(currentX, currentY) == true) owner = 0;
+                        if (letteringAreas is not null)
+                            for (int i = 0; i < letteringAreas.Count; i++)
+                                if (letteringAreas[i].Contains(currentX, currentY)) { owner = i; break; }
+                    }
                     count++;
                     minX = Math.Min(minX, currentX); maxX = Math.Max(maxX, currentX);
                     minY = Math.Min(minY, currentY); maxY = Math.Max(maxY, currentY);
@@ -1493,6 +1641,7 @@ public static class SourceCover
                         }
                 }
                 int componentWidth = maxX - minX + 1, componentHeight = maxY - minY + 1;
+                inspectComponent?.Invoke(new Rectangle(minX, minY, componentWidth, componentHeight), count, owner);
                 // ponytail: large disconnected strokes outside the source can be artwork; large neighboring lettering needs segmentation.
                 if (letteringArea is { } lettering && componentWidth >= lettering.Width / 2d
                     && componentHeight > lettering.Height / 2d

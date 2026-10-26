@@ -1,5 +1,5 @@
-"""composite-video.py <record dir>: lays each exported live caption layer over the screen recording for the time it
-was on screen (from its export until the driver's next scroll), crops to the captured window and writes video.mp4.
+"""composite-video.py <record dir>: lays each exported live caption layer over the screen recording from its export
+until the driver's next scroll, holds the final layer to the end, crops to the captured window and writes video.mp4.
 The overlay is excluded from screen capture by design, so the recording alone shows the page without captions."""
 import datetime as dt, glob, json, os, re, subprocess, sys
 
@@ -24,6 +24,7 @@ for path in sorted(glob.glob(os.path.join(run, '*.layer.png'))):
     hidden = next((s for s in scrolls if s > shown), start + end_of_video)
     layers.append((path, shown - start, hidden - start))
 assert layers, 'no exported caption layers'
+layers[-1] = (layers[-1][0], layers[-1][1], end_of_video)
 crop = (0, 0, *map(int, subprocess.check_output(['ffprobe', '-v', 'error', '-select_streams', 'v', '-show_entries',
         'stream=width,height', '-of', 'csv=p=0', os.path.join(root, 'screen.mkv')]).decode().strip().split(',')))
 
