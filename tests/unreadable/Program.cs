@@ -41,7 +41,14 @@ internal static class Program
     private static async Task Run(string[] args)
     {
         bool visual = args.Contains("--visual", StringComparer.Ordinal);
-        string root = Path.GetFullPath(args.FirstOrDefault(argument => argument != "--visual") ?? ".");
+        string root = Path.GetFullPath(args.FirstOrDefault(argument => argument != "--visual" && argument != "--inpaint-only") ?? ".");
+        if (args.Contains("--inpaint-only", StringComparer.Ordinal))
+        {
+            string focusedOutput = Path.Combine(root, "artifacts/unreadable-check");
+            Directory.CreateDirectory(focusedOutput);
+            await CheckDeferredInpainting(root, focusedOutput);
+            return;
+        }
         var contentsFallback = typeof(SpatialOcr).GetMethod("ShouldTryVerticalComicColumns",
             BindingFlags.Static | BindingFlags.NonPublic)!;
         var detectorMix = new[] {
@@ -55,6 +62,7 @@ internal static class Program
             "A giant detector block plus small extras must still try the Japanese contents-column fallback.");
         string output = Path.Combine(root, "artifacts/unreadable-check");
         Directory.CreateDirectory(output);
+        await CheckDeferredInpainting(root, output);
         string transportMarker = Path.Combine(output, "ui-returned.marker");
         File.Delete(transportMarker);
         const string knownText = "\"quoted\" + plus / slash";
@@ -482,6 +490,144 @@ for line in sys.stdin:
         Console.WriteLine("PASS: mapped BGRA transport and progressive OCR preserve protocol alignment, drain canceled callback failures on the same worker, reject malformed progress, release mappings, retain unreadable source bounds, keep rejected patches region-local, and record acknowledged or failed worker shutdowns. "
             + (visual ? "The test-owned desktop overlay rendered ready captions only; no GPU used."
                 : "No desktop or GPU used."));
+    }
+
+    private static async Task CheckDeferredInpainting(string root, string output)
+    {
+        string worker = Path.Combine(output, "deferred_inpaint_worker.py");
+        string modeFile = worker + ".mode", marker = worker + ".started", requests = worker + ".requests";
+        File.Delete(marker); File.Delete(requests);
+        File.WriteAllText(modeFile, "deliver");
+        using var bitmap = new Bitmap(200, 100, PixelFormat.Format32bppArgb);
+        using (var graphics = Graphics.FromImage(bitmap)) graphics.Clear(Color.White);
+        using var png = new MemoryStream();
+        bitmap.Save(png, ImageFormat.Png);
+        File.WriteAllText(worker, $$"""
+import json, mmap, os, sys, time
+mode_file = {{JsonSerializer.Serialize(modeFile)}}
+marker = {{JsonSerializer.Serialize(marker)}}
+requests = {{JsonSerializer.Serialize(requests)}}
+png = {{JsonSerializer.Serialize(Convert.ToBase64String(png.ToArray()))}}
+for line in sys.stdin:
+    request = json.loads(line)
+    frame = request['mapping']
+    with open(requests, 'a', encoding='utf-8') as log:
+        log.write(json.dumps(request) + '\n')
+    if not request.get('inpaintOnly'):
+        assert not request.get('inpaint'), 'Text recognition started inpainting before translation'
+        print(json.dumps({'regions': [{'x':10, 'y':10, 'width':30, 'height':20, 'vertical':False,
+            'text':f'text|{os.getpid()}', 'needsPatch':True, 'letteringBounds':[8,8,34,24],
+            'patchMissing':'disabled'}]}), flush=True)
+        continue
+    assert request.get('inpaint') is True
+    assert [(r['x'], r['y'], r['width'], r['height']) for r in request['known']] == [(10,10,30,20), (75,10,20,20)]
+    mode = open(mode_file, encoding='utf-8').read()
+    with mmap.mmap(-1, frame['length'], tagname=frame['name'], access=mmap.ACCESS_READ) as shared:
+        assert shared[0] == 255
+        if mode == 'hang':
+            with open(marker + '.tmp', 'w', encoding='utf-8') as log:
+                json.dump({'pid':os.getpid(), 'mapping':frame['name']}, log)
+            os.replace(marker + '.tmp', marker)
+            time.sleep(60)
+        regions = []
+        for index, region in enumerate(request['known']):
+            value = dict({key:value for key,value in region.items() if value is not None}, vertical=False, needsPatch=True,
+                letteringBounds=([8,8,34,24] if index == 0 else [73,7,24,26]))
+            if index == 0: value['inpaint'] = {'x':0, 'y':0, 'png':png}
+            else: value['patchMissing'] = 'not-produced'
+            if mode == 'malformed' and index == 1: value['x'] += 1; value['width'] -= 1
+            regions.append(value)
+        print(json.dumps({'regions':regions}), flush=True)
+""");
+        string tessdata = Path.Combine(root, "models/tessdata"), python = Path.Combine(root, ".venv/Scripts/python.exe");
+        var owner = new TextRegion("merged text", new Rectangle(10, 10, 85, 20), "passage", 1, 2,
+            SourceCompleteness.Complete, SourceCompleteness.Complete,
+            PassageMembershipEvidence.SourceAnnotation, PassageMembershipConfidence.Confirmed,
+            "source-owner", new Rectangle(8, 7, 89, 26))
+        {
+            VerifiedPassageContext = "verified sibling and current block",
+            Cover = new RegionCover(new[] {
+                new CoverPart(new Rectangle(0, 0, 30, 20), new Rectangle(-2, -2, 34, 24), new PatchState.Missing(PatchFailure.Disabled)),
+                new CoverPart(new Rectangle(65, 0, 20, 20), new Rectangle(63, -3, 24, 26), new PatchState.Pending())
+            })
+        };
+        var regions = new[] { owner, new TextRegion("untouched", new Rectangle(130, 10, 30, 20)) };
+        using var ocr = new SpatialOcr(tessdata, python, worker, worker, new ReadingSessionOptions(true, true))
+        { InpaintDeadline = TimeSpan.FromSeconds(1) };
+        async Task<int> TextWorker()
+        {
+            var text = await ocr.RecognizeTextFrameAsync(bitmap, "en-comic", CancellationToken.None,
+                Array.Empty<TextRegion>());
+            Require(text.HasOcrInputProof && text.Regions[0].Cover.Parts[0].Patch is PatchState.Missing { Reason: PatchFailure.Disabled },
+                "Text-only Best recognition must retain typed Fast-cover evidence without requesting inpainting.");
+            return int.Parse(text.Regions[0].Text.Split('|')[1]);
+        }
+        void SameOwner(IReadOnlyList<TextRegion> result)
+            => Require(result.Count == regions.Length && (result[0] with { Cover = owner.Cover }) == owner
+                && result[0].ContentRevision == owner.ContentRevision && result[1] == regions[1],
+                "Inpainting must preserve owner membership, source association, context, revision, and unrelated regions.");
+        int firstPid = await TextWorker();
+        var delivered = await ocr.InpaintFrameAsync(bitmap, regions, CancellationToken.None);
+        SameOwner(delivered);
+        Require(delivered[0].Cover.Parts.Count == 2
+            && (delivered[0].Cover.Parts[0] with { Patch = owner.Cover.Parts[0].Patch }) == owner.Cover.Parts[0]
+            && (delivered[0].Cover.Parts[1] with { Patch = owner.Cover.Parts[1].Patch }) == owner.Cover.Parts[1]
+            && delivered[0].Cover.Parts[0].Patch is PatchState.Delivered
+            && delivered[0].Cover.Parts[1].Patch is PatchState.Missing { Reason: PatchFailure.NotProduced },
+            "Merged regions must request each original core, retain each lettering extent, and attach typed patch results: "
+                + string.Join("; ", delivered[0].Cover.Parts.Select(part => part.Patch)));
+        File.WriteAllText(modeFile, "hang");
+        using (var process = Process.GetProcessById(firstPid))
+        {
+            _ = process.Handle;
+            var pending = ocr.InpaintFrameAsync(bitmap, regions, CancellationToken.None);
+            await Until(() => File.Exists(marker));
+            using var started = JsonDocument.Parse(File.ReadAllText(marker));
+            string mapping = started.RootElement.GetProperty("mapping").GetString()!;
+            Require(started.RootElement.GetProperty("pid").GetInt32() == firstPid && MappingExists(mapping),
+                "The timeout probe must reach the warm worker while it owns the mapped capture.");
+            var timedOut = await pending.WaitAsync(TimeSpan.FromSeconds(5));
+            SameOwner(timedOut);
+            Require(timedOut[0].Cover.Parts.All(part => part.Patch is PatchState.Missing { Reason: PatchFailure.DeadlineExceeded })
+                && process.HasExited && !MappingExists(mapping),
+                "A late patch must become a Fast-cover fallback only after its worker exits and mapped capture is released.");
+        }
+        int nextPid = await TextWorker();
+        Require(nextPid != firstPid, "OCR after a patch deadline must start a fresh worker and receive its own reply.");
+        File.Delete(marker);
+        using (var process = Process.GetProcessById(nextPid))
+        using (var cancellation = new CancellationTokenSource())
+        {
+            _ = process.Handle;
+            var pending = ocr.InpaintFrameAsync(bitmap, regions, cancellation.Token);
+            await Until(() => File.Exists(marker));
+            using var started = JsonDocument.Parse(File.ReadAllText(marker));
+            string mapping = started.RootElement.GetProperty("mapping").GetString()!;
+            cancellation.Cancel();
+            try { await pending; throw new Exception("Canceled inpainting returned a result."); }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+            Require(process.HasExited && !MappingExists(mapping),
+                "Navigation cancellation must stop optional patch work and release its capture before returning.");
+        }
+        await TextWorker();
+        File.WriteAllText(modeFile, "malformed");
+        var rejected = await ocr.InpaintFrameAsync(bitmap, regions, CancellationToken.None);
+        SameOwner(rejected);
+        Require(rejected[0].Cover.Parts.All(part => part.Patch is PatchState.Missing { Reason: PatchFailure.InferenceFailed }),
+            "A patch reply that changes an original core must fall back without attaching partially validated art.");
+        int requestsBeforeLongText = File.ReadAllLines(requests).Length;
+        var longOwner = owner with { Text = new string('x', 4097) };
+        var longResult = await ocr.InpaintFrameAsync(bitmap, new[] { longOwner }, CancellationToken.None);
+        Require((longResult[0] with { Cover = longOwner.Cover }) == longOwner
+            && longResult[0].Cover.Parts.All(part => part.Patch is PatchState.Missing { Reason: PatchFailure.InferenceFailed })
+            && File.ReadAllLines(requests).Length == requestsBeforeLongText,
+            "Merged OCR text beyond the per-request limit must retain its translation and use fallback covers without sending invalid IPC.");
+        int requestsBeforeFast = File.ReadAllLines(requests).Length;
+        using var fast = new SpatialOcr(tessdata, python, worker, worker, ReadingSessionOptions.Fast);
+        Require(ReferenceEquals(await fast.InpaintFrameAsync(bitmap, regions, CancellationToken.None), regions)
+            && File.ReadAllLines(requests).Length == requestsBeforeFast,
+            "Fast mode must not start a worker or issue an optional inpaint request.");
+        Console.WriteLine("PASS: deferred Best inpainting preserves merged cores and typed covers; deadline and cancellation stop the worker and release mappings before OCR resumes; malformed patches fall back and Fast makes no request.");
     }
 
     private static void Require(bool condition, string message)

@@ -57,6 +57,39 @@ class Detector:
         height, width = image.shape[:2]
         if min(height, width) < 4 or max(height, width) > 20000 or height * width > 100_000_000:
             raise ValueError("Image dimensions must be 4..20000 pixels and at most 100 megapixels.")
+        regions = self._detect_regions(image)
+        if width > 2048:
+            # Keep full-context paragraphs; overlapping strips recover lettering lost at desktop scale.
+            count = (width + 2047) // 2048
+            for index in range(count):
+                left = max(0, width * index // count - 128)
+                right = min(width, width * (index + 1) // count + 128)
+                for region in self._detect_regions(image[:, left:right]):
+                    if (left and region['x'] < 8
+                            or right < width and region['x'] + region['width'] > right - left - 8):
+                        continue  # A clipped strip-edge box must be supplied by the overlapping strip.
+                    candidate = dict(region, x=region['x'] + left)
+                    box = [candidate[key] for key in ('x', 'y', 'width', 'height')]
+                    if not any(overlap(box, [other[key] for key in ('x', 'y', 'width', 'height')])
+                               > .8 * min(box[2] * box[3], other['width'] * other['height']) for other in regions):
+                        regions.append(candidate)
+        try:
+            recovered = self.refine_regions(image, regions)
+        except Exception as error:
+            print(f"Text refinement unavailable; keeping block detections: {error}", file=sys.stderr, flush=True)
+            recovered = regions
+        try:
+            recovered += outlined_regions(image, recovered)
+        except Exception as error:
+            print(f"Outline recovery unavailable; keeping detected text: {error}", file=sys.stderr, flush=True)
+        try:
+            return recovered + narrow_container_regions(image, recovered)
+        except Exception as error:
+            print(f"Narrow container recovery unavailable; keeping detected text: {error}", file=sys.stderr, flush=True)
+            return recovered
+
+    def _detect_regions(self, image):
+        height, width = image.shape[:2]
         scale = 1024 / max(height, width)
         scaled_width, scaled_height = max(1, round(width * scale)), max(1, round(height * scale))
         resized = cv2.resize(image, (scaled_width, scaled_height), interpolation=cv2.INTER_LINEAR)
@@ -113,20 +146,7 @@ class Detector:
                         top, bottom = max(0, top - pad // 10), min(height, bottom + pad // 10)
                 regions.append({"x": left, "y": top, "width": right - left, "height": bottom - top,
                                 "vertical": bool(box_height > box_width * 0.8)})
-        try:
-            recovered = self.refine_regions(image, regions)
-        except Exception as error:
-            print(f"Text refinement unavailable; keeping block detections: {error}", file=sys.stderr, flush=True)
-            recovered = regions
-        try:
-            recovered += outlined_regions(image, recovered)
-        except Exception as error:
-            print(f"Outline recovery unavailable; keeping detected text: {error}", file=sys.stderr, flush=True)
-        try:
-            return recovered + narrow_container_regions(image, recovered)
-        except Exception as error:
-            print(f"Narrow container recovery unavailable; keeping detected text: {error}", file=sys.stderr, flush=True)
-            return recovered
+        return regions
 
     def refine_regions(self, image, regions, focused=False):
         # Narrow the existing text span rather than lowering the block cutoff
@@ -1004,6 +1024,15 @@ def request_progress(request):
     return progress
 
 
+def request_inpainting(request):
+    enabled, only = request.get("inpaint", False), request.get("inpaintOnly", False)
+    if type(enabled) is not bool or type(only) is not bool:
+        raise ValueError("Inpainting flags must be booleans.")
+    if only and (not enabled or request.get("progress", False) is not False or request.get("warm", False) is not False):
+        raise ValueError("Inpaint-only requests require inpaint:true without progress or warmup.")
+    return enabled, only
+
+
 def recognition_parts(image, region, all_separators=False):
     if np.prod(region.get("recognitionSize", 0)) > RECOGNITION_TRANSFORM_PIXELS:
         region = {key: value for key, value in region.items()
@@ -1263,7 +1292,50 @@ def paper_pieces(image, region, labels, x0, y0):
             for left, top, right, bottom in sorted(boxes, key=lambda box: (-box[2], box[1]))]
 
 
-def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
+def recover_lobe_lettering(image, region, silhouette, x0, y0, regions):
+    x, y, width, height = (region[key] for key in ('x', 'y', 'width', 'height'))
+    ink = np.uint8((image[y0:y0+silhouette.shape[0], x0:x0+silhouette.shape[1]].min(axis=2) < 220)
+                   & (silhouette != 0))
+    _, _, stats, _ = cv2.connectedComponentsWithStats(ink)
+    candidates = []
+    for bx, by, bw, bh, area in stats[1:]:
+        left, top, right, bottom = x0+bx, y0+by, x0+bx+bw, y0+by+bh
+        if (area < 4 or max(bw, bh) > max(12, .6*min(width, height))
+                or left < x+width and right > x and top < y+height and bottom > y):
+            continue
+        if any(left < other['x']+other['width'] and right > other['x']
+               and top < other['y']+other['height'] and bottom > other['y'] for other in regions):
+            continue
+        # Small hollow marks are decoration; repeated compact dots can form a lettering run.
+        if max(bw, bh) <= max(12, min(width, height)/4) and (area < .55*bw*bh or min(bw, bh) < .5*max(bw, bh)):
+            continue
+        if bx < 2 or by < 2 or bx+bw+2 > ink.shape[1] or by+bh+2 > ink.shape[0]:
+            continue
+        if not np.all(silhouette[by-2:by+bh+2, bx-2:bx+bw+2]):
+            continue
+        candidates.append((left, top, right, bottom))
+    groups = []
+    for blob in sorted(candidates, key=lambda box: (box[1], box[0])):
+        def nearby(other):
+            reach = max(12, 2*max(blob[2]-blob[0], blob[3]-blob[1], other[2]-other[0], other[3]-other[1]))
+            return ((blob[0] < other[2] and other[0] < blob[2] and blob[1] <= other[3]+reach and other[1] <= blob[3]+reach)
+                    or (blob[1] < other[3] and other[1] < blob[3] and blob[0] <= other[2]+reach and other[0] <= blob[2]+reach))
+        near = [group for group in groups if any(nearby(other) for other in group)]
+        groups = [group for group in groups if group not in near] + [[blob] + [other for group in near for other in group]]
+    recovered = [blob for group in groups if len(group) >= 3 for blob in group]
+    if not recovered:
+        return None
+    left, top = min(x, min(box[0] for box in recovered)), min(y, min(box[1] for box in recovered))
+    right, bottom = max(x+width, max(box[2] for box in recovered)), max(y+height, max(box[3] for box in recovered))
+    # Expanding around a missed lobe must not import an already detected independent passage.
+    if any((other['x'], other['y'], other['width'], other['height']) != (x, y, width, height)
+           and left < other['x']+other['width'] and right > other['x']
+           and top < other['y']+other['height'] and bottom > other['y'] for other in regions):
+        return None
+    return dict(region, x=int(left), y=int(top), width=int(right-left), height=int(bottom-top))
+
+
+def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _recover=True):
     result = []
     for region in regions:
         x, y, width, height = (region[key] for key in ('x', 'y', 'width', 'height'))
@@ -1283,7 +1355,8 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
             # Reuse the same contour test for horizontal chains; rotate only a bounded geometry crop.
             if (x1-x0+16)*(y1-y0+16) <= 2_000_000:
                 rotated = cv2.rotate(image[y0:y1, x0:x1], cv2.ROTATE_90_CLOCKWISE)
-                children = visual_regions(rotated, [dict(x=y1-y-height, y=x-x0, width=height, height=width)])
+                # Recovery needs all independently detected regions, which this grouping-only crop does not carry.
+                children = visual_regions(rotated, [dict(x=y1-y-height, y=x-x0, width=height, height=width)], _recover=False)
                 if len(children) > 1 and 'passageId' not in children[0]:
                     # Separate balloons along a horizontal box: independent regions, in reading order.
                     for child in children:
@@ -1360,6 +1433,14 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
                & (silhouette[y-y0:y-y0+height, x-x0:x-x0+width] != 0))
         source_closed = not open_support and (_paper_clip is None or _paper_clip[3])
         region = contain_lettering(dict(region, sourceEvidenceBounds=list(map(int, [x0+sx, y0+sy, sw, sh]))))
+        if source_closed and _paper_clip is None and not _corners and _recover:
+            expanded = recover_lobe_lettering(image, region, silhouette, x0, y0, regions)
+            if expanded is not None:
+                children = visual_regions(image, [expanded], _depth, (x0, y0, silhouette, True), _corners=True)
+                if len(children) > 1 and all(child.get('membershipConfidence') == 'Confirmed'
+                                            and child.get('containerCompleteness') == 'Complete' for child in children):
+                    result.extend(children)
+                    continue
         paragraphs = _paragraph_bounds(ink) if source_closed else None
         stepped = source_closed and not paragraphs and stepped_columns(ink)
         if not diagonal:
@@ -1843,22 +1924,27 @@ def serve(requests, emit, handle, inpainting):
             emit(reply)
 
 
-def process_image(image, language, known, detector, get_recognizer, progress=False, emit=None, finish=None, stop=None):
-    regions = detector.detect(image)
-    if language == "ja":
-        regions = split_chart_regions(image, regions)
-        regions = visual_regions(image, regions)
+def process_image(image, language, known, detector, get_recognizer, progress=False, emit=None, finish=None, stop=None,
+                  inpaint_only=False):
+    if type(inpaint_only) is not bool:
+        raise ValueError("Inpaint-only must be a boolean.")
+    regions = []
+    if not inpaint_only:
+        regions = detector.detect(image)
+        if language == "ja":
+            regions = split_chart_regions(image, regions)
+            regions = visual_regions(image, regions)
+        regions = annotate_source_evidence(image, regions)
     height, width = image.shape[:2]
-    regions = annotate_source_evidence(image, regions)
     regions, reused = reconcile_known_regions(regions, known, width, height)
     validate_passages(regions)
     classify_patch_need(image, regions)
-    if progress:
+    if progress and not inpaint_only:
         detected = [{**region, "vertical": region.get(
             "vertical", bool(region["height"] > region["width"] * 0.8),
         )} for region in regions]
         emit({"detected": detected})
-    if language == "ja" and regions:
+    if language == "ja" and regions and not inpaint_only:
         pending = [(index, region) for index, region in enumerate(regions) if "text" not in region]
         if not pending:
             if finish is not None:
@@ -1940,8 +2026,9 @@ def main():
             if language not in ("", "ja", "ko", "en", "th"):
                 raise ValueError("Unsupported comic language.")
             progress = request_progress(request)
+            inpaint, inpaint_only = request_inpainting(request)
             reply = process_image(image, language, request.get("known"), detector, get_recognizer,
-                                  progress, emit, partial(inpainting.finish, enabled=request.get("inpaint") is True), stop)
+                                  progress, emit, partial(inpainting.finish, enabled=inpaint), stop, inpaint_only)
             if request.get("warm") is True and language == "ja":
                 # Session start: load the recognizer and run it once so the first page skips model and kernel setup.
                 from PIL import Image

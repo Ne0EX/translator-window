@@ -12,7 +12,7 @@ public enum SourceCompleteness { Unknown, Complete, Incomplete }
 public enum PassageMembershipEvidence { Unknown, IndependentDetection, ObservedContainerConnection, SourceAnnotation, NativeParagraph }
 public enum PassageMembershipConfidence { Unknown, Confirmed }
 
-internal enum PatchFailure { Disabled, WeightsMissing, LoadFailed, NotProduced, InferenceFailed, Rejected, ArtUnavailable }
+internal enum PatchFailure { Disabled, WeightsMissing, LoadFailed, NotProduced, InferenceFailed, Rejected, ArtUnavailable, DeadlineExceeded }
 
 /// <summary>Whether the worker rebuilt the art under one piece of lettering. Pending exists only during progress; a final
 /// reply ends every needed patch Delivered (ArtKey proves the source pixels) or Missing with its reason.</summary>

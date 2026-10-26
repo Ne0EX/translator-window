@@ -23,6 +23,8 @@ internal static class Program
             try
             {
                 if (args.Contains("--atomic-publication-only")) await CheckAtomicPublication();
+                else if (args.Contains("--frame-validation-only")) await CheckFrameValidation();
+                else if (args.Contains("--deferred-inpaint-only")) await CheckDeferredInpainting();
                 else if (args.Contains("--incomplete-passage-only")) await CheckIncompleteFinalPassages();
                 else if (args.Contains("--restored-progress-only")) await CheckRestoredProgress();
                 else await Check();
@@ -34,6 +36,8 @@ internal static class Program
     }
     static async Task Check()
     {
+        await CheckFrameValidation();
+        await CheckDeferredInpainting();
         using (var still = new Bitmap(100, 100))
         using (var jitter = (Bitmap)still.Clone())
         using (var changed = (Bitmap)still.Clone())
@@ -779,6 +783,7 @@ internal static class Program
 
         var equivalentOverlay = new SubtitleOverlay();
         var equivalentStatuses = new List<string>();
+        var equivalentRestored = new List<string[]>();
         using var equivalentCancellation = new CancellationTokenSource();
         ScreenCapture.Marker = 8;
         ScreenCapture.ScrollOffset = 0;
@@ -787,7 +792,12 @@ internal static class Program
         LocalTranslator.RescanGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         LocalTranslator.RescanStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var equivalentRun = new LiveTranslationSession(new LocalTranslator(), equivalentOverlay,
-            equivalentStatuses.Add).RunAsync(() => new Rectangle(80, 60, 640, 480), "ja", "th",
+            status => {
+                equivalentStatuses.Add(status);
+                if (status.StartsWith("Captions restored after scrolling", StringComparison.Ordinal))
+                    equivalentRestored.Add(((Canvas)equivalentOverlay.Content).Children.OfType<Border>()
+                        .Select(border => (border.Child as TextBlock)?.Text).OfType<string>().ToArray());
+            }).RunAsync(() => new Rectangle(80, 60, 640, 480), "ja", "th",
                 SubtitleStyle.Overwrite, 6, equivalentCancellation.Token, hideOriginals: true);
         try
         {
@@ -817,8 +827,9 @@ internal static class Program
                 status => status.StartsWith("Recognizing text", StringComparison.Ordinal));
             int restored = equivalentStatuses.FindIndex(changedPhase,
                 status => status.StartsWith("Captions restored after scrolling", StringComparison.Ordinal));
-            Require(freshRecognition >= 0 && (restored < 0 || freshRecognition < restored),
-                "A completed result with an exact region mismatch must start fresh OCR before captions can return.");
+            Require(freshRecognition >= 0 && (restored < 0 || freshRecognition < restored
+                    || equivalentRestored.All(captions => captions.SequenceEqual(new[] { "Known B" }))),
+                "A changed region must start fresh OCR; only independently verified B may return before that scan.");
             Console.WriteLine("PASS: a sub-threshold region change rejects a pending stale result and cannot strand the hidden overlay.");
         }
         finally
@@ -965,6 +976,70 @@ internal static class Program
         }
         await CheckRestoredProgress();
         await CheckIncompleteFinalPassages();
+    }
+
+    static async Task CheckDeferredInpainting()
+    {
+        foreach (var mode in new[] { (Inpainting: true, Source: "ja-comic"), (Inpainting: true, Source: "ja-vert"),
+                     (Inpainting: false, Source: "ja-comic") })
+        {
+            var overlay = new SubtitleOverlay();
+            var statuses = new List<string>();
+            using var cancellation = new CancellationTokenSource();
+            var translationPending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var translationGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            ScreenCapture.Marker = 5;
+            SpatialOcr.DeferredPatchScenario = true;
+            SpatialOcr.InpaintCalls = 0;
+            SpatialOcr.InpaintStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            SpatialOcr.InpaintGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            LocalTranslator.Requests.Clear();
+            LocalTranslator.DeliverPassage = async (passage, publish) => {
+                await publish(passage);
+                translationPending.TrySetResult();
+                await translationGate.Task.WaitAsync(cancellation.Token);
+            };
+            var ocr = new SpatialOcr { Reading = new ReadingSessionOptions(mode.Inpainting, false) };
+            var running = new LiveTranslationSession(new LocalTranslator(), overlay, statuses.Add, ocr)
+                .RunAsync(() => new Rectangle(80, 60, 600, 300), mode.Source, "th", SubtitleStyle.Overwrite, 6,
+                    cancellation.Token, hideOriginals: true);
+            string[] Captions() => ((Canvas)overlay.Content).Children.OfType<Border>()
+                .Select(border => border.Child).OfType<TextBlock>()
+                .Select(text => string.Concat(text.Text.Where(character => !char.IsWhiteSpace(character)))).ToArray();
+            bool HasFallback() => ((Canvas)overlay.Content).Children.OfType<Border>().Any(border => border.Uid == "cover-fallback");
+            try
+            {
+                await Until(() => translationPending.Task.IsCompleted, running);
+                Require(SpatialOcr.InpaintCalls == 0, "Optional inpainting must wait for the entire translation call to finish.");
+                translationGate.TrySetResult();
+                if (mode.Inpainting)
+                {
+                    await Until(() => SpatialOcr.InpaintStarted.Task.IsCompleted, running);
+                    Require(overlay.IsVisible && Captions().SequenceEqual(new[] { "Coloredcaption" }) && HasFallback(),
+                        $"Complete captions and the fitted Fast cover must be visible while optional patches are pending ({mode.Source}; visible={overlay.IsVisible}; captions={string.Join("|", Captions())}; covers={string.Join("|", overlay.Outcomes.Select(outcome => outcome.CoverKind + ":" + outcome.CoverReason))}; visuals={string.Join("|", ((Canvas)overlay.Content).Children.OfType<Border>().Select(border => border.Uid))}).");
+                    SpatialOcr.InpaintGate.TrySetResult();
+                }
+                await Until(() => statuses.Any(status => status.Contains("1 translated blocks", StringComparison.Ordinal)), running);
+                Require(Captions().SequenceEqual(new[] { "Coloredcaption" }) && LocalTranslator.Requests.SequenceEqual(new[] { "5" }),
+                    "A cover-only completion must preserve captions and translate the source once.");
+                Require(mode.Inpainting ? SpatialOcr.InpaintCalls == 1 && !HasFallback() : SpatialOcr.InpaintCalls == 0 && HasFallback(),
+                    "Best must upgrade the cover once after translation; Fast must keep its fallback without requesting inpainting.");
+            }
+            finally
+            {
+                translationGate.TrySetResult();
+                SpatialOcr.InpaintGate?.TrySetResult();
+                cancellation.Cancel();
+                try { await running; } catch (OperationCanceledException) { }
+                overlay.Close();
+                LocalTranslator.DeliverPassage = null;
+                LocalTranslator.Requests.Clear();
+                SpatialOcr.DeferredPatchScenario = false;
+                SpatialOcr.InpaintStarted = SpatialOcr.InpaintGate = null;
+                ScreenCapture.Marker = 1;
+            }
+        }
+        Console.WriteLine("PASS: progressive and final OCR finish translation before inpainting, show fallback captions during patches, upgrade without retranslating, and Fast skips patches.");
     }
 
     static async Task CheckRestoredProgress(bool redetected = false)
@@ -1450,6 +1525,83 @@ internal static class Program
         Console.WriteLine("PASS: captured zoom 1/1.5/2/1 invalidates pixel proof, freshly observes membership/order and publishes only qualified captions.");
     }
 
+    private static async Task CheckFrameValidation()
+    {
+        foreach (var (glyphChanged, independent) in new[] { (false, true), (true, true), (true, false) })
+        {
+            var overlay = new SubtitleOverlay();
+            var statuses = new List<string>();
+            using var cancellation = new CancellationTokenSource();
+            int phase = 0;
+            TaskCompletionSource? captured = null;
+            ScreenCapture.Marker = independent ? 19 : 1;
+            SpatialOcr.RecognizeCalls = 0;
+            int scans = 0;
+            ScreenCapture.CaptureObserver = bitmap => {
+                if (Volatile.Read(ref phase) % 2 != 0)
+                    bitmap.SetPixel(230, 130, glyphChanged ? Color.Black : Color.FromArgb(127, 254, 254, 254));
+                captured?.TrySetResult();
+            };
+            LocalTranslator.DeliverPassage = async (passage, progress) => {
+                await progress(passage);
+                if (passage.Translation.Source.SourceText != (independent ? "3" : "1")) return;
+                Interlocked.Increment(ref scans);
+                var nextCapture = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                captured = nextCapture;
+                Interlocked.Increment(ref phase);
+                await nextCapture.Task.WaitAsync(cancellation.Token);
+            };
+            var running = new LiveTranslationSession(new LocalTranslator(), overlay, status => { statuses.Add(status); Console.WriteLine(status); })
+                .RunAsync(() => new Rectangle(80, 60, 640, 360), "ja", "th", SubtitleStyle.Overwrite, 6,
+                    cancellation.Token, hideOriginals: true);
+            try
+            {
+                if (!glyphChanged)
+                {
+                    await Until(() => statuses.Any(status => status.StartsWith("3 translated blocks")), running);
+                    await Task.Delay(1400);
+                    Require(scans == 1 && overlay.IsVisible,
+                        "A completed near-identical RGB/alpha frame pair must finish once without a clear/rescan loop.");
+                    Console.WriteLine("PASS: near-identical RGB/alpha frames commit once and keep all completed captions.");
+                }
+                else
+                {
+                    await Until(() => statuses.Any(status => status.Contains("retry limit")), running);
+                    int stopped = scans;
+                    int backgroundFrame = 0;
+                    ScreenCapture.BackgroundProvider = () => Interlocked.Increment(ref backgroundFrame) % 2 == 0 ? 30 : 220;
+                    await Task.Delay(1400);
+                    var captions = ((Canvas)overlay.Content).Children.OfType<Border>()
+                        .Select(border => (border.Child as TextBlock)?.Text).Where(text => text is not null).ToArray();
+                    Require(stopped == 3 && scans == stopped && overlay.IsVisible == independent
+                        && captions.SequenceEqual(independent ? new[] { "Recovered caption" } : Array.Empty<string>()),
+                        "One changed glyph pixel must reject its whole passage, retain only independent passages, and stop after two retries.");
+                    ScreenCapture.BackgroundProvider = null;
+                    LocalTranslator.DeliverPassage = null;
+                    if (independent) ScreenCapture.IndependentSourceChanged = true;
+                    else Interlocked.Increment(ref phase);
+                    await Until(() => statuses.Any(status => status.StartsWith(independent ? "3 translated blocks" : "1 translated blocks")), running);
+                    if (independent)
+                        Require(((Canvas)overlay.Content).Children.OfType<Border>()
+                            .Any(border => border.Child is TextBlock { Text: "Read new" }),
+                            "A changed retained passage must release the retry cap, run fresh OCR, and replace its stale caption.");
+                    Console.WriteLine($"PASS: changed glyph rejects its passage (independent={independent}), caps retries despite unrelated animation, then refreshes changed retained or rejected source.");
+                }
+            }
+            finally
+            {
+                cancellation.Cancel();
+                try { await running; } catch (OperationCanceledException) { }
+                LocalTranslator.DeliverPassage = null;
+                ScreenCapture.CaptureObserver = null;
+                ScreenCapture.BackgroundProvider = null;
+                ScreenCapture.IndependentSourceChanged = false;
+                ScreenCapture.Marker = 1;
+                overlay.Close();
+            }
+        }
+    }
+
     private static byte[][] RegionFingerprints(Bitmap bitmap, IReadOnlyList<TextRegion> regions)
     {
         var method = typeof(LiveTranslationSession).GetMethod("FingerprintRegions",
@@ -1711,9 +1863,48 @@ namespace Translumo.Local
         public static TaskCompletionSource? SecondProgressiveChunk;
         public static TaskCompletionSource? ProgressiveFinal;
         public static Bitmap? LastBitmap;
+        public static bool DeferredPatchScenario;
+        public static int InpaintCalls;
+        public static TaskCompletionSource? InpaintStarted, InpaintGate;
         public Task WarmAsync(CancellationToken token) => Task.CompletedTask;
         public Task<IReadOnlyList<TextRegion>> RecognizeAsync(Bitmap bitmap, string language, CancellationToken token)
             => Task.FromResult(Regions(bitmap));
+        internal async Task<(IReadOnlyList<TextRegion> Regions, bool HasOcrInputProof)> RecognizeTextFrameAsync(
+            Bitmap bitmap, string language, CancellationToken token, IReadOnlyList<TextRegion> knownRegions,
+            Func<IReadOnlyList<TextRegion>, Task>? progress = null)
+        {
+            if (!DeferredPatchScenario)
+                return progress is null ? await RecognizeFrameAsync(bitmap, language, token, knownRegions)
+                    : await RecognizeFrameProgressiveAsync(bitmap, language, token, knownRegions, progress);
+            var result = await RecognizeFrameAsync(bitmap, language, token, knownRegions);
+            TextRegion[] WithPatch(PatchState patch) => result.Regions.Select(region => region with {
+                Bounds = new Rectangle(region.Bounds.X, region.Bounds.Y, 150, 60)
+            }).Select(region => region with {
+                Cover = RegionCover.Single(new CoverPart(new Rectangle(System.Drawing.Point.Empty, region.Bounds.Size),
+                    Rectangle.Inflate(new Rectangle(System.Drawing.Point.Empty, region.Bounds.Size), 5, 5), patch))
+            }).ToArray();
+            if (progress is not null) await progress(WithPatch(new PatchState.Pending()));
+            return (WithPatch(new PatchState.Missing(PatchFailure.Disabled)), result.HasOcrInputProof);
+        }
+        internal async Task<IReadOnlyList<TextRegion>> InpaintFrameAsync(Bitmap bitmap, IReadOnlyList<TextRegion> regions,
+            CancellationToken token)
+        {
+            Interlocked.Increment(ref InpaintCalls);
+            if (!DeferredPatchScenario) return regions;
+            InpaintStarted?.TrySetResult();
+            if (InpaintGate is { } gate) await gate.Task.WaitAsync(token);
+            return regions.Select(region => region with { Cover = new RegionCover(region.Cover.Parts.Select(part => {
+                var lettering = part.Lettering;
+                lettering.Offset(region.Bounds.Location);
+                using var patch = new Bitmap(lettering.Width, lettering.Height, PixelFormat.Format32bppArgb);
+                using (var paint = Graphics.FromImage(patch)) paint.Clear(Color.White);
+                using var png = new System.IO.MemoryStream();
+                patch.Save(png, ImageFormat.Png);
+                using var reply = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(
+                    new { x = lettering.X, y = lettering.Y, png = Convert.ToBase64String(png.ToArray()) }));
+                return part with { Patch = InpaintedArt.Accept(bitmap, lettering, reply.RootElement) };
+            }).ToArray()) }).ToArray();
+        }
         internal Task<(IReadOnlyList<TextRegion> Regions, bool HasOcrInputProof)> RecognizeFrameAsync(Bitmap bitmap,
             string language, CancellationToken token, IReadOnlyList<TextRegion> knownRegions)
         {
@@ -1776,7 +1967,7 @@ namespace Translumo.Local
                     PassageMembershipEvidence.SourceAnnotation, PassageMembershipConfidence.Confirmed);
             var first = Annotated(marker == 20 || ScreenCapture.SourceInk ? "7-2" : "7-0", new Rectangle(200, 100, 150, 60), "unresolved", 0, marker == 17 ? 17 : 2);
             var second = Annotated(marker == 11 ? "" : "7-1", new Rectangle(30, 100, 150, 60), "unresolved", marker == 18 ? 0 : 1, marker == 17 ? 17 : 2);
-            var independent = Annotated("3", new Rectangle(420, 200, 150, 60));
+            var independent = Annotated(ScreenCapture.IndependentSourceChanged ? "7-new" : "3", new Rectangle(420, 200, 150, 60));
             if (marker == 12) { first = first with { ContainerCompleteness = SourceCompleteness.Incomplete }; second = second with { ContainerCompleteness = SourceCompleteness.Incomplete }; }
             if (marker == 13) first = first with { TextCompleteness = SourceCompleteness.Incomplete };
             if (marker == 14) first = first with { TextCompleteness = SourceCompleteness.Unknown };
@@ -1857,6 +2048,7 @@ namespace Translumo.Local
         public static Action<int, bool>? ScrollCaptured;
         public static int CaptureDelayMs;
         public static bool SourceInk;
+        public static bool IndependentSourceChanged;
         public static Func<int>? MarkerProvider;
         public static Func<int>? BackgroundProvider;
         public static Rectangle BackgroundBounds = new(10, 10, 12, 12);
@@ -1950,6 +2142,7 @@ namespace Translumo.Local
                 drawing.Clear(markerValue == 5 ? Color.FromArgb(176, 32, 81) : Color.White);
                 if (markerValue is 19 or 20) drawing.FillRectangle(markerValue == 19 ? Brushes.Red : Brushes.Blue, 0, 0, bounds.Width, 10);
                 if (SourceInk) drawing.FillRectangle(Brushes.Black, 260, 120, 20, 20);
+                if (IndependentSourceChanged) drawing.FillRectangle(Brushes.Black, 460, 220, 24, 24);
                 if (markerValue == 5)
                     for (int x = 0; x < bounds.Width; x += 12)
                         drawing.FillRectangle(Brushes.Black, x, 0, 6, bounds.Height);

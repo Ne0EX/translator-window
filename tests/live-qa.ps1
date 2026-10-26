@@ -188,6 +188,7 @@ try {
                     Note "flow: screen $screen never completed"; if (++$misses -ge 2) { break }
                 } else { $misses = 0; Note "flow: screen $screen complete" }
                 Start-Sleep -Seconds 1
+                if ($screen + 1 -ge [int]$parts[1]) { break }
                 Note "flow: scroll $screen utc $((Get-Date).ToUniversalTime().ToString('o'))"
                 # A paged viewer turns with a key (flow:<screens>:left); a scrolling one takes wheel notches.
                 if ($parts[2] -match '^\d+$') {

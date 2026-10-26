@@ -33,6 +33,7 @@ internal static partial class Program
             CheckWhitePaperShading();
             CheckSealedGapBubble();
             CheckEdgeLetteringAndArt();
+            CheckUnclaimedContainerInk();
             CheckBodyLetteringScale();
             CheckGradientCover();
             CheckOutlinedDarkCover();

@@ -74,6 +74,9 @@ public sealed class LiveTranslationSession
         bool navigationEpisodeActive = false;
         int quietCapturedFrames = 0;
         int processedVersion = -1;
+        int resultMismatchRetries = 0;
+        BitmapSource? retryLimitFrame = null;
+        Rectangle[] retryLimitRegions = Array.Empty<Rectangle>();
         Task<TranslatedFrame?>? pending = null;
         CancellationTokenSource? pendingCancellation = null;
         // The pending scan borrows its frame; it stays lastScanFrame afterwards unless that was replaced meanwhile.
@@ -127,6 +130,8 @@ public sealed class LiveTranslationSession
         {
             if (navigationEpisodeActive) return;
             navigationEpisodeActive = true;
+            resultMismatchRetries = 0;
+            retryLimitFrame = null;
             _version++;
             changedAt = Environment.TickCount64;
             quietCapturedFrames = 0;
@@ -158,6 +163,8 @@ public sealed class LiveTranslationSession
                     if (previousHash is not null)
                     {
                         pendingCancellation?.Cancel();
+                        resultMismatchRetries = 0;
+                        retryLimitFrame = null;
                         _version++;
                         previousHash = null;
                         previousFrame?.Dispose();
@@ -199,14 +206,22 @@ public sealed class LiveTranslationSession
                             && (navigationAfterCapture.Generation != navigationGeneration || navigationAfterCapture.IsActive)) continue;
                         var hash = capture.Hash;
                         bool boundsChanged = previousHash is not null && bounds.Value != previousBounds;
+                        if (retryLimitFrame is not null && (boundsChanged || !FrameRegionsMatch(retryLimitFrame, bitmap,
+                                retryLimitRegions)))
+                        {
+                            retryLimitFrame = null;
+                            resultMismatchRetries = 0;
+                            _version++;
+                        }
                         bool frameChanged = previousHash is null || boundsChanged
                             || !hash.AsSpan().SequenceEqual(previousHash)
                                 && (previousFrame is null || (capture.ChangedFromPrevious ?? MeaningfullyDifferent(previousFrame, bitmap)));
                         long now = Environment.TickCount64;
                         bool textChanged = frameChanged && (stableRegions is not null
-                            ? stableRegions.Length == 0 || !RegionsMatch(bitmap, stableRegions)
-                            : recognizedFrame is not null ? !RegionsMatch(bitmap, recognizedFrame.RegionFingerprints)
+                            ? stableRegions.Length == 0 || !RegionsMatch(bitmap, stableRegions, stableTranslation?.Frame)
+                            : recognizedFrame is not null ? !RegionsMatch(bitmap, recognizedFrame.RegionFingerprints, recognizedFrame.Frame)
                             : pending is null || lastScanHash is not null && !hash.AsSpan().SequenceEqual(lastScanHash));
+                        if (retryLimitFrame is not null) textChanged = false;
                         // A small change (a flashing tab title, a blinking cursor) is not motion: scrolling or a page turn
                         // shifts the whole page. Shown captions stay; the background rescan picks up any real text change,
                         // and a scan in flight lands first, then the deferred change is scanned.
@@ -280,9 +295,9 @@ public sealed class LiveTranslationSession
                         var heldForMotion = stableTranslation ?? recognizedFrame;
                         bool heldMatchesCurrent = captionsSuppressedForMotion && heldForMotion is not null
                             && (stableTranslation is not null || heldForMotion.Version == _version)
-                            && RegionsMatch(bitmap, heldForMotion.RegionFingerprints);
+                            && RegionsMatch(bitmap, heldForMotion.RegionFingerprints, heldForMotion.Frame);
                         bool motionQuiet = quietCapturedFrames >= 2 && now - changedAt >= 160;
-                        bool scanDue = pending is null && stableRegions is not null && lastScanHash is not null
+                        bool scanDue = retryLimitFrame is null && pending is null && stableRegions is not null && lastScanHash is not null
                             && !hash.AsSpan().SequenceEqual(lastScanHash) && now - lastScanStarted >= 1000
                             && !captionFrameHashes.Any(known => hash.AsSpan().SequenceEqual(known))
                             && motionQuiet && (lastScanFrame is null || (capture.ChangedFromScan ?? MeaningfullyDifferent(lastScanFrame, bitmap)));
@@ -356,6 +371,11 @@ public sealed class LiveTranslationSession
                         }
                         if (previousHash is null || boundsChanged || textChanged || scanDue)
                         {
+                            if (boundsChanged || textChanged)
+                            {
+                                resultMismatchRetries = 0;
+                                retryLimitFrame = null;
+                            }
                             // Let in-flight local inference finish; _version discards its stale frame and the next request reuses the worker.
                             _version++;
                             if (scanDue)
@@ -406,6 +426,11 @@ public sealed class LiveTranslationSession
                             finally { EndPending(); }
                             bool resultMatches = result is not null && result.Version == _version
                                 && RegionsMatch(bitmap, result.RegionFingerprints);
+                            bool resultPartial = false;
+                            Rectangle[] resultEvidenceBounds = result?.Regions.Select((region, index) => {
+                                var evidence = Rectangle.Union(region.Bounds, region.SourceEvidenceBounds ?? region.Bounds);
+                                return index < result.OcrProofs.Length ? Rectangle.Union(evidence, result.OcrProofs[index].CropBounds) : evidence;
+                            }).ToArray() ?? Array.Empty<Rectangle>();
                             if (result is not null && result.Version == _version && !resultMatches && result.Frame is not null)
                             {
                                 int expectedVersion = _version;
@@ -418,12 +443,14 @@ public sealed class LiveTranslationSession
                                 if (expectedVersion == _version && analysis is not null
                                     && TryApplyScroll(result, analysis, out var aligned))
                                 {
+                                    resultPartial = aligned.Regions.Count < result.Regions.Count && analysis.Shift == 0;
                                     result = aligned;
                                     resultMatches = true;
                                 }
                             }
                             if (result is not null && result.Version == _version && resultMatches)
                             {
+                                if (!resultPartial) resultMismatchRetries = 0;
                                 bool captionsUnchanged = stableTranslation is not null
                                     && stableTranslation.Bounds == result.Bounds
                                     && stableTranslation.Regions.SequenceEqual(result.Regions)
@@ -457,7 +484,7 @@ public sealed class LiveTranslationSession
                                             captionStyle: captionProfile, cancellationToken: token, canonicalPassages: result.CanonicalPassages);
                                     layoutTimer.Stop();
                                     _overlay.ConfirmRender();
-                                    TryWriteLiveEvidence(result, _version, "complete", token);
+                                    TryWriteLiveEvidence(result, _version, resultPartial ? "verified-partial" : "complete", token);
                                     stableRegions = result.RegionFingerprints;
                                     stableTranslation = result;
                                     recognizedFrame = null;
@@ -465,7 +492,7 @@ public sealed class LiveTranslationSession
                                     lastScanStarted = result.ScanStarted;
                                     if (!captionsUnchanged) captionFrameHashes.Clear();
                                     if (result.FrameHash is { } scanned && captionFrameHashes.Count < 8) captionFrameHashes.Add(scanned);
-                                    TraceFlicker(captionsUnchanged ? "accepted-without-render" : "render-complete");
+                                    TraceFlicker(resultPartial ? "render-verified-partial" : captionsUnchanged ? "accepted-without-render" : "render-complete");
                                     var unreadable = result.UnreadableCount > 0 ? $" \u00b7 {result.UnreadableCount} unreadable blocks; try zooming in" : "";
                                     string processing = progressiveManga
                                         ? $"processing {result.OcrMs + result.TranslationMs:N0} ms"
@@ -496,19 +523,34 @@ public sealed class LiveTranslationSession
                                     _status(error.Message + " Watching for changes.");
                                 }
                             }
-                            else if (result is not null && result.Version == _version)
+                            if (result is not null && result.Version == _version && (!resultMatches || resultPartial))
                             {
-                                _version++;
-                                changedAt = now;
-                                quietCapturedFrames = 0;
-                                _overlay.Clear();
+                                if (!resultMatches)
+                                {
+                                    stableRegions = null;
+                                    stableTranslation = null;
+                                    _overlay.Clear();
+                                }
                                 if (!captionsSuppressedForMotion) motionTranslation = null;
                                 recognizedFrame = null;
-                                TraceFlicker("clear-result-pixels-mismatch");
+                                if (resultMismatchRetries++ < 2)
+                                {
+                                    _version++;
+                                    changedAt = now;
+                                    quietCapturedFrames = 0;
+                                    TraceFlicker("retry-result-pixels-mismatch");
+                                }
+                                else
+                                {
+                                    retryLimitFrame = Snapshot(bitmap);
+                                    retryLimitRegions = resultEvidenceBounds;
+                                    TraceFlicker("result-pixels-retry-limit");
+                                    _status("Source pixels changed during processing; retry limit reached. Verified captions remain; watching for changes.");
+                                }
                             }
                         }
                         // Background-only animation keeps the current captions; scan changed pages once the worker is free.
-                        if (pending is null && processedVersion != _version && quietCapturedFrames >= 2
+                        if (retryLimitFrame is null && pending is null && processedVersion != _version && quietCapturedFrames >= 2
                             && Environment.TickCount64 - changedAt >= 160)
                         {
                             processedVersion = _version;
@@ -753,7 +795,7 @@ public sealed class LiveTranslationSession
             token.ThrowIfCancellationRequested();
             using var previous = BitmapFromSnapshot(previousFrame);
             if (checkEquivalent && !MeaningfullyDifferent(previous, currentFrame))
-                return null;
+                return VerifyStationaryRegions(previous, currentFrame, sourceRegions, sourceProofs);
             int shift = 0;
             TextRegion[] shifted;
             int[] retainedIndices;
@@ -762,7 +804,8 @@ public sealed class LiveTranslationSession
             {
                 if (!ScrollAlignment.TryEstimateVerticalShift(previous, currentFrame, out shift)
                     || !ScrollAlignment.TryMatchRegionsAfterShift(previous, currentFrame, sourceRegions, shift,
-                        out shifted, out retainedIndices)) return null;
+                        out shifted, out retainedIndices))
+                    return checkEquivalent ? VerifyStationaryRegions(previous, currentFrame, sourceRegions, sourceProofs) : null;
             }
             token.ThrowIfCancellationRequested();
             var fingerprints = FingerprintRegions(currentFrame, shifted);
@@ -771,8 +814,37 @@ public sealed class LiveTranslationSession
             var frame = Snapshot(currentFrame);
             token.ThrowIfCancellationRequested();
             return new ScrollAnalysis(false, shift, retainedIndices.Select(index => sourceRegions[index].Bounds).ToArray(),
-                shifted.Select(region => region.Bounds).ToArray(), retainedIndices, frame, fingerprints, shiftedProofs);
+                shifted.Select(region => region.Bounds).ToArray(), retainedIndices, frame, fingerprints, shiftedProofs, Fingerprint(currentFrame));
         }, token);
+    }
+
+    private static ScrollAnalysis? VerifyStationaryRegions(Bitmap previous, Bitmap current,
+        TextRegion[] regions, OcrRegionProof[] proofs)
+    {
+        if (previous.Size != current.Size) return null;
+        var image = new Rectangle(0, 0, current.Width, current.Height);
+        var matching = regions.Select((region, index) => {
+            var evidence = Rectangle.Union(region.Bounds, region.SourceEvidenceBounds ?? region.Bounds);
+            if (index < proofs.Length) evidence = Rectangle.Union(evidence, proofs[index].CropBounds);
+            return image.Contains(region.Bounds) && !MeaningfullyDifferent(previous, current, 1,
+                Rectangle.Intersect(image, evidence));
+        }).ToArray();
+        foreach (var group in regions.Select((region, index) => (region, index)).GroupBy(item =>
+                     (item.region.PassageId, Evidence: item.region.PassageId is null ? item.region.SourceEvidenceBounds : null,
+                         Single: item.region.PassageId is null && item.region.SourceEvidenceBounds is null ? item.index : -1)))
+            if (group.Any(item => !matching[item.index]))
+                foreach (var item in group) matching[item.index] = false;
+        bool equivalent = matching.All(value => value);
+        bool[] ready = TextRegion.TranslationReady(regions);
+        int[] indices = Enumerable.Range(0, regions.Length).Where(index => matching[index] && (equivalent || ready[index])).ToArray();
+        if (indices.Length == 0) return null;
+        var retained = indices.Select(index => regions[index]).ToArray();
+        var verified = ScrollAlignment.ValidateOcrProofs(previous, regions, proofs).ToHashSet();
+        var refreshedProofs = ScrollAlignment.FingerprintOcrInputs(current, retained);
+        for (int i = 0; i < retained.Length; i++)
+            if (!verified.Contains(retained[i])) refreshedProofs[i] = refreshedProofs[i] with { Hash = Array.Empty<byte>() };
+        var bounds = retained.Select(region => region.Bounds).ToArray();
+        return new(equivalent, 0, bounds, bounds, indices, Snapshot(current), FingerprintRegions(current, retained), refreshedProofs, Fingerprint(current));
     }
 
     private static bool HasCompleteOcrProofs(Bitmap bitmap, TranslatedFrame frame)
@@ -786,7 +858,7 @@ public sealed class LiveTranslationSession
         out TranslatedFrame updated)
     {
         updated = source;
-        if (analysis.Equivalent || analysis.Frame is null
+        if (analysis.Frame is null
             || analysis.Indices.Length != analysis.SourceBounds.Length
             || analysis.Indices.Length != analysis.ShiftedBounds.Length
             || analysis.Indices.Length != analysis.Fingerprints.Length
@@ -816,7 +888,8 @@ public sealed class LiveTranslationSession
         updated = source with { Regions = regions, Translations = translations, Frame = analysis.Frame,
             CanonicalPassages = RemapCanonical(source.CanonicalPassages, regions),
             UnreadableCount = regions.Count(region => string.IsNullOrWhiteSpace(region.Text)),
-            RegionFingerprints = analysis.Fingerprints, OcrProofs = analysis.OcrProofs };
+            RegionFingerprints = analysis.Fingerprints, OcrProofs = analysis.OcrProofs,
+            FrameHash = analysis.FrameHash };
         _overlay.RetainSizeCalibration(source.Frame, analysis.Frame,
             analysis.Indices.Select(index => source.Regions[index]).ToArray(), regions);
         return true;
@@ -876,8 +949,8 @@ public sealed class LiveTranslationSession
                     || remapped.Any(passage => !canonicalPassages.Contains(passage))) return;
             }
             int ready = canonicalPassages.SelectMany(passage => passage.RegionIndices).Distinct().Count();
-            if (ready == lastRenderedCount || !force && lastProvisionalRender != 0
-                && Stopwatch.GetElapsedTime(lastProvisionalRender) < TimeSpan.FromMilliseconds(100)) return;
+            if (!force && (ready == lastRenderedCount || lastProvisionalRender != 0
+                && Stopwatch.GetElapsedTime(lastProvisionalRender) < TimeSpan.FromMilliseconds(100))) return;
             try
             {
                 _overlay.Render(bounds, currentRegions, currentTranslations, style, padding, frame,
@@ -979,9 +1052,8 @@ public sealed class LiveTranslationSession
                 await TranslateAvailableAsync(stableRegions, translations, false);
         }
 
-        var ocrResult = progressiveOcr
-            ? await _ocr.RecognizeFrameProgressiveAsync(bitmap, source, token, knownRegions, RecognizedProgressAsync)
-            : await _ocr.RecognizeFrameAsync(bitmap, source, token, knownRegions);
+        var ocrResult = await _ocr.RecognizeTextFrameAsync(bitmap, source, token, knownRegions,
+            progressiveOcr ? RecognizedProgressAsync : null);
         ocrResult = (ReadingScope.Keep(ocrResult.Regions, await scope, bounds), ocrResult.HasOcrInputProof);
         // Reads of one column merged after progress (duplicates) shorten the final list: its indices no longer match the
         // progressive ones, so the final regions are translated afresh (the translator's cache makes repeats cheap).
@@ -1058,6 +1130,12 @@ public sealed class LiveTranslationSession
         await TranslateAvailableAsync(regions, translations, true);
         if (version != _version || token.IsCancellationRequested) return null;
         translationTimer.Stop();
+        if (_ocr.Reading.Inpainting)
+        {
+            // Complete captions already use the Fast cover while optional reconstruction runs.
+            regions = await _ocr.InpaintFrameAsync(bitmap, regions, token);
+            if (version != _version || token.IsCancellationRequested) return null;
+        }
         return new(version, bounds, regions, translations, captureMs, ocrTimer.ElapsedMilliseconds,
             translationTimer.ElapsedMilliseconds,
             frame, unreadable, FingerprintRegions(bitmap, regions), ocrProofs,
@@ -1129,13 +1207,14 @@ public sealed class LiveTranslationSession
         && MeaningfullyDifferent(before, after, after.Width * after.Height / 10);
 
     // ponytail: Ignore fewer than 128 visibly changed pixels; lower this if tiny readable glyph edits are missed.
-    internal static bool MeaningfullyDifferent(Bitmap first, Bitmap second, int threshold = 128)
+    internal static bool MeaningfullyDifferent(Bitmap first, Bitmap second, int threshold = 128, Rectangle? region = null)
     {
         if (first.Size != second.Size) return true;
-        int width = first.Width;
-        int height = first.Height;
+        var bounds = region ?? new Rectangle(0, 0, first.Width, first.Height);
+        if (bounds.Width <= 0 || bounds.Height <= 0) return false;
+        int width = bounds.Width;
+        int height = bounds.Height;
         int rowLength = width * 4;
-        var bounds = new Rectangle(0, 0, width, height);
         var a = first.LockBits(bounds, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
         BitmapData? b = null;
         var left = ArrayPool<byte>.Shared.Rent(rowLength);
@@ -1199,16 +1278,25 @@ public sealed class LiveTranslationSession
         }
     }
 
-    private static bool RegionsMatch(Bitmap bitmap, IReadOnlyList<RegionFingerprint> fingerprints)
+    private static bool RegionsMatch(Bitmap bitmap, IReadOnlyList<RegionFingerprint> fingerprints, BitmapSource? previous = null)
     {
         var current = FingerprintRegions(bitmap, fingerprints.Select(item => new TextRegion("", item.Bounds)).ToArray());
-        return current.Length == fingerprints.Count && current.Zip(fingerprints)
-            .All(pair => pair.First.Bounds == pair.Second.Bounds && pair.First.Hash.AsSpan().SequenceEqual(pair.Second.Hash));
+        if (current.Length == fingerprints.Count && current.Zip(fingerprints)
+            .All(pair => pair.First.Bounds == pair.Second.Bounds && pair.First.Hash.AsSpan().SequenceEqual(pair.Second.Hash))) return true;
+        return previous is not null && FrameRegionsMatch(previous, bitmap, fingerprints.Select(item => item.Bounds));
+    }
+
+    private static bool FrameRegionsMatch(BitmapSource previous, Bitmap current, IEnumerable<Rectangle> regions)
+    {
+        using var before = BitmapFromSnapshot(previous);
+        var image = new Rectangle(0, 0, current.Width, current.Height);
+        return before.Size == current.Size && regions.All(region =>
+            !MeaningfullyDifferent(before, current, 1, Rectangle.Intersect(image, region)));
     }
 
     private sealed record ScrollAnalysis(bool Equivalent, int Shift, Rectangle[] SourceBounds,
         Rectangle[] ShiftedBounds, int[] Indices, BitmapSource? Frame,
-        RegionFingerprint[] Fingerprints, OcrRegionProof[] OcrProofs);
+        RegionFingerprint[] Fingerprints, OcrRegionProof[] OcrProofs, byte[] FrameHash);
     private sealed record RegionFingerprint(Rectangle Bounds, byte[] Hash);
     private sealed record TranslatedFrame(int Version, Rectangle Bounds, IReadOnlyList<TextRegion> Regions,
         IReadOnlyList<string> Translations, long CaptureMs, long OcrMs, long TranslationMs, BitmapSource? Frame,

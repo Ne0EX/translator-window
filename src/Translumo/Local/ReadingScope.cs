@@ -22,7 +22,7 @@ internal interface IReadingScopeProvider
 
 internal static class ReadingScope
 {
-    // An image this large in either direction of the viewport is a reader page, not a thumbnail, icon or standard ad.
+    // A large image is page evidence; a canvas beside it may be absent from accessibility entirely.
     internal const double PageShare = 0.4;
     internal const int MinImageSide = 200;
 
@@ -55,7 +55,8 @@ internal static class ReadingScope
         // Without a page-sized image (canvas readers, only ads) the story may be elsewhere in the document.
         bool page = images.Any(node => node.Bounds.Height >= document.Bounds.Height * PageShare
             || node.Bounds.Width >= document.Bounds.Width * PageShare);
-        return page ? images.Select(node => Rectangle.Intersect(node.Bounds, view)).Distinct().ToArray() : new[] { view };
+        var mask = images.Select(node => Rectangle.Intersect(node.Bounds, view)).Distinct().ToArray();
+        return page && UnionArea(mask) >= Area(view) * .65 ? mask : new[] { view };
     }
 
     /// <summary>Drops capture-local regions outside the desktop scope; a passage stays whole if any part is inside.</summary>
@@ -74,6 +75,23 @@ internal static class ReadingScope
 
     private static IEnumerable<ScopeNode> Descendants(ScopeNode node)
         => node.Children.SelectMany(child => Descendants(child).Prepend(child));
+
+    private static long UnionArea(Rectangle[] rectangles)
+    {
+        var edges = rectangles.SelectMany(rectangle => new[] { rectangle.Left, rectangle.Right }).Distinct().Order().ToArray();
+        long area = 0;
+        for (int index = 1; index < edges.Length; index++)
+        {
+            int bottom = int.MinValue;
+            foreach (var rectangle in rectangles.Where(rectangle => rectangle.Left < edges[index]
+                         && rectangle.Right > edges[index - 1]).OrderBy(rectangle => rectangle.Top))
+            {
+                area += (long)(edges[index] - edges[index - 1]) * Math.Max(0, rectangle.Bottom - Math.Max(bottom, rectangle.Top));
+                bottom = Math.Max(bottom, rectangle.Bottom);
+            }
+        }
+        return area;
+    }
 
     private static long Area(Rectangle bounds) => bounds.Width <= 0 || bounds.Height <= 0 ? 0 : (long)bounds.Width * bounds.Height;
 }

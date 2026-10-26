@@ -39,6 +39,67 @@ def check_device_selection():
     print("PASS: detector defaults to CPU and retries CPU after CUDA session creation fails.")
 
 
+def check_wide_detection():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import cv2
+    import numpy as np
+    import worker
+
+    calls = []
+
+    def infer(_outputs, inputs):
+        canvas = inputs['image'][0].transpose(1, 2, 0)
+        marker = np.uint8((canvas[:, :, 0] > .8) & (canvas[:, :, 1] < .2))
+        _, _, stats, _ = cv2.connectedComponentsWithStats(marker)
+        # A simulated detector cannot see a text block smaller than nine model pixels.
+        boxes = [[x+w/2, y+h/2, w, h, .9, 1] for x, y, w, h, _ in stats[1:] if min(w, h) >= 9]
+        calls.append(len(boxes))
+        return [np.asarray(boxes, np.float32).reshape(1, -1, 6)]
+
+    detector = worker.Detector.__new__(worker.Detector)
+    detector.input_name = 'image'
+    detector.session = SimpleNamespace(run=infer)
+    image = np.full((2088, 3840, 3), 255, np.uint8)
+    expected = [(1600, 1100, 1000, 80), (2555, 613, 30, 56), (1910, 100, 30, 60),
+                (1970, 100, 30, 60), (2040, 300, 30, 60), (3810, 500, 30, 60)]
+    for x, y, width, height in expected:
+        image[y:y+height, x:x+width] = (0, 0, 255)
+    original = image.copy()
+    with patch.object(detector, 'refine_regions', side_effect=lambda _, regions: regions) as refine, \
+            patch.object(worker, 'outlined_regions', return_value=[]), \
+            patch.object(worker, 'narrow_container_regions', return_value=[]):
+        regions = detector.detect(image)
+        assert len(regions) == len(expected), regions
+        for box in expected:
+            matches = [region for region in regions if worker.overlap(box,
+                [region[key] for key in ('x', 'y', 'width', 'height')]) >= box[2]*box[3]*.8]
+            assert len(matches) == 1 and matches[0]['width']*matches[0]['height'] <= box[2]*box[3]*1.4, (box, matches)
+        assert len(calls) == 3 and calls[0] == 1 and refine.call_count == 1, calls
+        assert np.array_equal(image, original)
+        json.dumps(regions)
+        calls.clear()
+        detector.detect(image[:, :2048])
+        assert len(calls) == 1, 'Ordinary captures must keep one full-view detection pass.'
+        calls.clear()
+        detector.detect(np.pad(image, ((0, 0), (0, 256), (0, 0)), constant_values=255))
+        assert len(calls) == 3, 'A slightly wider image must not create near-duplicate edge strips.'
+        calls.clear()
+        try:
+            detector.detect(np.zeros((3, 50, 3), np.uint8))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('Invalid dimensions reached inference.')
+        assert calls == []
+        existing = dict(x=80, y=20, width=200, height=100, vertical=False)
+        partial = dict(x=250, y=30, width=40, height=60, vertical=True)
+        duplicate = dict(existing, x=82, width=198)
+        with patch.object(detector, '_detect_regions', side_effect=[[existing], [partial, duplicate], []]):
+            assert detector.detect(image) == [existing, partial], 'Partial overlap is not proof that a new text block was detected already.'
+    print('PASS: wide captures recover small text once, preserve full-context blocks and map overlapping strips without source changes.')
+
+
 def check_mapping_validation():
     import base64
     import cv2
@@ -377,6 +438,52 @@ def check_independent_evidence():
     x, y, width, height = qualified[0]['sourceEvidenceBounds']
     assert (width+16)*(height+16) <= 2_000_000, qualified
     print('PASS: independent regions retain cropped-container support and unqualified context within the padded restore-proof budget.')
+
+
+def check_missing_lobe_lettering():
+    import cv2
+    import numpy as np
+    import worker
+
+    image = np.full((480, 440, 3), 100, np.uint8)
+    for cy in (140, 330):
+        cv2.ellipse(image, (220, cy), (65, 100), 0, 0, 360, (0, 0, 0), -1)
+        cv2.ellipse(image, (220, cy), (62, 97), 0, 0, 360, (255, 255, 255), -1)
+    image[230:240, 206:234] = 255
+    for top in range(285, 360, 25):
+        image[top:top+13, 205:216] = 0
+        image[top:top+13, 225:236] = 0
+    region = dict(x=195, y=280, width=50, height=90)
+    empty = image.copy()
+    for top in range(95, 132, 7):
+        image[top:top+3, 225:228] = 0
+    original = image.copy()
+    blocks = worker.visual_regions(image, [region])
+    assert len(blocks) == 2 and all(block.get('membershipConfidence') == 'Confirmed' for block in blocks), blocks
+    assert all(block.get('containerCompleteness') == 'Complete' for block in blocks)
+    assert blocks[0]['y'] <= 95 and blocks[0]['y']+blocks[0]['height'] >= 133, blocks
+    assert blocks[1]['y'] >= 280 and [block['passageOrder'] for block in blocks] == [0, 1]
+    assert np.array_equal(image, original), 'Recovering missed lettering must not change source pixels.'
+
+    outside = empty.copy()
+    outside[95:133, 60:63] = 0
+    lone = empty.copy()
+    lone[95:98, 225:228] = 0
+    attached = image.copy()
+    attached[40:134, 225:228] = 0
+    sweat = empty.copy()
+    for top in (90, 107, 124):
+        cv2.ellipse(sweat, (225, top+4), (4, 5), 0, 0, 180, (0, 0, 0), 1)
+        sweat[top:top+5, 221] = 0
+        sweat[top:top+5, 229] = 0
+    opened = image.copy()
+    opened[:95, 215:225] = 255
+    for control in (outside, lone, attached, sweat, opened):
+        assert len(worker.visual_regions(control, [region])) == 1, 'Unqualified marks must not create a lobe.'
+    known = dict(x=225, y=95, width=3, height=38)
+    independent = worker.visual_regions(image, [region, known])
+    assert len(independent) == 2 and not any('passageId' in block for block in independent), independent
+    print('PASS: missed lettering is recovered only across a verified closed lobe neck; unclaimed marks stay independent.')
 
 
 def check_visual_blocks():
@@ -1167,6 +1274,91 @@ def check_patch_outcomes():
     print('PASS: patch classification, all missing reasons, load failure containment, stop checkpoints and model release.')
 
 
+def check_inpaint_only():
+    import io
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import Mock, patch
+    import numpy as np
+    import worker
+
+    for request, expected in (({}, (False, False)), ({'inpaint': False}, (False, False)),
+                              ({'inpaint': True}, (True, False)),
+                              ({'inpaint': True, 'inpaintOnly': True}, (True, True))):
+        assert worker.request_inpainting(request) == expected
+    invalid_requests = [{key: value} for key in ('inpaint', 'inpaintOnly') for value in (None, 0, 1, 'true', [], {})]
+    invalid_requests += [{'inpaintOnly': True}, {'inpaint': False, 'inpaintOnly': True},
+                         {'inpaint': True, 'inpaintOnly': True, 'warm': True},
+                         {'inpaint': True, 'inpaintOnly': True, 'progress': True}]
+    for request in invalid_requests:
+        try:
+            worker.request_inpainting(request)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f'Invalid inpaint-only request accepted: {request}')
+
+    image = np.full((160, 220, 3), 60, np.uint8)
+    image[44:95, 152:165] = 0
+    image[50:80, 45:55] = 16
+    known = [dict(x=x, y=40, width=20, height=60, text=text, textCompleteness='Complete',
+                  containerCompleteness='Unknown', membershipEvidence='IndependentDetection', membershipConfidence='Confirmed',
+                  sourceAssociationId=text, sourceEvidenceBounds=[x, 40, 20, 60]) for x, text in ((150, 'first'), (40, 'second'))]
+    original, original_known = image.copy(), json.loads(json.dumps(known))
+    calls = []
+    def patches(page, boxes):
+        calls.extend(boxes)
+        return [(x, y, np.full((h, w, 3), 128, np.uint8)) for x, y, w, h in boxes]
+    owner = worker.Inpainting('unused', 'cpu', threading.Event())
+    owner.model = SimpleNamespace(patches=patches)
+    forbidden = Mock(side_effect=AssertionError('Patch-only processing must not detect, group, annotate or recognize.'))
+    detector = SimpleNamespace(detect=forbidden)
+    with patch.object(worker, 'split_chart_regions', forbidden), patch.object(worker, 'visual_regions', forbidden), \
+            patch.object(worker, 'annotate_source_evidence', forbidden):
+        result = worker.process_image(image, 'ja', known, detector, forbidden,
+                                      finish=lambda page, items: owner.finish(page, items, True), inpaint_only=True)
+    assert result['reused'] == 2 and len(result['regions']) == 2
+    for before, after in zip(known, result['regions']):
+        assert all(after[key] == value for key, value in before.items()), (before, after)
+        assert after['needsPatch'] and 'inpaint' in after and 'patchMissing' not in after
+    assert calls == [(146, 36, 28, 68), (36, 36, 28, 68)], calls
+    assert np.array_equal(image, original) and known == original_known
+
+    class JsonStream(io.StringIO):
+        def reconfigure(self, **kwargs):
+            pass
+    encoded = base64.b64encode(worker.cv2.imencode('.png', image)[1]).decode('ascii')
+    request = dict(image=encoded, language='ja', known=known, inpaint=True, inpaintOnly=True)
+    replies = JsonStream()
+    incoming = JsonStream('\n'.join(json.dumps(item) for item in
+                         (request, dict(request, inpaintOnly='true'), dict(request, known=[dict(known[0], x=999)]))) + '\n')
+    with patch.object(sys, 'argv', ['worker.py', '--model', 'unused']), patch.object(sys, 'stdin', incoming), \
+            patch.object(sys, 'stdout', replies), patch.object(worker, 'Detector', return_value=detector), \
+            patch.object(worker, 'Inpainting', return_value=owner), \
+            patch.dict(sys.modules, {'manga_recognizer': SimpleNamespace(MangaRecognizer=forbidden)}):
+        worker.main()
+    protocol = [json.loads(line) for line in replies.getvalue().splitlines()]
+    assert protocol[0] == result and all('error' in reply for reply in protocol[1:]), protocol
+
+    for invalid in ({}, [dict(known[0], x=-1)], [dict(known[0], width=0)],
+                    [dict(known[0], width=100)], [dict(known[0], x=True)], [dict(known[0], text='')],
+                    [dict(known[0], sourceEvidenceBounds=[150, 40, 1, 1])]):
+        try:
+            worker.process_image(image, 'ja', invalid, detector, forbidden, inpaint_only=True)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f'Invalid patch-only known region accepted: {invalid}')
+    empty = worker.process_image(image, 'ja', [], detector, forbidden, inpaint_only=True)
+    assert empty == {'regions': [], 'reused': 0}
+    ordinary_detector = Mock(return_value=[dict(x=150, y=40, width=20, height=60, text='first')])
+    fast = worker.process_image(image, '', None, SimpleNamespace(detect=ordinary_detector), forbidden,
+                                finish=lambda page, items: owner.finish(page, items, False))
+    assert ordinary_detector.call_count == 1 and len(calls) == 2
+    assert fast['regions'][0]['patchMissing'] == 'disabled' and 'inpaint' not in fast['regions'][0]
+    print('PASS: inpaint-only validates flags and known regions, preserves source order/evidence, skips OCR, and leaves Fast unchanged.')
+
+
 def check_unload_protocol():
     import io
     import threading
@@ -1313,6 +1505,7 @@ def main():
         return
     if args.device_self_check or (not args.model and not args.image):
         check_device_selection()
+        check_wide_detection()
         check_mapping_validation()
         check_progress_protocol()
         check_passage_evidence()
@@ -1322,6 +1515,7 @@ def main():
         check_long_column_glyph_gap()
         check_open_balloon_independent()
         check_independent_evidence()
+        check_missing_lobe_lettering()
         check_visual_blocks()
         check_membership_matrix()
         check_paragraph_refinement()
@@ -1333,6 +1527,7 @@ def main():
         check_separate_balloons()
         check_stepped_lobes()
         check_patch_outcomes()
+        check_inpaint_only()
         check_unload_protocol()
         check_inpainting()
         return
