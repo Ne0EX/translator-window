@@ -28,11 +28,12 @@ def frames(run, crop=None):
     views = live_metrics.summarize(run)['views']
     offset = dt.datetime.now().astimezone().utcoffset().total_seconds()
     exports = []
-    for layer in sorted(glob.glob(str(run / '*.layer.png'))):
-        name = os.path.basename(layer)
+    # Progressive layers have no source/rendered pair to grade.
+    for source in sorted(glob.glob(str(run / '*.source.png'))):
+        name = os.path.basename(source)
         stamp = dt.datetime.strptime(name[:18], '%Y%m%d-%H%M%S%f')
         seconds = stamp.hour * 3600 + stamp.minute * 60 + stamp.second + stamp.microsecond / 1e6
-        exports.append((seconds, run / name.replace('.layer.png', '')))
+        exports.append((seconds, run / name.replace('.source.png', '')))
     marks = [time for time, text in _view_starts(run, offset)]
     manifest, previous = [], None
     for index, view in enumerate(views):

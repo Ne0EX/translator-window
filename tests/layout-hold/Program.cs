@@ -3,13 +3,17 @@ using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Translumo.Local;
 
@@ -25,6 +29,7 @@ internal static class Program
                 if (args.Contains("--atomic-publication-only")) await CheckAtomicPublication();
                 else if (args.Contains("--incomplete-passage-only")) await CheckIncompleteFinalPassages();
                 else if (args.Contains("--restored-progress-only")) await CheckRestoredProgress();
+                else if (args.Contains("--progress-evidence-only")) await CheckProgressEvidence();
                 else await Check();
             }
             catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }
@@ -965,6 +970,99 @@ internal static class Program
         }
         await CheckRestoredProgress();
         await CheckIncompleteFinalPassages();
+        await CheckProgressEvidence();
+    }
+
+    static async Task CheckProgressEvidence()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "translumo-emerge-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        var overlay = new SubtitleOverlay { ShowActivated = false, Topmost = false };
+        var session = new LiveTranslationSession(new LocalTranslator(), overlay, _ => { }, null, null, directory);
+        var export = typeof(LiveTranslationSession).GetMethod("TryWriteLiveEvidence", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var writes = typeof(LiveTranslationSession).GetField("_progressWrites", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var bounds = new Rectangle(80, 60, 600, 300);
+        var regions = new[] { new TextRegion("source", new Rectangle(120, 100, 180, 80),
+            TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation,
+            MembershipConfidence: PassageMembershipConfidence.Confirmed) };
+        void Export(string phase, int generation = 0, CancellationToken token = default, bool rendered = true, object? accepted = null)
+            => export.Invoke(session, new object?[] { bounds, generation, phase, token, accepted, rendered });
+        Task Flush() => (Task)writes.GetValue(session)!;
+        try
+        {
+            overlay.Render(bounds, regions, new[] { "Readable caption" }, SubtitleStyle.Overwrite);
+            Export("progressive");
+            await Flush();
+            Require(Directory.GetFiles(directory).Length == 0, "Progress exports must be opt-in.");
+
+            File.WriteAllText(Path.Combine(directory, "progress-request"), "");
+            overlay.Clear();
+            overlay.Render(bounds, regions, new[] { "Readable caption" }, SubtitleStyle.Overwrite, reveal: true);
+            int expectedRevealMs = overlay.LastRevealDurationMs;
+            Export("progressive");
+            overlay.Render(bounds, regions, new[] { "Readable caption" }, SubtitleStyle.Overwrite);
+            Export("restored");
+            Export("complete");
+            Export("progressive", generation: 1);
+            Export("progressive", token: new CancellationToken(canceled: true));
+            Export("complete", rendered: false);
+            await Flush();
+            var rows = File.ReadAllLines(Path.Combine(directory, "progress-layers.jsonl"))
+                .Select(line => JsonSerializer.Deserialize<JsonElement>(line)).ToArray();
+            Require(rows.Select(row => row.GetProperty("phase").GetString()).SequenceEqual(new[] { "progressive", "restored", "complete" })
+                && rows.Select(row => row.GetProperty("id").GetString()).Distinct().Count() == 3
+                && rows.Zip(rows.Skip(1)).All(pair => pair.First.GetProperty("tickMs").GetInt64() <= pair.Second.GetProperty("tickMs").GetInt64())
+                && rows[0].GetProperty("revealMs").GetInt32() == expectedRevealMs
+                && rows.Skip(1).All(row => row.GetProperty("revealMs").GetInt32() == 0)
+                && rows[0].GetProperty("newCaptions").GetArrayLength() == 1,
+                "Progress evidence must retain render order, unique IDs, new captions and motion settings, and reject stale or canceled renders.");
+            byte[][] pixels = rows.Select(row => {
+                string id = row.GetProperty("id").GetString()!;
+                using var file = File.OpenRead(Path.Combine(directory, id + ".layer.png"));
+                var image = BitmapDecoder.Create(file, BitmapCreateOptions.None, BitmapCacheOption.OnLoad).Frames[0];
+                Require(image.PixelWidth == bounds.Width && image.PixelHeight == bounds.Height
+                    && row.GetProperty("layerBounds").EnumerateArray().Select(value => value.GetInt32())
+                        .SequenceEqual(new[] { bounds.X, bounds.Y, bounds.Width, bounds.Height }),
+                    "Progress PNGs must be cropped to their logged desktop bounds.");
+                var pixelBytes = new byte[image.PixelWidth * image.PixelHeight * 4];
+                image.CopyPixels(pixelBytes, image.PixelWidth * 4, 0);
+                return pixelBytes;
+            }).ToArray();
+            Require(pixels[0].Any(value => value != 0) && pixels.Skip(1).All(value => pixels[0].AsSpan().SequenceEqual(value))
+                && Directory.GetFiles(directory, "*.png").Length == 3 && Directory.GetFiles(directory, "*.json").Length == 0
+                && File.Exists(Path.Combine(directory, "progress-request")),
+                "Progress-only exports must contain settled pixels, omit full evidence and keep the persistent request.");
+
+            var frame = BitmapSource.Create(bounds.Width, bounds.Height, 96, 96, System.Windows.Media.PixelFormats.Bgra32,
+                null, new byte[bounds.Width * bounds.Height * 4], bounds.Width * 4);
+            frame.Freeze();
+            var frameType = typeof(LiveTranslationSession).GetNestedType("TranslatedFrame", BindingFlags.NonPublic)!;
+            var fingerprintType = typeof(LiveTranslationSession).GetNestedType("RegionFingerprint", BindingFlags.NonPublic)!;
+            var accepted = Activator.CreateInstance(frameType, new object?[] { 0, bounds, regions, new[] { "Readable caption" },
+                0L, 0L, 0L, frame, 0, Array.CreateInstance(fingerprintType, 0), Array.Empty<OcrRegionProof>(),
+                Array.Empty<byte>(), 0L, null })!;
+            File.WriteAllText(Path.Combine(directory, "request"), "");
+            Export("complete", accepted: accepted);
+            await Flush();
+            var full = JsonSerializer.Deserialize<JsonElement>(File.ReadAllLines(Path.Combine(directory, "progress-layers.jsonl")).Last());
+            string fullId = full.GetProperty("id").GetString()!;
+            var report = JsonSerializer.Deserialize<JsonElement>(File.ReadAllText(Path.Combine(directory, fullId + ".json")));
+            Require(full.GetProperty("layerBounds").GetRawText() == full.GetProperty("virtualScreen").GetRawText()
+                && report.GetProperty("id").GetString() == fullId
+                && Directory.GetFiles(directory, "*.layer.png").Length == 4
+                && File.Exists(Path.Combine(directory, fullId + ".source.png"))
+                && File.Exists(Path.Combine(directory, fullId + ".rendered.png"))
+                && !File.Exists(Path.Combine(directory, "request")) && File.Exists(Path.Combine(directory, "progress-request")),
+                "A full evidence request must reuse its desktop layer and ID in the progress log without a duplicate PNG.");
+            Console.WriteLine("PASS: opt-in progress evidence exports ordered, settled cropped layers with render-time reveal metadata.");
+        }
+        finally
+        {
+            await Flush();
+            overlay.Close();
+            foreach (string file in Directory.GetFiles(directory)) File.Delete(file);
+            Directory.Delete(directory);
+        }
     }
 
     static async Task CheckRestoredProgress(bool redetected = false)

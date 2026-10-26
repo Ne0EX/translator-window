@@ -149,6 +149,24 @@ next **flow scroll**, then writes `video.mp4` at width 1080. Its default crop is
 whole recording. Capture-local and desktop crops may differ when the window is moved
 or when multiple displays are involved.
 
+For a progressive-video run, create a persistent `progress-request` alongside
+`request` in the app's `.cache/live-qa` directory after the driver's startup cleanup.
+Remove it to stop progressive exports. It writes settled layer PNGs and
+`progress-layers.jsonl` for progressive, complete and restored renders; ordinary
+`request` snapshot exports remain unchanged. The flag also enables the flicker
+trace without its usual event cap, retaining suspension and clear events throughout
+the run. Preserve the log, PNGs and trace with the recording. This extra rasterization
+can increase measured latency, so keep these
+runs separate from latency QA.
+
+When `progress-layers.jsonl` exists, the compositor orders layers by their logged
+UTC times and stops each at the next render, suspension, clear or driver scroll.
+It crossfades complete screen-plus-layer images so retained translucent captions
+keep their opacity, and labels the video "reveal timing from app log; fade
+reconstructed". The reconstruction omits stagger and text scale. Without the log,
+the existing snapshot-only composition is retained. FFmpeg must support
+`-/filter_complex` for the graph file used by long progressive recordings.
+
 The helper includes every layer file, including `phase: restored` records. Audit
 those intervals separately: the Senmanga October 22 tail displays a restored layer
 over footer content, which is not a newly accepted translation. A captioned final

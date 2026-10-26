@@ -1,41 +1,178 @@
-"""composite-video.py <record dir>: lays each exported live caption layer over the screen recording for the time it
-was on screen (from its export until the driver's next scroll), crops to the captured window and writes video.mp4.
-The overlay is excluded from screen capture by design, so the recording alone shows the page without captions."""
-import datetime as dt, glob, json, os, re, subprocess, sys
+"""Composite exported caption layers over screen.mkv; progressive logs reconstruct the reveal fade."""
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
 
-root = sys.argv[1]
-run = os.path.join(root, 'run')
-log = open(os.path.join(root, 'ffmpeg.log'), encoding='utf-8', errors='replace').read()
-start = float(re.search(r'start: (\d+\.\d+)', log).group(1))  # gdigrab stamps frames with wall-clock time
-utc = lambda text: dt.datetime.fromisoformat(text.replace('Z', '+00:00')).timestamp()
 
-scrolls = []
-for line in open(os.path.join(run, 'driver.log'), encoding='utf-8-sig'):
-    hit = re.search(r'flow: scroll \d+ utc (\S+)', line)
-    if hit:
-        scrolls.append(utc(re.sub(r'(\.\d{6})\d+', r'\1', hit.group(1))))  # PowerShell writes 7 fraction digits
-end_of_video = float(subprocess.check_output(['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of',
-                                              'csv=p=0', os.path.join(root, 'screen.mkv')]).decode().strip())
+REVEAL_LABEL = "reveal timing from app log; fade reconstructed (no stagger or text scale)"
 
-layers = []
-# Export names start with the UTC time the shown captions were accepted (yyyyMMdd-HHmmssfff).
-for path in sorted(glob.glob(os.path.join(run, '*.layer.png'))):
-    shown = dt.datetime.strptime(os.path.basename(path)[:18], '%Y%m%d-%H%M%S%f').replace(tzinfo=dt.timezone.utc).timestamp()
-    hidden = next((s for s in scrolls if s > shown), start + end_of_video)
-    layers.append((path, shown - start, hidden - start))
-assert layers, 'no exported caption layers'
-crop = (0, 0, *map(int, subprocess.check_output(['ffprobe', '-v', 'error', '-select_streams', 'v', '-show_entries',
-        'stream=width,height', '-of', 'csv=p=0', os.path.join(root, 'screen.mkv')]).decode().strip().split(',')))
 
-inputs, chain, last = ['-i', os.path.join(root, 'screen.mkv')], [], '0:v'
-for index, (layer, a, b) in enumerate(layers, 1):
-    inputs += ['-i', layer]
-    chain.append(f"[{last}][{index}:v]overlay=0:0:enable='between(t,{a:.3f},{b:.3f})'[v{index}]")
-    last = f'v{index}'
-x, y, w, h = map(int, sys.argv[2].split(',')) if len(sys.argv) > 2 else crop  # optional x,y,w,h, e.g. the page column
-chain.append(f'[{last}]crop={w // 2 * 2}:{h // 2 * 2}:{x}:{y},scale=1080:-2[out]')
-subprocess.run(['ffmpeg', '-y', *inputs, '-filter_complex', ';'.join(chain), '-map', '[out]', '-c:v', 'libx264',
-                '-preset', 'medium', '-crf', '24', '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
-                os.path.join(root, 'video.mp4')], check=True)
-for layer, a, b in layers:
-    print(f'{os.path.basename(layer)} shown {a:7.2f}s to {b:7.2f}s')
+def utc(text):
+    return dt.datetime.fromisoformat(text.replace('Z', '+00:00')).timestamp()
+
+
+def read_layers(run, start, duration, scrolls):
+    progress = run / 'progress-layers.jsonl'
+    if not progress.exists():
+        layers = []
+        for path in sorted(run.glob('*.layer.png')):
+            shown = dt.datetime.strptime(path.name[:18], '%Y%m%d-%H%M%S%f').replace(tzinfo=dt.timezone.utc).timestamp()
+            hidden = next((s for s in scrolls if s > shown), start + duration)
+            layers.append(dict(path=path, start=shown - start, end=hidden - start))
+        return layers, False
+
+    hides = list(scrolls)
+    for path in sorted(run.glob('flicker-trace-*.jsonl')):
+        for line in path.read_text(encoding='utf-8-sig').splitlines():
+            event = json.loads(line)
+            if event.get('reason', '').startswith(('suspend-', 'clear-')):
+                hides.append(utc(event['utc']))
+    hides.sort()
+    records = [json.loads(line) for line in progress.read_text(encoding='utf-8-sig').splitlines() if line.strip()]
+    records.sort(key=lambda item: (utc(item['utc']), item['tickMs']))
+    layers = []
+    for index, record in enumerate(records):
+        name = record['id']
+        if not isinstance(name, str) or not name or '/' in name or '\\' in name or ':' in name:
+            raise ValueError('invalid progressive layer id')
+        path = run / f'{name}.layer.png'
+        if not path.is_file():
+            raise ValueError(f'logged caption layer is missing: {path}')
+        shown = utc(record['utc'])
+        hidden = next((s for s in hides if s > shown), start + duration)
+        next_layer = utc(records[index + 1]['utc']) if index + 1 < len(records) else start + duration
+        until = min(hidden, next_layer, start + duration)
+        if until <= max(shown, start):
+            continue
+        bounds = record.get('layerBounds', [0, 0])
+        desktop = record.get('virtualScreen', [0, 0])
+        fade = max(0, float(record['revealMs'])) / 1000 if record['newCaptions'] and record['phase'] != 'restored' else 0
+        layers.append(dict(path=path, start=shown - start, end=until - start, hold=min(hidden - start, duration),
+                           fade=fade, x=bounds[0] - desktop[0], y=bounds[1] - desktop[1]))
+    return layers, True
+
+
+def video_filters(layers, progressive, crop):
+    chain, last = [], '0:v'
+    x, y, w, h = crop
+    w, h = w // 2 * 2, h // 2 * 2
+    resize = f'crop={w}:{h}:{x}:{y},scale=1080:-2'
+    if progressive:
+        # Keep hundreds of intermediate composites at output size instead of desktop size.
+        chain.append(f"[0:v]{resize},split={len(layers) + 1}[screen]" + ''.join(f'[base{i}]' for i in range(1, len(layers) + 1)))
+        last = 'screen'
+    for index, layer in enumerate(layers, 1):
+        a, b = layer['start'], layer['end']
+        if progressive:
+            active = f"gte(t,{a:.6f})*lt(t,{layer['hold']:.6f})"
+            sx, sy = 1080 / w, round(h * 1080 / w / 2) * 2 / h
+            chain.append(f"[{index}:v]scale=iw*{sx:.9f}:ih*{sy:.9f}[layer{index}]")
+            chain.append(f"[base{index}][layer{index}]overlay={(layer['x'] - x) * sx:.6f}:{(layer['y'] - y) * sy:.6f}:"
+                         f"enable='{active}'[settled{index}]")
+            # Blend two flattened composites: stacking transparent layers would darken retained captions.
+            amount = f"1-pow(1-clip((T-{a:.6f})/{layer['fade']:.6f},0,1),3)" if layer['fade'] else '1'
+            blend = f"if(gte(T,{a + layer['fade']:.6f}),B,A+(B-A)*({amount}))" if layer['fade'] else 'B'
+            chain.append(f"[{last}][settled{index}]blend=all_expr='{blend}':enable='{active}'[v{index}]")
+        else:
+            chain.append(f"[{last}][{index}:v]overlay=0:0:enable='between(t,{a:.3f},{b:.3f})'[v{index}]")
+        last = f'v{index}'
+    if progressive:
+        font = Path(os.environ.get('WINDIR', 'C:/Windows')) / 'Fonts/arial.ttf'
+        font_option = "fontfile='" + font.as_posix().replace(':', '\\:') + "':" if font.is_file() else ''
+        chain.append(f"[{last}]drawtext={font_option}text='{REVEAL_LABEL}':fontsize=18:fontcolor=white:"
+                     "box=1:boxcolor=black@0.7:x=8:y=8[out]")
+    else:
+        chain.append(f'[{last}]{resize}[out]')
+    return ';'.join(chain)
+
+
+def main():
+    root = Path(sys.argv[1]).resolve()
+    run = root / 'run'
+    log = (root / 'ffmpeg.log').read_text(encoding='utf-8', errors='replace')
+    start = float(re.search(r'start: (\d+\.\d+)', log).group(1))  # gdigrab uses wall-clock timestamps.
+    scrolls = []
+    for line in (run / 'driver.log').read_text(encoding='utf-8-sig').splitlines():
+        hit = re.search(r'flow: scroll \d+ utc (\S+)', line)
+        if hit:
+            scrolls.append(utc(re.sub(r'(\.\d{6})\d+', r'\1', hit.group(1))))
+    scrolls.sort()
+    duration = float(subprocess.check_output(['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of',
+                                             'csv=p=0', str(root / 'screen.mkv')]).decode().strip())
+    layers, progressive = read_layers(run, start, duration, scrolls)
+    assert layers, 'no exported caption layers'
+    crop = (0, 0, *map(int, subprocess.check_output(['ffprobe', '-v', 'error', '-select_streams', 'v', '-show_entries',
+            'stream=width,height', '-of', 'csv=p=0', str(root / 'screen.mkv')]).decode().strip().split(',')))
+    if len(sys.argv) > 2:
+        crop = tuple(map(int, sys.argv[2].split(',')))
+    inputs = ['-i', 'screen.mkv']
+    for layer in layers:
+        inputs += ['-i', str(layer['path'].relative_to(root))]
+    filters = video_filters(layers, progressive, crop)
+    graph_args = ['-filter_complex', filters]
+    if progressive:
+        # Hundreds of progressive layers exceed Windows' command-line limit if the graph is passed inline.
+        graph = root / 'composite.fffilter'
+        graph.write_text(filters, encoding='utf-8')
+        graph_args = ['-/filter_complex', graph.name]
+    subprocess.run(['ffmpeg', '-y', *inputs, '-filter_complex_threads', '1', *graph_args,
+                    '-map', '[out]', '-c:v', 'libx264', '-preset', 'medium', '-crf', '24', '-pix_fmt', 'yuv420p',
+                    '-movflags', '+faststart', 'video.mp4'], cwd=root, check=True)
+    if progressive:
+        print(REVEAL_LABEL)
+    for layer in layers:
+        print(f"{layer['path'].name} shown {layer['start']:7.2f}s to {layer['end']:7.2f}s")
+
+
+def self_check():
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as folder:
+        run = Path(folder)
+        start = utc('2026-10-27T00:00:00Z')
+        rows = [dict(id=name, phase=phase, utc=f'2026-10-27T00:00:{second:06.3f}Z', tickMs=int(second * 1000),
+                     generation=1, revealMs=200, staggerMs=50, newCaptions=new,
+                     layerBounds=[-100, 50, 80, 80], virtualScreen=[-120, 30, 160, 120])
+                for name, phase, second, new in [('a', 'progressive', 1, [{'index': 0, 'bounds': [0, 0, 1, 1]}]),
+                                                ('b', 'progressive', 1.1, [{'index': 1, 'bounds': [0, 0, 1, 1]}]),
+                                                ('c', 'complete', 2, []), ('d', 'restored', 3, [])]]
+        for row in rows:
+            (run / f"{row['id']}.layer.png").touch()
+        progress = run / 'progress-layers.jsonl'
+        progress.write_text('\n'.join(json.dumps(row) for row in reversed(rows)), encoding='utf-8-sig')
+        (run / 'flicker-trace-test.jsonl').write_text('\n'.join(json.dumps(dict(reason=reason, utc=time)) for reason, time in [
+            ('clear-result-pixels-mismatch', '2026-10-27T00:00:01.150Z'),
+            ('render-progressive', '2026-10-27T00:00:02.100Z'),
+            ('suspend-navigation', '2026-10-27T00:00:02.500Z')]), encoding='utf-8')
+        layers, progressive = read_layers(run, start, 5, [start + 4])
+        assert progressive and [layer['path'].stem for layer in layers] == ['a.layer', 'b.layer', 'c.layer', 'd.layer']
+        assert [round(layer['end'], 2) for layer in layers] == [1.1, 1.15, 2.5, 4], 'next render, clear, suspend and scroll end visibility'
+        assert [round(layer['hold'], 2) for layer in layers] == [1.15, 1.15, 2.5, 4], 'previous composite remains available through a fade'
+        assert [layer['fade'] for layer in layers] == [.2, .2, 0, 0], 'complete and restored layers do not replay settled reveals'
+        assert all((layer['x'], layer['y']) == (20, 20) for layer in layers), 'cropped layers retain virtual-desktop placement'
+        (run / 'a.layer.png').unlink()
+        try:
+            read_layers(run, start, 5, [])
+        except ValueError as error:
+            assert 'missing' in str(error)
+        else:
+            raise AssertionError('missing evidence must not silently become a successful video')
+        progress.unlink()
+        for path in run.glob('*.layer.png'):
+            path.unlink()
+        for name in ['20261027-000001000', '20261027-000002000']:
+            (run / f'{name}.layer.png').touch()
+        legacy, progressive = read_layers(run, start, 5, [start + 4])
+        assert not progressive and [layer['end'] for layer in legacy] == [4, 4], 'legacy recordings preserve their original intervals'
+    print('PASS progressive video ordering, next-render/clear/suspend/scroll boundaries, crop placement and legacy fallback')
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['--self-check']:
+        self_check()
+    else:
+        main()

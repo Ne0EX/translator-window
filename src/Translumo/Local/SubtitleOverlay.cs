@@ -14,6 +14,7 @@ using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Markup;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
 using Drawing = System.Drawing;
@@ -181,6 +182,17 @@ public sealed class SubtitleOverlay : Window
     private readonly Canvas canvas = new() { ClipToBounds = true, IsHitTestVisible = false };
     private UIElement[]? rollbackChildren;
     private IReadOnlyList<CaptionOutcome>? rollbackOutcomes;
+    internal const int RevealDurationMs = 200;
+    internal const int RevealStaggerMs = 50;
+    internal static Func<bool> ClientAreaAnimation = () => SystemParameters.ClientAreaAnimation;
+    internal static Func<long> RevealTickCount = () => Environment.TickCount64;
+    internal sealed record CaptionReveal(int Index, Drawing.Rectangle Bounds);
+    internal IReadOnlyList<CaptionReveal> NewCaptions { get; private set; } = Array.Empty<CaptionReveal>();
+    internal int LastRevealDurationMs { get; private set; }
+    private Dictionary<(Drawing.Rectangle Source, string Text), long> shown = new();
+    private Dictionary<Border, long> revealStarts = new();
+    private (Dictionary<(Drawing.Rectangle, string), long> Shown, Dictionary<Border, long> Starts,
+        IReadOnlyList<CaptionReveal> Captions, int Duration)? rollbackReveals;
     private BitmapSource? layoutFrame;
     private byte[]? layoutPixels;
     private readonly Dictionary<(string Text, double Size, double Width, string Typeface, FontWeight Weight), string?> wrappedCache = new();
@@ -293,6 +305,11 @@ public sealed class SubtitleOverlay : Window
         Dispatcher.VerifyAccess();
         rollbackChildren = null;
         rollbackOutcomes = null;
+        rollbackReveals = null;
+        shown.Clear();
+        revealStarts.Clear();
+        NewCaptions = Array.Empty<CaptionReveal>();
+        LastRevealDurationMs = 0;
         canvas.Children.Clear();
         Outcomes = Array.Empty<CaptionOutcome>();
         layoutFrame = maskFrame = null;
@@ -322,7 +339,96 @@ public sealed class SubtitleOverlay : Window
     internal int StyledHeadingCount => canvas.Children.OfType<Border>()
         .Count(border => border.Child is TextBlock { Tag: SourceCoverPlan });
 
-    internal void ConfirmRender() { rollbackChildren = null; rollbackOutcomes = null; rollbackCalibration = null; }
+    internal void ConfirmRender() { rollbackChildren = null; rollbackOutcomes = null; rollbackCalibration = null; rollbackReveals = null; }
+
+    private void ApplyReveals(Drawing.Rectangle capture, Drawing.Rectangle[] sources,
+        IReadOnlyList<string> translations, bool reveal)
+    {
+        rollbackReveals ??= (shown, revealStarts, NewCaptions, LastRevealDurationMs);
+        long now = RevealTickCount();
+        bool animate = reveal && ClientAreaAnimation();
+        var borders = canvas.Children.OfType<Border>()
+            .Where(border => border.Tag is int i && i >= 0 && i < sources.Length).ToArray();
+        (Drawing.Rectangle, string) Key(Border border)
+        {
+            int i = (int)border.Tag;
+            return (sources[i], border.Child is null ? "" : translations[i]);
+        }
+        var added = borders.Where(border => !shown.ContainsKey(Key(border)))
+            .Select(border => (int)border.Tag).Distinct()
+            .OrderBy(i => (sources[i].Top - capture.Top) / Math.Max(1, capture.Height / 4))
+            .ThenByDescending(i => sources[i].Left).ThenBy(i => sources[i].Top).ToArray();
+        var starts = added.Select((index, order) => (index, start: now + Math.Min(order * RevealStaggerMs, 150)))
+            .ToDictionary(item => item.index, item => item.start);
+        NewCaptions = added.Where(i => borders.Any(border => Equals(border.Tag, i)
+                && border.Child is TextBlock && border.Uid != "association-badge" && !shown.ContainsKey(Key(border))))
+            .Select(i => new CaptionReveal(i, sources[i])).ToArray();
+        LastRevealDurationMs = animate && added.Length > 0 ? RevealDurationMs : 0;
+        var nextShown = new Dictionary<(Drawing.Rectangle, string), long>();
+        var nextStarts = new Dictionary<Border, long>();
+        foreach (var border in borders)
+        {
+            var key = Key(border);
+            long start = !animate ? now - RevealDurationMs
+                : shown.TryGetValue(key, out long previous) ? previous : starts[(int)border.Tag];
+            nextShown[key] = start;
+            SettleReveal(border);
+            if (now - start < RevealDurationMs)
+            {
+                BeginReveal(border, now - start);
+                nextStarts[border] = start;
+            }
+        }
+        shown = nextShown;
+        revealStarts = nextStarts;
+    }
+
+    private static void SettleReveal(Border border)
+    {
+        border.BeginAnimation(OpacityProperty, null);
+        border.Opacity = 1;
+        border.RenderTransform = Transform.Identity;
+    }
+
+    private static void BeginReveal(Border border, long elapsed)
+    {
+        if (elapsed >= RevealDurationMs) return;
+        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var opacity = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(RevealDurationMs)) {
+            BeginTime = TimeSpan.FromMilliseconds(-elapsed), EasingFunction = ease
+        };
+        // The base value also hides a caption while its staggered clock has not started.
+        border.Opacity = 0;
+        border.BeginAnimation(OpacityProperty, opacity);
+        if (border.Child is TextBlock)
+        {
+            var scale = new ScaleTransform(.94, .94);
+            border.RenderTransformOrigin = new Point(.5, .5);
+            border.RenderTransform = scale;
+            var growth = new DoubleAnimation(.94, 1, TimeSpan.FromMilliseconds(RevealDurationMs)) {
+                BeginTime = opacity.BeginTime, EasingFunction = ease
+            };
+            scale.BeginAnimation(ScaleTransform.ScaleXProperty, growth);
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, growth);
+        }
+    }
+
+    internal void RenderSettledLayer(RenderTargetBitmap target)
+    {
+        Dispatcher.VerifyAccess();
+        foreach (var border in revealStarts.Keys) SettleReveal(border);
+        try
+        {
+            canvas.UpdateLayout();
+            target.Render(canvas);
+        }
+        finally
+        {
+            // No dispatcher yield: the compositor sees the resumed clocks, never the export's settled state.
+            long now = RevealTickCount();
+            foreach (var (border, start) in revealStarts) BeginReveal(border, now - start);
+        }
+    }
 
     // Only the session's verified scroll/OCR handoff may carry calibration to different pixels.
     internal void RetainSizeCalibration(BitmapSource? previous, BitmapSource current,
@@ -454,6 +560,20 @@ public sealed class SubtitleOverlay : Window
         if (rollbackChildren is null) return;
         canvas.Children.Clear();
         foreach (var child in rollbackChildren) canvas.Children.Add(child);
+        if (rollbackReveals is { } reveals)
+        {
+            shown = reveals.Shown;
+            revealStarts = reveals.Starts;
+            NewCaptions = reveals.Captions;
+            LastRevealDurationMs = reveals.Duration;
+            long now = RevealTickCount();
+            foreach (var border in canvas.Children.OfType<Border>())
+            {
+                SettleReveal(border);
+                if (revealStarts.TryGetValue(border, out long start)) BeginReveal(border, now - start);
+            }
+            rollbackReveals = null;
+        }
         if (rollbackOutcomes is not null) Outcomes = rollbackOutcomes;
         rollbackOutcomes = null;
         rollbackChildren = null;
@@ -511,11 +631,11 @@ public sealed class SubtitleOverlay : Window
         IReadOnlyList<string> translations, SubtitleStyle style, int padding = 6, BitmapSource? frame = null,
         bool japaneseToThai = false, bool allowMissingTranslations = false,
         CaptionStyleProfile? captionStyle = null, CancellationToken cancellationToken = default,
-        IReadOnlyList<CanonicalPassageResult>? canonicalPassages = null)
+        IReadOnlyList<CanonicalPassageResult>? canonicalPassages = null, bool reveal = false)
     {
         RenderCore(captureBounds, regions, translations, style, padding, frame,
             japaneseToThai, allowMissingTranslations, captionStyle ?? CaptionStyles.ResolveInstalled(new CaptionStyleOptions()),
-            cancellationToken, canonicalPassages);
+            cancellationToken, canonicalPassages, reveal);
         if (canvas.Children.Count == 0) Hide();
         else if (!IsVisible) Show();
     }
@@ -523,7 +643,7 @@ public sealed class SubtitleOverlay : Window
     private void RenderCore(Drawing.Rectangle captureBounds, IReadOnlyList<TextRegion> regions,
         IReadOnlyList<string> translations, SubtitleStyle style, int padding, BitmapSource? frame,
         bool japaneseToThai, bool allowMissingTranslations, CaptionStyleProfile captionStyle,
-        CancellationToken cancellationToken, IReadOnlyList<CanonicalPassageResult>? canonicalPassages)
+        CancellationToken cancellationToken, IReadOnlyList<CanonicalPassageResult>? canonicalPassages, bool reveal)
     {
         using var timing = MeasuredWork?.Time("renderCore");
         Dispatcher.VerifyAccess();
@@ -847,6 +967,7 @@ public sealed class SubtitleOverlay : Window
         {
             rollbackOutcomes ??= Outcomes;
             Outcomes = regions.Select(_ => new CaptionOutcome("specialized-index", "local")).ToArray();
+            ApplyReveals(captureBounds, sources, translations, reveal);
             return;
         }
 
@@ -2271,6 +2392,7 @@ public sealed class SubtitleOverlay : Window
                     workBudget, cancellationToken, canonicalFallbacks, canonicalByRegion))
             {
                 UpdateOutcomes();
+                ApplyReveals(captureBounds, sources, marginValues, reveal);
                 return;
             }
             if (captionStyle.Role != CaptionRole.Auto) throw new SubtitleLayoutException();
@@ -2321,6 +2443,8 @@ public sealed class SubtitleOverlay : Window
             Canvas.SetTop(border, (bounds.Y - desktop.Y) * scaleY);
             canvas.Children.Add(border);
         }
+        ApplyReveals(captureBounds, sources,
+            translations.Select((value, index) => canonicalValues.GetValueOrDefault(index, value)).ToArray(), reveal);
 
         void UpdateOutcomes()
         {
