@@ -213,7 +213,7 @@ internal sealed record DisplayLettering(SourceCoverPlan Cover, Color Ink, Color 
         double pad = style.Effect == CaptionEffect.None ? 0 : Math.Ceiling(Math.Max(stroke / 2, blur / 2));
         var text = new OutlinedTextBlock {
             Tag = Cover,
-            Text = value, FontFamily = new FontFamily(style.Typeface), FontWeight = style.Weight,
+            Text = value, FontFamily = ThaiFonts.Family(style.Typeface), FontWeight = style.Weight,
             FontSize = size, Foreground = fill, Padding = new Thickness(pad),
             Effect = style.Effect == CaptionEffect.None ? null : new DropShadowEffect { Color = style.EffectColor, BlurRadius = blur,
                 ShadowDepth = style.Effect == CaptionEffect.Shadow ? 2 : 0, Opacity = 0.95 },

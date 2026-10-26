@@ -42,8 +42,9 @@ internal static class ThaiTypefaces
     {
         try
         {
-            if (!new Typeface(new FontFamily(family), FontStyles.Normal, weight, FontStretches.Normal).TryGetGlyphTypeface(out var glyph))
+            if (!new Typeface(ThaiFonts.Family(family), FontStyles.Normal, weight, FontStretches.Normal).TryGetGlyphTypeface(out var glyph))
                 return null;
+            if (ThaiFonts.IsBundled(family)) return ThaiFonts.IsBundleGlyph(family, glyph) ? glyph.CharacterToGlyphMap : null;
             // WPF silently substitutes a default face for unknown families; that is not coverage for the requested one.
             return glyph.FamilyNames.Values.Any(name => family.StartsWith(name, StringComparison.OrdinalIgnoreCase)
                 || name.StartsWith(family, StringComparison.OrdinalIgnoreCase)) ? glyph.CharacterToGlyphMap : null;
@@ -51,7 +52,7 @@ internal static class ThaiTypefaces
         catch (Exception error) when (error is ArgumentException or InvalidOperationException or System.IO.IOException) { return null; }
     }
 
-    // Returns the category's installed, verified face, else the readable default, else any installed face that covers the text.
+    // Returns the category's verified face, else the readable default, else any installed face that covers the text.
     internal static (string Family, FontWeight Weight, bool Matched) Pick(ThaiTypefaceCategory category,
         IEnumerable<string> installed, string? targetText = null, Func<string, FontWeight, string, bool>? covers = null)
     {
@@ -60,7 +61,8 @@ internal static class ThaiTypefaces
         string text = CoverageSample + targetText;
         foreach (var (candidates, matched) in new[] { (Candidates[category], true), (Regular, false) })
             foreach (var (family, weight) in candidates)
-                if (families.Contains(family) && covers(family, weight, text)) return (family, weight, matched && category != ThaiTypefaceCategory.Regular);
+                if ((ThaiFonts.IsBundled(family) || families.Contains(family)) && covers(family, weight, text))
+                    return (family, weight, matched && category != ThaiTypefaceCategory.Regular);
         var any = families.Order(StringComparer.OrdinalIgnoreCase).FirstOrDefault(family => covers(family, FontWeights.Normal, text));
         return (any ?? "Leelawadee UI", FontWeights.Normal, false);
     }

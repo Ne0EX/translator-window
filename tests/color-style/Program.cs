@@ -28,6 +28,8 @@ internal static partial class Program
     {
         try
         {
+            ThaiFontChecks.Run();
+            if (args.Contains("--check-fonts")) return;
             if (args.Length == 2 && args[0] == "--saved-covers") { CheckSavedCovers(args[1]); return; }
             CheckPlainCover();
             CheckWhitePaperShading();
