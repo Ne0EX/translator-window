@@ -1490,6 +1490,134 @@ def check_block_graph(source, image_path):
     print(f"PASS: block-only detector is bit-exact and prunes {len(source_graph.node) - len(block_graph.node)} graph nodes.")
 
 
+def check_ownership():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import cv2
+    import numpy as np
+    import ownership
+    import worker
+
+    image = np.full((80, 220, 3), (45, 80, 110), np.uint8)
+    expected = np.zeros((80, 220), np.uint8)
+    for x in (20, 85, 150):
+        expected[18:62, x-6:x+30] = 3
+        expected[21:59, x-3:x+27] = 2
+        expected[24:56, x:x+24] = 1
+    for label, color in ((1, (230, 240, 250)), (2, (10, 40, 210)), (3, (180, 220, 20))):
+        image[expected == label] = color
+    probability = np.where(expected == 1, .70, np.where(expected > 0, .35, 0)).astype(np.float32)
+    actual = ownership.ownership_mask(image, probability)
+    assert actual is not None and np.array_equal(actual, expected), 'Three hard layers must retain their literal labels.'
+    single = np.zeros_like(expected)
+    for x in (20, 85, 150):
+        single[24:56, x:x+24] = 1
+    solid = np.full_like(image, (45, 80, 110))
+    solid[single == 1] = (230, 240, 250)
+    assert np.array_equal(ownership.ownership_mask(solid, np.float32(single) * .9), single)
+    assert ownership.ownership_mask(image, np.minimum(probability, .699)) is None, 'Weak support cannot seed itself.'
+    assert ownership.ownership_mask(image, np.zeros_like(probability)) is None, 'Art without segmentation is Unknown.'
+    assert ownership.ownership_mask(image, np.full_like(probability, .9)) is None, 'Support over 70% is Unknown.'
+    assert ownership.ownership_mask(image[:, 14:], probability[:, 14:]) is None, 'Clipped layers are Unknown.'
+    assert ownership.ownership_mask(image[:, :140], probability[:, :140]) is None, 'Two glyphs are insufficient.'
+    noise = np.random.default_rng(52).integers(0, 256, image.shape, np.uint8)
+    assert ownership.ownership_mask(noise, probability) is None, 'Segmentation alone cannot turn noise into layers.'
+    four = expected.copy()
+    four[expected == 1] = 2
+    four[expected == 2] = 3
+    four[expected == 3] = 4
+    for x in (20, 85, 150):
+        four[27:53, x+3:x+21] = 1
+    too_many = np.full_like(image, (45, 80, 110))
+    for label, color in ((1, (255, 255, 255)), (2, (0, 0, 0)), (3, (0, 0, 255)), (4, (0, 255, 0))):
+        too_many[four == label] = color
+    assert ownership.ownership_mask(too_many, probability) is None, 'A fourth hard layer cannot be called halo.'
+    distance = cv2.distanceTransform(1 - single, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    halo = np.full_like(image, 40)
+    halo[single == 1] = 240
+    for step, value in ((1, 180), (2, 150), (3, 120), (4, 90), (5, 65)):
+        halo[(distance >= step) & (distance < step + 1)] = value
+    halo_expected = np.where((distance >= 1) & (distance < 6), 4, single).astype(np.uint8)
+    halo_probability = np.where(single != 0, .9, np.where(halo_expected == 4, .5, 0)).astype(np.float32)
+    recovered = ownership.ownership_mask(halo, halo_probability)
+    assert recovered is not None and np.array_equal(recovered, halo_expected), 'A decaying halo is label 4.'
+
+    calls = []
+    def segmentation(crop):
+        calls.append(crop.shape[:2])
+        return np.float32(np.any(crop != (45, 80, 110), axis=2)) * .9
+    detector = SimpleNamespace(segmentation=segmentation)
+    region = dict(x=10, y=10, width=200, height=60, vertical=False, text='日本語')
+    protected = dict(x=200, y=20, width=5, height=10, text='Latin')
+    worker.classify_patch_need(image, [region])
+    original = image.copy()
+    used = worker.attach_ownership(image, [region, protected], [region], detector)
+    assert used == 15836 and region['letteringBounds'] == [3, 3, 214, 74]
+    assert region['maskKind'] == 'glyph' and region['text'] == '日本語'
+    mask = cv2.imdecode(np.frombuffer(base64.b64decode(region['ownership']['png']), np.uint8), cv2.IMREAD_UNCHANGED)
+    protected_expected = expected[3:77, 3:217].copy()
+    protected_expected[17:27, 197:202] = 5
+    assert mask.dtype == np.uint8 and np.array_equal(mask, protected_expected)
+    assert np.array_equal(original, image), 'Mask construction must not modify capture pixels.'
+    paper = image.copy()
+    paper[np.all(paper == (45, 80, 110), axis=2)] = 255
+    paper_region = dict(x=10, y=10, width=200, height=60, vertical=False, text='日本語')
+    worker.classify_patch_need(paper, [paper_region])
+    assert paper_region['needsPatch'] is False
+    paper_detector = SimpleNamespace(segmentation=lambda crop: np.float32(np.any(crop != 255, axis=2)) * .9)
+    worker.attach_ownership(paper, [paper_region], [paper_region], paper_detector)
+    assert paper_region['maskKind'] == 'glyph', 'Flat paper still needs fill geometry for style measurements.'
+    bad = dict(region, text='kept')
+    worker.attach_ownership(image, [bad], [bad], SimpleNamespace(segmentation=lambda _: np.zeros((3, 3), np.float32)))
+    assert bad['text'] == 'kept' and bad['maskKind'] == 'rect' and 'ownership' not in bad
+    failed = dict(region, text='kept')
+    def unavailable(_):
+        raise RuntimeError('simulated segmentation failure')
+    worker.attach_ownership(image, [failed], [failed], SimpleNamespace(segmentation=unavailable))
+    assert failed['text'] == 'kept' and failed['maskKind'] == 'rect' and 'ownership' not in failed
+
+    calls.clear()
+    large_image = np.full((600, 600, 3), (45, 80, 110), np.uint8)
+    bounded = dict(x=50, y=50, width=400, height=300, text='kept', needsPatch=True,
+                   letteringBounds=[0, 0, 500, 400])
+    used = worker.attach_ownership(large_image, [], [dict(bounded) for _ in range(7)], detector)
+    assert used == 1_000_000 and len(calls) == 5, 'The frame budget must stop before a sixth inference.'
+    calls.clear()
+    worker.attach_ownership(large_image, [], [dict(bounded, letteringBounds=[0, 0, 513, 512])], detector)
+    assert calls == [], 'An oversized region must be rejected before segmentation allocates a tensor.'
+
+    events = []
+    detected = dict(x=10, y=10, width=200, height=60, vertical=False)
+    detector.detect = lambda _: [detected.copy()]
+    recognizer = SimpleNamespace(recognize=lambda _: ['日本語'])
+    with patch.object(worker, 'split_chart_regions', side_effect=lambda _, rows: rows), \
+            patch.object(worker, 'visual_regions', side_effect=lambda _, rows: rows), \
+            patch.object(worker, 'recognition_images', return_value=[image]):
+        final = worker.process_image(image, 'ja', None, detector, lambda: recognizer,
+            progress=True, emit=lambda event: events.append(json.loads(json.dumps(event))), ownership=True)
+        assert 'ownership' not in events[0]['detected'][0]
+        item = events[1]['recognized'][0]
+        assert item['index'] == 0 and item['text'] == '日本語' and item['vertical'] is False
+        assert item['letteringBounds'] == [3, 3, 214, 74]
+        assert item['ownership'] == final['regions'][0]['ownership']
+        events.clear()
+        reused = worker.process_image(image, 'ja', [dict(detected, text='日本語')], detector, lambda: recognizer,
+            progress=True, emit=lambda event: events.append(json.loads(json.dumps(event))), ownership=True)
+        assert events[0]['detected'][0]['text'] == '日本語'
+        assert events[0]['detected'][0]['ownership'] == reused['regions'][0]['ownership'], 'Reused text must arrive with its ownership proof.'
+        calls.clear()
+        worker.process_image(image, 'ja', None, detector, lambda: recognizer, ownership=False)
+        assert calls == [], 'Off mode must never load segmentation.'
+        for value in (None, 0, 1, 'true', [], {}):
+            try:
+                worker.process_image(image, 'ja', None, detector, lambda: recognizer, ownership=value)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError('Ownership flag must be boolean.')
+    print('PASS: check-ownership recovers nested layers and halo, abstains on art/noise/clipping, bounds allocation, preserves OCR and transports transient PNGs.')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path)
@@ -1497,7 +1625,11 @@ def main():
     parser.add_argument("--language", default="", choices=("", "ja", "ko", "en", "th"))
     parser.add_argument("--device-self-check", action="store_true")
     parser.add_argument("--unload-gpu-check", action="store_true")
+    parser.add_argument("--check-ownership", action="store_true")
     args = parser.parse_args()
+    if args.check_ownership:
+        check_ownership()
+        return
     if args.unload_gpu_check:
         if not args.model or not args.image:
             parser.error("--unload-gpu-check requires --model and --image")
@@ -1529,6 +1661,7 @@ def main():
         check_patch_outcomes()
         check_inpaint_only()
         check_unload_protocol()
+        check_ownership()
         check_inpainting()
         return
     if not args.model or not args.image:

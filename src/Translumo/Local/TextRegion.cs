@@ -62,6 +62,8 @@ public sealed record TextRegion(string Text, Rectangle Bounds,
     internal string? VerifiedPassageContext { get; init; }
     // Not part of ContentRevision: a patch arriving never retranslates.
     internal RegionCover Cover { get; init; } = RegionCover.Unassessed;
+    internal OwnershipMask? Ownership { get; init; }
+    internal string MaskKind => Ownership is null ? "rect" : "glyph";
     public string ContentRevision => Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
         $"{Text}\0{(PassageId is null ? "independent" : "group")}\0{PassageOrder}\0{PassageCount}\0{TextCompleteness}\0{ContainerCompleteness}\0{MembershipEvidence}\0{MembershipConfidence}\0{SourceAssociationId}")));
 
@@ -283,7 +285,8 @@ internal static class ScrollAlignment
                 return false;
             Rectangle? evidenceBounds = region.SourceEvidenceBounds;
             if (evidenceBounds is { } proof) { proof.Offset(0, shift); evidenceBounds = proof; }
-            keptRegions.Add(region with { Bounds = newBounds, SourceEvidenceBounds = evidenceBounds });
+            keptRegions.Add(region with { Bounds = newBounds, SourceEvidenceBounds = evidenceBounds,
+                Ownership = shift == 0 ? region.Ownership : region.Ownership?.Shift(0, shift) });
             keptIndices.Add(i);
         }
         var accepted = keptIndices.ToHashSet();

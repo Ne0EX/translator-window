@@ -25,7 +25,7 @@ namespace Translumo.Local;
 public enum SubtitleStyle { Overlay, Overwrite }
 internal sealed record CaptionOutcome(string Cover, string Placement, string Style = "body",
     string CoverKind = "none", string? CoverReason = null, bool CoverComplete = true,
-    string CaptionBranch = "none", string? StyleEvidence = null);
+    string CaptionBranch = "none", string? StyleEvidence = null, string MaskKind = "rect", SourceStyleEvidence? MeasuredStyle = null);
 
 /// <summary>The one cover drawn over a region's source lettering, decided before any caption is placed.</summary>
 internal abstract record ResolvedCover
@@ -808,8 +808,8 @@ public sealed class SubtitleOverlay : Window
         }
         sourceStyles.BeginFrame(frame?.IsFrozen == true ? frame : null);
         var regionEvidence = regions.Select(region => {
-            if (!captionStyle.AutoStyling || backgroundPixels is null) return null;
-            return sourceStyles.Get(backgroundPixels, captureBounds.Width, captureBounds.Height, region.Bounds, cancellationToken);
+            if (!captionStyle.AutoStyling || backgroundPixels is null || string.IsNullOrWhiteSpace(region.Text)) return null;
+            return sourceStyles.Get(backgroundPixels, captureBounds.Width, captureBounds.Height, region, cancellationToken);
         }).ToArray();
         var regionStyles = CaptionStyles.ForPassages(captionStyle, regionEvidence, regions.Select(region => region.PassageId).ToArray(),
             translations, InstalledFamilies.Value, out var styleNotes);
@@ -966,7 +966,8 @@ public sealed class SubtitleOverlay : Window
                 sources, backgroundPixels, desktop, scaleX, scaleY, visuals, regionStyles, cancellationToken))
         {
             rollbackOutcomes ??= Outcomes;
-            Outcomes = regions.Select(_ => new CaptionOutcome("specialized-index", "local")).ToArray();
+            Outcomes = regions.Select((region, index) => new CaptionOutcome("specialized-index", "local",
+                MaskKind: region.MaskKind, MeasuredStyle: regionEvidence[index])).ToArray();
             ApplyReveals(captureBounds, sources, translations, reveal);
             return;
         }
@@ -2545,11 +2546,19 @@ public sealed class SubtitleOverlay : Window
         {
             CanonicalOutcomes = canonicalOutcomes;
             rollbackOutcomes ??= Outcomes;
+            var measured = SourceStyleCache.ForPage(regionEvidence, regions,
+                sourceCovers.Select((cover, index) => cover is { Plan.Classification: SourceCoverClass.Plain }
+                    && Balloon(cover.Value.Bounds, sources[index])).ToArray(),
+                sourceDisplayStyles.Select(display => display is not null).ToArray(), captureBounds.Height,
+                style == SubtitleStyle.Overwrite && sourceCovers.All(cover => cover is not null));
             Outcomes = Enumerable.Range(0, regions.Count).Select(index => {
-                if (withheld.Contains(index)) return new CaptionOutcome("visible-source", "layout-failed");
-                if (!translationReady[index]) return new CaptionOutcome("visible-source", allowMissingTranslations ? "pending" : "incomplete-source");
+                if (withheld.Contains(index)) return new CaptionOutcome("visible-source", "layout-failed",
+                    MaskKind: regions[index].MaskKind, MeasuredStyle: measured[index]);
+                if (!translationReady[index]) return new CaptionOutcome("visible-source", allowMissingTranslations ? "pending" : "incomplete-source",
+                    MaskKind: regions[index].MaskKind, MeasuredStyle: measured[index]);
                 // The leader carries the complete passage; this member is an explicit local-placement failure.
-                if (passageFollowers.Contains(index)) return new CaptionOutcome("visible-source", "passage-fallback");
+                if (passageFollowers.Contains(index)) return new CaptionOutcome("visible-source", "passage-fallback",
+                    MaskKind: regions[index].MaskKind, MeasuredStyle: measured[index]);
                 bool pending = deferredAuto.Contains(index) || string.IsNullOrWhiteSpace(translations[index]) && !canonicalByRegion.ContainsKey(index);
                 int associatedLeader = canonicalFallbacks.FirstOrDefault(group => group.Value.Contains(index)).Key;
                 bool passageMargin = canonicalFallbacks.ContainsKey(associatedLeader) && canonicalFallbacks[associatedLeader].Contains(index)
@@ -2606,7 +2615,7 @@ public sealed class SubtitleOverlay : Window
                 }
                 return new CaptionOutcome(cover, placement, styleNotes[index], decided?.Kind ?? "none", decided?.Cause,
                     decided is not (ResolvedCover.FallbackSquare { Complete: false } or ResolvedCover.Inpainted { Complete: false }), branch,
-                    evidence.Count == 0 ? null : string.Join(";", evidence));
+                    evidence.Count == 0 ? null : string.Join(";", evidence), regions[index].MaskKind, measured[index]);
             }).ToArray();
         }
     }
@@ -2859,8 +2868,7 @@ public sealed class SubtitleOverlay : Window
     // it into two or three letters a line. A wide source keeps its own shape.
     // Japanese chapter headings: 第3話, 第十二章, 第2回, 第1巻, その一, or a bare 3話 followed by its title quote
     // (3話「甘くないあの頃と」); an opening quote or space may precede them. 3話目 in dialogue is not one.
-    internal static readonly System.Text.RegularExpressions.Regex ChapterHeading = new(
-        @"^[\s「『【]*(第\s*[0-9０-９一二三四五六七八九十百]+\s*[話章回巻部幕]|[0-9０-９]+\s*[話章回]\s*(?=[「『\s]|$)|その[一二三四五六七八九十壱弐参]+)");
+    internal static readonly System.Text.RegularExpressions.Regex ChapterHeading = SourceStyleCache.ChapterHeading;
 
     private static double TargetRatio(Drawing.Rectangle source) => Math.Max(1, (double)source.Width / Math.Max(1, source.Height));
 

@@ -215,7 +215,8 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                     var bounds = System.Drawing.Rectangle.Union(first.Bounds, second.Bounds);
                     var evidence = first.SourceEvidenceBounds is { } one && second.SourceEvidenceBounds is { } two
                         ? System.Drawing.Rectangle.Union(System.Drawing.Rectangle.Union(one, two), bounds) : (System.Drawing.Rectangle?)null;
-                    list[a] = Kept(bounds) with { Text = first.Text + second.Text[shared..], SourceEvidenceBounds = evidence };
+                    first.Ownership?.TakeLabels(); second.Ownership?.TakeLabels();
+                    list[a] = Kept(bounds) with { Text = first.Text + second.Text[shared..], SourceEvidenceBounds = evidence, Ownership = null };
                     list.RemoveAt(b); changed = true;
                 }
         }
@@ -296,7 +297,8 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                 process = detectorProcess;
             }
             ComicRequest? request = await Task.Run(() => EncodeComicRequest(bitmap, language, knownRegions,
-                progress is not null, warm, !warm && Reading.Inpainting && !deferInpainting, inpaintOnly), token);
+                progress is not null, warm, !warm && Reading.Inpainting && !deferInpainting, inpaintOnly,
+                !warm && (Reading.AutoStyling || Reading.Inpainting)), token);
             ComicReply? response;
             try
             {
@@ -310,7 +312,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                     ObjectDisposedException.ThrowIf(disposed, this);
                     replyTask = ReadDetectorReplyAsync(process, request, bitmap.Size,
                         !inpaintOnly && !verticalJapanese && language == "ja" && OcrEngine.IsLanguageSupported(new Language("ja")),
-                        progress, token);
+                        progress, token, Reading.AutoStyling);
                     pendingDetectorReply = replyTask;
                     request = null; // The response task owns the mapping until this protocol reply is drained.
                 }
@@ -330,6 +332,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
             if (document.RootElement.TryGetProperty("error", out var error))
                 throw new InvalidOperationException("Local manga detector: " + error.GetString());
             var result = new List<TextRegion>();
+            int remainingMaskPixels = response.RemainingMaskPixels;
             foreach (var item in document.RootElement.GetProperty("regions").EnumerateArray())
             {
                 token.ThrowIfCancellationRequested();
@@ -344,7 +347,9 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                     var recognizedText = recognized.GetString();
                     if (string.IsNullOrWhiteSpace(recognizedText))
                         throw new InvalidOperationException("Local manga recognizer returned empty text.");
-                    result.Add(ParseProgressRegion(item, bitmap.Size, false) with { Cover = ParseCover(item, detected, bitmap.Size, bitmap) });
+                    result.Add(ParseProgressRegion(item, bitmap.Size, false) with { Cover = ParseCover(item, detected, bitmap.Size, bitmap),
+                        Ownership = response.Ownership?[result.Count]
+                            ?? OwnershipMask.Parse(item, bitmap.Size, ref remainingMaskPixels, Reading.AutoStyling) });
                     continue;
                 }
                 if (inpaintOnly) throw new InvalidOperationException("Inpainting omitted the requested source text.");
@@ -388,7 +393,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
 
     private static ComicRequest EncodeComicRequest(Bitmap bitmap, string language,
         IReadOnlyList<TextRegion> knownRegions, bool progressive, bool warm = false, bool inpaint = false,
-        bool inpaintOnly = false)
+        bool inpaintOnly = false, bool ownership = false)
     {
         if (bitmap.Width < 4 || bitmap.Height < 4 || bitmap.Width > 20000 || bitmap.Height > 20000
             || (long)bitmap.Width * bitmap.Height > 100_000_000)
@@ -436,6 +441,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
             // The session asked the worker to rebuild the art under lettering over art.
             if (inpaint) body["inpaint"] = true;
             if (inpaintOnly) body["inpaintOnly"] = true;
+            if (ownership) body["ownership"] = true;
             string payload = body.ToJsonString();
             return new ComicRequest(payload, mapped);
         }
@@ -447,7 +453,8 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
     }
 
     private static async Task<ComicReply?> ReadDetectorReplyAsync(Process process, ComicRequest request, Size image,
-        bool suppressGiantProgress, Func<IReadOnlyList<TextRegion>, Task>? progress, CancellationToken callerToken)
+        bool suppressGiantProgress, Func<IReadOnlyList<TextRegion>, Task>? progress, CancellationToken callerToken,
+        bool retainOwnership)
     {
         try
         {
@@ -456,6 +463,13 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
             int initialReused = 0;
             bool suppressProgress = false;
             Exception? callbackError = null;
+            int remainingMaskPixels = OwnershipMask.MaxFramePixels;
+            OwnershipMask? Ownership(JsonElement item, TextRegion region)
+            {
+                if (region.Cover.Parts.SingleOrDefault()?.Lettering is not { } local) return null;
+                var lettering = new Rectangle(local.X + region.Bounds.X, local.Y + region.Bounds.Y, local.Width, local.Height);
+                return OwnershipMask.Parse(item, image, ref remainingMaskPixels, retainOwnership, lettering);
+            }
             while (true)
             {
                 string? line = await process.StandardOutput.ReadLineAsync().ConfigureAwait(false);
@@ -494,7 +508,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                             throw new InvalidOperationException("Local manga detector final reuse count did not match detection progress.");
                         ValidateFinalProgress(finalRegions, detected, recognized!, image);
                     }
-                    return new ComicReply(line, callbackError);
+                    return new ComicReply(line, callbackError, detected?.Select(region => region.Ownership).ToArray(), remainingMaskPixels);
                 }
                 if (progress is null)
                     throw new InvalidOperationException("Local manga detector returned unexpected progress.");
@@ -503,7 +517,10 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                     if (root.EnumerateObject().Count() != 1 || detected is not null || header.ValueKind != JsonValueKind.Array
                         || header.GetArrayLength() > 4096)
                         throw new InvalidOperationException("Local manga detector returned invalid detection progress.");
-                    detected = header.EnumerateArray().Select(item => ParseProgressRegion(item, image, true)).ToArray();
+                    detected = header.EnumerateArray().Select(item => {
+                        var region = ParseProgressRegion(item, image, true);
+                        return region with { Ownership = Ownership(item, region) };
+                    }).ToArray();
                     TextRegion.ValidatePassages(detected);
                     recognized = detected.Select(region => !string.IsNullOrWhiteSpace(region.Text)).ToArray();
                     initialReused = recognized.Count(value => value);
@@ -525,7 +542,8 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                     string? text = textValue.GetString();
                     if (string.IsNullOrWhiteSpace(text) || text.Length > 4096)
                         throw new InvalidOperationException("Local manga detector returned invalid recognition text.");
-                    detected[index] = detected[index] with { Text = text };
+                    detected[index] = detected[index] with { Text = text,
+                        Ownership = Ownership(item, detected[index]) };
                     recognized[index] = true;
                 }
                 if (!suppressProgress)
@@ -1058,7 +1076,8 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
         public void Dispose() => Mapping.Dispose();
     }
 
-    private sealed record ComicReply(string FinalLine, Exception? CallbackError);
+    private sealed record ComicReply(string FinalLine, Exception? CallbackError, OwnershipMask?[]? Ownership,
+        int RemainingMaskPixels);
 
     private sealed class ComicProgressCallbackException(Exception innerException) : Exception(null, innerException);
 }

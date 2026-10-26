@@ -6,6 +6,15 @@ Run the deterministic plain/gradient/fallback and preset checks:
 .\.tools\dotnet\dotnet.exe run --project tests\color-style\ColorStyleCheck.csproj -c Release
 ```
 
+`--check-measure` runs the T19 ownership-based measurement gates, scalar-cache and
+source-role checks, and the existing `CheckSourceStyleEvidence` controls. It uses
+handmade masks and WPF Japanese glyphs with known paint, including two outlines,
+glow plus shadow, and all four terminal shapes. Yu Gothic, Yu Mincho and Meiryo
+also cover two/three-stop gradients, two outlines, WPF blur, gradient ground and
+textured-ground abstention, with system-family substitution rejected. These checks run by default
+under `check-all`. Builds on the 14 GB host use `-p:UseSharedCompilation=false`;
+run one heavy process at a time and finish with `dotnet build-server shutdown`.
+
 `--saved-covers <manifest.json>` runs the same cover, eraser and source-style code
 against private saved PNG crops without models. Each manifest entry supplies
 `id`, `image` (relative to the manifest), `region: [x,y,w,h]`, and `kind`
@@ -37,8 +46,8 @@ dwebp.exe .cache\planning\0.2.0\color-original.webp -bmp -o .cache\planning\0.2.
 | Decorated gradient, glow over artwork, faces, hair, or textured background | Source-visible readable caption fallback |
 
 Qualification is CPU only and cancellable. A cover changes only the inferred
-source-text footprint inside the caller's permitted area. Typeface choices use
-installed Windows Thai fonts; the application bundles no font.
+source-text footprint inside the caller's permitted area. T19 bundles six Thai
+font families; `--check-fonts` verifies their files, coverage and bundle resolution.
 
 Outlined white narration on a neutral dark gradient can qualify after paired
 background samples agree across at least 75% of its height, using the available

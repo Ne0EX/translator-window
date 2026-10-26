@@ -1,0 +1,740 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Windows;
+using System.Windows.Media;
+
+namespace Translumo.Local;
+
+internal static class SourceStyleMeasurements
+{
+    private sealed record Glyph(int Id, int[] Pixels, Rect Bounds);
+    private readonly record struct Sample(int Index, int Glyph, double X, double Y, Color Color);
+    private sealed record Gradient(Paint Paint, double Error, double R2);
+    private static readonly (int X, int Y)[] Neighbors = { (-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1) };
+
+    internal static SourceStyleEvidence Measure(byte[] pixels, int width, int height, byte[] labels, int stride = 1,
+        bool? vertical = null, double? rotation = null, CancellationToken token = default)
+    {
+        token.ThrowIfCancellationRequested();
+        long area = (long)width * height;
+        var reasons = new List<string>();
+        SourceStyleEvidence Unknown(string reason) => new(Vertical: vertical,
+            RotationDeg: rotation is { } supplied && double.IsFinite(supplied) ? supplied : null,
+            SampleStride: stride, UnknownReasons: new[] { reason });
+        if (width < 3 || height < 3 || stride < 1 || area > SourceStyleCache.MaxRegionPixels || labels.LongLength != area
+            || pixels.LongLength != area * 4 || rotation is { } angle && !double.IsFinite(angle)) return Unknown("mask-dimensions");
+        int length = (int)area, owned = 0;
+        for (int i = 0; i < length; i++)
+        {
+            if ((i & 4095) == 0) token.ThrowIfCancellationRequested();
+            if (labels[i] > 5 || pixels[i * 4 + 3] != 255) return Unknown("mask-pixels");
+            if (labels[i] is < 1 or > 4) continue;
+            owned++;
+            int x = i % width, y = i / width;
+            if (x == 0 || y == 0 || x == width - 1 || y == height - 1) return Unknown("clipped-layer");
+        }
+        if (owned > area * .7) return Unknown("support-area");
+        var hard = labels.Select(label => label is >= 1 and <= 3).ToArray();
+        var glyphs = Components(hard, width, height, token);
+        if (glyphs.Length < 3 || glyphs.Length > 128 || glyphs.Any(glyph => glyph.Pixels.Length < 6 || glyph.Bounds.Height < 3))
+            return Unknown("glyph-support");
+        var glyphIds = new int[length]; Array.Fill(glyphIds, -1);
+        foreach (var glyph in glyphs) foreach (int i in glyph.Pixels) glyphIds[i] = glyph.Id;
+        var fill = labels.Select(label => label == 1).ToArray();
+        var fillDistance = Distance(fill, width, height, token);
+        var skeleton = Thin(fill, width, height, token);
+        var fillRidges = RidgeWidths(fillDistance, skeleton, width, height);
+        var fillBounds = glyphs.Select(glyph => Bounds(glyph.Pixels.Where(i => labels[i] == 1), width)).Where(bounds => !bounds.IsEmpty).ToArray();
+        double letterHeight = Median(fillBounds.Select(bounds => bounds.Height)) * stride;
+        if (!(letterHeight > 0)) return Unknown("fill-support");
+        var (footprint, measuredRotation) = Footprint(hard, width, height, rotation);
+        if (measuredRotation is null) reasons.Add("rotation:no-qualified-axis");
+        if (vertical is null) reasons.Add("vertical:missing-worker-flag");
+        double lineRotation = measuredRotation ?? 0;
+        var core = Enumerable.Range(0, length).Where(i => fill[i] && Neighbors.All(offset => fill[i + offset.Y * width + offset.X]))
+            .Select(i => new Sample(i, glyphIds[i], i % width + .5, i / width + .5, At(pixels, i))).ToArray();
+        var paint = MeasureFill(core, fill, width, reasons);
+        var outlines = MeasureOutlines(pixels, labels, glyphs, width, height, stride, letterHeight, token, reasons);
+        var effects = MeasureEffects(pixels, labels, hard, width, height, stride, token, reasons);
+        double? weight = fillRidges.Length == 0 ? null : Median(fillRidges) * stride / letterHeight;
+        bool sampledThin = stride > 1 && (weight is null || stride > weight.Value * letterHeight / 3);
+        if (sampledThin) { weight = null; reasons.Add("weight:sample-stride"); }
+        else if (weight is null) reasons.Add("weight:no-ridge");
+        var simpleSkeleton = Enumerable.Range(0, length).Where(i => skeleton[i] && SkeletonNeighbors(i, skeleton, width).Length == 2).ToArray();
+        double? contrast = null;
+        if (!sampledThin && simpleSkeleton.Length >= 200)
+        {
+            var widths = simpleSkeleton.Select(i => RidgeWidth(i, fillDistance, width)).Where(value => value > 0).Order().ToArray();
+            if (widths.Length >= 200 && Quantile(widths, .1) > 0) contrast = Quantile(widths, .9) / Quantile(widths, .1);
+        }
+        if (contrast is null) reasons.Add(sampledThin ? "contrast:sample-stride" : "contrast:skeleton-count");
+        double? slant = sampledThin ? null : MeasureSlant(skeleton, glyphIds, width, letterHeight / stride, lineRotation);
+        if (slant is null) reasons.Add(sampledThin ? "slant:sample-stride" : "slant:segment-agreement");
+        Terminal? terminals = sampledThin ? null : MeasureTerminals(fill, skeleton, fillDistance, width, height);
+        if (terminals is null) reasons.Add(sampledThin ? "terminals:sample-stride" : "terminals:endpoint-agreement");
+        double? irregularity = null;
+        if (!sampledThin && glyphs.Length >= 4 && fillRidges.Length != 0)
+        {
+            double radians = lineRotation * Math.PI / 180, sin = Math.Sin(radians), cos = Math.Cos(radians);
+            var baselines = glyphs.Select(glyph => glyph.Pixels.Where(i => labels[i] == 1)
+                .Select(i => -(i % width + .5) * sin + (i / width + .5) * cos).DefaultIfEmpty(0).Max()).ToArray();
+            irregularity = Cv(fillRidges) + Cv(fillBounds.Select(bounds => bounds.Height)) + StandardDeviation(baselines) / (letterHeight / stride);
+        }
+        if (irregularity is null) reasons.Add(sampledThin ? "irregularity:sample-stride" : "irregularity:glyph-count");
+        (Color Top, Color Bottom)? oldGradient = paint is { Stops.Length: 2 } && Math.Abs(paint.AngleDeg - 90) < .01
+            ? (paint.Stops[0], paint.Stops[1]) : null;
+        return new SourceStyleEvidence(Foreground: paint is { Stops.Length: 1 } ? paint.Stops[0] : null,
+            Outline: outlines is { Length: > 0 } ? outlines[0].Color : null, LetterHeight: letterHeight, NormalizedStroke: weight,
+            ForegroundGradient: oldGradient, OutlineRatio: outlines is { Length: > 0 } ? outlines[0].Width : null,
+            Fill: paint, Outlines: outlines, Effects: effects, Weight: weight, Contrast: contrast, SlantDeg: slant,
+            Terminals: terminals, Irregularity: irregularity, RotationDeg: measuredRotation, Vertical: vertical,
+            Footprint: new Rect(footprint.X * stride, footprint.Y * stride, footprint.Width * stride, footprint.Height * stride),
+            UnknownReasons: reasons.ToArray(), SampleStride: stride);
+    }
+
+    private static Paint? MeasureFill(Sample[] core, bool[] fill, int width, List<string> reasons)
+    {
+        if (core.Length < 64 || core.Select(sample => sample.Glyph).Distinct().Count() < 3)
+        { reasons.Add("fill:core-count"); return null; }
+        Color median = MedianColor(core.Select(sample => sample.Color));
+        if (core.Count(sample => DeltaE(sample.Color, median) <= 10) >= core.Length * .9)
+            return new Paint(new[] { median }, 0);
+        var fillPoints = Enumerable.Range(0, fill.Length).Where(i => fill[i]).Select(i => new Point(i % width + .5, i / width + .5)).ToArray();
+        var fit = BestGradient(core, fillPoints);
+        double solidError = core.Sum(sample => ColorSquare(sample.Color, median));
+        if (fit is null || fit.R2 < .8 || fit.Error > solidError * .7 || DeltaE(fit.Paint.Stops[0], fit.Paint.Stops[^1]) < 15)
+        { reasons.Add("fill:linear-fit"); return null; }
+        foreach (int glyph in core.Select(sample => sample.Glyph).Distinct())
+        {
+            var leaveOut = BestGradient(core.Where(sample => sample.Glyph != glyph).ToArray(), fillPoints);
+            if (leaveOut is null || AxisDifference(fit.Paint.AngleDeg, leaveOut.Paint.AngleDeg) > 10)
+            { reasons.Add("fill:unstable-axis"); return null; }
+        }
+        return fit.Paint;
+    }
+
+    private static Gradient? BestGradient(Sample[] samples, Point[] extent)
+    {
+        Gradient? best = null;
+        double meanR = samples.Average(sample => sample.Color.R), meanG = samples.Average(sample => sample.Color.G), meanB = samples.Average(sample => sample.Color.B);
+        double total = samples.Sum(sample => Square(sample.Color.R - meanR) + Square(sample.Color.G - meanG) + Square(sample.Color.B - meanB));
+        for (int direction = 0; direction < 8; direction++)
+        {
+            double angle = direction * 22.5, radians = angle * Math.PI / 180, dx = Math.Cos(radians), dy = Math.Sin(radians);
+            double start = extent.Min(point => point.X * dx + point.Y * dy), end = extent.Max(point => point.X * dx + point.Y * dy);
+            if (end - start < 1) continue;
+            double[] positions = samples.Select(sample => (sample.X * dx + sample.Y * dy - start) / (end - start)).ToArray();
+            for (int count = 2; count <= 3; count++)
+            {
+                var matrix = new double[count, count]; var channels = new double[3, count];
+                for (int i = 0; i < samples.Length; i++)
+                {
+                    double[] basis = GradientBasis(positions[i], count); Color color = samples[i].Color;
+                    for (int a = 0; a < count; a++)
+                    {
+                        for (int b = 0; b < count; b++) matrix[a, b] += basis[a] * basis[b];
+                        channels[0, a] += basis[a] * color.R; channels[1, a] += basis[a] * color.G; channels[2, a] += basis[a] * color.B;
+                    }
+                }
+                var red = Solve(matrix, Enumerable.Range(0, count).Select(i => channels[0, i]).ToArray());
+                var green = Solve(matrix, Enumerable.Range(0, count).Select(i => channels[1, i]).ToArray());
+                var blue = Solve(matrix, Enumerable.Range(0, count).Select(i => channels[2, i]).ToArray());
+                if (red is null || green is null || blue is null) continue;
+                var stops = Enumerable.Range(0, count).Select(i => Rgb(red[i], green[i], blue[i])).ToArray();
+                if (count == 3 && DeltaE(stops[1], Interpolate(new[] { stops[0], stops[2] }, .5)) <= 3) continue;
+                double error = 0;
+                for (int i = 0; i < samples.Length; i++) error += ColorSquare(samples[i].Color, Interpolate(stops, positions[i]));
+                // A third stop has to explain curvature rather than rounding noise.
+                if (best is null || error < best.Error - Math.Max(1, samples.Length * .25))
+                    best = new(new Paint(stops, angle), error, total == 0 ? 0 : 1 - error / total);
+            }
+        }
+        return best;
+    }
+
+    private static double[] GradientBasis(double t, int count) => count == 2 ? new[] { 1 - t, t }
+        : t <= .5 ? new[] { 1 - 2 * t, 2 * t, 0d } : new[] { 0d, 2 - 2 * t, 2 * t - 1 };
+
+    private static Color Interpolate(Color[] stops, double t)
+    {
+        t = Math.Clamp(t, 0, 1) * (stops.Length - 1);
+        int lower = Math.Min(stops.Length - 2, (int)t); double fraction = t - lower;
+        Color a = stops[lower], b = stops[lower + 1];
+        return Rgb(a.R + (b.R - a.R) * fraction, a.G + (b.G - a.G) * fraction, a.B + (b.B - a.B) * fraction);
+    }
+
+    private static Stroke[]? MeasureOutlines(byte[] pixels, byte[] labels, Glyph[] glyphs, int width, int height,
+        int stride, double letterHeight, CancellationToken token, List<string> reasons)
+    {
+        var strokes = new List<Stroke>();
+        for (byte label = 2; label <= 3; label++)
+        {
+            if (!labels.Contains(label))
+            {
+                if (label == 2 && labels.Contains((byte)3)) { reasons.Add("outlines:missing-inner"); return null; }
+                continue;
+            }
+            int totalBoundary = 0, usable = 0, covered = 0, supportingGlyphs = 0;
+            foreach (var glyph in glyphs)
+            {
+                int contour = 0, present = 0;
+                foreach (int i in glyph.Pixels)
+                {
+                    if (labels[i] < 1 || labels[i] >= label) continue;
+                    int x = i % width, y = i / width;
+                    if (!Neighbors.Any(offset => labels[i + offset.Y * width + offset.X] is 0 or 4 or 5
+                        || labels[i + offset.Y * width + offset.X] >= label)) continue;
+                    totalBoundary++;
+                    double nx = 0, ny = 0;
+                    foreach (var offset in Neighbors)
+                    {
+                        int neighbor = i + offset.Y * width + offset.X;
+                        if (labels[neighbor] >= 1 && labels[neighbor] < label) continue;
+                        nx += offset.X; ny += offset.Y;
+                    }
+                    double norm = Math.Sqrt(nx * nx + ny * ny);
+                    if (norm < .1) continue;
+                    contour++; nx /= norm; ny /= norm;
+                    bool found = false;
+                    for (double step = .5; step <= 2; step += .5)
+                    {
+                        int sx = (int)Math.Floor(x + .5 + nx * step), sy = (int)Math.Floor(y + .5 + ny * step);
+                        if (sx < 0 || sx >= width || sy < 0 || sy >= height) break;
+                        byte next = labels[sy * width + sx];
+                        if (next == label) { found = true; break; }
+                        if (next == 0 || next > label) break;
+                    }
+                    if (found) present++;
+                }
+                if (contour == 0 || present < contour * .7) { reasons.Add("outlines:missing-perimeter"); return null; }
+                usable += contour; covered += present; supportingGlyphs++;
+            }
+            if (supportingGlyphs < 3 || usable == 0 || covered < usable * .6)
+            { reasons.Add("outlines:contour-support"); return null; }
+            if (usable < totalBoundary * .6) { reasons.Add("outlines:normal-support"); return null; }
+            var layer = labels.Select(value => value == label).ToArray();
+            var distance = Distance(layer, width, height, token);
+            var skeleton = Thin(layer, width, height, token);
+            var ridges = RidgeWidths(distance, skeleton, width, height);
+            if (ridges.Length == 0) { reasons.Add("outlines:no-ridge"); return null; }
+            double bandWidth = Median(ridges), mad = Median(ridges.Select(value => Math.Abs(value - bandWidth)));
+            if (mad / bandWidth > .25) { reasons.Add("outlines:ridge-spread"); return null; }
+            if (stride > 1 && stride > bandWidth * stride / 3) { reasons.Add("outlines:sample-stride"); return null; }
+            Color color = MedianColor(Enumerable.Range(0, labels.Length).Where(i => labels[i] == label).Select(i => At(pixels, i)));
+            if (label == 3 && (strokes.Count != 1 || DeltaE(strokes[0].Color, color) < 20 || bandWidth * stride < 1.5))
+            { reasons.Add("outlines:second-band"); return null; }
+            strokes.Add(new Stroke(color, bandWidth * stride / letterHeight));
+        }
+        return strokes.ToArray();
+    }
+
+    private static Halo[]? MeasureEffects(byte[] pixels, byte[] labels, bool[] hard, int width, int height, int stride,
+        CancellationToken token, List<string> reasons)
+    {
+        var haloIndices = Enumerable.Range(0, labels.Length).Where(i => labels[i] == 4).ToArray();
+        if (haloIndices.Length == 0) return Array.Empty<Halo>();
+        var halo = labels.Select(label => label == 4).ToArray();
+        var outsideHalo = Distance(halo.Select(value => !value).ToArray(), width, height, token);
+        var toHard = Distance(hard.Select(value => !value).ToArray(), width, height, token);
+        var exterior = Exterior(hard, width, height);
+        var groundIndices = Enumerable.Range(0, labels.Length).Where(i => labels[i] == 0 && exterior[i] && outsideHalo[i] <= 4 && toHard[i] >= 2).ToArray();
+        if (groundIndices.Length < 24) { reasons.Add("effects:ground-support"); return null; }
+        var matrix = new double[3, 3]; var channels = new double[3, 3];
+        foreach (int i in groundIndices)
+        {
+            double[] basis = { 1, (double)(i % width) / width, (double)(i / width) / height }; Color color = At(pixels, i);
+            for (int a = 0; a < 3; a++)
+            {
+                for (int b = 0; b < 3; b++) matrix[a, b] += basis[a] * basis[b];
+                channels[0, a] += basis[a] * color.R; channels[1, a] += basis[a] * color.G; channels[2, a] += basis[a] * color.B;
+            }
+        }
+        var ground = Enumerable.Range(0, 3).Select(channel => Solve(matrix, Enumerable.Range(0, 3).Select(i => channels[channel, i]).ToArray())).ToArray();
+        if (ground.Any(channel => channel is null)) { reasons.Add("effects:ground-fit"); return null; }
+        Color Ground(int i) => Rgb(ground[0]![0] + ground[0]![1] * (i % width) / width + ground[0]![2] * (i / width) / height,
+            ground[1]![0] + ground[1]![1] * (i % width) / width + ground[1]![2] * (i / width) / height,
+            ground[2]![0] + ground[2]![1] * (i % width) / width + ground[2]![2] * (i / width) / height);
+        if (groundIndices.Count(i => DeltaE(At(pixels, i), Ground(i)) < 8) < groundIndices.Length * .9)
+        { reasons.Add("effects:textured-ground"); return null; }
+        var rays = haloIndices.Select(i => {
+            Color a = At(pixels, i), b = Ground(i);
+            double r = a.R - b.R, g = a.G - b.G, blue = a.B - b.B, norm = Math.Sqrt(r * r + g * g + blue * blue);
+            return (Index: i, R: r / Math.Max(1, norm), G: g / Math.Max(1, norm), B: blue / Math.Max(1, norm), Norm: norm);
+        }).Where(ray => ray.Norm >= 8).ToArray();
+        if (rays.Length < 12) { reasons.Add("effects:alpha-support"); return null; }
+        var seed = rays.MaxBy(ray => ray.Norm);
+        var farthest = rays.MaxBy(ray => Square(ray.R - seed.R) + Square(ray.G - seed.G) + Square(ray.B - seed.B));
+        bool split = Square(farthest.R - seed.R) + Square(farthest.G - seed.G) + Square(farthest.B - seed.B) > .25;
+        if (split) seed = rays.MaxBy(ray => Square(ray.R - farthest.R) + Square(ray.G - farthest.G) + Square(ray.B - farthest.B));
+        var colors = (split ? new[] { seed, farthest } : new[] { seed }).Select(direction =>
+        {
+            var representative = rays.Where(ray => Square(ray.R - direction.R) + Square(ray.G - direction.G) + Square(ray.B - direction.B) <= .005)
+                .MaxBy(ray => ray.Norm); int peak = representative.Index;
+            Color backdrop = Ground(peak), observed = At(pixels, peak);
+            double r = observed.R - backdrop.R, g = observed.G - backdrop.G, b = observed.B - backdrop.B;
+            double gamut = new[] { Limit(backdrop.R, r), Limit(backdrop.G, g), Limit(backdrop.B, b) }.Min();
+            return Rgb(backdrop.R + r * gamut, backdrop.G + g * gamut, backdrop.B + b * gamut);
+        }).ToArray();
+        var planes = colors.Select(_ => new double[labels.Length]).ToArray(); int residuals = 0;
+        foreach (var ray in rays)
+        {
+            int i = ray.Index; Color source = At(pixels, i), localGround = Ground(i);
+            var vectors = colors.Select(color => (R: (double)color.R - localGround.R, G: (double)color.G - localGround.G, B: (double)color.B - localGround.B)).ToArray();
+            double dr = source.R - localGround.R, dg = source.G - localGround.G, db = source.B - localGround.B;
+            double firstSquare = Square(vectors[0].R) + Square(vectors[0].G) + Square(vectors[0].B);
+            double firstDot = dr * vectors[0].R + dg * vectors[0].G + db * vectors[0].B;
+            double first = Math.Clamp(firstDot / Math.Max(1, firstSquare), 0, 1), second = 0;
+            if (colors.Length == 2)
+            {
+                double secondSquare = Square(vectors[1].R) + Square(vectors[1].G) + Square(vectors[1].B);
+                double secondDot = dr * vectors[1].R + dg * vectors[1].G + db * vectors[1].B;
+                double cross = vectors[0].R * vectors[1].R + vectors[0].G * vectors[1].G + vectors[0].B * vectors[1].B;
+                double determinant = firstSquare * secondSquare - cross * cross;
+                if (determinant <= 1) { reasons.Add("effects:indistinguishable-layers"); return null; }
+                first = (firstDot * secondSquare - secondDot * cross) / determinant;
+                second = (secondDot * firstSquare - firstDot * cross) / determinant;
+                if (first < 0) { first = 0; second = secondDot / Math.Max(1, secondSquare); }
+                if (second < 0) { second = 0; first = firstDot / Math.Max(1, firstSquare); }
+                first = Math.Clamp(first, 0, 1); second = Math.Clamp(second, 0, 1);
+                if (first + second > 1) { double total = first + second; first /= total; second /= total; }
+                planes[1][i] = second;
+            }
+            planes[0][i] = first;
+            Color rebuilt = Rgb(localGround.R + vectors[0].R * first + (colors.Length == 2 ? vectors[1].R * second : 0),
+                localGround.G + vectors[0].G * first + (colors.Length == 2 ? vectors[1].G * second : 0),
+                localGround.B + vectors[0].B * first + (colors.Length == 2 ? vectors[1].B * second : 0));
+            if (DeltaE(source, rebuilt) < 8) residuals++;
+        }
+        if (residuals < rays.Length * .9) { reasons.Add("effects:blend-residual"); return null; }
+        var effects = new List<Halo>(); bool recoveredBack = false;
+        for (int layer = 0; layer < colors.Length; layer++)
+        {
+            Color color = colors[layer]; var alpha = planes[layer];
+            bool qualified = false;
+            for (int attempt = 0; attempt < (colors.Length == 2 && !recoveredBack ? 2 : 1); attempt++)
+            {
+                // A front effect attenuates the back effect's observed alpha.
+                if (attempt == 1) alpha = Enumerable.Range(0, labels.Length)
+                    .Select(i => Math.Clamp(planes[layer][i] / Math.Max(.02, 1 - planes[1 - layer][i]), 0, 1)).ToArray();
+                var group = rays.Where(ray => alpha[ray.Index] >= .02).ToArray();
+                if (group.Length < 12) { reasons.Add("effects:layer-support"); return null; }
+                double radius = group.Max(ray => toHard[ray.Index]) + .5;
+                var offset = CorrelationOffset(alpha, labels, hard, toHard, width, height, radius, token);
+                double offsetLength = Math.Sqrt(offset.X * offset.X + offset.Y * offset.Y);
+                double forward = 0, backward = 0;
+                foreach (var ray in group)
+                {
+                    int i = ray.Index;
+                    double side = (toHard[i + 1] - toHard[i - 1]) * offset.X + (toHard[i + width] - toHard[i - width]) * offset.Y;
+                    if (side >= 0) forward += alpha[ray.Index]; else backward += alpha[ray.Index];
+                }
+                bool shadow = offsetLength * stride >= 1.5 && forward > backward * 2;
+                if (!shadow) offset = new Point(0, 0);
+                var bins = new SortedDictionary<int, List<double>>();
+                foreach (var ray in group)
+                {
+                    int sx = ray.Index % width - (int)offset.X, sy = ray.Index / width - (int)offset.Y;
+                    if (sx < 0 || sx >= width || sy < 0 || sy >= height) continue;
+                    // Opposing strokes combine inside counters, so they cannot establish one contour's decay.
+                    if (!exterior[sy * width + sx]) continue;
+                    int distance = (int)Math.Floor(toHard[sy * width + sx] + .5);
+                    if (distance < 1) continue;
+                    if (!bins.TryGetValue(distance, out var values)) bins[distance] = values = new List<double>();
+                    values.Add(alpha[ray.Index]);
+                }
+                var decay = bins.Where(bin => bin.Value.Count >= 3).Select(bin => (Distance: bin.Key, Alpha: Median(bin.Value))).ToArray();
+                if (decay.Length < 3 || (decay[^1].Distance - decay[0].Distance + 1) * stride < 3
+                    || decay.Zip(decay.Skip(1), (a, next) => next.Alpha > a.Alpha + 1d / 255).Any(value => value)
+                    || decay[^1].Alpha >= decay[0].Alpha)
+                    continue;
+                effects.Add(new Halo(color, (decay[^1].Distance + .5) * stride, alpha.Max(), offset.X * stride, offset.Y * stride));
+                qualified = true; recoveredBack |= attempt == 1; break;
+            }
+            if (!qualified) { reasons.Add("effects:nonmonotone-alpha"); return null; }
+        }
+        return effects.OrderBy(effect => effect.Dx == 0 && effect.Dy == 0 ? 0 : 1).ToArray();
+
+        static double Limit(double origin, double direction) => Math.Abs(direction) < .001 ? double.PositiveInfinity
+            : direction > 0 ? (255 - origin) / direction : -origin / direction;
+    }
+
+    private static Point CorrelationOffset(double[] alpha, byte[] labels, bool[] hard, double[] distance, int width, int height, double radius, CancellationToken token)
+    {
+        // Unowned antialias pixels beside the hard contour are missing alpha, not zero alpha.
+        var sample = Enumerable.Range(0, hard.Length).Where(i => !hard[i] && labels[i] != 5 && distance[i] >= 2 && distance[i] <= radius + 3).ToArray();
+        int step = Math.Max(1, (int)Math.Ceiling(sample.Length / 4096d)), limit = Math.Min(16, Math.Max(2, (int)Math.Ceiling(radius)));
+        double best = double.NegativeInfinity; Point winner = new(0, 0);
+        var template = distance.Select(value => Math.Exp(-value / Math.Max(1, radius / 3))).ToArray();
+        for (int dy = -limit; dy <= limit; dy++) for (int dx = -limit; dx <= limit; dx++)
+        {
+            token.ThrowIfCancellationRequested();
+            double dot = 0, square = 0;
+            for (int at = 0; at < sample.Length; at += step)
+            {
+                int i = sample[at], x = i % width - dx, y = i / width - dy;
+                if (x < 0 || x >= width || y < 0 || y >= height) continue;
+                double predicted = template[y * width + x];
+                dot += alpha[i] * predicted; square += predicted * predicted;
+            }
+            double score = dot / Math.Sqrt(Math.Max(1e-9, square));
+            if (score > best + 1e-8 || Math.Abs(score - best) <= 1e-8 && dx * dx + dy * dy < winner.X * winner.X + winner.Y * winner.Y)
+            { best = score; winner = new Point(dx, dy); }
+        }
+        return winner;
+    }
+
+    private static double? MeasureSlant(bool[] skeleton, int[] glyphIds, int width, double letterHeight, double rotation)
+    {
+        var seen = new HashSet<(int, int)>(); var segments = new List<(double Angle, double Length, int Glyph)>();
+        foreach (int start in Enumerable.Range(0, skeleton.Length).Where(i => skeleton[i])
+                     .OrderBy(i => SkeletonNeighbors(i, skeleton, width).Length == 2 ? 1 : 0))
+            foreach (int neighbor in SkeletonNeighbors(start, skeleton, width))
+            {
+                if (!seen.Add((Math.Min(start, neighbor), Math.Max(start, neighbor)))) continue;
+                int previous = start, current = neighbor; var path = new List<int> { start, neighbor };
+                while (true)
+                {
+                    int[] next = SkeletonNeighbors(current, skeleton, width);
+                    if (next.Length != 2) break;
+                    int following = next[0] == previous ? next[1] : next[0];
+                    if (!seen.Add((Math.Min(current, following), Math.Max(current, following)))) break;
+                    previous = current; current = following; path.Add(current);
+                }
+                Segment(0, path.Count - 1);
+                void Segment(int first, int last)
+                {
+                    if (last <= first) return;
+                    int a = path[first], b = path[last];
+                    double dx = b % width - a % width, dy = b / width - a / width, chord = Math.Sqrt(dx * dx + dy * dy);
+                    int corner = first; double deviation = 0, length = 0;
+                    for (int at = first + 1; at <= last; at++)
+                    {
+                        length += StepLength(path[at - 1], path[at], width);
+                        if (at == last) continue;
+                        double distance = chord == 0 ? StepLength(a, path[at], width)
+                            : Math.Abs((path[at] % width - a % width) * dy - (path[at] / width - a / width) * dx) / chord;
+                        if (distance > deviation) { deviation = distance; corner = at; }
+                    }
+                    if (deviation > 1) { Segment(first, corner); Segment(corner, last); return; }
+                    var centerline = path.Skip(first + (last - first > 8 ? 2 : 0)).Take(last - first > 8 ? last - first - 3 : last - first + 1).ToArray();
+                    double mx = centerline.Average(i => i % width), my = centerline.Average(i => i / width);
+                    double xx = centerline.Sum(i => Square(i % width - mx)), yy = centerline.Sum(i => Square(i / width - my));
+                    double xy = centerline.Sum(i => (i % width - mx) * (i / width - my));
+                    double angle = .5 * Math.Atan2(2 * xy, yy - xx) * 180 / Math.PI + rotation;
+                    while (angle > 90) angle -= 180; while (angle < -90) angle += 180;
+                    if (length > .4 * letterHeight && Math.Abs(angle) <= 30 && chord >= length * .8)
+                        segments.Add((angle, length, glyphIds[a]));
+                }
+            }
+        if (segments.Count < 6 || segments.Select(segment => segment.Glyph).Distinct().Count() < 3) return null;
+        segments.Sort((a, b) => a.Angle.CompareTo(b.Angle));
+        double Weighted(double fraction)
+        {
+            double target = segments.Sum(segment => segment.Length) * fraction, sum = 0;
+            foreach (var segment in segments) { sum += segment.Length; if (sum >= target) return segment.Angle; }
+            return segments[^1].Angle;
+        }
+        return Weighted(.75) - Weighted(.25) < 8 ? Weighted(.5) : null;
+    }
+
+    private static Terminal? MeasureTerminals(bool[] fill, bool[] skeleton, double[] distance, int width, int height)
+    {
+        var votes = new List<Terminal>(); int endpoints = 0;
+        foreach (int endpoint in Enumerable.Range(0, fill.Length).Where(i => skeleton[i] && SkeletonNeighbors(i, skeleton, width).Length == 1))
+        {
+            endpoints++;
+            double stroke = RidgeWidth(endpoint, distance, width);
+            int previous = -1, current = endpoint; double walked = 0;
+            while (walked < Math.Max(6, stroke * 3))
+            {
+                int[] next = SkeletonNeighbors(current, skeleton, width).Where(i => i != previous).ToArray();
+                if (next.Length != 1) break;
+                walked += StepLength(current, next[0], width); previous = current; current = next[0];
+                stroke = Math.Max(stroke, RidgeWidth(current, distance, width));
+            }
+            if (stroke < 2 || walked < stroke * 1.5) continue;
+            double tx = endpoint % width - current % width, ty = endpoint / width - current / width, norm = Math.Sqrt(tx * tx + ty * ty);
+            if (norm == 0) continue;
+            tx /= norm; ty /= norm;
+            double ex = endpoint % width + .5, ey = endpoint / width + .5, extension = 0;
+            while (extension < stroke * 2 && Inside(ex + tx * extension, ey + ty * extension)) extension += .25;
+            double tipX = ex + tx * extension, tipY = ey + ty * extension;
+            double[] depths = { .1, .25, .5, .75, 1, 1.5, 2 };
+            var profile = new List<double>(); var asymmetry = new List<double>();
+            foreach (double depth in depths)
+            {
+                double x = tipX - tx * depth * stroke, y = tipY - ty * depth * stroke, left = 0, right = 0;
+                while (left < stroke * 2 && Inside(x + ty * left, y - tx * left)) left += .25;
+                while (right < stroke * 2 && Inside(x - ty * right, y + tx * right)) right += .25;
+                profile.Add((left + right) / stroke); asymmetry.Add(Math.Abs(left - right) / stroke);
+            }
+            if (profile.Skip(5).Any(value => value < .6 || value > 1.6)) continue;
+            if (asymmetry.Count(value => value >= .3) >= 3) { votes.Add(Terminal.Brush); continue; }
+            if (profile.Take(4).All(value => value >= .8)) { votes.Add(Terminal.Square); continue; }
+            if (profile[0] <= .3 && profile[2] <= .7 && profile[3] <= .95) { votes.Add(Terminal.Pointed); continue; }
+            double circleError = Math.Sqrt(depths.Select((depth, i) => Square(profile[i]
+                - (depth >= .5 ? 1 : 2 * Math.Sqrt(Math.Max(0, .25 - Square(.5 - depth)))))).Average());
+            if (circleError <= .18) votes.Add(Terminal.Rounded);
+        }
+        if (endpoints < 8 || votes.Count == 0) return null;
+        var majority = votes.GroupBy(value => value).OrderByDescending(group => group.Count()).First();
+        return majority.Count() >= endpoints * .6 ? majority.Key : null;
+
+        bool Inside(double x, double y) => x >= 0 && y >= 0 && x < width && y < height && fill[(int)y * width + (int)x];
+    }
+
+    private static (Rect Bounds, double? Rotation) Footprint(bool[] hard, int width, int height, double? rotation)
+    {
+        var points = new List<Point>();
+        for (int y = 0; y < height; y++)
+        {
+            int left = width, right = -1;
+            for (int x = 0; x < width; x++) if (hard[y * width + x]) { left = Math.Min(left, x); right = x; }
+            if (right < 0) continue;
+            points.Add(new Point(left, y)); points.Add(new Point(right + 1, y));
+            points.Add(new Point(left, y + 1)); points.Add(new Point(right + 1, y + 1));
+        }
+        var sorted = points.Distinct().OrderBy(point => point.X).ThenBy(point => point.Y).ToArray();
+        var hull = new List<Point>();
+        foreach (var point in sorted) { while (hull.Count >= 2 && Cross(hull[^2], hull[^1], point) <= 0) hull.RemoveAt(hull.Count - 1); hull.Add(point); }
+        int lower = hull.Count;
+        foreach (var point in sorted.Reverse().Skip(1)) { while (hull.Count > lower && Cross(hull[^2], hull[^1], point) <= 0) hull.RemoveAt(hull.Count - 1); hull.Add(point); }
+        if (hull.Count > 1) hull.RemoveAt(hull.Count - 1);
+        Rect AtAngle(double angle)
+        {
+            double radians = angle * Math.PI / 180, cos = Math.Cos(radians), sin = Math.Sin(radians);
+            var xs = hull.Select(point => point.X * cos + point.Y * sin).ToArray();
+            var ys = hull.Select(point => -point.X * sin + point.Y * cos).ToArray();
+            double left = xs.Min(), right = xs.Max(), top = ys.Min(), bottom = ys.Max();
+            double cx = (left + right) / 2, cy = (top + bottom) / 2, w = right - left, h = bottom - top;
+            return new Rect(cx * cos - cy * sin - w / 2, cx * sin + cy * cos - h / 2, w, h);
+        }
+        if (rotation is { } supplied) return (AtAngle(supplied), supplied);
+        double bestAngle = 0; Rect best = AtAngle(0);
+        for (int i = 0; i < hull.Count; i++)
+        {
+            Point a = hull[i], b = hull[(i + 1) % hull.Count];
+            double angle = Math.Atan2(b.Y - a.Y, b.X - a.X) * 180 / Math.PI;
+            while (angle > 45) angle -= 90; while (angle < -45) angle += 90;
+            Rect candidate = AtAngle(angle);
+            if (candidate.Width * candidate.Height < best.Width * best.Height - 1e-6)
+            { best = candidate; bestAngle = angle; }
+        }
+        return Math.Max(best.Width / best.Height, best.Height / best.Width) > 2.5 ? (best, bestAngle) : (AtAngle(0), null);
+    }
+
+    private static Glyph[] Components(bool[] mask, int width, int height, CancellationToken token)
+    {
+        var seen = new bool[mask.Length]; var queue = new int[mask.Length]; var glyphs = new List<Glyph>();
+        for (int seed = 0; seed < mask.Length; seed++)
+        {
+            if ((seed & 4095) == 0) token.ThrowIfCancellationRequested();
+            if (!mask[seed] || seen[seed]) continue;
+            int head = 0, tail = 1; queue[0] = seed; seen[seed] = true;
+            while (head < tail)
+            {
+                int i = queue[head++], x = i % width, y = i / width;
+                foreach (var offset in Neighbors)
+                {
+                    int nx = x + offset.X, ny = y + offset.Y;
+                    if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
+                    int next = ny * width + nx;
+                    if (!mask[next] || seen[next]) continue;
+                    seen[next] = true; queue[tail++] = next;
+                }
+            }
+            int[] component = queue.Take(tail).ToArray(); glyphs.Add(new Glyph(glyphs.Count, component, Bounds(component, width)));
+        }
+        return glyphs.ToArray();
+    }
+
+    private static bool[] Exterior(bool[] hard, int width, int height)
+    {
+        var outside = new bool[hard.Length]; var queue = new int[hard.Length]; int head = 0, tail = 0;
+        void Visit(int i) { if (!hard[i] && !outside[i]) { outside[i] = true; queue[tail++] = i; } }
+        for (int x = 0; x < width; x++) { Visit(x); Visit((height - 1) * width + x); }
+        for (int y = 1; y < height - 1; y++) { Visit(y * width); Visit(y * width + width - 1); }
+        while (head < tail)
+        {
+            int i = queue[head++], x = i % width, y = i / width;
+            if (x > 0) Visit(i - 1); if (x + 1 < width) Visit(i + 1);
+            if (y > 0) Visit(i - width); if (y + 1 < height) Visit(i + width);
+        }
+        return outside;
+    }
+
+    private static Rect Bounds(IEnumerable<int> pixels, int width)
+    {
+        int left = int.MaxValue, right = -1, top = int.MaxValue, bottom = -1;
+        foreach (int i in pixels) { left = Math.Min(left, i % width); right = Math.Max(right, i % width); top = Math.Min(top, i / width); bottom = Math.Max(bottom, i / width); }
+        return right < 0 ? Rect.Empty : new Rect(left, top, right - left + 1, bottom - top + 1);
+    }
+
+    private static double[] Distance(bool[] mask, int width, int height, CancellationToken token)
+    {
+        const double infinity = 1e12;
+        int maximum = Math.Max(width, height); var input = new double[maximum]; var output = new double[maximum];
+        var sites = new int[maximum]; var limits = new double[maximum + 1]; var distance = new double[mask.Length];
+        for (int y = 0; y < height; y++)
+        {
+            token.ThrowIfCancellationRequested();
+            for (int x = 0; x < width; x++) input[x] = mask[y * width + x] ? infinity : 0;
+            Transform(width); for (int x = 0; x < width; x++) distance[y * width + x] = output[x];
+        }
+        for (int x = 0; x < width; x++)
+        {
+            for (int y = 0; y < height; y++) input[y] = distance[y * width + x];
+            Transform(height); for (int y = 0; y < height; y++) distance[y * width + x] = mask[y * width + x] ? Math.Max(0, Math.Sqrt(output[y]) - .5) : 0;
+        }
+        return distance;
+
+        void Transform(int count)
+        {
+            int k = 0; sites[0] = 0; limits[0] = double.NegativeInfinity; limits[1] = double.PositiveInfinity;
+            for (int q = 1; q < count; q++)
+            {
+                double crossing;
+                while (true)
+                {
+                    int site = sites[k]; crossing = ((input[q] + q * q) - (input[site] + site * site)) / (2 * (q - site));
+                    if (crossing > limits[k] || k == 0) break;
+                    k--;
+                }
+                k++; sites[k] = q; limits[k] = crossing; limits[k + 1] = double.PositiveInfinity;
+            }
+            k = 0;
+            for (int q = 0; q < count; q++) { while (limits[k + 1] < q) k++; output[q] = Square(q - sites[k]) + input[sites[k]]; }
+        }
+    }
+
+    private static bool[] Thin(bool[] mask, int width, int height, CancellationToken token)
+    {
+        var skeleton = (bool[])mask.Clone(); var remove = new List<int>(); bool changed;
+        do
+        {
+            token.ThrowIfCancellationRequested(); changed = false;
+            for (int pass = 0; pass < 2; pass++)
+            {
+                remove.Clear();
+                for (int y = 1; y < height - 1; y++) for (int x = 1; x < width - 1; x++)
+                {
+                    int i = y * width + x;
+                    if (!skeleton[i]) continue;
+                    bool[] p = { skeleton[i - width], skeleton[i - width + 1], skeleton[i + 1], skeleton[i + width + 1],
+                        skeleton[i + width], skeleton[i + width - 1], skeleton[i - 1], skeleton[i - width - 1] };
+                    int count = p.Count(value => value), transitions = Enumerable.Range(0, 8).Count(n => !p[n] && p[(n + 1) % 8]);
+                    if (count < 2 || count > 6 || transitions != 1) continue;
+                    if (pass == 0 ? p[0] && p[2] && p[4] || p[2] && p[4] && p[6]
+                        : p[0] && p[2] && p[6] || p[0] && p[4] && p[6]) continue;
+                    remove.Add(i);
+                }
+                foreach (int i in remove) skeleton[i] = false;
+                changed |= remove.Count > 0;
+            }
+        } while (changed);
+        return skeleton;
+    }
+
+    private static int[] SkeletonNeighbors(int i, bool[] skeleton, int width)
+    {
+        var result = new List<int>(8);
+        foreach (var offset in Neighbors)
+        {
+            int next = i + offset.Y * width + offset.X;
+            if ((uint)next >= (uint)skeleton.Length || Math.Abs(next % width - i % width) > 1 || !skeleton[next]) continue;
+            if (offset.X != 0 && offset.Y != 0 && (skeleton[i + offset.X] || skeleton[i + offset.Y * width])) continue;
+            result.Add(next);
+        }
+        return result.ToArray();
+    }
+
+    private static double[] RidgeWidths(double[] distance, bool[] skeleton, int width, int height)
+        => Enumerable.Range(width + 1, (height - 2) * width - 2).Where(i => skeleton[i] && distance[i] > 0
+            && SkeletonNeighbors(i, skeleton, width).Length == 2).Select(i => RidgeWidth(i, distance, width)).ToArray();
+
+    private static double RidgeWidth(int i, double[] distance, int width)
+    {
+        double radius = distance[i], correction = 0;
+        // Adjacent equal ridges straddle the center of an even-width stroke.
+        foreach (int offset in new[] { 1, width, width - 1, width + 1 })
+        {
+            if (i - offset < 0 || i + offset >= distance.Length) continue;
+            double a = distance[i - offset], b = distance[i + offset];
+            if (Math.Abs(a - radius) < 1e-8 && b < radius - .1 || Math.Abs(b - radius) < 1e-8 && a < radius - .1)
+                correction = .5;
+        }
+        return 2 * (radius + correction);
+    }
+
+    internal static double DeltaE(Color first, Color second) => DeltaE(Lab(first), Lab(second));
+
+    internal static double DeltaE((double L, double A, double B) first, (double L, double A, double B) second)
+    {
+        double c1 = Math.Sqrt(first.A * first.A + first.B * first.B), c2 = Math.Sqrt(second.A * second.A + second.B * second.B);
+        double average = (c1 + c2) / 2, seventh = Math.Pow(average, 7);
+        double g = .5 * (1 - Math.Sqrt(seventh / (seventh + Math.Pow(25, 7))));
+        double a1 = (1 + g) * first.A, a2 = (1 + g) * second.A;
+        c1 = Math.Sqrt(a1 * a1 + first.B * first.B); c2 = Math.Sqrt(a2 * a2 + second.B * second.B);
+        double h1 = Hue(a1, first.B), h2 = Hue(a2, second.B), dl = second.L - first.L, dc = c2 - c1, dh = h2 - h1;
+        if (c1 * c2 == 0) dh = 0; else if (dh > 180) dh -= 360; else if (dh < -180) dh += 360;
+        double dH = 2 * Math.Sqrt(c1 * c2) * Math.Sin(dh * Math.PI / 360), l = (first.L + second.L) / 2, c = (c1 + c2) / 2;
+        double h = c1 * c2 == 0 ? h1 + h2 : Math.Abs(h1 - h2) <= 180 ? (h1 + h2) / 2 : (h1 + h2 + (h1 + h2 < 360 ? 360 : -360)) / 2;
+        double t = 1 - .17 * Cos(h - 30) + .24 * Cos(2 * h) + .32 * Cos(3 * h + 6) - .20 * Cos(4 * h - 63);
+        double sl = 1 + .015 * Square(l - 50) / Math.Sqrt(20 + Square(l - 50)), sc = 1 + .045 * c, sh = 1 + .015 * c * t;
+        double rc = 2 * Math.Sqrt(Math.Pow(c, 7) / (Math.Pow(c, 7) + Math.Pow(25, 7)));
+        double rt = -rc * Math.Sin(60 * Math.Exp(-Square((h - 275) / 25)) * Math.PI / 180);
+        return Math.Sqrt(Square(dl / sl) + Square(dc / sc) + Square(dH / sh) + rt * dc / sc * dH / sh);
+
+        static double Hue(double a, double b) { double degrees = Math.Atan2(b, a) * 180 / Math.PI; return degrees < 0 ? degrees + 360 : degrees; }
+        static double Cos(double degrees) => Math.Cos(degrees * Math.PI / 180);
+    }
+
+    private static (double L, double A, double B) Lab(Color color)
+    {
+        static double Linear(byte channel) { double value = channel / 255d; return value <= .04045 ? value / 12.92 : Math.Pow((value + .055) / 1.055, 2.4); }
+        static double F(double value) => value > 216d / 24389 ? Math.Cbrt(value) : value * 841 / 108 + 4d / 29;
+        double r = Linear(color.R), g = Linear(color.G), b = Linear(color.B);
+        double x = F((r * .4124564 + g * .3575761 + b * .1804375) / .95047);
+        double y = F(r * .2126729 + g * .7151522 + b * .0721750);
+        double z = F((r * .0193339 + g * .1191920 + b * .9503041) / 1.08883);
+        return (116 * y - 16, 500 * (x - y), 200 * (y - z));
+    }
+
+    private static double[]? Solve(double[,] coefficients, double[] values)
+    {
+        int count = values.Length; var matrix = (double[,])coefficients.Clone(); var result = (double[])values.Clone();
+        for (int pivot = 0; pivot < count; pivot++)
+        {
+            int row = Enumerable.Range(pivot, count - pivot).MaxBy(i => Math.Abs(matrix[i, pivot]));
+            if (Math.Abs(matrix[row, pivot]) < 1e-8) return null;
+            for (int column = 0; column < count; column++) (matrix[row, column], matrix[pivot, column]) = (matrix[pivot, column], matrix[row, column]);
+            (result[row], result[pivot]) = (result[pivot], result[row]);
+            double scale = matrix[pivot, pivot];
+            for (int column = pivot; column < count; column++) matrix[pivot, column] /= scale;
+            result[pivot] /= scale;
+            for (int other = 0; other < count; other++)
+            {
+                if (other == pivot) continue;
+                double factor = matrix[other, pivot];
+                for (int column = pivot; column < count; column++) matrix[other, column] -= factor * matrix[pivot, column];
+                result[other] -= factor * result[pivot];
+            }
+        }
+        return result;
+    }
+
+    private static Color At(byte[] pixels, int i) => Color.FromRgb(pixels[i * 4 + 2], pixels[i * 4 + 1], pixels[i * 4]);
+    private static Color Rgb(double r, double g, double b) => Color.FromRgb((byte)Math.Clamp(Math.Round(r), 0, 255), (byte)Math.Clamp(Math.Round(g), 0, 255), (byte)Math.Clamp(Math.Round(b), 0, 255));
+    private static Color MedianColor(IEnumerable<Color> values) { var colors = values.ToArray(); return Rgb(Median(colors.Select(c => (double)c.R)), Median(colors.Select(c => (double)c.G)), Median(colors.Select(c => (double)c.B))); }
+    private static double Median(IEnumerable<double> values) { double[] sorted = values.Order().ToArray(); return sorted.Length == 0 ? 0 : Quantile(sorted, .5); }
+    private static double Quantile(double[] sorted, double fraction) { double at = (sorted.Length - 1) * fraction; int low = (int)at; return sorted[low] + (sorted[Math.Min(sorted.Length - 1, low + 1)] - sorted[low]) * (at - low); }
+    private static double StandardDeviation(IEnumerable<double> values) { var numbers = values.ToArray(); double mean = numbers.Average(); return Math.Sqrt(numbers.Average(value => Square(value - mean))); }
+    private static double Cv(IEnumerable<double> values) { var numbers = values.ToArray(); return StandardDeviation(numbers) / Math.Max(1e-9, Math.Abs(numbers.Average())); }
+    private static double Square(double value) => value * value;
+    private static double ColorSquare(Color a, Color b) => Square(a.R - b.R) + Square(a.G - b.G) + Square(a.B - b.B);
+    private static double Cross(Point a, Point b, Point c) => (b.X - a.X) * (c.Y - a.Y) - (b.Y - a.Y) * (c.X - a.X);
+    private static double AxisDifference(double a, double b) { double difference = Math.Abs(a - b) % 180; return Math.Min(difference, 180 - difference); }
+    private static double StepLength(int a, int b, int width) => Math.Sqrt(Square(a % width - b % width) + Square(a / width - b / width));
+}

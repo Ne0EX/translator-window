@@ -683,6 +683,8 @@ internal static partial class Program
         SetProcessDpiAwarenessContext(new nint(-4));
         ThaiFontChecks.Run();
         if (args.Contains("--check-fonts")) return;
+        CheckOwnership();
+        if (args.Contains("--check-ownership")) return;
         CheckVisibilityCommit();
         CheckCaptionReveal();
         CheckLargeMaskGradient();

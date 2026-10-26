@@ -35,6 +35,16 @@ Cancellation drains the remaining reply before another request reuses the worker
 Pages that may need the Windows vertical-column replacement wait for that final
 geometry so captions cannot appear over boxes that will be discarded.
 
+An optional `"ownership":true` adds an 8-bit grayscale PNG at `ownership.png` to
+recognized regions, including reused text in the detected header. Its dimensions
+match `letteringBounds`; labels are outside (0), fill (1), inner/outer outlines
+(2/3), halo (4), and protected (5). The existing CPU `seg` head supplies bounded
+support, followed by Lab layer nesting. Unknown masks retain OCR and use
+`maskKind: rect`. The planes are transient and limited to 262,144 pixels per
+region and 1,048,576 per frame. `python -B local-ocr/check.py --check-ownership`
+and the overlay harness's `--check-ownership` form the model-free T19 unit check;
+both also run under `check-all`.
+
 Japanese comic crops use the local manga-ocr recognizer with its published beam search settings; other languages use Windows OCR or local Tesseract on detected, padded crops. This avoids
 interpreting manga line art as hundreds of text regions. Normal desktop OCR remains
 available by disabling manga/webtoon detection.

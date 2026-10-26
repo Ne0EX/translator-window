@@ -30,7 +30,7 @@ internal static partial class Program
             machine = Environment.MachineName, replayProcessId = Environment.ProcessId,
             stopwatchFrequency = Stopwatch.Frequency, stopwatchHighResolution = Stopwatch.IsHighResolution
         }, root) { IsSequence = sequence, SampleCount = sequence ? 0 : 1 };
-        var files = new[] { manifest, ".venv/Scripts/python.exe", ".venv/pyvenv.cfg", "local-ocr/worker.py", "local-ocr/manga_recognizer.py", "local-ocr/onnx_recognizer.py", "local-model/worker.py", "local-model/native_server.py", ".tools/llama-server/llama-server.exe" }
+        var files = new[] { manifest, ".venv/Scripts/python.exe", ".venv/pyvenv.cfg", "local-ocr/worker.py", "local-ocr/ownership.py", "local-ocr/manga_recognizer.py", "local-ocr/onnx_recognizer.py", "local-model/worker.py", "local-model/native_server.py", ".tools/llama-server/llama-server.exe" }
             .Select(path => Path.GetFullPath(Path.Combine(root, path))).ToList();
         foreach (string folder in new[] { "models/comic-text-detector", "models/manga-ocr", "models/hy-mt2" })
         {

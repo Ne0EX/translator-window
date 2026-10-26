@@ -14,10 +14,12 @@
     <Content Include="../../src/Translumo/Resources/Fonts/Thai/**/*" Link="Resources/Fonts/Thai/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="../../src/Translumo/Local/InlineEmphasis.cs" />
     <Compile Include="../../src/Translumo/Local/SourceStyleEvidence.cs" />
+    <Compile Include="../../src/Translumo/Local/SourceStyleMeasurements.cs" />
     <Compile Include="../../src/Translumo/Local/LocalWindowSettings.cs" />
     <Compile Include="../../src/Translumo/Local/ReadingSessionOptions.cs" />
     <Compile Include="../../src/Translumo/Local/SourceCover.cs" />
     <Compile Include="../../src/Translumo/Local/LetteringEraser.cs" />
     <Compile Include="../../src/Translumo/Local/TextRegion.cs" />
+    <Compile Include="../../src/Translumo/Local/OwnershipMask.cs" />
   </ItemGroup>
 </Project>

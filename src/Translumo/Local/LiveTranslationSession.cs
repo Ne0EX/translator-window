@@ -749,6 +749,8 @@ public sealed class LiveTranslationSession
                     coverComplete = index >= _overlay.Outcomes.Count || _overlay.Outcomes[index].CoverComplete,
                     captionBranch = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].CaptionBranch : "none",
                     styleEvidence = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].StyleEvidence : null,
+                    maskKind = region.MaskKind,
+                    measuredStyle = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].MeasuredStyle : null,
                     placementOutcome = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].Placement : "unreviewed",
                     passageContext = contexts[index], semanticAccuracy = "unreviewed",
                     groupingOutcome = !ready[index] ? "unresolved-passage" : region.PassageId is null ? "independent"
