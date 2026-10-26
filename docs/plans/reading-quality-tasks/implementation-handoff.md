@@ -1,10 +1,39 @@
 # Reading quality handoff
 
-Updated 2026-10-24, Asia/Bangkok. The current checkpoint below takes precedence over the earlier, interrupted and historical checkpoints.
+Updated 2026-10-26, Asia/Bangkok. The current checkpoint below takes precedence over the earlier, interrupted and historical checkpoints.
 
 QA practice is now indexed in [Reading QA practice](../../agents/reading-qa/README.md): workflow, replay/CLI commands, live recording, evidence, specialist grading and delegation. Use that guide for procedure and this handoff for current status and user decisions.
 
-## Current checkpoint (2026-10-24): live QA and Sonnet 5.5 comparison; consult with Codex on time, RED and GREEN
+## Current checkpoint (2026-10-26): T18 implemented on `implement/t18`
+
+T18 is implemented on branch `implement/t18` (worktree `.cache/implement-spec/t18`, HEAD `0e66b86`), not yet merged
+into `implement/reading-product`. `tests/check-all.ps1` passes 16/16 (new step `unreadable`). Decision trail:
+scratch `decisions.tsv` of the 2026-10-25 session; the decisions below are the ones the user may overrule.
+
+- **Built:** reading modes Fast / Best quality / Custom with migration and notice; session snapshot and acknowledged
+  worker shutdown (LaMa unload measured on the device); typed cover evidence and one cover decision per region
+  (erased, inpainted, fitted fallback square) with `coverKind`/`coverReason` in the view JSON; auto-styling switch and
+  one base style (black fill, white outline; near-black ground keeps the white-fill floor); layout continuity across
+  scrolls; cover fixes for outlines, spiky balloons, art next to lettering, flat colour bands and gutters.
+- **Scroll restore fixed (T07/T14 area, needed for seamless reading):** the shift search was capped at 360 px and
+  compared fixed browser chrome, so a 7-notch scroll (1050 px at 150%) never restored (0/97 saved pairs, also on the
+  older build). Now 21/32 scrolls restore live, edge-cut fragments are not reused, and the restored layer stays until
+  the rescan's replacements are ready (no blink). `live-qa.ps1` re-requests exports after restored views.
+- **Decisions to confirm:** first-run Best threshold 6000 MiB (measured on the 6 GB card: Best peak 5.3-5.5 GB device
+  memory, same per-screen time as Fast; Fast shows ~55 white squares); fallback square stays fitted to the lettering
+  (a caption-sized square was tried and reverted: lower score, side notes); dark-bubble contrast floor kept; ordinary
+  dialogue keeps the shared body size.
+- **Live result (Sen Manga ザラメな恋は甘くない 読切, whole chapter, model graders, not human):** `qa/live-t18-grade3`
+  Best 8.38, Fast 8.23 raw (about +0.2 over `live-t18-grade2` after the grader offset; first T18 live read 7.85/7.55).
+  Scroll start to first caption 2.0 s (was 3.5 s); 0.8 s after the scroll stops.
+- **Open (outside T18 or next):** captions hide while the page moves (about 2 s raw Japanese per scroll) and new
+  balloons take about 4.3-4.9 s; Hy-MT2 meaning reversals; detector misses on dark monologue panels (T08); web page
+  text translated as manga; Fast fallback captions break narrowly; Thai compounds can split (no compound dictionary);
+  small text in large balloons; a few in-read wording swaps from OCR variants or regrouping (same text keeps its
+  Thai within a run; run-to-run variance comes from batched decoding, `churn-diag/diagnosis.md` in that scratch).
+- Nothing was pushed, released or merged into `implement/reading-product`.
+
+## Previous checkpoint (2026-10-24): live QA and Sonnet 5.5 comparison; consult with Codex on time, RED and GREEN
 
 Product `implement/reading-product` at `012973c` (docs on top of `d3c5177`), not pushed. The user's reading of this
 round: apart from translation intelligence (Hy-MT2 vs Sonnet), the main problems are **time** and Thai lettering
