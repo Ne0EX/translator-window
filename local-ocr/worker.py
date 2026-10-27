@@ -1875,6 +1875,15 @@ def classify_patch_need(image, regions):
         region["letteringBounds"] = [left, top, min(width, x + w) - left, min(height, y + h) - top]
 
 
+def ownership_crop_key(crop, geometry):
+    # Native crops may exceed the decoded mask cap; hash row views without copying the full crop.
+    digest = hashlib.sha256()
+    for row in crop:
+        digest.update(memoryview(row))
+    digest.update(repr(geometry).encode())
+    return digest.digest()
+
+
 def attach_ownership(image, regions, candidates, detector, used=0, stop=None):
     from ownership import FRAME_PIXELS, REGION_PIXELS, ownership_mask, touches_edge
     height, width = image.shape[:2]
@@ -1893,11 +1902,21 @@ def attach_ownership(image, regions, candidates, detector, used=0, stop=None):
         pad = max(6, int(np.ceil(eh * .15)))
         left, top = max(0, ex - pad), max(0, ey - pad)
         right, bottom = min(width, ex + ew + pad), min(height, ey + eh + pad)
-        if min(w, h, right - left, bottom - top) < 3 or max(w * h, (right - left) * (bottom - top)) > REGION_PIXELS:
+        if min(w, h, right - left, bottom - top) < 3:
             continue
-        if used + w * h > FRAME_PIXELS:
+        scale = 1
+        while ((w - 1) // scale + 1) * ((h - 1) // scale + 1) > REGION_PIXELS:
+            scale += 1
+        mask_width, mask_height = (w - 1) // scale + 1, (h - 1) // scale + 1
+        if scale > 1:
+            # Large masks sample the existing padded lettering crop; labels never need a native-sized plane.
+            left, top, right, bottom = x, y, x + w, y + h
+        elif (right - left) * (bottom - top) > REGION_PIXELS:
             continue
-        used += w * h
+        mask_pixels = mask_width * mask_height
+        if used + mask_pixels > FRAME_PIXELS:
+            continue
+        used += mask_pixels
         rotation = None
         key = None
         try:
@@ -1914,14 +1933,14 @@ def attach_ownership(image, regions, candidates, detector, used=0, stop=None):
                 if overlap((min(x, left), min(y, top), max(x + w, right) - min(x, left),
                             max(y + h, bottom) - min(y, top)), (ox, oy, ow, oh)) > 0:
                     protected.append((ox, oy, ow, oh))
-            geometry = (crop.shape, x - left, y - top, w, h,
+            geometry = (crop.shape, x - left, y - top, w, h, scale,
                         sorted((ox - left, oy - top, ow, oh) for ox, oy, ow, oh in protected))
-            key = hashlib.sha256(crop.tobytes() + repr(geometry).encode()).digest()
+            key = ownership_crop_key(crop, geometry)
             if key in cache:
                 detector.ownership_cache_hits = getattr(detector, "ownership_cache_hits", 0) + 1
                 png = cache[key][1]
                 if png is not None:
-                    region["ownership"] = {"png": png}
+                    region["ownership"] = {"png": png, "scale": scale}
                     region["maskKind"] = "glyph"
                 continue
             frame = getattr(detector, "frame_segmentation", None)
@@ -1931,32 +1950,38 @@ def attach_ownership(image, regions, candidates, detector, used=0, stop=None):
             if (frame_width, frame_height) != (width, height):
                 continue
             scale_x, scale_y = width / probability.shape[1], height / probability.shape[0]
-            transform = np.float32([[scale_x, 0, (scale_x - 1) / 2 - left],
-                                    [0, scale_y, (scale_y - 1) / 2 - top]])
-            probability = cv2.warpAffine(probability, transform, (right - left, bottom - top),
+            transform = np.float32([[scale_x / scale, 0, ((scale_x - 1) / 2 - left) / scale],
+                                    [0, scale_y / scale, ((scale_y - 1) / 2 - top) / scale]])
+            crop = crop[::scale, ::scale]
+            probability = cv2.warpAffine(probability, transform, (crop.shape[1], crop.shape[0]),
                                          flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
             for ox, oy, ow, oh in protected:
-                probability[max(0, oy - top):max(0, oy + oh - top), max(0, ox - left):max(0, ox + ow - left)] = 0
-            if len(cache) >= 128 or sum(entry[0] for entry in cache.values()) + w * h > FRAME_PIXELS:
+                probability[max(0, (oy - top) // scale):max(0, (oy + oh - top + scale - 1) // scale),
+                            max(0, (ox - left) // scale):max(0, (ox + ow - left + scale - 1) // scale)] = 0
+            if len(cache) >= 128 or sum(entry[0] for entry in cache.values()) + mask_pixels > FRAME_PIXELS:
                 cache.clear()
-            cache[key] = (w * h, None)
+            cache[key] = (mask_pixels, None)
             layers = ownership_mask(crop, probability)
             if layers is None:
                 continue
             ys, xs = np.nonzero(layers)
-            if not len(xs) or xs.min() + left <= x or xs.max() + left >= x + w - 1 or ys.min() + top <= y or ys.max() + top >= y + h - 1:
+            if not len(xs) or xs.min() * scale + left <= x or xs.max() * scale + left >= x + w - 1 or ys.min() * scale + top <= y or ys.max() * scale + top >= y + h - 1:
                 continue
-            mask = np.zeros((h, w), np.uint8)
-            x0, y0, x1, y1 = max(x, left), max(y, top), min(x + w, right), min(y + h, bottom)
-            mask[y0-y:y1-y, x0-x:x1-x] = layers[y0-top:y1-top, x0-left:x1-left]
+            if scale > 1:
+                mask = layers
+            else:
+                mask = np.zeros((h, w), np.uint8)
+                x0, y0, x1, y1 = max(x, left), max(y, top), min(x + w, right), min(y + h, bottom)
+                mask[y0-y:y1-y, x0-x:x1-x] = layers[y0-top:y1-top, x0-left:x1-left]
             if touches_edge(mask):
                 continue
             for ox, oy, ow, oh in protected:
-                mask[max(0, oy-y):max(0, oy+oh-y), max(0, ox-x):max(0, ox+ow-x)] = 5
+                mask[max(0, (oy-y) // scale):max(0, (oy+oh-y+scale-1) // scale),
+                     max(0, (ox-x) // scale):max(0, (ox+ow-x+scale-1) // scale)] = 5
             encoded, png = cv2.imencode(".png", mask)
             if encoded:
-                cache[key] = (w * h, base64.b64encode(png).decode("ascii"))
-                region["ownership"] = {"png": cache[key][1]}
+                cache[key] = (mask_pixels, base64.b64encode(png).decode("ascii"))
+                region["ownership"] = {"png": cache[key][1], "scale": scale}
                 region["maskKind"] = "glyph"
         except Exception as error:
             cache.pop(key, None)

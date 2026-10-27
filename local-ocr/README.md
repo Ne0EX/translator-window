@@ -40,19 +40,25 @@ recognized regions, including reused text in the detected header. Each mask is
 sent once: in `recognized` for fresh text, in `detected` for reused text, or in
 the final reply when progress is disabled. Progressive final regions keep their
 mask metadata; the app carries forward the already validated mask by region index.
-Its dimensions
-match `letteringBounds`; labels are outside (0), fill (1), inner/outer outlines
+Its dimensions are `ceil(letteringBounds size / ownership.scale)`, where `scale`
+is the smallest positive integer that keeps the decoded mask within 262,144 pixels
+(an omitted scale means 1). Large lettering crops sample source pixels at that
+stride; the consumer expands categorical labels by nearest-neighbor coordinate
+reads, keeps original capture colours, and records at least that measurement stride.
+Scale and PNG dimensions are validated before decoding. Labels are outside (0), fill (1), inner/outer outlines
 (2/3), halo (4), and protected (5). When ownership is requested, the full-frame
 CPU detector returns `blk` and `seg` together. Bounded crops of that shared
 detector-sized segmentation plane supply support, followed by Lab layer nesting;
 there is no per-region model inference. Encoded masks are reused by crop-pixel
 hash plus relative geometry/protected regions, within the same frame-pixel cache
 budget. Unknown masks retain OCR and use
-`maskKind: rect`. The planes are transient and limited to 262,144 pixels per
+`maskKind: rect`. The planes are transient and limited to 262,144 decoded pixels per
 region and 1,048,576 per frame. The stderr ownership timing includes shared-frame
 detector inference and layer/mask work, and reports cache hits. The model-free
 30-balloon check enforces 3000 ms cold and 300 ms reused budgets (excluding real
-model inference). `python -B local-ocr/check.py --check-ownership`
+model inference); a 4K title check also bounds scaled-mask work to 3000 ms cold /
+300 ms reused and C# decode plus native-coordinate reads to 300 ms.
+`python -B local-ocr/check.py --check-ownership`
 and the overlay harness's `--check-ownership` form the model-free T19 unit check;
 both also run under `check-all`.
 

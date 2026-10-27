@@ -23,6 +23,10 @@ internal static partial class Program
             text = "原作", letteringBounds = new[] { 2, 3, width, height }, vertical = false, rotationDeg = 12,
             ownership = new { png = Convert.ToBase64String(bytes) }
         }));
+        JsonDocument ScaledRegion(byte[] bytes, int width, int height, object? scale) => JsonDocument.Parse(JsonSerializer.Serialize(new {
+            text = "原作", letteringBounds = new[] { 2, 3, width, height },
+            ownership = new { png = Convert.ToBase64String(bytes), scale }
+        }));
         int budget = OwnershipMask.MaxFramePixels;
         byte[] labels = { 0, 1, 2, 3, 4, 5, 0, 0, 0, 0, 0, 0 };
         using var valid = Region(Png(labels, 4, 3));
@@ -78,6 +82,48 @@ internal static partial class Program
                 "Four 262144-pixel planes fit one frame.");
         Require(budget == 0 && OwnershipMask.Parse(valid.RootElement, new Size(800, 800), ref budget) is null,
             "A frame must not allocate more than 1048576 ownership pixels.");
+        var compact = new byte[800 * 200];
+        for (int y = 0; y < 200; y++) for (int x = 0; x < 800; x++) compact[y * 800 + x] = (byte)(x % 6);
+        byte[] titlePng = Png(compact, 800, 200);
+        using var title = ScaledRegion(titlePng, 3200, 800, 4);
+        budget = OwnershipMask.MaxFramePixels;
+        var decode = System.Diagnostics.Stopwatch.StartNew();
+        var titleMask = OwnershipMask.Parse(title.RootElement, new Size(3840, 2160), ref budget);
+        Require(titleMask is { Scale: 4, LabelWidth: 800 } && budget == 888_576,
+            "A 4K title charges exactly 160000 decoded pixels rather than its 2560000 native pixels.");
+        var titleLabels = titleMask!.TakeLabels()!;
+        Require(titleLabels.Length == 160_000, "Native-coordinate reads retain only the capped categorical plane.");
+        long total = 0;
+        for (int y = 0; y < 800; y++) for (int x = 0; x < 3200; x++) total += titleMask.LabelAt(titleLabels, x, y);
+        decode.Stop();
+        Require(total == 6_387_200 && titleMask.LabelAt(titleLabels, 3, 3) == 0 && titleMask.LabelAt(titleLabels, 4, 3) == 1
+            && titleMask.LabelAt(titleLabels, 3199, 799) == 1,
+            "Scaled labels expand as categorical four-pixel blocks, including the last native pixel.");
+        Require(decode.ElapsedMilliseconds < 300, $"4K title decode and native reads must finish within 300 ms; got {decode.Elapsed.TotalMilliseconds:F1} ms.");
+        var scaledAgain = OwnershipMask.Parse(title.RootElement, new Size(3840, 2160), ref budget);
+        Require(titleMask.Equals(scaledAgain) && titleMask.GetHashCode() == scaledAgain!.GetHashCode()
+            && titleMask.Shift(0, 40).Scale == 4
+            && !titleMask.Equals(new OwnershipMask(titleMask.Bounds, compact, scale: 1)),
+            "Mask scale has value equality and follows scroll shifts even after label consumption.");
+        foreach (object? scale in new object?[] { null, 0, -1, 1, 3, 5, 4.5, "4", true, int.MaxValue })
+        {
+            using var invalidScale = ScaledRegion(titlePng, 3200, 800, scale);
+            int before = budget;
+            Require(OwnershipMask.Parse(invalidScale.RootElement, new Size(3840, 2160), ref budget) is null && budget == before,
+                "Missing, malformed, insufficient and excessive scales must be rejected before decoding or charging pixels.");
+        }
+        using var inconsistent = ScaledRegion(Png(new byte[799 * 200], 799, 200), 3200, 800, 4);
+        Require(OwnershipMask.Parse(inconsistent.RootElement, new Size(3840, 2160), ref budget) is null,
+            "Scale metadata cannot excuse PNG dimensions that disagree with the established native bounds.");
+        var oddLabels = new byte[257 * 256]; oddLabels[0] = 3; oddLabels[^1] = 5;
+        using var odd = ScaledRegion(Png(oddLabels, 257, 256), 513, 512, 2);
+        var oddMask = OwnershipMask.Parse(odd.RootElement, new Size(800, 800), ref budget);
+        var oddDecoded = oddMask?.TakeLabels();
+        Require(oddMask is { Scale: 2 } && oddDecoded?.Length == 65_792
+            && oddMask.LabelAt(oddDecoded, 1, 1) == 3 && oddMask.LabelAt(oddDecoded, 512, 511) == 5,
+            "Ceiling dimensions preserve odd native edges without interpolating protected label 5.");
+        Console.WriteLine($"PASS: 4K title decode/read {decode.Elapsed.TotalMilliseconds:F1} ms / 300 ms; 160000 decoded pixels, scale 4, checksum 6387200.");
+        CheckScaledTitleMeasurement();
         var overlay = new SubtitleOverlay { Opacity = 0, ShowActivated = false };
         try
         {
@@ -108,5 +154,41 @@ internal static partial class Program
         }
         finally { overlay.Clear(); overlay.Close(); }
         Console.WriteLine("PASS: check-ownership: PNG validation, per-region/frame bounds, transient labels, OCR and ContentRevision retained.");
+    }
+
+    private static void CheckScaledTitleMeasurement()
+    {
+        var pixels = new byte[3840 * 2160 * 4];
+        for (int at = 0; at < pixels.Length; at += 4)
+        { pixels[at] = 45; pixels[at + 1] = 80; pixels[at + 2] = 110; pixels[at + 3] = 255; }
+        var labels = new byte[800 * 200];
+        for (int glyph = 0; glyph < 3; glyph++)
+        {
+            int start = 80 + glyph * 240;
+            for (int y = 35; y < 165; y++) for (int x = start - 16; x < start + 136; x++)
+            {
+                byte label = y >= 51 && y < 149 && x >= start && x < start + 120 ? (byte)1
+                    : y >= 43 && y < 157 && x >= start - 8 && x < start + 128 ? (byte)2 : (byte)3;
+                labels[y * 800 + x] = label;
+                for (int dy = 0; dy < 4; dy++) for (int dx = 0; dx < 4; dx++)
+                {
+                    int at = ((200 + y * 4 + dy) * 3840 + 320 + x * 4 + dx) * 4;
+                    pixels[at] = label == 1 ? (byte)230 : label == 2 ? (byte)10 : (byte)180;
+                    pixels[at + 1] = label == 1 ? (byte)240 : label == 2 ? (byte)40 : (byte)220;
+                    pixels[at + 2] = label == 1 ? (byte)250 : label == 2 ? (byte)210 : (byte)20;
+                }
+            }
+        }
+        var bounds = new Rectangle(320, 200, 3200, 800);
+        var region = new TextRegion("日本語", bounds) { Ownership = new OwnershipMask(bounds, labels, scale: 4) };
+        var cache = new SourceStyleCache(); cache.BeginFrame(new object());
+        var measure = System.Diagnostics.Stopwatch.StartNew();
+        var evidence = cache.Get(pixels, 3840, 2160, region, default);
+        measure.Stop();
+        Require(evidence.GlyphOwnership && evidence.SampleStride == 8 && cache.AnalyzedPixels == 55_900
+            && evidence.Fill?.Stops[0] == System.Windows.Media.Color.FromRgb(250, 240, 230),
+            "Scaled title labels must reach source measurement, retain the literal fill, and record their real sampling stride.");
+        Require(measure.ElapsedMilliseconds < 3000, $"4K sampled style measurement must finish within 3000 ms; got {measure.Elapsed.TotalMilliseconds:F1} ms.");
+        Console.WriteLine($"PASS: 4K title measured glyph fill #FAF0E6, stride 8, 55900 samples; {measure.Elapsed.TotalMilliseconds:F1} ms / 3000 ms.");
     }
 }

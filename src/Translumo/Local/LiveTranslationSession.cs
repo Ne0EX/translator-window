@@ -364,7 +364,7 @@ public sealed class LiveTranslationSession
                                     _overlay.RenderPrepared(held.Bounds, held.Regions, held.Translations, style, held.PreparedStyles, padding,
                                         held.Frame, source.Split('-', 2)[0] == "ja" && target == "th",
                                         allowMissingTranslations: stableTranslation is null, captionStyle: captionProfile,
-                                        cancellationToken: token, canonicalPassages: held.CanonicalPassages);
+                                        cancellationToken: token, canonicalPassages: held.CanonicalPassages, preparedCaptions: held.CaptionStyles);
                                     _overlay.ConfirmRender();
                                     TraceFlicker("render-restored");
                                     TryWriteLiveEvidence(held.Bounds, _version, "restored", token, held);
@@ -493,7 +493,7 @@ public sealed class LiveTranslationSession
                                         _overlay.RenderPrepared(result.Bounds, result.Regions, result.Translations, style, result.PreparedStyles, padding,
                                             result.Frame, source.Split('-', 2)[0] == "ja" && target == "th",
                                             captionStyle: captionProfile, cancellationToken: token, canonicalPassages: result.CanonicalPassages,
-                                            reveal: true);
+                                            reveal: true, preparedCaptions: result.CaptionStyles);
                                     layoutTimer.Stop();
                                     _overlay.ConfirmRender();
                                     TryWriteLiveEvidence(result.Bounds, _version, resultPartial ? "verified-partial" : "complete",
@@ -547,7 +547,8 @@ public sealed class LiveTranslationSession
                                         {
                                             _overlay.RenderPrepared(result.Bounds, result.Regions, result.Translations, style, result.PreparedStyles, padding,
                                                 result.Frame, source.Split('-', 2)[0] == "ja" && target == "th",
-                                                captionStyle: captionProfile, cancellationToken: token, canonicalPassages: result.CanonicalPassages);
+                                                captionStyle: captionProfile, cancellationToken: token, canonicalPassages: result.CanonicalPassages,
+                                                preparedCaptions: result.CaptionStyles);
                                             _overlay.ConfirmRender();
                                         }
                                         stableTranslation = result;
@@ -775,6 +776,7 @@ public sealed class LiveTranslationSession
                     styleEvidence = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].StyleEvidence : null,
                     maskKind = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].MaskKind : region.MaskKind,
                     measuredStyle = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].MeasuredStyle : null,
+                    faceMatch = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].FaceMatch : null,
                     placementOutcome = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].Placement : "unreviewed",
                     passageContext = contexts[index], semanticAccuracy = "unreviewed",
                     groupingOutcome = !ready[index] ? "unresolved-passage" : region.PassageId is null ? "independent"
@@ -950,6 +952,7 @@ public sealed class LiveTranslationSession
         var regions = new TextRegion[analysis.Indices.Length];
         var translations = new string[analysis.Indices.Length];
         var styles = new SourceStyleEvidence?[analysis.Indices.Length];
+        var pageStyles = source.CaptionStyles is null ? null : new SourceStyleEvidence?[analysis.Indices.Length];
         var sourceStyles = source.PreparedStyles;
         for (int i = 0; i < analysis.Indices.Length; i++)
         {
@@ -975,8 +978,21 @@ public sealed class LiveTranslationSession
                 styles[i] = styles[i]! with { Footprint = new System.Windows.Rect(
                     footprint.X + analysis.ShiftedBounds[i].X - source.Regions[index].Bounds.X,
                     footprint.Y + analysis.ShiftedBounds[i].Y - source.Regions[index].Bounds.Y, footprint.Width, footprint.Height) };
+            if (pageStyles is not null)
+            {
+                pageStyles[i] = source.CaptionStyles!.Evidence[index];
+                if (pageStyles[i]?.Footprint is { } pageFootprint)
+                    pageStyles[i] = pageStyles[i]! with { Footprint = new System.Windows.Rect(
+                        pageFootprint.X + analysis.ShiftedBounds[i].X - source.Regions[index].Bounds.X,
+                        pageFootprint.Y + analysis.ShiftedBounds[i].Y - source.Regions[index].Bounds.Y, pageFootprint.Width, pageFootprint.Height) };
+            }
         }
         updated = source with { Regions = regions, Translations = translations, Frame = analysis.Frame, Styles = styles,
+            CaptionStyles = source.CaptionStyles is { } prepared ? new PreparedCaptionStyles(pageStyles!,
+                analysis.Indices.Select(index => prepared.Profiles[index]).ToArray(),
+                analysis.Indices.Select(index => prepared.Notes[index]).ToArray(),
+                analysis.Indices.Select(index => prepared.Hierarchies[index]).ToArray(),
+                analysis.Indices.Select(index => prepared.Targets[index]).ToArray()) : null,
             CanonicalPassages = RemapCanonical(source.CanonicalPassages, regions),
             UnreadableCount = regions.Count(region => string.IsNullOrWhiteSpace(region.Text)),
             RegionFingerprints = analysis.Fingerprints, OcrProofs = analysis.OcrProofs,
@@ -1014,10 +1030,22 @@ public sealed class LiveTranslationSession
         var knownRegions = progressiveManga && reusableTranslation is not null
             ? ScrollAlignment.ValidateOcrProofs(bitmap, reusableTranslation.Regions, reusableTranslation.OcrProofs)
             : Array.Empty<TextRegion>();
+        var verifiedStyleIndices = reusableTranslation?.Regions.Select((region, index) => (region, index))
+            .Where(item => knownRegions.Any(known => known.Bounds == item.region.Bounds && known.ContentRevision == item.region.ContentRevision))
+            .Select(item => item.index).ToArray() ?? Array.Empty<int>();
+        var verifiedStyleRegions = verifiedStyleIndices.Select(index => reusableTranslation!.Regions[index]).ToArray();
+        var verifiedStyles = reusableTranslation?.CaptionStyles is { } retainedStyles
+            ? new PreparedCaptionStyles(verifiedStyleIndices.Select(index => retainedStyles.Evidence[index]).ToArray(),
+                verifiedStyleIndices.Select(index => retainedStyles.Profiles[index]).ToArray(),
+                verifiedStyleIndices.Select(index => retainedStyles.Notes[index]).ToArray(),
+                verifiedStyleIndices.Select(index => retainedStyles.Hierarchies[index]).ToArray(),
+                verifiedStyleIndices.Select(index => retainedStyles.Targets[index]).ToArray()) : null;
         bool progressiveOcr = progressiveManga && renderProvisionalMasks && reusableTranslation is null
             && source.Equals("ja-comic", StringComparison.OrdinalIgnoreCase);
         BitmapSource? frame = null;
         IReadOnlyList<SourceStyleEvidence?> styles = Array.Empty<SourceStyleEvidence?>();
+        PreparedCaptionStyles? preparedCaptions = null;
+        using var captionPreparationGate = new SemaphoreSlim(1, 1);
         TextRegion[]? progressiveRegions = null;
         string[]? progressiveTranslations = null;
         var canonicalPassages = new List<CanonicalPassageResult>();
@@ -1048,7 +1076,7 @@ public sealed class LiveTranslationSession
                 _overlay.RenderPrepared(bounds, currentRegions, currentTranslations, style, styles, padding, frame,
                     source.Split('-', 2)[0] == "ja" && target == "th", allowMissingTranslations: true,
                     captionStyle: captionProfile, cancellationToken: token, canonicalPassages: canonicalPassages.ToArray(),
-                    reveal: true);
+                    reveal: true, preparedCaptions: preparedCaptions);
                 _overlay.ConfirmRender();
                 traceFlicker("render-progressive", new { newCaptions = RevealEvidence() });
                 TryWriteLiveEvidence(bounds, version, "progressive", token);
@@ -1078,6 +1106,9 @@ public sealed class LiveTranslationSession
             var retained = canonicalPassages.Concat(reusableTranslation?.CanonicalPassages ?? Array.Empty<CanonicalPassageResult>()).ToArray();
             await _translator.TranslatePassagesAsync(currentRegions, source, target, token, async whole =>
             {
+                await captionPreparationGate.WaitAsync(token);
+                try
+                {
                 var passage = ThaiPassageDistribution.Lobes(whole, token);
                 await _overlay.Dispatcher.InvokeAsync(() =>
                 {
@@ -1086,15 +1117,24 @@ public sealed class LiveTranslationSession
                     canonicalPassages.Add(passage);
                     foreach (int index in passage.RegionIndices)
                         currentTranslations[index] = passage.Translation.Source.Blocks.Length == 1 ? passage.Translation.Text : "";
+                });
+                preparedCaptions = await _overlay.PrepareCaptionStylesAsync(frame, currentRegions,
+                    SubtitleOverlay.CaptionTargets(currentRegions, currentTranslations, canonicalPassages),
+                    styles, captionProfile, token, verifiedStyleRegions, verifiedStyles);
+                await _overlay.Dispatcher.InvokeAsync(() =>
+                {
+                    if (version != _version || token.IsCancellationRequested) return;
                     int completed = canonicalPassages.SelectMany(value => value.RegionIndices).Distinct().Count();
                     _status($"Translated {completed} of {currentRegions.Count} source-associated blocks on this computer…");
                     recognized(new(version, bounds, currentRegions.ToArray(), currentTranslations.ToArray(), captureMs,
                         ocrTimer.ElapsedMilliseconds, 0, frame,
                         currentRegions.Count(region => string.IsNullOrWhiteSpace(region.Text)),
                         FingerprintRegions(bitmap, currentRegions), ScrollAlignment.FingerprintOcrInputs(bitmap, currentRegions),
-                        frameHash, scanStarted, canonicalPassages.ToArray(), styles));
+                        frameHash, scanStarted, canonicalPassages.ToArray(), styles, preparedCaptions));
                     RenderProgress(currentRegions, currentTranslations, false);
                 });
+                }
+                finally { captionPreparationGate.Release(); }
             }, retained);
             if (finalPass && version == _version && !token.IsCancellationRequested)
                 await _overlay.Dispatcher.InvokeAsync(() => RenderProgress(currentRegions, currentTranslations, true));
@@ -1106,6 +1146,8 @@ public sealed class LiveTranslationSession
             if (version != _version || token.IsCancellationRequested) return;
             frame ??= await Task.Run(() => Snapshot(bitmap), token);
             styles = await _overlay.PrepareStyleEvidenceAsync(frame, currentRegions, captionProfile.AutoStyling, token);
+            preparedCaptions = await _overlay.PrepareCaptionStylesAsync(frame, currentRegions,
+                progressiveTranslations ?? new string[currentRegions.Count], styles, captionProfile, token);
             string[]? translations = null;
             TextRegion[]? stableRegions = null;
             await _overlay.Dispatcher.InvokeAsync(() =>
@@ -1137,7 +1179,7 @@ public sealed class LiveTranslationSession
                     recognized(new(version, bounds, stableRegions, translations!, captureMs,
                         ocrTimer.ElapsedMilliseconds, 0, frame,
                         stableRegions.Count(region => string.IsNullOrWhiteSpace(region.Text)),
-                        fingerprints, proofs, frameHash, scanStarted, Styles: styles));
+                        fingerprints, proofs, frameHash, scanStarted, Styles: styles, CaptionStyles: preparedCaptions));
                 }
                 int pending = stableRegions.Count(region => !string.IsNullOrWhiteSpace(region.Text))
                     - translations!.Count(value => !string.IsNullOrWhiteSpace(value));
@@ -1187,6 +1229,8 @@ public sealed class LiveTranslationSession
         }
         frame ??= await Task.Run(() => Snapshot(bitmap));
         styles = await _overlay.PrepareStyleEvidenceAsync(frame, regions, captionProfile.AutoStyling, token);
+        preparedCaptions = await _overlay.PrepareCaptionStylesAsync(frame, regions,
+            progressiveTranslations ?? new string[regions.Count], styles, captionProfile, token);
         if (reusableTranslation?.Frame is { } previousFrame && knownRegions.Length > 0)
             await _overlay.Dispatcher.InvokeAsync(() => {
                 if (version == _version && !token.IsCancellationRequested)
@@ -1201,7 +1245,8 @@ public sealed class LiveTranslationSession
                 {
                     bool overwrite = style == SubtitleStyle.Overwrite;
                     _overlay.RenderPrepared(bounds, regions, regions.Select(_ => overwrite ? "" : "…").ToArray(),
-                        style, styles, padding, frame, allowMissingTranslations: overwrite, captionStyle: captionProfile, cancellationToken: token);
+                        style, styles, padding, frame, allowMissingTranslations: overwrite, captionStyle: captionProfile, cancellationToken: token,
+                        preparedCaptions: preparedCaptions);
                     traceFlicker("render-provisional", null);
                 }
                 catch (SubtitleLayoutException) { /* Continue translating; the final caption may fit differently. */ }
@@ -1216,7 +1261,7 @@ public sealed class LiveTranslationSession
                     progressFramePublished = true;
                     recognized(new(version, bounds, regions, regions.Select(_ => "").ToArray(), captureMs,
                         ocrTimer.ElapsedMilliseconds, 0, frame, unreadable, FingerprintRegions(bitmap, regions),
-                        ocrProofs, frameHash, scanStarted, Styles: styles));
+                        ocrProofs, frameHash, scanStarted, Styles: styles, CaptionStyles: preparedCaptions));
                 }
             });
         }
@@ -1235,7 +1280,7 @@ public sealed class LiveTranslationSession
         return new(version, bounds, regions, translations, captureMs, ocrTimer.ElapsedMilliseconds,
             translationTimer.ElapsedMilliseconds,
             frame, unreadable, FingerprintRegions(bitmap, regions), ocrProofs,
-            frameHash, scanStarted, canonicalPassages.ToArray(), styles);
+            frameHash, scanStarted, canonicalPassages.ToArray(), styles, preparedCaptions);
     }
 
     private static BitmapSource Snapshot(Bitmap bitmap)
@@ -1420,7 +1465,7 @@ public sealed class LiveTranslationSession
         IReadOnlyList<string> Translations, long CaptureMs, long OcrMs, long TranslationMs, BitmapSource? Frame,
         int UnreadableCount, RegionFingerprint[] RegionFingerprints, OcrRegionProof[] OcrProofs,
         byte[] FrameHash, long ScanStarted, IReadOnlyList<CanonicalPassageResult>? CanonicalPassages = null,
-        IReadOnlyList<SourceStyleEvidence?>? Styles = null)
+        IReadOnlyList<SourceStyleEvidence?>? Styles = null, PreparedCaptionStyles? CaptionStyles = null)
     {
         internal IReadOnlyList<SourceStyleEvidence?> PreparedStyles => Styles ?? new SourceStyleEvidence?[Regions.Count];
         internal int TranslatedBlockCount => Enumerable.Range(0, Translations.Count)

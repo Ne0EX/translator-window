@@ -27,12 +27,12 @@ internal sealed record SourceStyleEvidence(Color? Foreground = null, Color? Outl
     double? Contrast = null, double? SlantDeg = null, Terminal? Terminals = null, double? Irregularity = null,
     double? RotationDeg = null, bool? Vertical = null, System.Windows.Rect? Footprint = null, LetteringRole? Role = null,
     string[]? UnknownReasons = null, int SampleStride = 1, string? RoleCue = null,
-    bool WeightIsRelative = false, bool GlyphOwnership = false)
+    bool WeightIsRelative = false, bool GlyphOwnership = false, FaceVector? FaceVector = null, bool ScaleIsEstimate = false)
 {
     internal SourceStyleConfidence GradientConfidence => ForegroundGradient is null ? SourceStyleConfidence.Unknown : SourceStyleConfidence.Qualified;
     internal SourceStyleConfidence ForegroundConfidence => Foreground is null ? SourceStyleConfidence.Unknown : SourceStyleConfidence.Qualified;
     internal SourceStyleConfidence OutlineConfidence => Outline is null ? SourceStyleConfidence.Unknown : SourceStyleConfidence.Qualified;
-    internal SourceStyleConfidence ScaleConfidence => LetterHeight is null ? SourceStyleConfidence.Unknown : SourceStyleConfidence.Qualified;
+    internal SourceStyleConfidence ScaleConfidence => LetterHeight is null || ScaleIsEstimate ? SourceStyleConfidence.Unknown : SourceStyleConfidence.Qualified;
     // The legacy perimeter ratio is not the fill-ridge measurement used for weight.
     internal SourceStyleConfidence WeightConfidence => Weight is null ? SourceStyleConfidence.Unknown : SourceStyleConfidence.Qualified;
     // The analyzer never reports a category; only a caller holding independent category evidence sets it.
@@ -60,7 +60,8 @@ internal sealed class SourceStyleCache
     internal int ProofCount => proofs.Count;
     // Only fixed-size hashes and scalar/color evidence survive an analysis; no masks/pixels.
     // Payload estimate excludes managed Dictionary/Queue/record/string/object overhead.
-    internal int EstimatedProofPayloadBytes => proofs.Sum(item => item.Key.Length * sizeof(char) + 192
+    internal int EstimatedProofPayloadBytes => proofs.Sum(item => item.Key.Length * sizeof(char) + 193
+        + (item.Value.FaceVector is null ? 0 : 9 * sizeof(double))
         + (item.Value.Fill?.Stops.Length ?? 0) * 4 + (item.Value.Outlines?.Length ?? 0) * 12
         + (item.Value.Effects?.Length ?? 0) * 36 + (item.Value.UnknownReasons?.Sum(reason => reason.Length * sizeof(char)) ?? 0));
 
@@ -75,14 +76,15 @@ internal sealed class SourceStyleCache
         IReadOnlyList<TextRegion> regions, IReadOnlyList<bool> balloons, IReadOnlyList<bool> bands, int height,
         bool containersKnown = false)
     {
-        var heights = evidence.Where(value => value?.LetterHeight is > 0).Select(value => value!.LetterHeight!.Value).Order().ToArray();
+        var heights = evidence.Where(value => value is { LetterHeight: > 0, ScaleIsEstimate: false })
+            .Select(value => value!.LetterHeight!.Value).Order().ToArray();
         double? body = heights.Length >= 3 ? heights[heights.Length / 2] : null;
         var roles = new LetteringRole?[evidence.Count];
         var cues = new string?[evidence.Count];
         for (int i = 0; i < evidence.Count; i++)
         {
             if (evidence[i] is not { } measured) continue;
-            double? scale = measured.LetterHeight / body;
+            double? scale = measured.ScaleIsEstimate ? null : measured.LetterHeight / body;
             if (scale is { } ratio)
             {
                 roles[i] = ratio >= 1.5 ? LetteringRole.Display : ratio <= .7 ? LetteringRole.Aside : LetteringRole.Body;
@@ -134,7 +136,7 @@ internal sealed class SourceStyleCache
         if (source.Width <= 0 || source.Height <= 0 || !image.Contains(source)) return SourceStyleEvidence.Unknown;
         int margin = Math.Max(6, (int)Math.Ceiling(source.Height * .15));
         var crop = Rectangle.Intersect(image, Rectangle.Inflate(source, margin, margin));
-        int stride = 1;
+        int stride = ownership?.Scale ?? 1;
         while ((long)((crop.Width + stride - 1) / stride) * ((crop.Height + stride - 1) / stride) > MaxRegionPixels) stride++;
         int sampledWidth = (crop.Width + stride - 1) / stride, sampledHeight = (crop.Height + stride - 1) / stride;
         int area = sampledWidth * sampledHeight;
@@ -154,7 +156,7 @@ internal sealed class SourceStyleCache
         }
         // Complete source/context bytes prove scroll reuse; coordinates and readiness are absent.
         string pixelsKey = crop.Width + ":" + crop.Height + ":" + Convert.ToHexString(hash.GetHashAndReset());
-        string key = pixelsKey + (ownership is null ? "" : $":{ownership.Hash}:{ownership.Bounds.X - crop.X}:{ownership.Bounds.Y - crop.Y}:{ownership.Bounds.Width}:{ownership.Bounds.Height}:{ownership.Vertical}:{ownership.RotationDeg}");
+        string key = pixelsKey + (ownership is null ? "" : $":{ownership.Hash}:{ownership.Bounds.X - crop.X}:{ownership.Bounds.Y - crop.Y}:{ownership.Bounds.Width}:{ownership.Bounds.Height}:{ownership.Scale}:{ownership.Vertical}:{ownership.RotationDeg}");
         byte[]? labels = ownership?.TakeLabels();
         bool hasProof = proofs.TryGetValue(key, out var evidence);
         if (!hasProof && ownership is not null && labels is null)
@@ -170,6 +172,8 @@ internal sealed class SourceStyleCache
             // Ambiguous cores on qualified paper stay unknown; an unqualified ground can still contain isolated glyphs.
             if (evidence == SourceStyleEvidence.Unknown) evidence = glyphs;
             evidence = evidence with { LetterHeight = glyphs.LetterHeight ?? evidence.LetterHeight };
+            // Broad context components can guide legacy layout without proving that the lettering has that scale.
+            evidence = evidence with { ScaleIsEstimate = evidence.LetterHeight is not null && evidence.LetterHeight != flat.LetterHeight };
             if (stride > 1) evidence = evidence with { LetterHeight = evidence.LetterHeight * stride, SampleStride = stride };
             if (labels is not null && ownership is not null)
             {
@@ -178,7 +182,7 @@ internal sealed class SourceStyleCache
                 {
                     int mx = crop.Left + x * stride - ownership.Bounds.Left, my = crop.Top + y * stride - ownership.Bounds.Top;
                     if ((uint)mx < ownership.Bounds.Width && (uint)my < ownership.Bounds.Height)
-                        sampled[y * sampledWidth + x] = labels[my * ownership.Bounds.Width + mx];
+                        sampled[y * sampledWidth + x] = ownership.LabelAt(labels, mx, my);
                 }
                 var measured = SourceStyleMeasurements.Measure(copy, sampledWidth, sampledHeight, sampled, stride,
                     ownership.Vertical, ownership.RotationDeg, token);

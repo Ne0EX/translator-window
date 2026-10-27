@@ -4,7 +4,7 @@
     "repository": "https://github.com/google/fonts",
     "commit": "e7db6ca603fd4862010383ff17ffd6cc4ffac1c0"
   },
-  "measurementStatus": "Pending T19 unit 6",
+  "measurementStatus": "Measured by T19 check-match: WPF 48/96px, six fixed probes",
   "faces": [
     {
       "family": "Chakra Petch",
@@ -13,7 +13,17 @@
       "sha256": "65fbf76d95651697275e19db4d717c0e95a789ddd3476478b05292104db278a0",
       "weight": 700,
       "style": "Normal",
-      "measuredVector": null,
+      "measuredVector": {
+        "weight": 0.25454675171796587,
+        "contrast": 0.41042257319727016,
+        "rounded": 0.24876349277084572,
+        "pointed": 0,
+        "square": 0.5846222849409123,
+        "brush": 0.11551233338905594,
+        "slant": 0.03387309588435742,
+        "width": 0.5394268565851448,
+        "irregularity": 0.3734123900165957
+      },
       "allowedRoles": [
         "Display",
         "Title",
@@ -22,7 +32,7 @@
         "Credit"
       ],
       "minimumPixelSize": 18,
-      "markHeightPerEm": null
+      "markHeightPerEm": 1.5360277493794758
     },
     {
       "family": "Chakra Petch",
@@ -31,7 +41,17 @@
       "sha256": "98fcd638baa5c81ff0316b7538ce330ee3b23b1302726de3526d5933a8ecf986",
       "weight": 400,
       "style": "Normal",
-      "measuredVector": null,
+      "measuredVector": {
+        "weight": 0.17403675926626538,
+        "contrast": 0.37972283820768254,
+        "rounded": 0.3150649459472989,
+        "pointed": 0,
+        "square": 0.5656570735002108,
+        "brush": 0.08028151354034123,
+        "slant": 0.03625258536895833,
+        "width": 0.5110234286805936,
+        "irregularity": 0.35996364084261534
+      },
       "allowedRoles": [
         "Display",
         "Title",
@@ -40,7 +60,7 @@
         "Credit"
       ],
       "minimumPixelSize": 18,
-      "markHeightPerEm": null
+      "markHeightPerEm": 1.5019999345143635
     },
     {
       "family": "Fahkwang",
@@ -49,14 +69,24 @@
       "sha256": "f44512b78dae665290e0bcbc0b5198462694c894d3300019b69a30d87341f042",
       "weight": 700,
       "style": "Normal",
-      "measuredVector": null,
+      "measuredVector": {
+        "weight": 0.18655104262002267,
+        "contrast": 0.7127416117033869,
+        "rounded": 0.22545787545787543,
+        "pointed": 0.0125,
+        "square": 0.4487026862026862,
+        "brush": 0.24527823400686757,
+        "slant": 0.08641121319738436,
+        "width": 0.6034123988005345,
+        "irregularity": 0.6615533602816143
+      },
       "allowedRoles": [
         "Title",
         "Banner",
         "Heading"
       ],
       "minimumPixelSize": 24,
-      "markHeightPerEm": null
+      "markHeightPerEm": 1.508000135421753
     },
     {
       "family": "Fahkwang",
@@ -65,14 +95,24 @@
       "sha256": "ce596ef9da1e40d894a1f6dbaca54aab3c699763e2715a649a8146e6ef32fb2b",
       "weight": 400,
       "style": "Normal",
-      "measuredVector": null,
+      "measuredVector": {
+        "weight": 0.13950548886051736,
+        "contrast": 0.6275047798911504,
+        "rounded": 0.22882844823003776,
+        "pointed": 0,
+        "square": 0.517608032561866,
+        "brush": 0.15984063487816577,
+        "slant": 0.04163244233571013,
+        "width": 0.5795836391368884,
+        "irregularity": 0.57533980280837
+      },
       "allowedRoles": [
         "Title",
         "Banner",
         "Heading"
       ],
       "minimumPixelSize": 24,
-      "markHeightPerEm": null
+      "markHeightPerEm": 1.4500000476837158
     },
     {
       "family": "Kanit",
@@ -81,7 +121,17 @@
       "sha256": "5d290c2cc9926764bd782aa6abc47a8f55bd64641d0afb56e115ee522698ee7e",
       "weight": 900,
       "style": "Normal",
-      "measuredVector": null,
+      "measuredVector": {
+        "weight": 0.47359257685598233,
+        "contrast": 0.4535843942706523,
+        "rounded": 0.2761054421768708,
+        "pointed": 0,
+        "square": 0.4255952380952381,
+        "brush": 0.09588472775640028,
+        "slant": 0.07004912250433493,
+        "width": 0.5338183367892144,
+        "irregularity": 0.3980138964336586
+      },
       "allowedRoles": [
         "Display",
         "Title",
@@ -90,7 +140,7 @@
         "Credit"
       ],
       "minimumPixelSize": 18,
-      "markHeightPerEm": null
+      "markHeightPerEm": 1.349999986588955
     },
     {
       "family": "Kanit",
@@ -99,7 +149,17 @@
       "sha256": "5dec5b080dab13de9d2295437c0ff3ec05c9e75587dfc31358c005eb4efa5e70",
       "weight": 700,
       "style": "Normal",
-      "measuredVector": null,
+      "measuredVector": {
+        "weight": 0.4036275231344601,
+        "contrast": 0.42618564625835825,
+        "rounded": 0.322433293304065,
+        "pointed": 0,
+        "square": 0.4074280458794201,
+        "brush": 0.0741927792974639,
+        "slant": 0.015701272367825137,
+        "width": 0.5203177424709245,
+        "irregularity": 0.3372149750436163
+      },
       "allowedRoles": [
         "Display",
         "Title",
@@ -108,7 +168,7 @@
         "Credit"
       ],
       "minimumPixelSize": 18,
-      "markHeightPerEm": null
+      "markHeightPerEm": 1.3160000642140706
     },
     {
       "family": "Kanit",
@@ -117,7 +177,17 @@
       "sha256": "27170c049660b2f962d3ed28441fd20f4c743503ca031fec9c2b4542d6c52736",
       "weight": 400,
       "style": "Normal",
-      "measuredVector": null,
+      "measuredVector": {
+        "weight": 0.2712172773167548,
+        "contrast": 0.39258199427965884,
+        "rounded": 0.24507203534901567,
+        "pointed": 0,
+        "square": 0.5334700436468937,
+        "brush": 0.07218693964870511,
+        "slant": 0.02500856480276178,
+        "width": 0.5062124877015434,
+        "irregularity": 0.3296924312659509
+      },
       "allowedRoles": [
         "Display",
         "Title",
@@ -126,7 +196,7 @@
         "Credit"
       ],
       "minimumPixelSize": 18,
-      "markHeightPerEm": null
+      "markHeightPerEm": 1.2670001188913982
     },
     {
       "family": "Mitr",
@@ -135,7 +205,17 @@
       "sha256": "3763923ca8d860f9c06f483f663cd3d8d94e9ed8c2f35a7ce35bb6b13e1219fd",
       "weight": 400,
       "style": "Normal",
-      "measuredVector": null,
+      "measuredVector": {
+        "weight": 0.29631619520157354,
+        "contrast": 0.36762106258549493,
+        "rounded": 0.4820388914598473,
+        "pointed": 0,
+        "square": 0.29930357346185515,
+        "brush": 0.07468687138992405,
+        "slant": 0.038569806859092406,
+        "width": 0.5469078282807815,
+        "irregularity": 0.3435085072845262
+      },
       "allowedRoles": [
         "Display",
         "Title",
@@ -144,7 +224,7 @@
         "Credit"
       ],
       "minimumPixelSize": 18,
-      "markHeightPerEm": null
+      "markHeightPerEm": 1.3310000896453857
     },
     {
       "family": "Mitr",
@@ -153,7 +233,17 @@
       "sha256": "257e8612923ed13838b2f0a0f9b25527aa83513c657df049a5ee608e6d4a059d",
       "weight": 600,
       "style": "Normal",
-      "measuredVector": null,
+      "measuredVector": {
+        "weight": 0.3966855224273411,
+        "contrast": 0.4165531251599702,
+        "rounded": 0.5175118864562143,
+        "pointed": 0,
+        "square": 0.2648428832488707,
+        "brush": 0.06677831381959665,
+        "slant": 0.05649881819887567,
+        "width": 0.5476963865477448,
+        "irregularity": 0.4804442740445531
+      },
       "allowedRoles": [
         "Display",
         "Title",
@@ -162,7 +252,7 @@
         "Credit"
       ],
       "minimumPixelSize": 18,
-      "markHeightPerEm": null
+      "markHeightPerEm": 1.377000093460083
     },
     {
       "family": "Sriracha",
@@ -171,14 +261,24 @@
       "sha256": "c3128c30cb21e8724b792586c87059d1b5eceae10d9957ba2ab26c80bbed3669",
       "weight": 400,
       "style": "Normal",
-      "measuredVector": null,
+      "measuredVector": {
+        "weight": 0.22537233916373614,
+        "contrast": 0.3927541502609091,
+        "rounded": 0.634387878899157,
+        "pointed": 0.022727272727272728,
+        "square": 0.09501190075124914,
+        "brush": 0.09602451437913208,
+        "slant": 0.655110009329713,
+        "width": 0.5145154032519995,
+        "irregularity": 0.38823047944902206
+      },
       "allowedRoles": [
         "Title",
         "Banner",
         "Heading"
       ],
       "minimumPixelSize": 24,
-      "markHeightPerEm": null
+      "markHeightPerEm": 1.627000012435019
     },
     {
       "family": "Trirong",
@@ -187,7 +287,17 @@
       "sha256": "5f763f2ab302d0d81f8e0435db073bfb50a447d52dc1a060594f3dc3420ba8ae",
       "weight": 700,
       "style": "Normal",
-      "measuredVector": null,
+      "measuredVector": {
+        "weight": 0.1879146995387251,
+        "contrast": 0.7127424173450226,
+        "rounded": 0.23024992684083595,
+        "pointed": 0,
+        "square": 0.3837098003007094,
+        "brush": 0.2414081757141597,
+        "slant": 0.05820606721076067,
+        "width": 0.550740290283774,
+        "irregularity": 0.6411818062026692
+      },
       "allowedRoles": [
         "Display",
         "Title",
@@ -196,7 +306,7 @@
         "Credit"
       ],
       "minimumPixelSize": 18,
-      "markHeightPerEm": null
+      "markHeightPerEm": 1.4930000305175781
     },
     {
       "family": "Trirong",
@@ -205,7 +315,17 @@
       "sha256": "3cd19b35a24df5fcf12c1f917324cf821d5aa582f7ea36fb0d2a91ba5e8ccd05",
       "weight": 400,
       "style": "Normal",
-      "measuredVector": null,
+      "measuredVector": {
+        "weight": 0.14097991204256172,
+        "contrast": 0.6057509419788651,
+        "rounded": 0.19984915547415547,
+        "pointed": 0,
+        "square": 0.3796275021275021,
+        "brush": 0.15616168903571967,
+        "slant": 0.029982834115343023,
+        "width": 0.5115740668183777,
+        "irregularity": 0.5720938009706648
+      },
       "allowedRoles": [
         "Display",
         "Title",
@@ -214,7 +334,7 @@
         "Credit"
       ],
       "minimumPixelSize": 18,
-      "markHeightPerEm": null
+      "markHeightPerEm": 1.4529998302459717
     }
   ],
   "notices": [
@@ -248,5 +368,27 @@
       "byteLength": 4452,
       "sha256": "1d08c63944e639bbfe8a1b81e3c6a63836806c126b3573b9cda0db83fd27ffe9"
     }
-  ]
+  ],
+  "bodyWeight": 0.21441438488982753,
+  "vectorMeasurement": {
+    "method": "SourceStyleMeasurements-v7-contour-taper-interior-strokes",
+    "sizes": [
+      48,
+      96
+    ],
+    "aggregation": "mean of bounded crops within each probe/size, then equal mean of the twelve probe/size cases; unknown channels stay unknown",
+    "probes": [
+      "\u0E01\u0E02\u0E03\u0E04\u0E05\u0E06\u0E07\u0E08\u0E09\u0E0A\u0E0B\u0E0C\u0E0D\u0E0E\u0E0F\u0E10\u0E11\u0E12\u0E13\u0E14\u0E15\u0E16\u0E17\u0E18\u0E19\u0E1A\u0E1B\u0E1C\u0E1D\u0E1E\u0E1F\u0E20\u0E21\u0E22\u0E23\u0E25\u0E27\u0E28\u0E29\u0E2A\u0E2B\u0E2C\u0E2D\u0E2E",
+      "\u0E2D\u0E30\u0E2D\u0E32\u0E2D\u0E34\u0E2D\u0E35\u0E2D\u0E36\u0E2D\u0E37\u0E2D\u0E38\u0E2D\u0E39\u0E40\u0E2D\u0E41\u0E2D\u0E42\u0E2D\u0E43\u0E2D\u0E44\u0E2D\u0E2D\u0E33\u0E24\u0E26\u0E45",
+      "\u0E01\u0E47\u0E01\u0E48\u0E33 \u0E01\u0E34\u0E49 \u0E01\u0E35\u0E4A \u0E01\u0E36\u0E4B \u0E01\u0E37\u0E4B \u0E01\u0E38\u0E48 \u0E01\u0E39\u0E49 \u0E01\u0E31\u0E4B \u0E01\u0E4C",
+      "\u0E46\u0E2F \u0E48 \u0E49 \u0E4A \u0E4B \u0E4C \u0E4D \u0E4E \u0E3F .,!?:;\u2026\u201C\u201D\u2018\u2019()-~",
+      "\u0E50\u0E51\u0E52\u0E53\u0E54\u0E55\u0E56\u0E57\u0E58\u0E59 0123456789",
+      "Ryu Hidari ABCabc"
+    ],
+    "contrast": "clamp(1 - 1 / max(1, p90/p10), 0, 1)",
+    "terminals": "rounded/square retain supported local cap incidence; categorical rendering terminals are unchanged; independent coordinates need not sum to one",
+    "pointed": "fraction of at least 8 supported same-component end contours with acute converging edges and local-normal taper over 2 stroke widths; flares and cuts are rejected; insufficient support remains unknown",
+    "brush": "interior width residual after a shared direction-contrast model with per-chain baselines, combined with fixed-scale edge roughness; excludes 2-width true terminals; both components must be observed",
+    "irregularity": "clamp(stroke-width CV \u002B grouped glyph-height CV \u002B grouped baseline CV, 0, 1)"
+  }
 }

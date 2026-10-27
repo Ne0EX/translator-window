@@ -28,8 +28,11 @@ internal static partial class Program
     {
         try
         {
+            if (args.Length == 2 && args[0] == "--write-face-vectors") { FaceVectorChecks.Write(args[1]); return; }
             ThaiFontChecks.Run();
             if (args.Contains("--check-fonts")) return;
+            if (args.Contains("--check-descriptors")) { FaceVectorChecks.CheckGeometryDescriptors(); return; }
+            if (args.Contains("--check-match")) { CheckMatching(); return; }
             CheckMeasurements();
             CheckMeasurementTerminalsAndEffects();
             CheckJapaneseMeasurementMatrix();
@@ -56,7 +59,8 @@ internal static partial class Program
             CheckThaiCharacterAndHierarchy();
             CheckGradientAndHaloEvidence();
             CheckInlineEmphasisContract();
-        CheckSourceStyleEvidence();
+            CheckSourceStyleEvidence();
+            CheckMatching();
             Console.WriteLine("PASS: qualified source covers and accessible caption styles.");
             if (args.Length == 2 && args[0] == "--src01") CheckSrc01(args[1]);
         }
@@ -65,6 +69,14 @@ internal static partial class Program
             Console.Error.WriteLine(error);
             Environment.ExitCode = 1;
         }
+    }
+
+    private static void CheckMatching()
+    {
+        var failures = new System.Collections.Generic.List<Exception>();
+        try { FaceVectorChecks.Run(); } catch (Exception error) { failures.Add(error); }
+        try { CheckFaceMatches(); } catch (Exception error) { failures.Add(error); }
+        if (failures.Count != 0) throw new AggregateException("check-match failed its binding gates", failures);
     }
 
     private static void CheckBodyLetteringScale()

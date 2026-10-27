@@ -16,6 +16,9 @@
     <Compile Include="../../src/Translumo/Local/CaptionStyle.cs" />
     <Compile Include="../../src/Translumo/Local/ThaiTypefaces.cs" />
     <Compile Include="../../src/Translumo/Local/ThaiFonts.cs" />
+    <Compile Include="../../src/Translumo/Local/ThaiFaceMatcher.cs" />
+    <Compile Include="../../src/Translumo/Local/FaceVector.cs" />
+    <Compile Include="../../src/Translumo/Local/CaptionPaint.cs" />
     <Compile Include="../color-style/FontChecks.cs" />
     <Content Include="../../src/Translumo/Resources/Fonts/Thai/**/*" Link="Resources/Fonts/Thai/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="../../src/Translumo/Local/SourceCover.cs" />
@@ -25,6 +28,8 @@
     <Compile Include="../../src/Translumo/Local/CanonicalTranslation.cs" />
     <Compile Include="../../src/Translumo/Local/SourceStyleEvidence.cs" />
     <Compile Include="../../src/Translumo/Local/SourceStyleMeasurements.cs" />
+    <Compile Include="../../src/Translumo/Local/PointedTerminalMeasurements.cs" />
+    <Compile Include="../../src/Translumo/Local/BrushDescriptor.cs" />
     <Compile Include="../../src/Translumo/Local/ThaiPassageDistribution.cs" />
   </ItemGroup>
 </Project>

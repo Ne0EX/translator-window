@@ -15,6 +15,7 @@ namespace Translumo.Local;
 internal sealed record DisplayLettering(SourceCoverPlan Cover, Color Ink, Color Highlight, Color Outline, byte[] SourcePixels)
 {
     private Brush? patch;
+    internal readonly record struct BandColors(Color Ink, Color Highlight, Color Outline);
 
     internal Brush Patch(CancellationToken token)
     {
@@ -37,12 +38,16 @@ internal sealed record DisplayLettering(SourceCoverPlan Cover, Color Ink, Color 
         return true;
     }
 
-    internal static DisplayLettering? TryCreate(byte[] pixels, int width, int height,
+    internal static bool CanMeasureBand(Rectangle source)
+        => source.Width >= 120 && source.Width >= (long)source.Height * 3 && source.Height >= 16
+            && (long)source.Width * source.Height <= 250_000;
+
+    internal static BandColors? MeasureBand(byte[] pixels, int width, int height,
         Rectangle source, CancellationToken token)
     {
         // ponytail: yellow/white lettering on red bands only. Other textures need separately qualified masks and fill sampling.
-        if (source.Width < 120 || source.Width < source.Height * 3 || source.Height < 16
-            || (long)source.Width * source.Height > 250_000) return null;
+        if (!CanMeasureBand(source) || !new Rectangle(0, 0, width, height).Contains(source)
+            || pixels.LongLength < (long)width * height * 4) return null;
         int count = source.Width * source.Height;
         var columns = new int[source.Width];
         var inkRows = new long[3, 2];
@@ -75,6 +80,19 @@ internal sealed record DisplayLettering(SourceCoverPlan Cover, Color Ink, Color 
             return null;
         var outline = Color.FromRgb((byte)(rb / bandCount), (byte)(gb / bandCount), (byte)(bb / bandCount));
         var ink = Color.FromRgb((byte)(ri / inkCount), (byte)(gi / inkCount), (byte)(bi / inkCount));
+        return new BandColors(SampleInk(0), SampleInk(1), outline);
+
+        Color SampleInk(int half) => inkSamples[half] == 0 ? ink : Color.FromRgb(
+            (byte)(inkRows[0, half] / inkSamples[half]), (byte)(inkRows[1, half] / inkSamples[half]),
+            (byte)(inkRows[2, half] / inkSamples[half]));
+    }
+
+    internal static DisplayLettering? TryCreate(byte[] pixels, int width, int height,
+        Rectangle source, CancellationToken token)
+    {
+        if (MeasureBand(pixels, width, height, source, token) is not { } band) return null;
+        var outline = band.Outline;
+        int count = source.Width * source.Height;
         int padding = Math.Clamp(source.Height / 8, 2, 18);
         var area = Rectangle.Intersect(new Rectangle(0, 0, width, height),
             Rectangle.Inflate(source, padding, padding));
@@ -186,11 +204,7 @@ internal sealed record DisplayLettering(SourceCoverPlan Cover, Color Ink, Color 
         }
         var cover = new SourceCoverPlan(SourceCoverClass.Gradient, new Rectangle(0, 0, width, height),
             area, area, mask, rebuilt, covered);
-        return new DisplayLettering(cover, SampleInk(0), SampleInk(1), outline, original);
-
-        Color SampleInk(int half) => inkSamples[half] == 0 ? ink : Color.FromRgb(
-            (byte)(inkRows[0, half] / inkSamples[half]), (byte)(inkRows[1, half] / inkSamples[half]),
-            (byte)(inkRows[2, half] / inkSamples[half]));
+        return new DisplayLettering(cover, band.Ink, band.Highlight, outline, original);
 
         void Visit(int from, int to)
         {
@@ -221,7 +235,7 @@ internal sealed record DisplayLettering(SourceCoverPlan Cover, Color Ink, Color 
             Language = System.Windows.Markup.XmlLanguage.GetLanguage("th-TH")
         };
         text.SetStroke(new SolidColorBrush(style.EffectColor), stroke);
-        return text;
+        return text.WithPaint(style);
     }
 }
 
@@ -231,7 +245,137 @@ internal sealed class OutlinedTextBlock : TextBlock
     internal Brush? Stroke { get; private set; }
     internal double StrokeWidth { get; private set; }
 
+    private static readonly SolidColorBrush SuppressedFill = new(Colors.Transparent);
+    private CaptionPaint? paint;
+    private ContainerVisual? layers;
+    private bool reserveReadability;
+    private bool layersDirty, drawingLayers;
+    private TextEffect? fillSuppression;
+    internal Rect PaintedBounds { get; private set; }
+    internal bool HasPaint => paint is not null;
+    internal PenLineJoin LayerJoin => paint?.Terminals is Terminal.Pointed or Terminal.Square ? PenLineJoin.Miter : PenLineJoin.Round;
+
     public OutlinedTextBlock() => SizeChanged += (_, _) => DrawStroke();
+
+    internal OutlinedTextBlock WithPaint(CaptionStyleProfile style)
+    {
+        if (style.Paint is not { } selected) return this;
+        paint = selected;
+        Effect = null;
+        Background = null;
+        reserveReadability = style.AutoStyling && !style.ForegroundExplicit && !style.EffectExplicit;
+        SetPaintPadding();
+        if (layers is null)
+        {
+            layers = new ContainerVisual(); AddVisualChild(layers);
+            LayoutUpdated += (_, _) => { if (layersDirty) DrawLayers(); };
+        }
+        layersDirty = true;
+        InvalidateVisual();
+        return this;
+    }
+
+    internal void ApplyReadability()
+    {
+        if (paint is null || Foreground is not SolidColorBrush fill) return;
+        var glow = Effect is DropShadowEffect edge
+            ? new Halo(edge.Color, edge.BlurRadius / FontSize, edge.Opacity, 0, 0) : null;
+        paint = paint with { Start = fill.Color, Middle = null, End = null, Glow = glow, Shadow = null };
+        Effect = null;
+        SetPaintPadding();
+        layersDirty = true;
+        InvalidateVisual();
+    }
+
+    private void SetPaintPadding()
+    {
+        if (paint is null) return;
+        Padding = paint.Padding(FontSize, reserveReadability);
+    }
+
+    protected override int VisualChildrenCount => base.VisualChildrenCount + (layers is null ? 0 : 1);
+    protected override Visual GetVisualChild(int index)
+        => index < base.VisualChildrenCount ? base.GetVisualChild(index)
+            : layers is not null && index == base.VisualChildrenCount ? layers : throw new ArgumentOutOfRangeException(nameof(index));
+
+    static OutlinedTextBlock()
+    {
+        SuppressedFill.Freeze();
+        foreach (var property in new[] { TextProperty, FontFamilyProperty, FontSizeProperty, FontStyleProperty,
+            FontWeightProperty, FontStretchProperty, TextAlignmentProperty, TextEffectsProperty, LineHeightProperty,
+            PaddingProperty, ForegroundProperty, FlowDirectionProperty })
+            property.OverrideMetadata(typeof(OutlinedTextBlock), new FrameworkPropertyMetadata(
+                property.GetMetadata(typeof(TextBlock)).DefaultValue, PaintPropertyChanged));
+    }
+
+    private static void PaintPropertyChanged(DependencyObject owner, DependencyPropertyChangedEventArgs change)
+    {
+        var text = (OutlinedTextBlock)owner;
+        if (text.paint is null || text.drawingLayers) return;
+        text.layersDirty = true;
+        text.InvalidateVisual();
+    }
+
+    private void DrawLayers()
+    {
+        if (layers is null || paint is null || ActualWidth <= 0 || ActualHeight <= 0) return;
+        Geometry geometry = Geometry.Empty;
+        var bounds = Rect.Empty;
+        drawingLayers = true;
+        try
+        {
+            if (fillSuppression is null || TextEffects is null || !TextEffects.Contains(fillSuppression)
+                || fillSuppression.PositionCount != Text.Length)
+            {
+                var effects = new TextEffectCollection();
+                if (TextEffects is not null)
+                    foreach (var effect in TextEffects) if (!ReferenceEquals(effect.Foreground, SuppressedFill)) effects.Add(effect);
+                fillSuppression = new TextEffect { PositionStart = 0, PositionCount = Text.Length, Foreground = SuppressedFill };
+                effects.Add(fillSuppression);
+                TextEffects = effects;
+            }
+            layers.Children.Clear();
+            geometry = BuildTextGeometry();
+            geometry.Freeze();
+            double inner = (paint.Inner?.Width ?? 0) * FontSize;
+            double outer = inner + (paint.Outer?.Width ?? 0) * FontSize;
+            bounds = geometry.Bounds;
+            PaintedBounds = bounds;
+            if (outer > 0) PaintedBounds = geometry.GetRenderBounds(Pen(Colors.Black, outer));
+            DrawHalo(paint.Shadow, 0);
+            DrawHalo(paint.Glow, outer);
+            var hard = new DrawingVisual();
+            using (var draw = hard.RenderOpen())
+            {
+                if (paint.Outer is { } outside) draw.DrawGeometry(null, Pen(outside.Color, outer), geometry);
+                if (paint.Inner is { } inside) draw.DrawGeometry(null, Pen(inside.Color, inner), geometry);
+                draw.DrawGeometry(paint.Brush(bounds), null, geometry);
+            }
+            layers.Children.Add(hard);
+            layersDirty = false;
+        }
+        finally { drawingLayers = false; }
+
+        Pen Pen(Color color, double radius)
+        {
+            var pen = new Pen(new SolidColorBrush(color), 2 * radius) { LineJoin = LayerJoin, MiterLimit = 2.5 };
+            pen.Freeze(); return pen;
+        }
+        void DrawHalo(Halo? halo, double radius)
+        {
+            if (halo is null || halo.Opacity <= 0) return;
+            var visual = new DrawingVisual { Opacity = halo.Opacity,
+                Offset = new Vector(halo.Dx * FontSize, halo.Dy * FontSize),
+                Effect = new BlurEffect { Radius = halo.Radius * FontSize, KernelType = KernelType.Gaussian } };
+            var brush = new SolidColorBrush(halo.Color); brush.Freeze();
+            using (var draw = visual.RenderOpen()) draw.DrawGeometry(brush, radius > 0 ? Pen(halo.Color, radius) : null, geometry);
+            layers.Children.Add(visual);
+            var extent = radius > 0 ? geometry.GetRenderBounds(Pen(halo.Color, radius)) : bounds;
+            extent.Inflate(halo.Radius * FontSize, halo.Radius * FontSize);
+            extent.Offset(halo.Dx * FontSize, halo.Dy * FontSize);
+            PaintedBounds = Rect.Union(PaintedBounds, extent);
+        }
+    }
 
     internal void SetStroke(Brush? stroke, double width)
     {
@@ -271,6 +415,7 @@ internal sealed class OutlinedTextBlock : TextBlock
 
     private void DrawStroke()
     {
+        if (paint is not null) { layersDirty = true; InvalidateVisual(); return; }
         if (Stroke is null || StrokeWidth <= 0 || ActualWidth <= 0 || ActualHeight <= 0) { Background = null; return; }
         var drawing = new GeometryDrawing(null, new Pen(Stroke, StrokeWidth) { LineJoin = PenLineJoin.Round }, BuildTextGeometry());
         drawing.Freeze();

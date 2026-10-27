@@ -407,7 +407,8 @@ public static class SourceCover
     internal static SourceCoverPlan? TryCreateBubble(byte[] pixels, int width, int height,
         Rectangle text, Rectangle search, SourceCoverPlan? footprint, IReadOnlyList<Rectangle> letteringAreas,
         Func<int, bool> reserveFlood,
-        CancellationToken cancellationToken, bool sealGaps = false, bool alternateFill = false, bool relaxedPaper = false)
+        CancellationToken cancellationToken, bool sealGaps = false, bool alternateFill = false, bool relaxedPaper = false,
+        Action? observedOpenPaper = null)
     {
         if (!IsWithinBudget(search) || !search.Contains(text)) return null;
         var originalSearch = search;
@@ -527,7 +528,7 @@ public static class SourceCover
                 break;
             }
             if (sealGaps) return null;
-            if (attempt == 3 || enlargements >= 2 || !panelCut.IsEmpty) return Sealed();
+            if (attempt == 3 || enlargements >= 2 || !panelCut.IsEmpty) return SealedAt(escaped.Value);
 
             // Matching exterior paper can win the seed tie; retry once outside that escaped component.
             selected = -1;
@@ -561,7 +562,7 @@ public static class SourceCover
             }
             var edge = escaped.Value;
             // Reaching the captured image edge cannot be repaired by enlarging the search.
-            if (edge.X == 0 || edge.X == width - 1 || edge.Y == 0 || edge.Y == height - 1) return Sealed();
+            if (edge.X == 0 || edge.X == width - 1 || edge.Y == 0 || edge.Y == height - 1) return SealedAt(edge);
             int extraX = edge.X == search.Left || edge.X == search.Right - 1
                 ? Math.Max(text.Left - search.Left, search.Right - text.Right) : 0;
             int extraY = edge.Y == search.Top || edge.Y == search.Bottom - 1
@@ -979,6 +980,16 @@ public static class SourceCover
         SourceCoverPlan? Sealed() => whitePaper && footprint?.Classification == SourceCoverClass.Plain
             ? TryCreateBubble(pixels, width, height, text, originalSearch, footprint, letteringAreas, reserveFlood,
                 cancellationToken, sealGaps: true, alternateFill: alternateFill, relaxedPaper: relaxedPaper) : null;
+
+        SourceCoverPlan? SealedAt(Point edge)
+        {
+            var plan = Sealed();
+            // Only a qualified white-paper flood reaching the capture edge supplies absence evidence.
+            if (plan is null && whitePaper && footprint?.Classification == SourceCoverClass.Plain
+                && (edge.X == 0 || edge.X == width - 1 || edge.Y == 0 || edge.Y == height - 1))
+                observedOpenPaper?.Invoke();
+            return plan;
+        }
 
         void Visit(int index, int x, int y)
         {

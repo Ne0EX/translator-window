@@ -1587,10 +1587,18 @@ def check_block_graph(source, image_path):
 def check_ownership():
     from types import SimpleNamespace
     from unittest.mock import patch
+    import hashlib
     import cv2
     import numpy as np
     import ownership
     import worker
+
+    hash_crop = np.arange(8 * 11 * 3, dtype=np.uint8).reshape(8, 11, 3)[1:7, 2:9]
+    hash_geometry = ((6, 7, 3), -2, 5, 200, 60, 4, [(9, 11, 5, 10)])
+    assert not hash_crop.flags.c_contiguous and worker.ownership_crop_key(hash_crop, hash_geometry) == \
+        hashlib.sha256(hash_crop.tobytes() + repr(hash_geometry).encode()).digest() == \
+        bytes.fromhex('a453d61564002fb81eb56fc49174323b9a25fdc2f07f810cdaace01f9e3d1a0d'), \
+        'Row hashing must retain the literal native-pixel and geometry key for a noncontiguous crop.'
 
     image = np.full((80, 220, 3), (45, 80, 110), np.uint8)
     expected = np.zeros((80, 220), np.uint8)
@@ -1673,8 +1681,9 @@ def check_ownership():
         used = worker.attach_ownership(large_image, [], [dict(bounded) for _ in range(7)], large_detector)
         assert used == 1_000_000 and measure.call_count == 1, 'Five bounded masks share one crop computation; the sixth exceeds the frame budget.'
         measure.reset_mock()
-        worker.attach_ownership(large_image, [], [dict(bounded, letteringBounds=[0, 0, 513, 512])], large_detector)
-        assert measure.call_count == 0, 'An oversized region must be rejected before allocating ownership pixels.'
+        used = worker.attach_ownership(large_image, [], [dict(bounded, letteringBounds=[0, 0, 513, 512])], large_detector)
+        assert used == 65_792 and measure.call_count == 1, 'An oversized native region uses a bounded categorical plane.'
+        assert measure.call_args.args[0].shape == (256, 257, 3), 'Layer extraction must respect the decoded-pixel cap.'
 
     events = []
     detected = dict(x=10, y=10, width=200, height=60, vertical=False)
@@ -1708,7 +1717,84 @@ def check_ownership():
             else:
                 raise AssertionError('Ownership flag must be boolean.')
     check_ownership_frame_budget(image, expected, frame_probability)
+    check_ownership_large_title()
     print('PASS: check-ownership recovers nested layers and halo, abstains on art/noise/clipping, bounds allocation, preserves OCR and sends each transient PNG once.')
+
+
+def check_ownership_large_title():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import time
+    import cv2
+    import numpy as np
+    import ownership
+    import worker
+
+    image = np.full((2160, 3840, 3), (45, 80, 110), np.uint8)
+    probability = np.zeros((2160, 3840), np.float32)
+    expected = np.zeros((200, 800), np.uint8)
+    for x in (80, 320, 560):
+        expected[35:165, x-16:x+136] = 3
+        expected[43:157, x-8:x+128] = 2
+        expected[51:149, x:x+120] = 1
+    for label, color in ((1, (230, 240, 250)), (2, (10, 40, 210)), (3, (180, 220, 20))):
+        native = np.repeat(np.repeat(expected == label, 4, axis=0), 4, axis=1)
+        image[200:1000, 320:3520][native] = color
+        probability[200:1000, 320:3520][native] = .9
+    region = dict(x=400, y=280, width=3040, height=640, text='日本語',
+                  letteringBounds=[320, 200, 3200, 800])
+    protected = dict(x=3280, y=280, width=40, height=80, text='Latin')
+    expected[20:40, 740:750] = 5
+    detector = SimpleNamespace(frame_segmentation=(probability, 3840, 2160))
+    with patch.object(ownership, 'ownership_mask', wraps=ownership.ownership_mask) as measure:
+        started = time.perf_counter()
+        used = worker.attach_ownership(image, [region, protected], [region], detector)
+        cold_ms = (time.perf_counter() - started) * 1000
+        assert used == 160_000 and region['maskKind'] == 'glyph' and region['text'] == '日本語'
+        assert region['ownership']['scale'] == 4 and measure.call_args.args[0].shape == (200, 800, 3)
+        labels = cv2.imdecode(np.frombuffer(base64.b64decode(region['ownership']['png']), np.uint8), cv2.IMREAD_UNCHANGED)
+        assert np.array_equal(labels, expected), 'A 4K title must retain literal fill, two outline and protected labels, not rect.'
+        assert cold_ms < 3000, f'4K title mask must finish within 3000 ms; got {cold_ms:.1f} ms.'
+        payload = region['ownership'].copy()
+        measure.reset_mock()
+        started = time.perf_counter()
+        worker.attach_ownership(image, [region, protected], [region], detector)
+        reused_ms = (time.perf_counter() - started) * 1000
+        assert measure.call_count == 0 and region['ownership'] == payload and detector.ownership_cache_hits == 1
+        assert reused_ms < 300, f'Reused 4K title mask must finish within 300 ms; got {reused_ms:.1f} ms.'
+
+    # Exercise real annotation, visual grouping, patch bounds and progressive delivery. The
+    # 632px core preserves the existing 2M association budget; its padded mask is still >2.5M.
+    processed_detector = SimpleNamespace(frame_segmentation=(probability, 3840, 2160),
+        detect=lambda _, ownership=False: [dict(x=400, y=280, width=3040, height=632, vertical=False),
+                                          dict(x=3280, y=280, width=40, height=80, vertical=False)])
+    def recognize(crops):
+        assert len(crops) == 2, 'Real source preparation must retain the title and protected neighbour.'
+        return ['日本語', 'Latin']
+    events = []
+    started = time.perf_counter()
+    final = worker.process_image(image, 'ja', None, processed_detector, lambda: SimpleNamespace(recognize=recognize),
+        progress=True, emit=lambda event: events.append(json.loads(json.dumps(event))), ownership=True)
+    process_ms = (time.perf_counter() - started) * 1000
+    header = events[0]['detected'][0]
+    assert header['sourceEvidenceBounds'] == [400, 280, 3040, 632]
+    assert header['letteringBounds'] == [321, 201, 3198, 790] and 'ownership' not in header
+    delivered = events[1]['recognized'][0]
+    assert delivered['index'] == 0 and delivered['text'] == '日本語' and delivered['ownership']['scale'] == 4
+    assert delivered['letteringBounds'] == [321, 201, 3198, 790]
+    process_expected = np.zeros((198, 800), np.uint8)
+    for x in (80, 320, 560):
+        process_expected[35:165, x-16:x+136] = 3
+        process_expected[43:157, x-8:x+128] = 2
+        process_expected[51:149, x:x+120] = 1
+    process_expected[19:40, 739:750] = 5
+    process_labels = cv2.imdecode(np.frombuffer(base64.b64decode(delivered['ownership']['png']), np.uint8), cv2.IMREAD_UNCHANGED)
+    assert process_labels.size == 158_400 and np.array_equal(process_labels, process_expected), \
+        'Real 4K preparation must deliver exact glyph labels through odd native mask edges.'
+    assert final['regions'][0]['maskKind'] == 'glyph' and 'ownership' not in final['regions'][0]
+    assert process_ms < 3000, f'4K model-free full preparation must finish within 3000 ms; got {process_ms:.1f} ms.'
+    print(f'PASS: 4K title ownership 160000 decoded pixels, scale 4, literal glyph layers; {cold_ms:.1f} ms cold / {reused_ms:.1f} ms reused (3000 / 300 ms budgets).')
+    print(f'PASS: 4K process_image annotation/progressive delivery: native3198x790, decoded800x198=158400, scale4, literal glyph labels; {process_ms:.1f} ms / 3000 ms.')
 
 
 def check_ownership_frame_budget(tile, expected, probability):

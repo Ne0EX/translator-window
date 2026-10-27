@@ -49,6 +49,18 @@ Qualification is CPU only and cancellable. A cover changes only the inferred
 source-text footprint inside the caller's permitted area. T19 bundles six Thai
 font families; `--check-fonts` verifies their files, coverage and bundle resolution.
 
+`--check-descriptors` checks contour taper and interior stroke pressure/roughness
+on fixed Latin and Japanese controls before Thai vector export. Positive controls,
+serif/cut negatives, insufficient-support cases and timing/allocation guards are
+independent of the bundled-family rankings. `--write-face-vectors <manifest.json>`
+first runs those descriptor controls, then regenerates the twelve vectors from
+the six fixed probes at 48/96px; rebuild after export so `--check-match` reads the
+new manifest. Matching retains contrast/rounded priors and reports every bundled
+pointed/brush value without ranking. Yu Mincho must match Trirong; Yu Gothic Bold
+must abstain to the Kanit Bold role default while its margin is below .08; a freshly
+rendered, measured Kanit Bold exemplar must match without abstention. Confidence
+floors, noise abstention, overrides and real top-two fit checks remain binding.
+
 Outlined white narration on a neutral dark gradient can qualify after paired
 background samples agree across at least 75% of its height, using the available
 padding (at least two pixels). The fallback checks

@@ -28,7 +28,8 @@ internal static class Program
         app.Startup += async (_, _) => {
             try
             {
-                if (args.Contains("--atomic-publication-only")) await CheckAtomicPublication();
+                if (args.Contains("--style-scroll-only")) StyleScrollChecks.Run();
+                else if (args.Contains("--atomic-publication-only")) await CheckAtomicPublication();
                 else if (args.Contains("--frame-validation-only")) await CheckFrameValidation();
                 else if (args.Contains("--deferred-inpaint-only")) await CheckDeferredInpainting();
                 else if (args.Contains("--incomplete-passage-only")) await CheckIncompleteFinalPassages();
@@ -43,6 +44,7 @@ internal static class Program
     }
     static async Task Check()
     {
+        StyleScrollChecks.Run();
         await CheckFrameValidation();
         await CheckDeferredInpainting();
         using (var still = new Bitmap(100, 100))
@@ -1058,7 +1060,7 @@ internal static class Program
             var fingerprintType = typeof(LiveTranslationSession).GetNestedType("RegionFingerprint", BindingFlags.NonPublic)!;
             var accepted = Activator.CreateInstance(frameType, new object?[] { 0, bounds, regions, new[] { "Readable caption" },
                 0L, 0L, 0L, frame, 0, Array.CreateInstance(fingerprintType, 0), Array.Empty<OcrRegionProof>(),
-                Array.Empty<byte>(), 0L, null, null })!;
+                Array.Empty<byte>(), 0L, null, null, null })!;
             File.WriteAllText(Path.Combine(directory, "request"), "");
             Export("verified-partial", accepted: accepted);
             await Flush();

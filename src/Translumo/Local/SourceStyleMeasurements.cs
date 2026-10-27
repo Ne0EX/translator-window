@@ -74,6 +74,9 @@ internal static class SourceStyleMeasurements
         var effects = MeasureEffects(pixels, labels, hard, width, height, stride, token, reasons);
         double? weight = fillRidges.Length == 0 ? null : Median(fillRidges) * stride / letterHeight;
         bool sampledThin = stride > 1 && (weight is null || stride > weight.Value * letterHeight / 3);
+        var brush = sampledThin ? null : BrushDescriptor.Measure(fill, skeleton, fillDistance, glyphIds,
+            width, height, letterHeight / stride, token);
+        if (brush?.Score is null) reasons.Add(sampledThin ? "brush:sample-stride" : "brush:interior-support");
         if (sampledThin) { weight = null; reasons.Add("weight:sample-stride"); }
         else if (weight is null) reasons.Add("weight:no-ridge");
         var simpleSkeleton = Enumerable.Range(0, length).Where(i => skeleton[i] && SkeletonNeighbors(i, skeleton, width) == 2).ToArray();
@@ -86,26 +89,26 @@ internal static class SourceStyleMeasurements
         if (contrast is null) reasons.Add(sampledThin ? "contrast:sample-stride" : "contrast:skeleton-count");
         double? slant = sampledThin ? null : MeasureSlant(skeleton, glyphIds, width, letterHeight / stride, lineRotation);
         if (slant is null) reasons.Add(sampledThin ? "slant:sample-stride" : "slant:segment-agreement");
-        Terminal? terminals = sampledThin ? null : MeasureTerminals(fill, skeleton, fillDistance, width, height);
+        (double Rounded, double Pointed, double Square, double Brush)? distribution = null;
+        double? pointed = null;
+        Terminal? terminals = sampledThin ? null : MeasureTerminals(fill, skeleton, fillDistance, glyphIds, width, height, out distribution, out pointed);
         if (terminals is null) reasons.Add(sampledThin ? "terminals:sample-stride" : "terminals:endpoint-agreement");
         double? irregularity = null;
         if (!sampledThin && glyphs.Length >= 4 && fillRidges.Length != 0)
-        {
-            double radians = lineRotation * Math.PI / 180, sin = Math.Sin(radians), cos = Math.Cos(radians);
-            var baselines = glyphs.Select(glyph => glyph.Pixels.Where(i => labels[i] == 1)
-                .Select(i => -(i % width + .5) * sin + (i / width + .5) * cos).DefaultIfEmpty(0).Max()).ToArray();
-            irregularity = Cv(fillRidges) + Cv(fillBounds.Select(bounds => bounds.Height)) + StandardDeviation(baselines) / (letterHeight / stride);
-        }
+            irregularity = MeasureIrregularity(glyphs, labels, width, lineRotation, vertical == true, fillRidges);
         if (irregularity is null) reasons.Add(sampledThin ? "irregularity:sample-stride" : "irregularity:glyph-count");
         (Color Top, Color Bottom)? oldGradient = paint is { Stops.Length: 2 } && Math.Abs(paint.AngleDeg - 90) < .01
             ? (paint.Stops[0], paint.Stops[1]) : null;
-        return new SourceStyleEvidence(Foreground: paint is { Stops.Length: 1 } ? paint.Stops[0] : null,
+        var evidence = new SourceStyleEvidence(Foreground: paint is { Stops.Length: 1 } ? paint.Stops[0] : null,
             Outline: outlines is { Length: > 0 } ? outlines[0].Color : null, LetterHeight: letterHeight,
             ForegroundGradient: oldGradient, OutlineRatio: outlines is { Length: > 0 } ? outlines[0].Width : null,
             Fill: paint, Outlines: outlines, Effects: effects, Weight: weight, Contrast: contrast, SlantDeg: slant,
             Terminals: terminals, Irregularity: irregularity, RotationDeg: measuredRotation, Vertical: vertical,
             Footprint: new Rect(footprint.X * stride, footprint.Y * stride, footprint.Width * stride, footprint.Height * stride),
             UnknownReasons: reasons.ToArray(), SampleStride: stride);
+        var vector = FaceVector.FromEvidence(evidence);
+        return evidence with { FaceVector = vector with { Rounded = distribution?.Rounded, Pointed = pointed,
+            Square = distribution?.Square, Brush = brush?.Score } };
     }
 
     private static Paint? MeasureFill(Sample[] core, bool[] fill, int width, List<string> reasons)
@@ -495,47 +498,185 @@ internal static class SourceStyleMeasurements
         return Weighted(.75) - Weighted(.25) < 8 ? Weighted(.5) : null;
     }
 
-    private static Terminal? MeasureTerminals(bool[] fill, bool[] skeleton, double[] distance, int width, int height)
+    private static double? MeasureIrregularity(Glyph[] components, byte[] labels, int width, double rotation,
+        bool vertical, double[] ridges)
     {
-        var votes = new List<Terminal>(); int endpoints = 0;
-        Span<int> neighbors = stackalloc int[8];
-        foreach (int endpoint in Enumerable.Range(0, fill.Length).Where(i => skeleton[i] && SkeletonNeighbors(i, skeleton, width) == 1))
+        double radians = rotation * Math.PI / 180, sin = Math.Sin(radians), cos = Math.Cos(radians);
+        var bounds = new Rect[components.Length]; var parents = new int[components.Length]; var heights = new List<double>();
+        double crossStart = double.PositiveInfinity, crossEnd = double.NegativeInfinity;
+        for (int g = 0; g < components.Length; g++)
         {
+            parents[g] = g; double left = double.PositiveInfinity, right = double.NegativeInfinity;
+            double top = double.PositiveInfinity, bottom = double.NegativeInfinity;
+            foreach (int i in components[g].Pixels)
+            {
+                if (labels[i] != 1) continue;
+                double x = (i % width + .5) * cos + (i / width + .5) * sin;
+                double y = -(i % width + .5) * sin + (i / width + .5) * cos;
+                if (vertical) (x, y) = (y, -x);
+                left = Math.Min(left, x); right = Math.Max(right, x); top = Math.Min(top, y); bottom = Math.Max(bottom, y);
+            }
+            bounds[g] = double.IsFinite(left) ? new Rect(left, top, right - left + 1, bottom - top + 1) : Rect.Empty;
+            if (bounds[g].IsEmpty) continue;
+            heights.Add(bounds[g].Height); crossStart = Math.Min(crossStart, top); crossEnd = Math.Max(crossEnd, bottom + 1);
+        }
+        if (heights.Count < 4) return null;
+        heights.Sort(); double bodyHeight = heights[heights.Count * 4 / 5];
+        // Separate lines do not provide a common baseline; their component positions are not font irregularity.
+        if (crossEnd - crossStart > bodyHeight * 1.8) return null;
+        int Root(int i) { while (parents[i] != i) { parents[i] = parents[parents[i]]; i = parents[i]; } return i; }
+        for (int a = 0; a < bounds.Length; a++) for (int b = a + 1; b < bounds.Length; b++)
+        {
+            if (bounds[a].IsEmpty || bounds[b].IsEmpty) continue;
+            double overlap = Math.Min(bounds[a].Right, bounds[b].Right) - Math.Max(bounds[a].Left, bounds[b].Left);
+            double gap = Math.Max(0, Math.Max(bounds[a].Top, bounds[b].Top) - Math.Min(bounds[a].Bottom, bounds[b].Bottom));
+            if (overlap >= Math.Max(1, Math.Min(bounds[a].Width, bounds[b].Width) * .2) && gap <= bodyHeight * .65)
+                parents[Root(b)] = Root(a);
+        }
+        var groups = new Rect[bounds.Length]; Array.Fill(groups, Rect.Empty);
+        for (int i = 0; i < bounds.Length; i++) if (!bounds[i].IsEmpty) { int root = Root(i); groups[root].Union(bounds[i]); }
+        heights.Clear(); var baselines = new List<double>();
+        foreach (var group in groups) if (!group.IsEmpty && group.Height >= bodyHeight * .5)
+        { heights.Add(group.Height); baselines.Add(group.Bottom); }
+        if (heights.Count < 4) return null;
+        return Cv(ridges) + Cv(heights) + StandardDeviation(baselines) / Median(heights);
+    }
+
+    internal static Terminal? CurvedTerminal(bool[] fill, int width, int height, int[] path, double[] lengths,
+        int count, double stroke, out bool profileSupported)
+    {
+        profileSupported = false;
+        if (count < 3) return null;
+        Point At(double arc)
+        {
+            int segment = 1;
+            while (segment < count - 1 && lengths[segment] < arc) segment++;
+            double fraction = (arc - lengths[segment - 1]) / (lengths[segment] - lengths[segment - 1]);
+            int a = path[segment - 1], b = path[segment];
+            return new Point(a % width + .5 + (b % width - a % width) * fraction,
+                a / width + .5 + (b / width - a / width) * fraction);
+        }
+        bool Inside(double x, double y) => x >= 0 && y >= 0 && x < width && y < height && fill[(int)y * width + (int)x];
+        var start = At(0); var ahead = At(Math.Min(stroke * .5, lengths[count - 1]));
+        double tx = start.X - ahead.X, ty = start.Y - ahead.Y, norm = Math.Sqrt(tx * tx + ty * ty);
+        if (norm < 1e-6) return null;
+        tx /= norm; ty /= norm; double extension = 0;
+        while (extension < stroke * 2 && Inside(start.X + tx * extension, start.Y + ty * extension)) extension += .25;
+        // Every profile center and tangent sample must lie on the observed endpoint path. A junction ends support;
+        // extending its last segment through nearby ink would manufacture a terminal profile.
+        if (Inside(start.X + tx * extension, start.Y + ty * extension)
+            || lengths[count - 1] < 2.25 * stroke - extension) return null;
+        Span<double> depths = stackalloc double[] { .1, .25, .5, .75, 1, 1.5, 2 };
+        Span<double> profile = stackalloc double[7]; int asymmetric = 0;
+        for (int d = 0; d < depths.Length; d++)
+        {
+            double arc = depths[d] * stroke - extension;
+            Point center;
+            double nx, ny;
+            if (arc < 0) { center = new Point(start.X - tx * arc, start.Y - ty * arc); nx = ty; ny = -tx; }
+            else
+            {
+                center = At(arc); var before = At(Math.Max(0, arc - stroke * .25)); var after = At(arc + stroke * .25);
+                nx = -(after.Y - before.Y); ny = after.X - before.X; double length = Math.Sqrt(nx * nx + ny * ny);
+                if (length < 1e-6) return null; nx /= length; ny /= length;
+            }
+            double left = 0, right = 0;
+            while (left < stroke * 2 && Inside(center.X + nx * left, center.Y + ny * left)) left += .25;
+            while (right < stroke * 2 && Inside(center.X - nx * right, center.Y - ny * right)) right += .25;
+            profile[d] = (left + right) / stroke;
+            if (Math.Abs(left - right) / stroke >= .3) asymmetric++;
+        }
+        profileSupported = true;
+        if (profile[5] < .6 || profile[5] > 1.6 || profile[6] < .6 || profile[6] > 1.6) return null;
+        if (asymmetric >= 3) return Terminal.Brush;
+        if (profile[0] >= .8 && profile[1] >= .8 && profile[2] >= .8 && profile[3] >= .8) return Terminal.Square;
+        if (profile[0] <= .3 && profile[2] <= .7 && profile[3] <= .95) return Terminal.Pointed;
+        double circleError = 0;
+        for (int d = 0; d < depths.Length; d++) circleError += Square(profile[d]
+            - (depths[d] >= .5 ? 1 : 2 * Math.Sqrt(Math.Max(0, .25 - Square(.5 - depths[d])))));
+        return Math.Sqrt(circleError / depths.Length) <= .18 ? Terminal.Rounded : null;
+    }
+
+    private static Terminal? MeasureTerminals(bool[] fill, bool[] skeleton, double[] distance, int[] componentIds, int width, int height,
+        out (double Rounded, double Pointed, double Square, double Brush)? distribution, out double? pointed)
+    {
+        distribution = null; pointed = null; double pointedSum = 0; int pointedCount = 0;
+        var votes = new List<Terminal>(); var descriptorVotes = new List<Terminal>(); int endpoints = 0;
+        Span<int> neighbors = stackalloc int[8];
+        Span<double> depths = stackalloc double[] { .1, .25, .5, .75, 1, 1.5, 2 };
+        Span<double> profile = stackalloc double[7]; Span<double> asymmetry = stackalloc double[7];
+        var path = new int[skeleton.Length]; var lengths = new double[skeleton.Length];
+        for (int endpoint = 0; endpoint < fill.Length; endpoint++)
+        {
+            if (!skeleton[endpoint] || SkeletonNeighbors(endpoint, skeleton, width) != 1) continue;
             endpoints++;
             double stroke = RidgeWidth(endpoint, distance, width);
-            int previous = -1, current = endpoint; double walked = 0;
+            int previous = -1, current = endpoint, pathCount = 1; double walked = 0;
+            int descriptorCount = 0; double descriptorStroke = stroke;
+            path[0] = endpoint; lengths[0] = 0;
             while (walked < Math.Max(6, stroke * 3))
             {
                 int count = SkeletonNeighbors(current, skeleton, width, neighbors), following = -1, candidates = 0;
                 for (int at = 0; at < count; at++) if (neighbors[at] != previous) { following = neighbors[at]; candidates++; }
                 if (candidates != 1) break;
                 walked += StepLength(current, following, width); previous = current; current = following;
+                path[pathCount] = current; lengths[pathCount++] = walked;
                 stroke = Math.Max(stroke, RidgeWidth(current, distance, width));
+                // The local profile only needs two widths plus its tangent lookahead. A later junction cannot
+                // enlarge that descriptor's nominal stem width; the legacy chord keeps its original longer trace.
+                if (descriptorCount == 0 && walked >= Math.Max(6, stroke * 2.25))
+                { descriptorCount = pathCount; descriptorStroke = stroke; }
             }
-            if (stroke < 2 || walked < stroke * 1.5) continue;
+            if (stroke < 2 || walked < 2) continue;
+            bool majorityEligible = walked >= stroke * 1.5;
+            int descriptorIndex = descriptorVotes.Count;
+            if (descriptorCount == 0) { descriptorCount = pathCount; descriptorStroke = stroke; }
+            if (PointedTerminalMeasurements.Measure(fill, componentIds, width, height, path, lengths, descriptorCount, descriptorStroke) is { } point)
+            { pointedSum += point; pointedCount++; }
+            if (CurvedTerminal(fill, width, height, path, lengths, descriptorCount, descriptorStroke, out bool profileSupported) is { } descriptor)
+                descriptorVotes.Add(descriptor);
             double tx = endpoint % width - current % width, ty = endpoint / width - current / width, norm = Math.Sqrt(tx * tx + ty * ty);
             if (norm == 0) continue;
             tx /= norm; ty /= norm;
             double ex = endpoint % width + .5, ey = endpoint / width + .5, extension = 0;
             while (extension < stroke * 2 && Inside(ex + tx * extension, ey + ty * extension)) extension += .25;
             double tipX = ex + tx * extension, tipY = ey + ty * extension;
-            double[] depths = { .1, .25, .5, .75, 1, 1.5, 2 };
-            var profile = new List<double>(); var asymmetry = new List<double>();
-            foreach (double depth in depths)
+            for (int depthAt = 0; depthAt < depths.Length; depthAt++)
             {
+                double depth = depths[depthAt];
                 double x = tipX - tx * depth * stroke, y = tipY - ty * depth * stroke, left = 0, right = 0;
                 while (left < stroke * 2 && Inside(x + ty * left, y - tx * left)) left += .25;
                 while (right < stroke * 2 && Inside(x - ty * right, y + tx * right)) right += .25;
-                profile.Add((left + right) / stroke); asymmetry.Add(Math.Abs(left - right) / stroke);
+                profile[depthAt] = (left + right) / stroke; asymmetry[depthAt] = Math.Abs(left - right) / stroke;
             }
-            if (profile.Skip(5).Any(value => value < .6 || value > 1.6)) continue;
-            if (asymmetry.Count(value => value >= .3) >= 3) { votes.Add(Terminal.Brush); continue; }
-            if (profile.Take(4).All(value => value >= .8)) { votes.Add(Terminal.Square); continue; }
-            if (profile[0] <= .3 && profile[2] <= .7 && profile[3] <= .95) { votes.Add(Terminal.Pointed); continue; }
-            double circleError = Math.Sqrt(depths.Select((depth, i) => Square(profile[i]
-                - (depth >= .5 ? 1 : 2 * Math.Sqrt(Math.Max(0, .25 - Square(.5 - depth)))))).Average());
-            if (circleError <= .18) votes.Add(Terminal.Rounded);
+            if (profile[5] < .6 || profile[5] > 1.6 || profile[6] < .6 || profile[6] > 1.6) continue;
+            int asymmetric = 0; for (int at = 0; at < asymmetry.Length; at++) if (asymmetry[at] >= .3) asymmetric++;
+            if (asymmetric >= 3) { Vote(Terminal.Brush); continue; }
+            if (profile[0] >= .8 && profile[1] >= .8 && profile[2] >= .8 && profile[3] >= .8) { Vote(Terminal.Square); continue; }
+            if (profile[0] <= .3 && profile[2] <= .7 && profile[3] <= .95) { Vote(Terminal.Pointed); continue; }
+            double circleError = 0;
+            for (int at = 0; at < depths.Length; at++) circleError += Square(profile[at]
+                - (depths[at] >= .5 ? 1 : 2 * Math.Sqrt(Math.Max(0, .25 - Square(.5 - depths[at])))));
+            if (Math.Sqrt(circleError / depths.Length) <= .18) Vote(Terminal.Rounded);
+
+            void Vote(Terminal value)
+            {
+                // A chisel cut bends its medial axis; following that bend cannot erase measured tip asymmetry.
+                if (value == Terminal.Brush && profileSupported)
+                {
+                    if (descriptorVotes.Count == descriptorIndex) descriptorVotes.Add(value);
+                    else descriptorVotes[descriptorIndex] = value;
+                }
+                if (majorityEligible) votes.Add(value);
+            }
         }
+        if (pointedCount >= 8) pointed = pointedSum / pointedCount;
+        if (endpoints >= 8 && descriptorVotes.Count >= 8)
+            // Unclassified profiles are Unknown, not four measured zero-valued terminal shapes.
+            distribution = (descriptorVotes.Count(value => value == Terminal.Rounded) / (double)descriptorVotes.Count,
+                descriptorVotes.Count(value => value == Terminal.Pointed) / (double)descriptorVotes.Count,
+                descriptorVotes.Count(value => value == Terminal.Square) / (double)descriptorVotes.Count,
+                descriptorVotes.Count(value => value == Terminal.Brush) / (double)descriptorVotes.Count);
         if (endpoints < 8 || votes.Count == 0) return null;
         var majority = votes.GroupBy(value => value).OrderByDescending(group => group.Count()).First();
         return majority.Count() >= endpoints * .6 ? majority.Key : null;
