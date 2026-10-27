@@ -5,6 +5,7 @@ using System.Drawing.Imaging;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text;
 
 namespace Translumo.Local;
 
@@ -13,6 +14,7 @@ public enum PassageMembershipEvidence { Unknown, IndependentDetection, ObservedC
 public enum PassageMembershipConfidence { Unknown, Confirmed }
 
 internal enum PatchFailure { Disabled, WeightsMissing, LoadFailed, NotProduced, InferenceFailed, Rejected, ArtUnavailable, DeadlineExceeded }
+internal enum SourceTextDisposition { None, LatinKept, LatinMixed }
 
 /// <summary>Whether the worker rebuilt the art under one piece of lettering. Pending exists only during progress; a final
 /// reply ends every needed patch Delivered (ArtKey proves the source pixels) or Missing with its reason.</summary>
@@ -27,7 +29,9 @@ internal abstract record PatchState
 
 /// <summary>Core is the detected box; Lettering the outline-inclusive box the worker tested. Both are relative to the
 /// owning region's Bounds origin, so a scrolled region carries its cover unchanged.</summary>
-internal sealed record CoverPart(Rectangle Core, Rectangle Lettering, PatchState Patch);
+internal sealed record CleaningInfo(string MaskKind, int TileCount, string? Fallback);
+internal sealed record CoverPart(Rectangle Core, Rectangle Lettering, PatchState Patch,
+    string? CleaningMaskRef = null, CleaningInfo? Cleaning = null);
 
 internal sealed record RegionCover(IReadOnlyList<CoverPart> Parts)
 {
@@ -63,9 +67,89 @@ public sealed record TextRegion(string Text, Rectangle Bounds,
     // Not part of ContentRevision: a patch arriving never retranslates.
     internal RegionCover Cover { get; init; } = RegionCover.Unassessed;
     internal OwnershipMask? Ownership { get; init; }
-    internal string MaskKind => Ownership?.HasLabels == true ? "glyph" : "rect";
+    internal SourceTextDisposition Disposition { get; init; }
+    internal bool KeepOriginal => Disposition == SourceTextDisposition.LatinKept;
+    internal string? LatinDisposition => Disposition switch {
+        SourceTextDisposition.LatinKept => "latin-kept", SourceTextDisposition.LatinMixed => "latin-mixed", _ => null
+    };
+    internal string MaskKind
+    {
+        get
+        {
+            bool cleaned = false, glyph = false;
+            foreach (var part in Cover.Parts)
+                if (part.Cleaning is { } final)
+                { if (final.MaskKind == "seg") return "seg"; glyph |= final.MaskKind == "glyph"; cleaned = true; }
+            return cleaned ? glyph ? "glyph" : "rect" : Ownership?.HasLabels == true ? "glyph" : "rect";
+        }
+    }
     public string ContentRevision => Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
         $"{Text}\0{(PassageId is null ? "independent" : "group")}\0{PassageOrder}\0{PassageCount}\0{TextCompleteness}\0{ContainerCompleteness}\0{MembershipEvidence}\0{MembershipConfidence}\0{SourceAssociationId}")));
+
+    internal static bool IsJapanese(string language) => language.Equals("ja", StringComparison.OrdinalIgnoreCase)
+        || language.StartsWith("ja-", StringComparison.OrdinalIgnoreCase);
+
+    internal static SourceTextDisposition ClassifySourceText(string text, string language)
+    {
+        if (!IsJapanese(language) || string.IsNullOrWhiteSpace(text)) return SourceTextDisposition.None;
+        int japanese = 0, characters = 0;
+        bool latin = false;
+        foreach (var rune in text.EnumerateRunes())
+        {
+            if (Rune.IsWhiteSpace(rune)) continue;
+            characters++;
+            int value = rune.Value;
+            if (value is >= 0x3000 and <= 0x30FF or >= 0x31F0 and <= 0x31FF
+                or >= 0x3400 and <= 0x4DBF or >= 0x4E00 and <= 0x9FFF or >= 0xF900 and <= 0xFAFF
+                or >= 0xFF61 and <= 0xFF9F or >= 0x1B000 and <= 0x1B16F
+                or >= 0x20000 and <= 0x2FA1F or >= 0x30000 and <= 0x323AF) japanese++;
+            else if (Rune.IsLetter(rune) && (value is >= 0x0041 and <= 0x024F
+                or >= 0x1E00 and <= 0x1EFF or >= 0xFF21 and <= 0xFF5A)) latin = true;
+        }
+        if (japanese == 0 || japanese <= 2 && japanese * 5 < characters)
+            return SourceTextDisposition.LatinKept;
+        return latin ? SourceTextDisposition.LatinMixed : SourceTextDisposition.None;
+    }
+
+    // Keep indices and bounds: kept source remains an obstacle for every neighboring caption and cover.
+    internal static IReadOnlyList<TextRegion> ClassifySourceText(IReadOnlyList<TextRegion> regions, string language)
+    {
+        TextRegion[]? classified = null;
+        for (int i = 0; i < regions.Count; i++)
+        {
+            var disposition = ClassifySourceText(regions[i].Text, language);
+            if (regions[i].Disposition == disposition) continue;
+            classified ??= regions.ToArray();
+            classified[i] = regions[i] with { Disposition = disposition };
+        }
+        IReadOnlyList<TextRegion> result = classified ?? regions;
+        if (!IsJapanese(language) || !result.Any(region => region.KeepOriginal && region.PassageId is not null)) return result;
+        foreach (var group in result.Select((region, index) => (Region: region, Index: index))
+                     .Where(item => item.Region.PassageId is not null).GroupBy(item => item.Region.PassageId))
+        {
+            var blocks = group.OrderBy(item => item.Region.PassageOrder).ToArray();
+            if (!blocks.Any(item => item.Region.KeepOriginal)
+                || blocks.Length != blocks[0].Region.PassageCount
+                || !blocks.Select(item => item.Region.PassageOrder).SequenceEqual(Enumerable.Range(0, blocks.Length))
+                || blocks.Any(item => item.Region.TextCompleteness != SourceCompleteness.Complete
+                    || string.IsNullOrWhiteSpace(item.Region.Text)
+                    || item.Region.MembershipConfidence != PassageMembershipConfidence.Confirmed
+                    || item.Region.MembershipEvidence is not (PassageMembershipEvidence.ObservedContainerConnection or PassageMembershipEvidence.SourceAnnotation))) continue;
+            classified ??= regions.ToArray();
+            int remaining = blocks.Count(item => !item.Region.KeepOriginal), order = 0;
+            foreach (var item in blocks)
+            {
+                bool independent = item.Region.KeepOriginal || remaining == 1;
+                classified[item.Index] = item.Region with {
+                    PassageId = independent ? null : item.Region.PassageId,
+                    PassageOrder = independent ? 0 : order++, PassageCount = independent ? 1 : remaining,
+                    MembershipEvidence = independent ? PassageMembershipEvidence.IndependentDetection : item.Region.MembershipEvidence,
+                    VerifiedPassageContext = null
+                };
+            }
+        }
+        return classified ?? result;
+    }
 
     internal static void ValidatePassages(IReadOnlyList<TextRegion> regions)
     {
@@ -108,6 +192,8 @@ public sealed record TextRegion(string Text, Rectangle Bounds,
                 && blocks.Select(item => item.Region.VerifiedPassageContext).Distinct(StringComparer.Ordinal).Count() == 1;
             foreach (var item in blocks) ready[item.Index] = usable && (complete || verified);
         }
+        for (int i = 0; i < regions.Count; i++)
+            if (regions[i].KeepOriginal) ready[i] = false;
         return ready;
     }
 

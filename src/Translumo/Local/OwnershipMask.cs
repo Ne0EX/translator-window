@@ -45,7 +45,7 @@ internal sealed class OwnershipMask : IEquatable<OwnershipMask>
         plane, Hash, Vertical, RotationDeg, Scale);
 
     internal static OwnershipMask? Parse(JsonElement region, Size image, ref int remaining, bool retainLabels = true,
-        Rectangle? expectedBounds = null)
+        Rectangle? expectedBounds = null, Rectangle? sourceBounds = null, Rectangle? sourceEvidenceBounds = null)
     {
         if (!region.TryGetProperty("ownership", out var payload) || payload.ValueKind != JsonValueKind.Object
             || !payload.TryGetProperty("png", out var png) || png.ValueKind != JsonValueKind.String
@@ -62,9 +62,30 @@ internal sealed class OwnershipMask : IEquatable<OwnershipMask>
             && (sampling.ValueKind != JsonValueKind.Number || !sampling.TryGetInt32(out scale) || scale < 1)) return null;
         int labelWidth = (bounds.Width - 1) / scale + 1, labelHeight = (bounds.Height - 1) / scale + 1;
         long area = (long)labelWidth * labelHeight;
-        // Require the least downsampling that meets the cap; arbitrary lossy scales cannot masquerade as native labels.
-        if (area > MaxRegionPixels || area > remaining || scale > 1
-            && (long)((bounds.Width - 1) / (scale - 1) + 1) * ((bounds.Height - 1) / (scale - 1) + 1) <= MaxRegionPixels) return null;
+        // The worker samples both the lettering and its inflated source crop on the same aligned grid.
+        Rectangle? source = sourceEvidenceBounds ?? sourceBounds;
+        if (source is { } proof && (proof.X < 0 || proof.Y < 0 || proof.Width <= 0 || proof.Height <= 0
+            || (long)proof.X + proof.Width > image.Width || (long)proof.Y + proof.Height > image.Height
+            || sourceEvidenceBounds is not null && (long)proof.Width * proof.Height > 2_000_000
+            || sourceBounds is { } core && (core.X < 0 || core.Y < 0 || core.Width <= 0 || core.Height <= 0
+                || (long)core.X + core.Width > image.Width || (long)core.Y + core.Height > image.Height
+                || !proof.Contains(core)))) return null;
+        bool Fits(int stride)
+        {
+            long pixels = (long)((bounds.Width - 1) / stride + 1) * ((bounds.Height - 1) / stride + 1);
+            if (source is not { } evidence) return pixels <= MaxRegionPixels;
+            int pad = Math.Max(6, (int)Math.Ceiling(evidence.Height * .15));
+            long left = Math.Max(0L, Math.Min((long)evidence.X - pad, bounds.X));
+            long top = Math.Max(0L, Math.Min((long)evidence.Y - pad, bounds.Y));
+            long right = Math.Min(image.Width, Math.Max((long)evidence.X + evidence.Width + pad, (long)bounds.X + bounds.Width));
+            long bottom = Math.Min(image.Height, Math.Max((long)evidence.Y + evidence.Height + pad, (long)bounds.Y + bounds.Height));
+            left -= ((left - bounds.X) % stride + stride) % stride;
+            top -= ((top - bounds.Y) % stride + stride) % stride;
+            long cropPixels = (long)((right - left - 1) / stride + 1) * ((bottom - top - 1) / stride + 1);
+            return pixels <= MaxRegionPixels && cropPixels <= MaxRegionPixels;
+        }
+        // Reject arbitrary loss of precision and excessive planes before decoding.
+        if (area > remaining || !Fits(scale) || scale > 1 && Fits(scale - 1)) return null;
         string encoded = png.GetString()!;
         if (encoded.Length > (area + labelHeight + 1024) * 2) return null;
         try

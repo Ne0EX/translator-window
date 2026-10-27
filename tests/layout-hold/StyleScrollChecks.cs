@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -37,9 +39,12 @@ internal static class StyleScrollChecks
             var baseProfile = new CaptionStyleProfile(CaptionRole.Auto, "Leelawadee UI", FontWeights.Normal,
                 Colors.Black, CaptionEffect.Outline, Colors.White, new CaptionStyleOptions(CaptionRole.Auto),
                 AutoStyling: true);
+            var titleFit = new DisplayFit("title target", 40, .9, -12, 6, "compress",
+                new Rect(22, 32, 80, 50), new Rect(4, 8, 70, 36), 36, 78, 48, 4, 8, 4, 4, 24, true);
             var titleProfile = baseProfile with
             {
                 Typeface = "Kanit", Weight = FontWeights.Bold, Foreground = Colors.Gold,
+                DisplayFit = titleFit,
                 Paint = new CaptionPaint(Colors.Gold, null, Colors.Red, 45,
                     new Stroke(Colors.White, .05), new Stroke(Colors.Black, .07),
                     new Halo(Colors.Blue, .1, .6, 0, 0), null, Terminal.Square),
@@ -87,7 +92,8 @@ internal static class StyleScrollChecks
                 && rawTitle.Footprint == new Rect(22, 32, 80, 50)
                 && qualifiedTitle.Footprint == new Rect(22, 32, 80, 50),
                 "Scrolling must shift raw and qualified evidence independently without modifying the source snapshot.");
-            Require(moved.Profiles.Length == 1 && moved.Profiles[0] == titleProfile
+            Require(moved.Profiles.Length == 1
+                && moved.Profiles[0] == titleProfile with { DisplayFit = titleFit with { Footprint = new Rect(27, 72, 80, 50) } }
                 && moved.Profiles[0].Typeface == "Kanit" && moved.Profiles[0].Weight.ToOpenTypeWeight() == 700
                 && moved.Profiles[0].Match is { Family: "Kanit", Fit: "first-fit", Distance: .12 }
                 && moved.Profiles[0].Paint is { Angle: 45, Terminals: Terminal.Square }
@@ -96,7 +102,38 @@ internal static class StyleScrollChecks
                 && moved.Targets.Length == 1 && moved.Targets[0] == "title target"
                 && Property<IReadOnlyList<string>>(updated, "Translations")[0] == "title target",
                 "Verified scroll must preserve the chosen profile, paint, matching provenance, and target exactly.");
-            Console.WriteLine("PASS: verified scroll retains Title/double-body-scale, relative weight 2, footprint (27,72,80,50), and the exact chosen Kanit 700 profile.");
+            Require(moved.Profiles[0].DisplayFit is { FontSize: 40, Compression: .9, Rotation: -12, Skew: 6,
+                    LetterHeight: 36, BodySize: 24, Fits: true } fit
+                && fit.Footprint == new Rect(27, 72, 80, 50) && fit.Ink == new Rect(4, 8, 70, 36)
+                && titleProfile.DisplayFit!.Footprint == new Rect(22, 32, 80, 50),
+                "Verified scroll must shift only the fitted capture footprint by (5, 40), preserving local ink and the source snapshot.");
+            double ppd = 1.5;
+            int refits = 0;
+            PreparedCaptionStyles Refit(double scale) => moved with {
+                Profiles = new[] { moved.Profiles[0] with { DisplayFit = moved.Profiles[0].DisplayFit! with { PixelsPerDip = scale } } }
+            };
+            var updatedFit = LiveTranslationSession.RefreshDisplayFitsAsync(moved,
+                value => SubtitleOverlay.DisplayFitsCurrent(value, ppd), held => {
+                    Require(held is not null && held.Targets[0] == "title target"
+                        && held.Profiles[0].Match?.Family == "Kanit", "Refitting must retain the target and selected face.");
+                    refits++;
+                    double measured = ppd;
+                    if (refits == 1) ppd = 2;
+                    return Task.FromResult(Refit(measured));
+                }, () => true, CancellationToken.None).GetAwaiter().GetResult();
+            Require(refits == 2 && updatedFit?.Profiles[0].DisplayFit?.PixelsPerDip == 2,
+                "A DPI change during preparation must refit again at the new DPI.");
+            bool valid = true;
+            refits = 0;
+            var canceledFit = LiveTranslationSession.RefreshDisplayFitsAsync(moved,
+                value => SubtitleOverlay.DisplayFitsCurrent(value, 1.5), _ => {
+                    refits++;
+                    valid = false;
+                    return Task.FromResult(Refit(1.5));
+                }, () => valid, CancellationToken.None).GetAwaiter().GetResult();
+            Require(canceledFit is null && refits == 1,
+                "A frame invalidated during the DPI refit must never be published.");
+            Console.WriteLine("PASS: verified scroll retains Title/double-body-scale, relative weight 2, source and fitted footprints (27,72,80,50), and the chosen Kanit 700 profile.");
         }
         finally { overlay.Close(); }
     }

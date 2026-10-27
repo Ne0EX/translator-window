@@ -122,6 +122,42 @@ internal static partial class Program
         Require(oddMask is { Scale: 2 } && oddDecoded?.Length == 65_792
             && oddMask.LabelAt(oddDecoded, 1, 1) == 3 && oddMask.LabelAt(oddDecoded, 512, 511) == 5,
             "Ceiling dimensions preserve odd native edges without interpolating protected label 5.");
+        var bannerBounds = new Rectangle(1720, 605, 763, 106);
+        var bannerCore = new Rectangle(1730, 615, 743, 86);
+        var bannerEvidence = new Rectangle(1558, 443, 1087, 430);
+        var bannerLabels = new byte[382 * 53]; bannerLabels[0] = 1; bannerLabels[^1] = 5;
+        JsonDocument Banner(byte[] bytes, int scale) => JsonDocument.Parse(JsonSerializer.Serialize(new {
+            letteringBounds = new[] { 1720, 605, 763, 106 },
+            ownership = new { png = Convert.ToBase64String(bytes), scale }
+        }));
+        using var banner = Banner(Png(bannerLabels, 382, 53), 2);
+        int bannerBudget = OwnershipMask.MaxFramePixels;
+        var bannerMask = OwnershipMask.Parse(banner.RootElement, new Size(3840, 2160), ref bannerBudget,
+            expectedBounds: bannerBounds, sourceBounds: bannerCore, sourceEvidenceBounds: bannerEvidence);
+        var bannerDecoded = bannerMask?.TakeLabels();
+        Require(bannerMask is { Scale: 2, LabelWidth: 382 } && bannerBudget == 1_028_330
+            && bannerDecoded is { Length: 20_246 } && bannerMask.LabelAt(bannerDecoded, 762, 105) == 5,
+            "An S1-shaped 763x106 lettering plane accepts scale 2 when its inflated 1218x561 source crop needs it.");
+        using var tooFine = Banner(Png(new byte[763 * 106], 763, 106), 1);
+        using var tooCoarse = Banner(Png(new byte[255 * 36], 255, 36), 3);
+        foreach (var bad in new[] { tooFine, tooCoarse })
+        {
+            int before = bannerBudget;
+            Require(OwnershipMask.Parse(bad.RootElement, new Size(3840, 2160), ref bannerBudget,
+                expectedBounds: bannerBounds, sourceBounds: bannerCore, sourceEvidenceBounds: bannerEvidence) is null
+                && bannerBudget == before, "The crop's least sufficient scale is mandatory before allocating a plane.");
+        }
+        int limited = 20_245;
+        Require(OwnershipMask.Parse(banner.RootElement, new Size(3840, 2160), ref limited,
+            expectedBounds: bannerBounds, sourceBounds: bannerCore, sourceEvidenceBounds: bannerEvidence) is null
+            && limited == 20_245, "Evidence-based sampling cannot bypass the frame budget.");
+        Require(OwnershipMask.Parse(banner.RootElement, new Size(3840, 2160), ref bannerBudget,
+            expectedBounds: bannerBounds, sourceBounds: bannerCore,
+            sourceEvidenceBounds: new Rectangle(0, 0, 100, 100)) is null,
+            "An unrelated source rectangle cannot justify a coarse mask.");
+        Require(OwnershipMask.Parse(banner.RootElement, new Size(3840, 2160), ref bannerBudget,
+            expectedBounds: bannerBounds, sourceBounds: bannerCore) is null,
+            "A coarse mask is rejected when its actual source crop does not require it.");
         Console.WriteLine($"PASS: 4K title decode/read {decode.Elapsed.TotalMilliseconds:F1} ms / 300 ms; 160000 decoded pixels, scale 4, checksum 6387200.");
         CheckScaledTitleMeasurement();
         var overlay = new SubtitleOverlay { Opacity = 0, ShowActivated = false };

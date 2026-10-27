@@ -76,6 +76,44 @@ class Detector:
                                       os.environ.get("LOCAL_OCR_DETECTOR_DEVICE", "cpu"))
         self.input_name = self.session.get_inputs()[0].name
 
+    def ownership_crop_segmentation(self, image, scale, virtual_bounds=None):
+        # A page-wide 1024px plane can erase small strokes; segment the bounded source crop itself.
+        if virtual_bounds is None:
+            height, width = image.shape[:2]
+        else:
+            left, top, right, bottom = virtual_bounds
+            width, height = right - left, bottom - top
+        factor = 1024 / max(height, width)
+        sw, sh = max(1, round(width * factor)), max(1, round(height * factor))
+        if virtual_bounds is None:
+            resized = cv2.resize(image, (sw, sh), interpolation=cv2.INTER_LINEAR)
+        else:
+            # Map virtual padded pixel centers onto the native frame without copying its crop.
+            xs = np.clip(left + (np.arange(sw, dtype=np.float32) + .5) * (width / sw) - .5,
+                         max(0, left), right - 1)
+            ys = np.clip(top + (np.arange(sh, dtype=np.float32) + .5) * (height / sh) - .5,
+                         max(0, top), bottom - 1)
+            x0, y0 = np.floor(xs).astype(np.int32), np.floor(ys).astype(np.int32)
+            source_x = np.unique(np.concatenate((x0, np.minimum(x0 + 1, right - 1))))
+            source_y = np.unique(np.concatenate((y0, np.minimum(y0 + 1, bottom - 1))))
+            sampled = image[source_y[:, None], source_x[None, :]]
+            map_x, map_y = np.meshgrid(np.searchsorted(source_x, x0).astype(np.float32) + xs - x0.astype(np.float32),
+                                       np.searchsorted(source_y, y0).astype(np.float32) + ys - y0.astype(np.float32))
+            resized = cv2.remap(sampled, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        canvas = np.zeros((1024, 1024, 3), dtype=np.uint8)
+        canvas[:sh, :sw] = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+        blob = np.ascontiguousarray(canvas.transpose(2, 0, 1)[None], dtype=np.float32) / 255
+        if self.line_session is None:
+            self.line_session = ort.InferenceSession(self.full_model_path, self.options,
+                                                     providers=["CPUExecutionProvider"])
+        seg = self.line_session.run(["seg"], {self.line_session.get_inputs()[0].name: blob})[0]
+        probability = seg[0, 0, :sh, :sw]
+        sx, sy = width / sw, height / sh
+        transform = np.float32([[sx / scale, 0, (sx - 1) / (2 * scale)],
+                                [0, sy / scale, (sy - 1) / (2 * scale)]])
+        return cv2.warpAffine(probability, transform, ((width - 1) // scale + 1, (height - 1) // scale + 1),
+                              flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
     def detect(self, image, ownership=False):
         height, width = image.shape[:2]
         if min(height, width) < 4 or max(height, width) > 20000 or height * width > 100_000_000:
@@ -907,6 +945,7 @@ def reconcile_known_regions(regions, known, width, height):
         if not isinstance(text, str) or not text.strip() or len(text) > 4096:
             raise ValueError("Known OCR region text must be a nonempty string of at most 4096 characters.")
         passage_metadata(item)
+        cleaning_reference(item)
         core = (x, y, box_width, box_height)
         guard = (max(0, x - 8), max(0, y - 8),
                  min(width, x + box_width + 8) - max(0, x - 8),
@@ -939,14 +978,40 @@ def reconcile_known_regions(regions, known, width, height):
             item = claimed[index]
             output.append(contain_lettering({**region, "x": item["x"], "y": item["y"], "width": item["width"],
                            "height": item["height"], "text": item["text"],
+                           **cleaning_reference(item),
                            **(passage_metadata(item) if all(region.get(key) == item.get(key) for key in
                                ("passageOrder", "passageCount", "membershipEvidence", "membershipConfidence", "sourceAssociationId"))
                               else passage_metadata(region))}))
         else:
             output.append(region)
     output.extend({"x": item["x"], "y": item["y"], "width": item["width"],
-                   "height": item["height"], "text": item["text"], **passage_metadata(item)} for item in missed)
+                   "height": item["height"], "text": item["text"], **passage_metadata(item),
+                   **cleaning_reference(item)} for item in missed)
     return output, len(claimed) + len(missed)
+
+
+def cleaning_reference(item):
+    reference = item.get('cleaningMaskRef')
+    if reference is None:
+        return {}
+    if not isinstance(reference, str) or re.fullmatch(r'[0-9a-f]{64}', reference) is None:
+        raise ValueError('Invalid cleaning mask reference.')
+    return {'cleaningMaskRef': reference}
+
+
+def protected_regions(value, width, height):
+    if value is None:
+        return ()
+    if not isinstance(value, list) or len(value) > 4096:
+        raise ValueError('Protected regions must be an array with at most 4096 items.')
+    output = []
+    for box in value:
+        if (not isinstance(box, list) or len(box) != 4 or any(type(n) is not int for n in box)
+                or min(box[:2]) < 0 or min(box[2:]) <= 0
+                or box[0] + box[2] > width or box[1] + box[3] > height):
+            raise ValueError('Protected region is outside the image.')
+        output.append(tuple(box))
+    return tuple(output)
 
 
 def passage_metadata(item):
@@ -1884,7 +1949,7 @@ def ownership_crop_key(crop, geometry):
     return digest.digest()
 
 
-def attach_ownership(image, regions, candidates, detector, used=0, stop=None):
+def attach_ownership(image, regions, candidates, detector, used=0, stop=None, cleaning_masks=False):
     from ownership import FRAME_PIXELS, REGION_PIXELS, ownership_mask, touches_edge
     height, width = image.shape[:2]
     cache = getattr(detector, "ownership_cache", None)
@@ -1894,25 +1959,28 @@ def attach_ownership(image, regions, candidates, detector, used=0, stop=None):
         if stop is not None and stop.is_set():
             raise Cancelled()
         region.pop("ownership", None)
+        region.pop('_cleaningMask', None)
         region["maskKind"] = "rect"
         if not str(region.get("text", "")).strip():
             continue
         x, y, w, h = region["letteringBounds"]
         ex, ey, ew, eh = region.get("sourceEvidenceBounds", [region[key] for key in ("x", "y", "width", "height")])
         pad = max(6, int(np.ceil(eh * .15)))
-        left, top = max(0, ex - pad), max(0, ey - pad)
-        right, bottom = min(width, ex + ew + pad), min(height, ey + eh + pad)
-        if min(w, h, right - left, bottom - top) < 3:
+        crop_left, crop_top = max(0, min(ex - pad, x)), max(0, min(ey - pad, y))
+        right, bottom = min(width, max(ex + ew + pad, x + w)), min(height, max(ey + eh + pad, y + h))
+        if min(w, h, right - crop_left, bottom - crop_top) < 3:
             continue
         scale = 1
-        while ((w - 1) // scale + 1) * ((h - 1) // scale + 1) > REGION_PIXELS:
+        while True:
+            # Align the crop grid to the mask without discarding any evidence pixels.
+            left = crop_left - (crop_left - x) % scale
+            top = crop_top - (crop_top - y) % scale
+            if max(((w - 1) // scale + 1) * ((h - 1) // scale + 1),
+                   ((right - left - 1) // scale + 1) * ((bottom - top - 1) // scale + 1)) <= REGION_PIXELS:
+                break
             scale += 1
+        virtual_padding = (left < 0 or top < 0) and (right - left) * (bottom - top) > 8 * 1024 * 1024
         mask_width, mask_height = (w - 1) // scale + 1, (h - 1) // scale + 1
-        if scale > 1:
-            # Large masks sample the existing padded lettering crop; labels never need a native-sized plane.
-            left, top, right, bottom = x, y, x + w, y + h
-        elif (right - left) * (bottom - top) > REGION_PIXELS:
-            continue
         mask_pixels = mask_width * mask_height
         if used + mask_pixels > FRAME_PIXELS:
             continue
@@ -1924,7 +1992,9 @@ def attach_ownership(image, regions, candidates, detector, used=0, stop=None):
             if quad is not None:
                 dx, dy = np.asarray(quad[1]) - np.asarray(quad[0])
                 rotation = float(np.degrees(np.arctan2(dy, dx)))
-            crop = image[top:bottom, left:right]
+            crop = image[max(0, top):bottom, max(0, left):right]
+            if (left < 0 or top < 0) and not virtual_padding:
+                crop = cv2.copyMakeBorder(crop, max(0, -top), 0, max(0, -left), 0, cv2.BORDER_REPLICATE)
             protected = []
             for other in regions:
                 if other is region:
@@ -1933,8 +2003,12 @@ def attach_ownership(image, regions, candidates, detector, used=0, stop=None):
                 if overlap((min(x, left), min(y, top), max(x + w, right) - min(x, left),
                             max(y + h, bottom) - min(y, top)), (ox, oy, ow, oh)) > 0:
                     protected.append((ox, oy, ow, oh))
-            geometry = (crop.shape, x - left, y - top, w, h, scale,
+            geometry = ((bottom - top, right - left, image.shape[2]), x - left, y - top, w, h, scale,
                         sorted((ox - left, oy - top, ow, oh) for ox, oy, ow, oh in protected))
+            if cleaning_masks:
+                geometry += ('seg-cleaning',)
+            if virtual_padding:
+                geometry += (crop.shape,)
             key = ownership_crop_key(crop, geometry)
             if key in cache:
                 detector.ownership_cache_hits = getattr(detector, "ownership_cache_hits", 0) + 1
@@ -1942,47 +2016,78 @@ def attach_ownership(image, regions, candidates, detector, used=0, stop=None):
                 if png is not None:
                     region["ownership"] = {"png": png, "scale": scale}
                     region["maskKind"] = "glyph"
+                if cleaning_masks and len(cache[key])>2 and cache[key][2] is not None:
+                    region['_cleaningMask'] = {'png': cache[key][2], 'scale': scale}
+                    region['maskKind'] = 'seg'
                 continue
-            frame = getattr(detector, "frame_segmentation", None)
-            if frame is None:
-                continue
-            probability, frame_width, frame_height = frame
-            if (frame_width, frame_height) != (width, height):
-                continue
-            scale_x, scale_y = width / probability.shape[1], height / probability.shape[0]
-            transform = np.float32([[scale_x / scale, 0, ((scale_x - 1) / 2 - left) / scale],
-                                    [0, scale_y / scale, ((scale_y - 1) / 2 - top) / scale]])
-            crop = crop[::scale, ::scale]
-            probability = cv2.warpAffine(probability, transform, (crop.shape[1], crop.shape[0]),
-                                         flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            crop_segment = getattr(detector, "ownership_crop_segmentation", None)
+            if crop_segment is not None:
+                probability = (crop_segment(image, scale, (left, top, right, bottom)) if virtual_padding
+                               else crop_segment(crop, scale))
+            else:
+                # Lightweight detector doubles may supply a precomputed frame plane.
+                frame = getattr(detector, "frame_segmentation", None)
+                if frame is None:
+                    continue
+                probability, frame_width, frame_height = frame
+                if (frame_width, frame_height) != (width, height):
+                    continue
+                scale_x, scale_y = width / probability.shape[1], height / probability.shape[0]
+                transform = np.float32([[scale_x / scale, 0, ((scale_x - 1) / 2 - left) / scale],
+                                        [0, scale_y / scale, ((scale_y - 1) / 2 - top) / scale]])
+                probability = cv2.warpAffine(probability, transform,
+                                             ((right - left - 1) // scale + 1, (bottom - top - 1) // scale + 1),
+                                             flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            if virtual_padding:
+                xs = np.clip(np.arange(left, right, scale), 0, width - 1)
+                ys = np.clip(np.arange(top, bottom, scale), 0, height - 1)
+                crop = image[ys[:, None], xs[None, :]]
+            else:
+                crop = crop[::scale, ::scale]
+            protected_plane = np.zeros(probability.shape, np.uint8) if cleaning_masks else None
             for ox, oy, ow, oh in protected:
-                probability[max(0, (oy - top) // scale):max(0, (oy + oh - top + scale - 1) // scale),
-                            max(0, (ox - left) // scale):max(0, (ox + ow - left + scale - 1) // scale)] = 0
+                sy=slice(max(0, (oy - top) // scale),max(0, (oy + oh - top + scale - 1) // scale))
+                sx=slice(max(0, (ox - left) // scale),max(0, (ox + ow - left + scale - 1) // scale))
+                probability[sy,sx] = 0
+                if protected_plane is not None: protected_plane[sy,sx] = 1
             if len(cache) >= 128 or sum(entry[0] for entry in cache.values()) + mask_pixels > FRAME_PIXELS:
                 cache.clear()
-            cache[key] = (mask_pixels, None)
+            seg_png = None
+            if cleaning_masks:
+                from cleaning import segmentation_mask
+                mx, my = (x - left) // scale, (y - top) // scale
+                mx1, my1 = mx + mask_width, my + mask_height
+                seg = segmentation_mask(crop[my:my1,mx:mx1], probability[my:my1,mx:mx1],
+                                        protected_plane[my:my1,mx:mx1], scale)
+                if seg is not None:
+                    encoded, png = cv2.imencode('.png', seg)
+                    if encoded:
+                        seg_png = base64.b64encode(png).decode('ascii')
+                        region['_cleaningMask'] = {'png': seg_png, 'scale': scale}
+                        region['maskKind'] = 'seg'
+            cache[key] = (mask_pixels, None, seg_png)
             layers = ownership_mask(crop, probability)
             if layers is None:
                 continue
-            ys, xs = np.nonzero(layers)
-            if not len(xs) or xs.min() * scale + left <= x or xs.max() * scale + left >= x + w - 1 or ys.min() * scale + top <= y or ys.max() * scale + top >= y + h - 1:
-                continue
-            if scale > 1:
-                mask = layers
-            else:
-                mask = np.zeros((h, w), np.uint8)
-                x0, y0, x1, y1 = max(x, left), max(y, top), min(x + w, right), min(y + h, bottom)
-                mask[y0-y:y1-y, x0-x:x1-x] = layers[y0-top:y1-top, x0-left:x1-left]
-            if touches_edge(mask):
+            mx, my = (x - left) // scale, (y - top) // scale
+            mx1, my1 = mx + mask_width, my + mask_height
+            mask = layers[my:my1, mx:mx1].copy()
+            # Distant support in the context is harmless; support on either side of
+            # this mask's edge makes ownership of the cut uncertain.
+            x0, x1 = max(0, mx - 1), min(layers.shape[1], mx1 + 1)
+            y0, y1 = max(0, my - 1), min(layers.shape[0], my1 + 1)
+            if (mask.shape != (mask_height, mask_width) or not mask.any() or touches_edge(mask)
+                    or layers[y0:my, x0:x1].any() or layers[my1:y1, x0:x1].any()
+                    or layers[y0:y1, x0:mx].any() or layers[y0:y1, mx1:x1].any()):
                 continue
             for ox, oy, ow, oh in protected:
                 mask[max(0, (oy-y) // scale):max(0, (oy+oh-y+scale-1) // scale),
                      max(0, (ox-x) // scale):max(0, (ox+ow-x+scale-1) // scale)] = 5
             encoded, png = cv2.imencode(".png", mask)
             if encoded:
-                cache[key] = (mask_pixels, base64.b64encode(png).decode("ascii"))
+                cache[key] = (mask_pixels, base64.b64encode(png).decode("ascii"), seg_png)
                 region["ownership"] = {"png": cache[key][1], "scale": scale}
-                region["maskKind"] = "glyph"
+                region["maskKind"] = "seg" if seg_png is not None else "glyph"
         except Exception as error:
             cache.pop(key, None)
             print(f"Ownership unavailable; keeping recognized text: {error}", file=sys.stderr, flush=True)
@@ -1992,31 +2097,65 @@ def attach_ownership(image, regions, candidates, detector, used=0, stop=None):
     return used
 
 
-def attach_inpainting(image, regions, inpainter, cache, stop=None):
+def attach_inpainting(image, regions, inpainter, cache, stop=None, mask_cache=None, protected=(), diagnostics=False):
     """Rebuilds the art under recognized lettering that sits over art and attaches it to the region as a PNG patch
     covering the box and a margin for the lettering's outline. Repeated pixels (a scrolled page) reuse earlier patches."""
     if inpainter is None:
         return
-    for region in regions:
+    from cleaning import plan, MAX_VIEW_TILES, AllocationLimit
+    remaining_tiles = MAX_VIEW_TILES
+    def check():
         if stop is not None and stop.is_set():
             raise Cancelled()
+    for region in regions:
+        check()
         if not str(region.get("text", "")).strip():
             continue
         box = patch_box(region)
-        if not region.get("needsPatch", over_art(image, *box)):
+        if not (region['needsPatch'] if 'needsPatch' in region else over_art(image, *box)):
             continue
-        key = hashlib.sha1(np.ascontiguousarray(image[max(0, box[1]):box[1] + box[3], max(0, box[0]):box[0] + box[2]]).tobytes()
-                           + repr(box[2:]).encode()).hexdigest()
         try:
+            resolved = mask_cache.resolve(image, region, check) if mask_cache is not None else None
+            others = protected + tuple(tuple(other[key] for key in ('x', 'y', 'width', 'height'))
+                                       for other in regions if other is not region)
+            labels, scale, kind = resolved or (None, 1, 'rect')
+            # The worker has neither clean ground truth nor a protected-art plane;
+            # segmentation alone cannot prove it is safer than the rectangle.
+            unverified_seg = kind == 'seg'
+            if unverified_seg:
+                labels, scale, kind = None, 1, 'rect'
+            proposal = plan(image, box, labels, scale, protected=others, mask_kind=kind,
+                            remaining_tiles=remaining_tiles, check=check)
+            if proposal is None:
+                continue
+            if unverified_seg:
+                proposal.fallback = 'seg-unverified'
+            key = proposal.key(image, check)
+            hit = key in cache
             if key not in cache:
-                if len(cache) >= 512:
+                # The old fake generator boundary remains valid; real Inpainter supports the planned path.
+                patches = [inpainter.clean_patch(image, proposal, check)] if hasattr(inpainter, 'clean_patch') else inpainter.patches(image, [box])
+                check()
+                remaining_tiles -= len(proposal.tiles)
+                cached = None if not patches else (patches[0][0] - proposal.box[0], patches[0][1] - proposal.box[1],
+                                                   base64.b64encode(cv2.imencode(".png", patches[0][2])[1]).decode("ascii"))
+                # Keep the existing entry cap and additionally bound encoded patch memory.
+                if len(cache) >= 512 or sum(len(item[2]) for item in cache.values() if item is not None) + (0 if cached is None else len(cached[2])) > 67_108_864:
                     cache.clear()
-                patches = inpainter.patches(image, [box])
-                cache[key] = None if not patches else (patches[0][0] - box[0], patches[0][1] - box[1],
-                                                        base64.b64encode(cv2.imencode(".png", patches[0][2])[1]).decode("ascii"))
+                cache[key] = cached
             if cache[key] is not None:
                 dx, dy, png = cache[key]
-                region["inpaint"] = {"x": box[0] + dx, "y": box[1] + dy, "png": png}
+                region["inpaint"] = {"x": proposal.box[0] + dx, "y": proposal.box[1] + dy, "png": png}
+                region['cleaning'] = proposal.diagnostics(image, diagnostics)
+                if diagnostics:
+                    region['cleaning']['cacheHit'] = hit
+                region['maskKind'] = proposal.kind
+        except Cancelled:
+            raise
+        except AllocationLimit as error:
+            region["patchMissing"] = "inference-failed"
+            if diagnostics:
+                region['cleaningFailure'] = str(error)
         except Exception:
             region["patchMissing"] = "inference-failed"
 
@@ -2026,10 +2165,12 @@ class Inpainting:
         self.model_path, self.device, self.stop = Path(model_path), device, stop
         self.model, self.failure, self.cache = None, None, {}
 
-    def finish(self, image, regions, enabled):
+    def finish(self, image, regions, enabled, mask_cache=None, protected=(), diagnostics=False):
         for region in regions:
             region.pop("inpaint", None)
             region.pop("patchMissing", None)
+            region.pop('cleaning', None)
+            region.pop('cleaningFailure', None)
         reason = "disabled"
         if enabled:
             if self.stop.is_set():
@@ -2046,7 +2187,8 @@ class Inpainting:
                         self.failure = reason = "load-failed"
             if self.model is not None:
                 try:
-                    attach_inpainting(image, regions, self.model, self.cache, self.stop)
+                    attach_inpainting(image, regions, self.model, self.cache, self.stop,
+                                      mask_cache, protected, diagnostics)
                 finally:
                     torch = sys.modules.get("torch")
                     if torch is not None and torch.cuda.is_initialized():
@@ -2103,11 +2245,13 @@ def serve(requests, emit, handle, inpainting):
 
 
 def process_image(image, language, known, detector, get_recognizer, progress=False, emit=None, finish=None, stop=None,
-                  inpaint_only=False, ownership=False):
+                  inpaint_only=False, ownership=False, cleaning_masks=False):
     if type(inpaint_only) is not bool:
         raise ValueError("Inpaint-only must be a boolean.")
     if type(ownership) is not bool:
         raise ValueError("Ownership must be a boolean.")
+    if type(cleaning_masks) is not bool:
+        raise ValueError('Cleaning masks must be a boolean.')
     detector.ownership_cache_hits = 0
     ownership_seconds = 0
     ownership_used = 0
@@ -2115,7 +2259,19 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
     def attach(candidates):
         nonlocal ownership_seconds, ownership_used
         started = time.perf_counter()
-        ownership_used = attach_ownership(image, regions, candidates, detector, ownership_used, stop)
+        ownership_used = attach_ownership(image, regions, candidates, detector, ownership_used, stop, cleaning_masks)
+        if cleaning_masks:
+            from cleaning import MaskCache
+            if not hasattr(detector, 'cleaning_cache'):
+                detector.cleaning_cache = MaskCache()
+            for region in candidates:
+                if '_cleaningMask' in region:
+                    reference = detector.cleaning_cache.remember(image, region, region['_cleaningMask'], kind='seg')
+                    if reference is not None:
+                        region['cleaningMaskRef'] = reference
+                region.pop('_cleaningMask', None)
+                if not ownership:
+                    region.pop('ownership', None)
         ownership_seconds += time.perf_counter() - started
 
     def complete():
@@ -2130,7 +2286,7 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
 
     regions = []
     if not inpaint_only:
-        regions = detector.detect(image, ownership=True) if ownership else detector.detect(image)
+        regions = detector.detect(image, ownership=True) if ownership or cleaning_masks else detector.detect(image)
         if language == "ja":
             regions = split_chart_regions(image, regions)
             regions = visual_regions(image, regions)
@@ -2139,7 +2295,7 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
     regions, reused = reconcile_known_regions(regions, known, width, height)
     validate_passages(regions)
     classify_patch_need(image, regions)
-    if ownership:
+    if ownership or cleaning_masks:
         attach([region for region in regions if "text" in region])
     if progress and not inpaint_only:
         detected = [{**region, "vertical": region.get(
@@ -2171,9 +2327,11 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
                 text = "".join(parts) if all(part.strip() for part in parts) else ""
                 if text.strip():
                     region["text"] = text
-                    if ownership:
+                    if ownership or cleaning_masks:
                         attach([region])
                     item = {"index": index, "text": text}
+                    if 'cleaningMaskRef' in region:
+                        item['cleaningMaskRef'] = region['cleaningMaskRef']
                     if "ownership" in region:
                         item.update(ownership=region["ownership"], letteringBounds=region["letteringBounds"],
                                     vertical=region.get("vertical", bool(region["height"] > region["width"] * .8)))
@@ -2237,9 +2395,15 @@ def main():
                 raise ValueError("Unsupported comic language.")
             progress = request_progress(request)
             inpaint, inpaint_only = request_inpainting(request)
+            protection = protected_regions(request.get('protectedRegions'), image.shape[1], image.shape[0])
+            diagnostics = request.get('cleaningDiagnostics', False)
+            if type(diagnostics) is not bool:
+                raise ValueError('Cleaning diagnostics must be a boolean.')
+            def finish(page, items):
+                inpainting.finish(page, items, inpaint, getattr(detector, 'cleaning_cache', None), protection, diagnostics)
             reply = process_image(image, language, request.get("known"), detector, get_recognizer,
-                                  progress, emit, partial(inpainting.finish, enabled=inpaint), stop, inpaint_only,
-                                  request.get("ownership", False))
+                                  progress, emit, finish, stop, inpaint_only,
+                                  request.get("ownership", False), request.get('cleaningMasks', False))
             if request.get("warm") is True and language == "ja":
                 # Session start: load the recognizer and run it once so the first page skips model and kernel setup.
                 from PIL import Image

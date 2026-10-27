@@ -1,6 +1,7 @@
 """Torch-free ONNX Runtime backend for the pinned manga-ocr model."""
 
 import ctypes
+from contextlib import redirect_stdout
 import json
 import os
 from pathlib import Path
@@ -103,7 +104,9 @@ class OnnxMangaRecognizer:
             os.environ["PATH"] = dll_path + os.pathsep + current_path
         self.dll_directories.append(os.add_dll_directory(dll_path))
         if hasattr(ort, "preload_dlls"):
-            ort.preload_dlls(cuda=True, cudnn=False, directory=dll_path)
+            # ONNX Runtime prints preload diagnostics; stdout is the worker's JSON protocol.
+            with redirect_stdout(sys.stderr):
+                ort.preload_dlls(cuda=True, cudnn=False, directory=dll_path)
         self.cudnn_dll = ctypes.WinDLL(str(torch_dlls / "cudnn64_9.dll"))
 
     def _open_sessions(self, providers):

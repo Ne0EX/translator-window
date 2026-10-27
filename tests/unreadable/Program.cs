@@ -62,6 +62,8 @@ internal static class Program
             "A giant detector block plus small extras must still try the Japanese contents-column fallback.");
         string output = Path.Combine(root, "artifacts/unreadable-check");
         Directory.CreateDirectory(output);
+        await CleaningTransportChecks.Run(root, output);
+        await CheckLatinRecognition(root, output);
         await CheckDeferredInpainting(root, output);
         string transportMarker = Path.Combine(output, "ui-returned.marker");
         File.Delete(transportMarker);
@@ -520,6 +522,52 @@ for line in sys.stdin:
         Console.WriteLine("PASS: mapped BGRA transport and progressive OCR preserve protocol alignment, drain canceled callback failures on the same worker, reject malformed progress, release mappings, retain unreadable source bounds, keep rejected patches region-local, and record acknowledged or failed worker shutdowns. "
             + (visual ? "The test-owned desktop overlay rendered ready captions only; no GPU used."
                 : "No desktop or GPU used."));
+    }
+
+    private static async Task CheckLatinRecognition(string root, string output)
+    {
+        string worker = Path.Combine(output, "latin_worker.py"), requests = worker + ".requests";
+        File.Delete(requests);
+        File.WriteAllText(worker, $$"""
+import json, sys
+requests = {{JsonSerializer.Serialize(requests)}}
+texts = ['Kineingotame_Nokichoneが', 'Bobが来た', '行く']
+for line in sys.stdin:
+    request = json.loads(line)
+    with open(requests, 'a', encoding='utf-8') as log: log.write(json.dumps(request) + '\n')
+    rows = [dict(x=10+i*80, y=10, width=50, height=30, vertical=False, text=text,
+                 textCompleteness='Complete', membershipEvidence='IndependentDetection', membershipConfidence='Confirmed',
+                 needsPatch=True, letteringBounds=[8+i*80,8,54,34], patchMissing='disabled') for i,text in enumerate(texts)]
+    if request.get('inpaintOnly'):
+        rows = [dict(row, patchMissing='not-produced') for row in rows if any(row['text'] == known['text'] for known in request['known'])]
+    elif request.get('progress'):
+        print(json.dumps({'detected': [{key:value for key,value in row.items() if key not in ('text','patchMissing')} for row in rows]}), flush=True)
+        print(json.dumps({'recognized': [dict(index=i,text=text) for i,text in enumerate(texts)]}), flush=True)
+    print(json.dumps({'regions':rows, 'reused':0}), flush=True)
+""");
+        using var bitmap = new Bitmap(360, 240, PixelFormat.Format32bppArgb);
+        using var ocr = new SpatialOcr(Path.Combine(root, "models/tessdata"), Path.Combine(root, ".venv/Scripts/python.exe"),
+            worker, worker, new ReadingSessionOptions(true, true));
+        IReadOnlyList<TextRegion>? progress = null;
+        var result = await ocr.RecognizeTextFrameAsync(bitmap, "ja-comic", CancellationToken.None, Array.Empty<TextRegion>(),
+            regions => { progress = regions; return Task.CompletedTask; });
+        Require(progress is not null && progress.Select(region => region.LatinDisposition)
+                .SequenceEqual(new string?[] { "latin-kept", "latin-mixed", null })
+            && result.Regions.Select(region => region.LatinDisposition).SequenceEqual(progress.Select(region => region.LatinDisposition)),
+            "Live/replay recognition must classify both progressive and final results before translation.");
+        var kept = new[] { result.Regions[0] };
+        int before = File.ReadAllLines(requests).Length;
+        Require(ReferenceEquals(kept, await ocr.InpaintFrameAsync(bitmap, kept, CancellationToken.None))
+            && File.ReadAllLines(requests).Length == before, "A kept region never requests or loads cleaning work.");
+        var painted = await ocr.InpaintFrameAsync(bitmap, result.Regions, CancellationToken.None);
+        using var requested = JsonDocument.Parse(File.ReadAllLines(requests)[^1]);
+        Require(requested.RootElement.GetProperty("known").EnumerateArray().Select(region => region.GetProperty("text").GetString())
+                .SequenceEqual(new[] { "Bobが来た", "行く" })
+            && painted[0] == result.Regions[0], "Cleaning requests only Japanese/mixed regions and preserves the kept owner.");
+        var english = await ocr.RecognizeTextFrameAsync(bitmap, "en-comic", CancellationToken.None, Array.Empty<TextRegion>());
+        Require(english.Regions.All(region => region.Disposition == SourceTextDisposition.None),
+            "The shared recognition boundary leaves non-Japanese processing unchanged.");
+        Console.WriteLine("PASS: literal Latin recognition progress/final, unchanged non-Japanese processing, and zero kept-region cleaning requests.");
     }
 
     private static async Task CheckDeferredInpainting(string root, string output)

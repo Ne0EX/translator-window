@@ -42,7 +42,14 @@ internal static partial class Program
         try
         {
             _reading = args.Contains("--reading") ? ParseReading(Value(args, "--reading") ?? "") : null;
+            if (args.Contains("--cleaning-replay-self-check")) { VerifyFrozenCleaningIdentity(); return 0; }
+            if (Value(args, "--cleaning-replay") is { } cleaningInput) { RunCleaningReplay(args, cleaningInput); return 0; }
             if (Value(args, "--layout-bench") is { } savedViews) { RunLayoutBench(args, savedViews); return 0; }
+            if (Value(args, "--write-fit-proof") is { } fitInputs)
+            {
+                WriteFitProof(fitInputs, Value(args, "--fit-proof-out") ?? throw new ArgumentException("--fit-proof-out is required."));
+                return 0;
+            }
             if (args.Contains("--layout-continuity-only")) { VerifySizeContinuity(); return 0; }
             if (Value(args, "--fixed-stack-export") is { } stackExport)
             {
@@ -97,6 +104,7 @@ internal static partial class Program
             _inspectPaintedBounds = args.Contains("--painted-bounds");
             if (args.Contains("--placement-footprint-check"))
             {
+                VerifyGlyphGeometryMeasurements();
                 VerifyPlacementFootprints();
                 VerifyPlacementNegatives();
                 return 0;
@@ -431,6 +439,78 @@ internal static partial class Program
                 Require(assessed.Outcomes[0] is { CoverKind: "erased", CoverReason: "display" }
                     && assessed.RenderHash == first.RenderHash,
                     "A qualified display-band rebuild must survive the worker's art-patch assessment.");
+                // A delivered patch stays usable when protecting a neighbour clips the core.
+                using var sourceStream = new MemoryStream();
+                var encoder = new PngBitmapEncoder();
+                encoder.Frames.Add(BitmapFrame.Create(frame));
+                encoder.Save(sourceStream);
+                sourceStream.Position = 0;
+                using var page = new Drawing.Bitmap(sourceStream);
+                using var patch = new Drawing.Bitmap(572, 102);
+                using (var graphics = Drawing.Graphics.FromImage(patch)) graphics.Clear(Drawing.Color.FromArgb(10, 200, 30));
+                using var patchStream = new MemoryStream();
+                patch.Save(patchStream, ImageFormat.Png);
+                using var payload = JsonDocument.Parse(JsonSerializer.Serialize(new {
+                    x = 214, y = 194, png = Convert.ToBase64String(patchStream.ToArray()) }));
+                InpaintedArt.Clear();
+                var art = InpaintedArt.Accept(page, new Drawing.Rectangle(214, 194, 572, 102), payload.RootElement);
+                Require(art is PatchState.Delivered, "The display patch fixture must be valid.");
+                var overlapping = fixture with { LocalHeadings = null, SourceInkPoints = null,
+                    Regions = new[] { fixture.Regions[0], fixture.Regions[1] with { Translation = "" },
+                        new RegionFixture("protected", new Box(760, 195, 35, 10), "pending", "") } };
+                var overlappingRegions = assessedRegions.Select((region, index) => index == 0
+                    ? region with { Cover = RegionCover.Single(new CoverPart(new(0, 0, 560, 90),
+                        new(-6, -6, 572, 102), art)) } : region).Concat(new[] {
+                        new TextRegion("pending", new Drawing.Rectangle(760, 195, 35, 10)) }).ToArray();
+                var clipped = Replay(overlapping, frame, allowMissing: true, allowLayoutRejection: true,
+                    observedRegions: overlappingRegions, reading: new ReadingSessionOptions(true, true));
+                Require(clipped.Outcomes[0] is { CoverKind: "inpainted", CoverComplete: false },
+                    "A clipped delivered display patch must remain inpainted and report incomplete coverage.");
+                var clippedCover = clipped.Items.Single(item => item.Kind == "cover" && item.RegionId == "headline");
+                Require(clippedCover.Bounds == new Box(214, 194, 572, 102),
+                    $"Display patch must retain its safe extent; got {clippedCover.Bounds}.");
+                int protectedPixel = (202 * fixture.Width + 765) * 4;
+                Require(Pixels(frame).AsSpan(protectedPixel, 4).SequenceEqual(Pixels(clipped.Rendered).AsSpan(protectedPixel, 4)),
+                    "A protected overlapping source pixel must remain unchanged.");
+                int retainedPixel = (220 * fixture.Width + 765) * 4;
+                Require(Pixels(clipped.Rendered).AsSpan(retainedPixel, 4).SequenceEqual(new byte[] { 30, 200, 10, 255 }),
+                    "The safe patch below a shallow protected corner must remain visible.");
+                InpaintedArt.Clear();
+                // A neighbouring display's qualified halo extends beyond its OCR rectangle.
+                var bandPixels = Pixels(frame);
+                var otherBand = new Drawing.Rectangle(786, 195, 120, 20);
+                Paint(bandPixels, fixture.Width, fixture.Height, otherBand, (_, _) => ((byte)250, (byte)40, (byte)85));
+                for (int x = 790; x < 904; x += 8)
+                    Paint(bandPixels, fixture.Width, fixture.Height, new Drawing.Rectangle(x, 200, 3, 10),
+                        (_, _) => ((byte)255, (byte)235, (byte)50));
+                var qualified = DisplayLettering.TryCreate(bandPixels, fixture.Width, fixture.Height, otherBand, CancellationToken.None);
+                Require(qualified is not null && qualified.Cover.FootprintBounds == new Drawing.Rectangle(784, 193, 124, 24),
+                    "The neighbouring band has a qualified footprint extending two pixels beyond its OCR bounds.");
+                var bandFrame = BitmapSource.Create(fixture.Width, fixture.Height, fixture.Dpi, fixture.Dpi,
+                    PixelFormats.Bgra32, null, bandPixels, fixture.Width * 4);
+                bandFrame.Freeze();
+                using var bandStream = new MemoryStream();
+                var bandEncoder = new PngBitmapEncoder();
+                bandEncoder.Frames.Add(BitmapFrame.Create(bandFrame));
+                bandEncoder.Save(bandStream);
+                bandStream.Position = 0;
+                using var bandPage = new Drawing.Bitmap(bandStream);
+                var bandArt = InpaintedArt.Accept(bandPage, new Drawing.Rectangle(214, 194, 572, 102), payload.RootElement);
+                Require(bandArt is PatchState.Delivered, "The neighbouring-band patch fixture must be valid.");
+                var bands = fixture with { LocalHeadings = null, SourceInkPoints = null,
+                    Regions = new[] { fixture.Regions[0], fixture.Regions[1] with { Bounds = new Box(786, 195, 120, 20), Translation = "" } } };
+                var bandRegions = new[] { assessedRegions[0] with { Cover = RegionCover.Single(
+                    new CoverPart(new(0, 0, 560, 90), new(-6, -6, 572, 102), bandArt)) },
+                    assessedRegions[1] with { Bounds = otherBand } };
+                var bandResult = Replay(bands, bandFrame, allowMissing: true, allowLayoutRejection: true,
+                    observedRegions: bandRegions, reading: new ReadingSessionOptions(true, true));
+                var bandCover = bandResult.Items.Single(item => item.Kind == "cover" && item.RegionId == "headline");
+                Require(bandCover.Bounds == new Box(214, 194, 572, 102),
+                    $"The display patch must retain its safe extent beside a qualified halo; got {bandCover.Bounds}.");
+                int protectedHalo = (200 * fixture.Width + 785) * 4;
+                Require(bandPixels.AsSpan(protectedHalo, 4).SequenceEqual(Pixels(bandResult.Rendered).AsSpan(protectedHalo, 4)),
+                    "A qualified neighbouring display's halo outside its OCR rectangle must remain unchanged.");
+                InpaintedArt.Clear();
                 int halo = (196 * fixture.Width + 333) * 4;
                 Require(Pixels(first.Rendered)[halo + 1] > 220,
                     "Heading cover must remove the old red glyph halo beyond the detection rectangle.");
@@ -1889,6 +1969,10 @@ internal static partial class Program
         using var cancellation = new CancellationTokenSource(TimeSpan.FromMinutes(5));
         using var ownedOcr = sharedOcr is null ? CreateProcessingOcr(root) : null;
         var ocr = sharedOcr ?? ownedOcr!;
+        ocr.CleaningDiagnostics = diagnostics is not null && ocr.Reading.Inpainting ? response => {
+            Directory.CreateDirectory(diagnostics);
+            File.WriteAllText(Path.Combine(diagnostics, input.Id + ".cleaning-worker.json"), response);
+        } : null;
         Box[]? detected = null;
         IReadOnlyList<TextRegion> regions;
         _processingMeasurement?.Begin("ocr-call");
@@ -1966,7 +2050,9 @@ internal static partial class Program
             region.TextCompleteness, region.ContainerCompleteness, region.MembershipEvidence, region.MembershipConfidence, region.SourceAssociationId,
             region.SourceEvidenceBounds is { } evidence ? Box.From(evidence) : null,
             region.Cover.Parts.Select(part => new CoverPartFixture(Box.From(part.Core), Box.From(part.Lettering),
-                part.Patch.GetType().Name, part.Patch is PatchState.Missing missing ? missing.Reason.ToString() : null)).ToArray())).ToArray();
+                part.Patch.GetType().Name, part.Patch is PatchState.Missing missing ? missing.Reason.ToString() : null,
+                part.CleaningMaskRef, part.Cleaning)).ToArray(),
+            region.LatinDisposition)).ToArray();
         var fixture = new ReplayCase(input.Id, "complete-processing", bitmap.Width, bitmap.Height, input.Dpi,
             input.Zoom, input.SourceLanguage, input.TargetLanguage, "local-capture",
             processingRegions, Array.Empty<ContainerFixture>(), input.ProtectedArtwork,
@@ -1977,6 +2063,8 @@ internal static partial class Program
         var placementTrace = diagnostics is null ? null : new List<string>();
         _processingMeasurement?.Begin("replay-call");
         var layoutClock = System.Diagnostics.Stopwatch.StartNew();
+        _coverOnlyPath = diagnostics is not null && ocr.Reading.Inpainting
+            ? Path.Combine(diagnostics, input.Id + ".cover-only.png") : null;
         try { result = Replay(fixture, frame, canonical: canonical, observedRegions: regions,
             placementTrace: placementTrace is null ? null : placementTrace.Add); _processingMeasurement?.End("replay-call", true); }
         catch (SubtitleLayoutException error)
@@ -1989,6 +2077,8 @@ internal static partial class Program
         }
         finally
         {
+            _coverOnlyPath = null;
+            ocr.CleaningDiagnostics = null;
             if (placementTrace is not null)
                 File.WriteAllLines(Path.Combine(diagnostics!, input.Id + ".placement-trace.txt"), placementTrace);
         }
@@ -2230,6 +2320,12 @@ internal static partial class Program
             }
             // The saved-view benchmark needs the live layout and digest, without another full-resolution raster.
             if (layoutMeasured is not null) return new ReplayResult(items, "", frame, outcomes);
+            if (_coverOnlyPath is not null)
+            {
+                var covers = Enumerable.Range(0, items.Length).Where(index => items[index].Kind == "cover").ToArray();
+                SavePng(RenderCapturedView(frame, covers.Select(index => visuals[index]).ToArray(),
+                    covers.Select(index => items[index]).ToArray(), fixture.Width, fixture.Height), _coverOnlyPath);
+            }
             var rendered = RenderCapturedView(frame, visuals, items, fixture.Width, fixture.Height);
             if (pendingRegionIndex is not null)
             {
@@ -2686,8 +2782,10 @@ internal static partial class Program
         SourceCompleteness TextCompleteness = SourceCompleteness.Complete, SourceCompleteness ContainerCompleteness = SourceCompleteness.Unknown,
         PassageMembershipEvidence MembershipEvidence = PassageMembershipEvidence.SourceAnnotation,
         PassageMembershipConfidence MembershipConfidence = PassageMembershipConfidence.Confirmed, string? SourceAssociationId = null, Box? SourceEvidenceBounds = null,
-        CoverPartFixture[]? CoverParts = null);
-    private sealed record CoverPartFixture(Box Core, Box Lettering, string PatchState, string? Failure);
+        CoverPartFixture[]? CoverParts = null, string? LatinDisposition = null);
+    private static string? _coverOnlyPath;
+    private sealed record CoverPartFixture(Box Core, Box Lettering, string PatchState, string? Failure,
+        string? CleaningMaskRef = null, CleaningInfo? Cleaning = null);
     private sealed record ContainerFixture(string RegionId, Box Bounds, bool RequireCaptionInside = false);
     private sealed record ProtectedFixture(string Id, Box Bounds);
     private sealed record PassageFixture(string Id, string SourceText, string? RegionId, string ExpectedStage, Box? Bounds = null);
@@ -2720,7 +2818,8 @@ internal static partial class Program
         IReadOnlyList<CaptionOutcome> Outcomes, IReadOnlyList<SceneItem>? PendingItems = null);
     private sealed record SceneItem(string Kind, string? RegionId, Box Bounds, string? Text, string[] Lines,
         string Typeface, string FontWeight, double FontSize, string Foreground, string Background,
-        string? FallbackReason, Box? PaintedBounds = null, string? Treatment = null, string? Effect = null, string? Outline = null)
+        string? FallbackReason, Box? PaintedBounds = null, string? Treatment = null, string? Effect = null, string? Outline = null,
+        GlyphGeometry? GlyphGeometry = null)
     {
         public static SceneItem From(Border border, ReplayCase fixture, Drawing.Rectangle capture,
             Drawing.Rectangle desktop, Matrix transform)
@@ -2742,7 +2841,109 @@ internal static partial class Program
                 text?.FontFamily.Source ?? "", text?.FontWeight.ToString() ?? "", text?.FontSize ?? 0,
                 text?.Foreground?.ToString() ?? "", border.Background?.ToString() ?? "", fallback,
                 _inspectPaintedBounds ? PaintedBoundsFor(border, bounds) : null, string.IsNullOrEmpty(border.Uid) ? null : border.Uid,
-                text?.Effect?.GetType().Name, text is OutlinedTextBlock { StrokeWidth: > 0 } outlined ? outlined.Stroke?.ToString() : null);
+                text?.Effect?.GetType().Name, text is OutlinedTextBlock { StrokeWidth: > 0 } outlined ? outlined.Stroke?.ToString() : null,
+                text is OutlinedTextBlock fitted && fitted.Tag is DisplayFit fit ? GlyphGeometryFor(fitted, border, bounds, transform, fit) : null);
         }
+    }
+
+    private sealed record HardFootprint(double X, double Y, double Width, double Height, double AngleDeg);
+    private sealed record GlyphGeometry(HardFootprint HardFootprint, double LetterHeightPx, bool ClippedMarks,
+        double PageBodyFontSize, bool FitLimited, double? CapturePixelsPerDip = null);
+    private static GlyphGeometry GlyphGeometryFor(OutlinedTextBlock text, Border border, Box box, Matrix scale, DisplayFit fit)
+    {
+        Rect hard = text.HardLetteringBounds();
+        GeneralTransform actual = text.TransformToAncestor(border);
+        Point origin = actual.Transform(new Point()), x = actual.Transform(new Point(1, 0)), y = actual.Transform(new Point(0, 1));
+        var matrix = new Matrix(x.X - origin.X, x.Y - origin.Y, y.X - origin.X, y.Y - origin.Y, origin.X, origin.Y);
+        Geometry fill = text.BuildTextGeometry();
+        if (Environment.GetEnvironmentVariable("T19_FIT_TRACE") == "1")
+        {
+            double ppd = VisualTreeHelper.GetDpi(text).PixelsPerDip;
+            var typeface = new Typeface(text.FontFamily, text.FontStyle, text.FontWeight, text.FontStretch);
+            var native = new FormattedText(text.Text.Replace("\r", ""), text.Language.GetEquivalentCulture(),
+                text.FlowDirection, typeface, text.FontSize, text.Foreground, ppd) {
+                TextAlignment = text.TextAlignment,
+                MaxTextWidth = Math.Max(1, text.ActualWidth - text.Padding.Left - text.Padding.Right),
+                LineHeight = text.LineHeight
+            };
+            var nominal = new FormattedText(text.Text.Replace("\r", ""), text.Language.GetEquivalentCulture(),
+                text.FlowDirection, typeface, 100, Brushes.Black, 1) { LineHeight = 105 };
+            Console.WriteLine("T19-FIT-TRACE " + JsonSerializer.Serialize(new {
+                text.Text, RenderFontSize = text.FontSize, PixelsPerDip = ppd, text.ActualWidth, text.ActualHeight,
+                text.Padding, SlotWidth = native.MaxTextWidth, NominalAdvance = nominal.WidthIncludingTrailingWhitespace,
+                OriginBounds = native.BuildGeometry(new Point()).Bounds,
+                PaddedBounds = native.BuildGeometry(new Point(text.Padding.Left, text.Padding.Top)).Bounds,
+                FillBounds = fill.Bounds, HardBounds = hard, fit.Ink, fit.Width, fit.Height, FitFontSize = fit.FontSize,
+                fit.PadLeft, fit.PadTop, fit.PadRight, fit.PadBottom, fit.Compression, Box = box
+            }));
+        }
+        var inBorder = new GeometryGroup { Transform = new MatrixTransform(matrix) };
+        inBorder.Children.Add(fill);
+        // A layout clip can fully contain the lettering. Slot overflow alone also does not
+        // establish clipping: fitted captions deliberately disable their layout-slot clip.
+        bool clipped = EscapesGlyphClip(fill, VisualTreeHelper.GetClip(text))
+            || EscapesGlyphClip(inBorder, VisualTreeHelper.GetClip(border));
+        HardFootprint footprint = TransformHardFootprint(hard, matrix, box, scale, out double letterScale);
+        return new(footprint, text.LineLetterHeight() * letterScale, clipped, fit.BodySize * scale.M22,
+            fit.Steps.Contains("fit-limited", StringComparison.Ordinal), 1 / scale.M22);
+    }
+
+    private static bool EscapesGlyphClip(Geometry fill, Geometry? clip)
+        => clip is not null && !Geometry.Combine(fill, clip, GeometryCombineMode.Exclude, null,
+            .001, ToleranceType.Absolute).IsEmpty();
+
+    private static HardFootprint TransformHardFootprint(Rect hard, Matrix actual, Box box, Matrix scale, out double letterScale)
+    {
+        // Use the visual's actual affine transform, including arrangement, border padding,
+        // and LayoutTransform. A failed display fit can take a rotated base-caption path.
+        var capture = new Matrix(actual.M11 / scale.M11, actual.M12 / scale.M22,
+            actual.M21 / scale.M11, actual.M22 / scale.M22, actual.OffsetX / scale.M11, actual.OffsetY / scale.M22);
+        double angle = Math.Atan2(capture.M12, capture.M11) * 180 / Math.PI;
+        var unrotated = new Matrix(capture.M11, capture.M12, capture.M21, capture.M22, 0, 0);
+        unrotated.Rotate(-angle);
+        Rect aligned = new MatrixTransform(unrotated).TransformBounds(hard);
+        Point center = capture.Transform(new Point(hard.X + hard.Width / 2, hard.Y + hard.Height / 2));
+        // The letter height excludes horizontal compression/skew, in the lettering's own axes.
+        letterScale = Math.Abs(unrotated.M22);
+        return new(box.X + center.X - aligned.Width / 2, box.Y + center.Y - aligned.Height / 2,
+            aligned.Width, aligned.Height, angle);
+    }
+
+    private static void VerifyGlyphGeometryMeasurements()
+    {
+        static bool Near(double actual, double expected) => Math.Abs(actual - expected) < 1e-8;
+        var ink = new RectangleGeometry(new Rect(2, 3, 20, 10));
+        Require(!EscapesGlyphClip(ink, null)
+            && !EscapesGlyphClip(ink, new RectangleGeometry(new Rect(0, 0, 30, 20)))
+            && !EscapesGlyphClip(ink, new RectangleGeometry(new Rect(2, 3, 20, 10))),
+            "A missing or containing clip does not clip marks.");
+        Require(EscapesGlyphClip(ink, new RectangleGeometry(new Rect(2, 3, 19, 10))),
+            "A one-pixel clipped glyph edge must fail.");
+        var hole = new CombinedGeometry(GeometryCombineMode.Exclude,
+            new RectangleGeometry(new Rect(0, 0, 30, 20)), new RectangleGeometry(new Rect(10, 5, 2, 2)));
+        Require(EscapesGlyphClip(ink, hole), "Clip bounds cannot hide an interior clipping hole.");
+        var shifted = new GeometryGroup { Transform = new TranslateTransform(7, 11) };
+        shifted.Children.Add(ink);
+        Require(!EscapesGlyphClip(shifted, new RectangleGeometry(new Rect(0, 0, 30, 25)))
+            && EscapesGlyphClip(shifted, new RectangleGeometry(new Rect(0, 0, 28, 25))),
+            "Border clips are evaluated after the arranged child offset.");
+        var box = new Box(100, 200, 100, 100);
+        HardFootprint arranged = TransformHardFootprint(ink.Bounds, new Matrix(1, 0, 0, 1, 7, 11), box,
+            new Matrix(2, 0, 0, 3, 0, 0), out double arrangedLetter);
+        Require(Near(arranged.X, 104.5) && Near(arranged.Y, 204.66666666666667)
+            && Near(arranged.Width, 10) && Near(arranged.Height, 3.3333333333333333)
+            && Near(arranged.AngleDeg, 0) && Near(arrangedLetter, .3333333333333333),
+            "Arranged offset and capture scaling must be included exactly once.");
+        HardFootprint turned = TransformHardFootprint(ink.Bounds, new Matrix(0, 1, -1, 0, 40, 50), box,
+            Matrix.Identity, out double turnedLetter);
+        Require(Near(turned.X, 122) && Near(turned.Y, 257) && Near(turned.Width, 20)
+            && Near(turned.Height, 10) && Near(turned.AngleDeg, 90) && Near(turnedLetter, 1),
+            "A rotated fallback must report its actual angle and oriented dimensions.");
+        var fitted = Matrix.Identity;
+        fitted.Scale(.85, 1); fitted.Skew(10, 0); fitted.Rotate(15); fitted.Translate(40, 50);
+        HardFootprint compressed = TransformHardFootprint(ink.Bounds, fitted, box, Matrix.Identity, out double fittedLetter);
+        Require(Near(compressed.Width, 18.76326980708465) && Near(compressed.Height, 10)
+            && Near(compressed.AngleDeg, 15) && Near(fittedLetter, 1),
+            "The actual transform retains compression/skew without inflating letter height.");
     }
 }

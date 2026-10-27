@@ -24,7 +24,13 @@ internal static partial class Program
         Require(samples is >= 1 and <= 20, "Use 1..20 layout samples.");
         var scenes = Directory.GetFiles(sceneRoot, "scene.json", SearchOption.AllDirectories)
             .Select(path => (Path: path, Scene: Read<ProcessingInput>(path))).ToDictionary(item => item.Scene.Id);
-        var paths = Directory.GetFiles(savedViews, "view-*.json", SearchOption.AllDirectories).Order().ToArray();
+        var paths = Directory.GetFiles(savedViews, "*.json", SearchOption.AllDirectories).Where(path => {
+            using var document = JsonDocument.Parse(File.ReadAllText(path));
+            var view = document.RootElement;
+            return view.ValueKind == JsonValueKind.Object && view.TryGetProperty("capturedViewEvidence", out var image)
+                && image.ValueKind == JsonValueKind.String && view.TryGetProperty("regions", out _)
+                && view.TryGetProperty("captions", out _);
+        }).Order().ToArray();
         Require(paths.Length > 0, "No saved views found.");
         var results = new List<LayoutSample>();
         var assembly = AssemblyIdentity(typeof(SubtitleOverlay).Assembly);
@@ -46,7 +52,8 @@ internal static partial class Program
             var scene = scenes[id].Scene;
             var saved = root.GetProperty("captions").Deserialize<SceneItem[]>(_jsonOptions)!;
             var regions = root.GetProperty("regions").Deserialize<RegionFixture[]>(_jsonOptions)!;
-            regions = regions.Select(region => string.IsNullOrWhiteSpace(region.Translation)
+            regions = regions.Select(region => TextRegion.ClassifySourceText(region.RecognizedText, scene.SourceLanguage) == SourceTextDisposition.LatinKept
+                ? region with { Translation = "" } : string.IsNullOrWhiteSpace(region.Translation)
                 ? region with { Translation = CaptionText(saved.Single(item => item.Kind == "caption" && item.RegionId == region.Id).Text)
                     .Replace("\r", "").Replace("\n", "") } : region).ToArray();
             string image = Path.Combine(Path.GetDirectoryName(path)!, root.GetProperty("capturedViewEvidence").GetString()!);
@@ -55,10 +62,7 @@ internal static partial class Program
                 PixelFormats.Bgra32, null, Pixels(decoded), decoded.PixelWidth * 4);
             frame.Freeze();
             Require(root.GetProperty("dpi").GetDouble() == scene.Dpi, "Saved view and scene DPI differ.");
-            var fixture = new ReplayCase(id, "saved-layout", frame.PixelWidth, frame.PixelHeight, scene.Dpi, scene.Zoom,
-                scene.SourceLanguage, scene.TargetLanguage, "local-capture", regions, Array.Empty<ContainerFixture>(),
-                scene.ProtectedArtwork, scene.IntendedPassages, AutoStyle: scene.AutoStyle);
-            var observed = regions.Select(region => new TextRegion(region.RecognizedText, region.Bounds.Drawing,
+            var observed = TextRegion.ClassifySourceText(regions.Select(region => new TextRegion(region.RecognizedText, region.Bounds.Drawing,
                 region.PassageId, region.PassageOrder, region.PassageCount, region.TextCompleteness, region.ContainerCompleteness,
                 region.MembershipEvidence, region.MembershipConfidence, region.SourceAssociationId, region.SourceEvidenceBounds?.Drawing) {
                 Cover = new RegionCover((region.CoverParts ?? Array.Empty<CoverPartFixture>()).Select(part => new CoverPart(
@@ -68,7 +72,15 @@ internal static partial class Program
                         "Delivered" => new PatchState.Missing(PatchFailure.ArtUnavailable),
                         _ => throw new InvalidDataException("A saved final view must have completed patch states.")
                     })).ToArray())
+            }).ToArray(), scene.SourceLanguage).ToArray();
+            regions = regions.Select((region, index) => region with {
+                PassageId = observed[index].PassageId, PassageOrder = observed[index].PassageOrder,
+                PassageCount = observed[index].PassageCount, MembershipEvidence = observed[index].MembershipEvidence,
+                LatinDisposition = observed[index].LatinDisposition
             }).ToArray();
+            var fixture = new ReplayCase(id, "saved-layout", frame.PixelWidth, frame.PixelHeight, scene.Dpi, scene.Zoom,
+                scene.SourceLanguage, scene.TargetLanguage, "local-capture", regions, Array.Empty<ContainerFixture>(),
+                scene.ProtectedArtwork, scene.IntendedPassages, AutoStyle: scene.AutoStyle);
             CaptionDigest[] Digest(IEnumerable<SceneItem> items) => items.Where(item => item.Kind == "caption")
                 .OrderBy(item => item.RegionId, StringComparer.Ordinal).Select(item => new CaptionDigest(item.RegionId, item.FontSize, item.Lines)).ToArray();
             string Encode(CaptionDigest[] captions) => JsonSerializer.Serialize(captions, _jsonOptions);
@@ -93,7 +105,8 @@ internal static partial class Program
                     string digest = Encode(captions);
                     Require(expected is null || expected == digest, id + ": caption digest changed between iterations.");
                     expected = digest;
-                    Require(captions.Length == regions.Length, id + ": a saved caption disappeared.");
+                    Require(captions.Length == regions.Length - observed.Count(region => region.KeepOriginal),
+                        id + ": a translatable saved caption disappeared.");
                     if (iteration >= 0 && iteration < samples) elapsed.Add(milliseconds);
                 }
             }

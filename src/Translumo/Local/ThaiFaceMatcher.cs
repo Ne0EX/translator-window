@@ -144,3 +144,332 @@ internal static class ThaiFaceMatcher
 
 internal sealed record ThaiFace(string Id, string Family, int Weight, string Sha256, FaceVector Vector,
     LetteringRole[] AllowedRoles, double MinimumPixelSize, double MarkHeightPerEm);
+
+// Capture-pixel measurements; the renderer applies the desktop scale once.
+internal sealed record DisplayFit(string Text, double FontSize, double Compression, double Rotation, double Skew,
+    string Steps, Rect Footprint, Rect Ink, double LetterHeight, double Width, double Height,
+    double PadLeft, double PadTop, double PadRight, double PadBottom, double BodySize, bool Fits)
+{
+    internal Rect PaintedExtent { get; init; }
+    internal bool BodyFallback { get; init; }
+    internal double PixelsPerDip { get; init; } = 1;
+}
+
+internal static class DisplayFootprint
+{
+    // Prepared off dispatcher. A failed display fit keeps its source anchor and exact
+    // page body size; ordinary placement must still reject unsafe painted extents.
+    internal static DisplayFit FitBodyFallback(DisplayFit failed, CaptionStyleProfile style, string value,
+        string[] words, System.Threading.CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (failed.Fits || !double.IsFinite(failed.BodySize) || failed.BodySize <= 0
+            || failed.Footprint.IsEmpty || failed.Footprint.Width <= 0 || failed.Footprint.Height <= 0
+            || string.IsNullOrWhiteSpace(value) || string.Concat(words) != value)
+            throw new ArgumentException("A body fallback needs a failed fit and a lossless legal word partition.");
+        double size = failed.BodySize;
+        double pixelsPerDip = failed.PixelsPerDip;
+        var typeface = new Typeface(ThaiFonts.Family(style.Typeface), FontStyles.Normal, style.Weight, FontStretches.Normal);
+        var centeredSource = new Rect(-failed.Footprint.Width / 2, -failed.Footprint.Height / 2,
+            failed.Footprint.Width, failed.Footprint.Height);
+        var skew = new SkewTransform(failed.Skew, 0);
+        DisplayFit? best = null;
+        bool bestContained = false;
+        double bestOverlap = -1;
+        Consider(value);
+        for (int first = 1; first < words.Length; first++)
+        {
+            string leading = string.Join("", words, 0, first);
+            string trailing = string.Join("", words, first, words.Length - first);
+            if (!string.IsNullOrWhiteSpace(leading) && !string.IsNullOrWhiteSpace(trailing))
+                Consider(leading + "\n" + trailing);
+            for (int second = first + 1; second < words.Length; second++)
+            {
+                token.ThrowIfCancellationRequested();
+                string middle = string.Join("", words, first, second - first);
+                trailing = string.Join("", words, second, words.Length - second);
+                if (!string.IsNullOrWhiteSpace(leading) && !string.IsNullOrWhiteSpace(middle)
+                    && !string.IsNullOrWhiteSpace(trailing)) Consider(leading + "\n" + middle + "\n" + trailing);
+            }
+        }
+        return best ?? failed;
+
+        void Consider(string text)
+        {
+            token.ThrowIfCancellationRequested();
+            var formatted = new FormattedText(text, CultureInfo.GetCultureInfo("th-TH"), FlowDirection.LeftToRight,
+                typeface, size / pixelsPerDip, Brushes.Black, pixelsPerDip) { LineHeight = size / pixelsPerDip * 1.05 };
+            double advance = formatted.WidthIncludingTrailingWhitespace * pixelsPerDip;
+            formatted.MaxTextWidth = Math.Max(1, (advance + 1) / pixelsPerDip);
+            formatted.TextAlignment = TextAlignment.Center;
+            Geometry geometry = formatted.BuildGeometry(new Point());
+            geometry.Transform = new ScaleTransform(pixelsPerDip, pixelsPerDip);
+            Rect raw = geometry.Bounds;
+            if (raw.IsEmpty) return;
+            Thickness pad = style.Paint?.Padding(size)
+                ?? new Thickness(style.Effect == CaptionEffect.None ? 0 : Math.Ceiling(size * .09));
+            double left = pad.Left - Math.Min(0, raw.Left), top = pad.Top - Math.Min(0, raw.Top);
+            var ink = raw; ink.Offset(left, top);
+            double width = Math.Max(advance, raw.Right) + left + pad.Right;
+            double height = Math.Max(formatted.Height * pixelsPerDip, raw.Bottom) + top + pad.Bottom;
+            double radius = style.Paint is { } paint ? ((paint.Inner?.Width ?? 0) + (paint.Outer?.Width ?? 0)) * size
+                : style.Effect == CaptionEffect.Outline ? Math.Max(.6, size * .035) : 0;
+            Rect hard = radius == 0 ? raw : geometry.GetRenderBounds(new Pen(Brushes.Black, radius * 2) {
+                LineJoin = style.Paint?.Terminals is Terminal.Pointed or Terminal.Square ? PenLineJoin.Miter : PenLineJoin.Round,
+                MiterLimit = 2.5 });
+            hard.Offset(-raw.X - raw.Width / 2, -raw.Y - raw.Height / 2);
+            hard = skew.TransformBounds(hard);
+            var extent = skew.TransformBounds(new Rect(-raw.Width / 2 - pad.Left, -raw.Height / 2 - pad.Top,
+                raw.Width + pad.Left + pad.Right, raw.Height + pad.Top + pad.Bottom));
+            bool contained = centeredSource.Contains(extent);
+            Rect intersection = Rect.Intersect(centeredSource, hard);
+            double intersectionArea = intersection.IsEmpty ? 0 : intersection.Width * intersection.Height;
+            double overlap = intersectionArea / (centeredSource.Width * centeredSource.Height
+                + hard.Width * hard.Height - intersectionArea);
+            if (best is not null && (bestContained && !contained || bestContained == contained && overlap <= bestOverlap)) return;
+            var heights = new List<double>();
+            foreach (string line in text.Split('\n'))
+            {
+                Rect row = new FormattedText(line, CultureInfo.GetCultureInfo("th-TH"), FlowDirection.LeftToRight,
+                    typeface, size / pixelsPerDip, Brushes.Black, pixelsPerDip).BuildGeometry(new Point()).Bounds;
+                if (!row.IsEmpty) heights.Add(row.Height * pixelsPerDip);
+            }
+            heights.Sort();
+            string steps = failed.Steps.Contains("display-unfit", StringComparison.Ordinal)
+                ? failed.Steps : failed.Steps + ";display-unfit";
+            if (!steps.Contains("fit-limited:body-floor", StringComparison.Ordinal)) steps += ";fit-limited:body-floor";
+            best = new(text, size, 1, failed.Rotation, failed.Skew, steps, failed.Footprint, ink,
+                heights.Count == 0 ? 0 : heights[heights.Count / 2], width, height, left, top,
+                pad.Right + Math.Max(0, raw.Right - advance), pad.Bottom + Math.Max(0, raw.Bottom - formatted.Height * pixelsPerDip),
+                size, false) { BodyFallback = true, PaintedExtent = extent, PixelsPerDip = failed.PixelsPerDip };
+            bestContained = contained; bestOverlap = overlap;
+        }
+    }
+
+    internal static DisplayFit? Fit(SourceStyleEvidence? source, CaptionStyleProfile style, string value,
+        Rect bounds, double bodySize, double scale, string[] words, System.Threading.CancellationToken token,
+        double pixelsPerDip = 1)
+    {
+        if (!style.AutoStyling || source?.Role is not (LetteringRole.Title or LetteringRole.Banner or LetteringRole.Heading or LetteringRole.Credit)
+            || source.LetterHeight is not > 0
+            || string.IsNullOrWhiteSpace(value)) return null;
+        Rect footprint = source.Footprint is { IsEmpty: false } measured ? measured : bounds;
+        double letter = source.LetterHeight.Value;
+        var face = ThaiFonts.Faces.FirstOrDefault(face => face.Family == style.Typeface && face.Weight == style.Weight.ToOpenTypeWeight());
+        double start = Math.Min(source.Role is LetteringRole.Title or LetteringRole.Banner ? 160 / scale : 72 / scale,
+            letter * (face?.MarkHeightPerEm ?? 1));
+        double preferredFloor = Math.Max(bodySize, .75 * letter), floor = Math.Max(bodySize, .6 * letter);
+        double rotation = source.RotationDeg is >= -30 and <= 30 ? source.RotationDeg.Value : 0;
+        double skew = source.SlantDeg is { } slant && Math.Abs(slant) is >= 6 and <= 20 ? slant : 0;
+        var typeface = new Typeface(ThaiFonts.Family(style.Typeface), FontStyles.Normal, style.Weight, FontStretches.Normal);
+        if (typeface.Style != FontStyles.Normal) skew = 0;
+        string steps = source.Footprint is null ? "footprint-estimate" : "";
+        if (source.RotationDeg is < -30 or > 30) steps = Join(steps, "rotation-out-of-range");
+        var shapes = new Dictionary<string, (Rect Ink, double Width, double Height, double Letter)>(StringComparer.Ordinal);
+
+        (Rect Ink, double Width, double Height, double Letter) Shape(string text)
+        {
+            if (shapes.TryGetValue(text, out var found)) return found;
+            token.ThrowIfCancellationRequested();
+            var formatted = new FormattedText(text, CultureInfo.GetCultureInfo("th-TH"), FlowDirection.LeftToRight,
+                typeface, 100, Brushes.Black, 1) { LineHeight = 105 };
+            double width = formatted.WidthIncludingTrailingWhitespace;
+            formatted.MaxTextWidth = Math.Max(1, width + .001);
+            formatted.TextAlignment = TextAlignment.Center;
+            Rect ink = formatted.BuildGeometry(new Point()).Bounds;
+            var heights = new List<double>();
+            foreach (string line in text.Split('\n'))
+            {
+                var row = new FormattedText(line, CultureInfo.GetCultureInfo("th-TH"), FlowDirection.LeftToRight,
+                    typeface, 100, Brushes.Black, 1).BuildGeometry(new Point()).Bounds;
+                if (!row.IsEmpty) heights.Add(row.Height);
+            }
+            heights.Sort();
+            return shapes[text] = (ink, width, formatted.Height, heights.Count == 0 ? 0 : heights[heights.Count / 2]);
+        }
+
+        DisplayFit Candidate(string text, double size, double compression, string taken)
+        {
+            var shape = Shape(text);
+            if (shape.Ink.IsEmpty) return new(text, size, compression, rotation, skew, taken, footprint,
+                Rect.Empty, 0, 0, 0, 0, 0, 0, 0, bodySize, false);
+            double ratio = size / 100;
+            var ink = new Rect(shape.Ink.X * ratio, shape.Ink.Y * ratio, shape.Ink.Width * ratio, shape.Ink.Height * ratio);
+            // Display captions keep their source effects; their contrast correction changes colours only.
+            Thickness pad = style.Paint?.Padding(size)
+                ?? new Thickness(style.Effect == CaptionEffect.None ? 0 : Math.Ceiling(size * .09));
+            double left = pad.Left - Math.Min(0, ink.Left), top = pad.Top - Math.Min(0, ink.Top);
+            ink.Offset(left, top);
+            double width = Math.Max(shape.Width * ratio, shape.Ink.Right * ratio) + left + pad.Right;
+            double height = Math.Max(shape.Height * ratio, shape.Ink.Bottom * ratio) + top + pad.Bottom;
+            double paintedWidth = (shape.Ink.Width * ratio + 2 * Math.Max(pad.Left, pad.Right)) * compression
+                + Math.Abs(Math.Tan(skew * Math.PI / 180)) * (shape.Ink.Height * ratio + 2 * Math.Max(pad.Top, pad.Bottom));
+            double paintedHeight = shape.Ink.Height * ratio + 2 * Math.Max(pad.Top, pad.Bottom);
+            bool fits = size >= bodySize && paintedWidth <= footprint.Width && paintedHeight <= footprint.Height;
+            if (fits && shape.Letter * ratio < .75 * letter && !taken.Contains("fit-limited", StringComparison.Ordinal))
+                taken = Join(taken, "fit-limited");
+            return new(text, size, compression, rotation, skew, taken, footprint, ink, shape.Letter * ratio,
+                width, height, left, top, pad.Right + Math.Max(0, shape.Ink.Right - shape.Width) * ratio,
+                pad.Bottom + Math.Max(0, shape.Ink.Bottom - shape.Height) * ratio, bodySize, fits) {
+                    PaintedExtent = new Rect(-paintedWidth / 2, -paintedHeight / 2, paintedWidth, paintedHeight) };
+        }
+
+        DisplayFit? Sized(string text, double maximum, double minimum, double compression, string taken)
+        {
+            if (maximum < minimum || !Candidate(text, minimum, compression, taken).Fits) return null;
+            double low = minimum, high = maximum;
+            // Geometry scales linearly; only the rounded effect padding needs this bounded numeric search.
+            for (int iteration = 0; iteration < 32; iteration++)
+            {
+                double middle = (low + high) / 2;
+                if (Candidate(text, middle, compression, taken).Fits) low = middle; else high = middle;
+            }
+            return Candidate(text, low, compression, Join(taken, low < start - .01 ? "shrink" : ""));
+        }
+
+        DisplayFit Widen(DisplayFit fit)
+        {
+            // Rounded paint padding can leave width available after the largest size is found.
+            double low = fit.Compression, high = 1;
+            if (Candidate(fit.Text, fit.FontSize, high, fit.Steps) is { Fits: true } whole) return whole;
+            for (int iteration = 0; iteration < 32; iteration++)
+            {
+                double middle = (low + high) / 2;
+                if (Candidate(fit.Text, fit.FontSize, middle, fit.Steps).Fits) low = middle; else high = middle;
+            }
+            return Candidate(fit.Text, fit.FontSize, low, fit.Steps);
+        }
+
+        DisplayFit Complete(DisplayFit nominal)
+        {
+            if (!double.IsFinite(pixelsPerDip) || pixelsPerDip <= 0) throw new ArgumentOutOfRangeException(nameof(pixelsPerDip));
+            DisplayFit Actual(double size, bool measureRows = false)
+            {
+                token.ThrowIfCancellationRequested();
+                double em = size / pixelsPerDip;
+                var text = new FormattedText(nominal.Text, CultureInfo.GetCultureInfo("th-TH"), FlowDirection.LeftToRight,
+                    typeface, em, Brushes.Black, pixelsPerDip) { LineHeight = em * 1.05 };
+                double advance = text.WidthIncludingTrailingWhitespace + 1 / pixelsPerDip;
+                text.MaxTextWidth = Math.Max(1, advance);
+                text.TextAlignment = TextAlignment.Center;
+                Rect raw = text.BuildGeometry(new Point()).Bounds;
+                if (raw.IsEmpty) return nominal with { Fits = false, PixelsPerDip = pixelsPerDip };
+                raw = new Rect(raw.X * pixelsPerDip, raw.Y * pixelsPerDip, raw.Width * pixelsPerDip, raw.Height * pixelsPerDip);
+                double textWidth = advance * pixelsPerDip, textHeight = text.Height * pixelsPerDip;
+                Thickness pad = style.Paint?.Padding(size)
+                    ?? new Thickness(style.Effect == CaptionEffect.None ? 0 : Math.Ceiling(size * .09));
+                double left = pad.Left - Math.Min(0, raw.Left), top = pad.Top - Math.Min(0, raw.Top);
+                var ink = raw; ink.Offset(left, top);
+                double width = Math.Max(textWidth, raw.Right) + left + pad.Right;
+                double height = Math.Max(textHeight, raw.Bottom) + top + pad.Bottom;
+                double paintHeight = raw.Height + 2 * Math.Max(pad.Top, pad.Bottom);
+                double paintWidth = (raw.Width + 2 * Math.Max(pad.Left, pad.Right)) * nominal.Compression
+                    + Math.Abs(Math.Tan(skew * Math.PI / 180)) * paintHeight;
+                double letterHeight = nominal.LetterHeight;
+                if (measureRows)
+                {
+                    var heights = new List<double>();
+                    foreach (string row in nominal.Text.Split('\n'))
+                    {
+                        Rect line = new FormattedText(row, CultureInfo.GetCultureInfo("th-TH"), FlowDirection.LeftToRight,
+                            typeface, em, Brushes.Black, pixelsPerDip).BuildGeometry(new Point()).Bounds;
+                        if (!line.IsEmpty) heights.Add(line.Height * pixelsPerDip);
+                    }
+                    heights.Sort();
+                    letterHeight = heights.Count == 0 ? 0 : heights[heights.Count / 2];
+                }
+                return nominal with { FontSize = size, Ink = ink, Width = width, Height = height,
+                    PadLeft = left, PadTop = top, PadRight = pad.Right + Math.Max(0, raw.Right - textWidth),
+                    PadBottom = pad.Bottom + Math.Max(0, raw.Bottom - textHeight),
+                    LetterHeight = letterHeight,
+                    Fits = size >= bodySize && paintWidth <= footprint.Width && paintHeight <= footprint.Height,
+                    PaintedExtent = new Rect(-paintWidth / 2, -paintHeight / 2, paintWidth, paintHeight),
+                    PixelsPerDip = pixelsPerDip };
+            }
+            double maximum = nominal.Steps.Contains("fit-limited", StringComparison.Ordinal) ? start : nominal.FontSize;
+            var minimum = Actual(bodySize);
+            if (!minimum.Fits) return Actual(bodySize, true) with { Steps = Join(minimum.Steps, "display-unfit") };
+            var upper = Actual(maximum);
+            if (upper.Fits) return Actual(maximum, true);
+            var near = Actual(nominal.FontSize);
+            double low = bodySize, high = maximum, span = 1;
+            var best = minimum;
+            if (near.Fits)
+            {
+                low = nominal.FontSize; best = near;
+                while (low + span < maximum)
+                {
+                    var trial = Actual(low + span);
+                    if (!trial.Fits) { high = low + span; break; }
+                    low += span; best = trial; span *= 2;
+                }
+            }
+            else
+            {
+                high = nominal.FontSize;
+                while (high - span > bodySize)
+                {
+                    var trial = Actual(high - span);
+                    if (trial.Fits) { low = high - span; best = trial; break; }
+                    high -= span; span *= 2;
+                }
+            }
+            for (int iteration = 0; iteration < 24; iteration++)
+            {
+                double middle = (low + high) / 2;
+                var measured = Actual(middle);
+                if (measured.Fits) { low = middle; best = measured; } else high = middle;
+            }
+            return Actual(best.FontSize, true);
+        }
+
+        string Join(string first, string next) => first.Length == 0 ? next : next.Length == 0 ? first : first + ";" + next;
+        bool vertical = source.Vertical == true || source.Vertical is null
+            && footprint.Height > footprint.Width * 2.5 && bounds.Height > bounds.Width * 1.5;
+        bool singleLine = !vertical || words.Length < 2;
+        if (singleLine && Sized(value, start, preferredFloor, 1, steps) is { } plain) return Complete(plain);
+        if (singleLine && preferredFloor <= start && Candidate(value, preferredFloor, .85, steps).Fits)
+        {
+            double low = .85, high = 1;
+            for (int iteration = 0; iteration < 32; iteration++)
+            {
+                double middle = (low + high) / 2;
+                if (Candidate(value, preferredFloor, middle, steps).Fits) low = middle; else high = middle;
+            }
+            return Complete(Candidate(value, preferredFloor, low, Join(steps, "shrink;compress")));
+        }
+        DisplayFit? Wrapped(double minimum, string taken)
+        {
+            DisplayFit? best = null;
+            for (int split = 1; split < words.Length; split++)
+            {
+                token.ThrowIfCancellationRequested();
+                string first = string.Concat(words.Take(split)).TrimEnd();
+                string last = string.Concat(words.Skip(split)).TrimStart();
+                Consider(first + "\n" + last, "wrap2");
+                if (!vertical) continue;
+                for (int third = split + 1; third < words.Length; third++)
+                    Consider(first + "\n" + string.Concat(words.Skip(split).Take(third - split)).Trim()
+                        + "\n" + string.Concat(words.Skip(third)).TrimStart(), "wrap3");
+            }
+            return best is null ? null : Widen(best);
+            void Consider(string text, string wrap)
+            {
+                token.ThrowIfCancellationRequested();
+                if (Sized(text, start, minimum, .85, Join(taken, "compress;" + wrap)) is not { } fit) return;
+                if (best is null || fit.LetterHeight > best.LetterHeight
+                    || fit.LetterHeight == best.LetterHeight && fit.FontSize > best.FontSize) best = fit;
+            }
+        }
+        if (Wrapped(preferredFloor, steps) is { } wrapped) return Complete(wrapped);
+        if (((singleLine ? Sized(value, Math.Min(start, preferredFloor), floor, .85, Join(steps, "compress;floor")) : null)
+            ?? Wrapped(floor, Join(steps, "floor"))) is { } shrunk) return Complete(shrunk);
+        // Physical fit limits may lower the source-size target, but never the page body floor.
+        var limitedLine = singleLine ? Sized(value, start, bodySize, .85, Join(steps, "compress;fit-limited")) : null;
+        var limitedWrap = Wrapped(bodySize, Join(steps, "fit-limited"));
+        var limited = limitedWrap is not null && (limitedLine is null || limitedWrap.LetterHeight > limitedLine.LetterHeight)
+            ? limitedWrap : limitedLine;
+        if (limited is not null) return Complete(limited);
+        return Candidate(value, bodySize, 1, Join(steps, "display-unfit")) with { Fits = false, PixelsPerDip = pixelsPerDip };
+    }
+}

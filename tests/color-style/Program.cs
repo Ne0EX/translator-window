@@ -28,9 +28,13 @@ internal static partial class Program
     {
         try
         {
+            if (args.Contains("--check-region-geometry")) { CheckRegionGeometry(); return; }
+            if (args.Length == 2 && args[0] == "--probe-source-box") { SourceBoxProbe.Run(args[1]); return; }
             if (args.Length == 2 && args[0] == "--write-face-vectors") { FaceVectorChecks.Write(args[1]); return; }
             ThaiFontChecks.Run();
             if (args.Contains("--check-fonts")) return;
+            CheckDisplayFit();
+            if (args.Contains("--check-fit")) return;
             if (args.Contains("--check-descriptors")) { FaceVectorChecks.CheckGeometryDescriptors(); return; }
             if (args.Contains("--check-match")) { CheckMatching(); return; }
             CheckMeasurements();

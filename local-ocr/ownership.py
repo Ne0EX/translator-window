@@ -21,9 +21,12 @@ def touches_edge(mask):
     return bool(mask[0].any() or mask[-1].any() or mask[:, 0].any() or mask[:, -1].any())
 
 
-def cluster_layers(lab, support, count):
+def cluster_layers(lab, support, count, core=None):
     pixels = lab[support != 0]
-    sample = pixels[::max(1, len(pixels) // 16_384)].copy()
+    training = lab[core != 0] if core is not None else pixels
+    if not len(training):
+        return None
+    sample = training[::max(1, len(training) // 16_384)].copy()
     centers = [sample[len(sample) // 2]]
     for _ in range(1, count):
         distance = np.min([np.sum((sample - center) ** 2, axis=1) for center in centers], axis=0)
@@ -121,19 +124,35 @@ def ownership_mask(image, probability):
     if support is None or support.mean() > .7 or touches_edge(support):
         return None
     count, _, stats, _ = cv2.connectedComponentsWithStats(support)
-    if count < 4 or np.count_nonzero(stats[1:, cv2.CC_STAT_AREA] >= 9) < 3:
+    joined = count < 4 or np.count_nonzero(stats[1:, cv2.CC_STAT_AREA] >= 9) < 3
+    if joined:
+        # A faint halo can join otherwise independently seeded glyphs.
+        seeds = np.uint8((probability >= .70) & (support != 0))
+        count, _, stats, _ = cv2.connectedComponentsWithStats(seeds)
+        if count < 4 or np.count_nonzero(stats[1:, cv2.CC_STAT_AREA] >= 9) < 3:
+            return None
+    core = cv2.erode(support, np.ones((3, 3), np.uint8))
+    if not core.any():
         return None
     lab = cv2.cvtColor(image.astype(np.float32) / 255, cv2.COLOR_BGR2LAB)
-    for count in range(2, 6):
-        layers = cluster_layers(lab, support, count)
-        if layers is None:
-            continue
-        layer_count = int(layers.max())
-        for hard_count in range(1, min(3, layer_count - 1) + 1):
-            if soft_halo(lab, layers, hard_count):
-                layers[layers > hard_count] = 4
-                return layers
-        if layer_count <= 3:
-            return layers
-        return None
+    for training in (core, None):
+        for count in range(2, 6):
+            layers = cluster_layers(lab, support, count, training)
+            if layers is None:
+                continue
+            layer_count = int(layers.max())
+            for hard_count in range(1, min(3, layer_count - 1) + 1):
+                if soft_halo(lab, layers, hard_count):
+                    if joined:
+                        hard = np.uint8((layers > 0) & (layers <= hard_count))
+                        count_hard, _, hard_stats, _ = cv2.connectedComponentsWithStats(hard)
+                        if count_hard < 4 or np.count_nonzero(hard_stats[1:, cv2.CC_STAT_AREA] >= 9) < 3:
+                            continue
+                    layers[layers > hard_count] = 4
+                    return layers
+            if layer_count <= 3:
+                if not joined:
+                    return layers
+                continue
+            return None
     return None

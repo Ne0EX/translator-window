@@ -41,18 +41,22 @@ sent once: in `recognized` for fresh text, in `detected` for reused text, or in
 the final reply when progress is disabled. Progressive final regions keep their
 mask metadata; the app carries forward the already validated mask by region index.
 Its dimensions are `ceil(letteringBounds size / ownership.scale)`, where `scale`
-is the smallest positive integer that keeps the decoded mask within 262,144 pixels
-(an omitted scale means 1). Large lettering crops sample source pixels at that
+is the smallest positive integer that keeps both the decoded mask and the aligned,
+inflated source-evidence crop within 262,144 sampled pixels (an omitted scale means 1).
+Large source crops sample source pixels at that
 stride; the consumer expands categorical labels by nearest-neighbor coordinate
 reads, keeps original capture colours, and records at least that measurement stride.
 Scale and PNG dimensions are validated before decoding. Labels are outside (0), fill (1), inner/outer outlines
 (2/3), halo (4), and protected (5). When ownership is requested, the full-frame
-CPU detector returns `blk` and `seg` together. Bounded crops of that shared
-detector-sized segmentation plane supply support, followed by Lab layer nesting;
-there is no per-region model inference. Encoded masks are reused by crop-pixel
+CPU detector returns `blk` and `seg` together. Each bounded source crop also runs
+the segmentation head for its own support, followed by Lab layer nesting. Encoded masks are reused by crop-pixel
 hash plus relative geometry/protected regions, within the same frame-pixel cache
-budget. Unknown masks retain OCR and use
-`maskKind: rect`. The planes are transient and limited to 262,144 decoded pixels per
+budget. Unknown masks retain OCR. The cleaning candidate is built independently
+from detector segmentation (`maskKind: seg`) and does not depend on Lab ownership.
+The worker cannot score a candidate against clean ground truth or identify all
+protected art, so it currently delivers a rectangular patch with `maskKind: rect`
+and `fallback: seg-unverified` when a seg candidate exists. Known protected region
+boxes remain excluded. The planes are transient and limited to 262,144 decoded pixels per
 region and 1,048,576 per frame. The stderr ownership timing includes shared-frame
 detector inference and layer/mask work, and reports cache hits. The model-free
 30-balloon check enforces 3000 ms cold and 300 ms reused budgets (excluding real

@@ -683,6 +683,22 @@ internal static partial class Program
         SetProcessDpiAwarenessContext(new nint(-4));
         ThaiFontChecks.Run();
         if (args.Contains("--check-fonts")) return;
+        if (args.Contains("--check-index-protection")) { CheckIndexProtection(); return; }
+        CheckLatin();
+        if (args.Contains("--check-latin")) return;
+        CheckBandGeometry();
+        if (args.Contains("--check-band-geometry")) return;
+        CheckDisplayRender();
+        if (args.Contains("--check-display-render")) return;
+        CheckSourceContextHeadings();
+        CheckSparseRoleReference();
+        CheckPreparedBodyReference();
+        if (args.Contains("--check-source-headings")) return;
+        CheckCleaningBridge();
+        if (args.Contains("--check-cleaning-bridge")) return;
+        CheckGeometryRoleIsolation();
+        if (args.Contains("--check-geometry-roles")) return;
+        CheckIndexProtection();
         CheckLayers();
         if (args.Contains("--check-layers")) return;
         CheckOwnership();
@@ -695,6 +711,7 @@ internal static partial class Program
         CheckThaiWrapping();
         CheckErasedHalo();
         CheckCoverPolicy();
+        CheckProtectedPatchClipping();
         CheckRound2();
         SubtitleLayout.SelfCheck();
         ReadablePlacement.SelfCheck();

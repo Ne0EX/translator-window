@@ -15,7 +15,8 @@ namespace Translumo.Local;
 internal sealed record DisplayLettering(SourceCoverPlan Cover, Color Ink, Color Highlight, Color Outline, byte[] SourcePixels)
 {
     private Brush? patch;
-    internal readonly record struct BandColors(Color Ink, Color Highlight, Color Outline);
+    internal readonly record struct BandColors(Color Ink, Color Highlight, Color Outline,
+        Rect? CoreFootprint = null, double? LetterHeight = null);
 
     internal Brush Patch(CancellationToken token)
     {
@@ -42,8 +43,13 @@ internal sealed record DisplayLettering(SourceCoverPlan Cover, Color Ink, Color 
         => source.Width >= 120 && source.Width >= (long)source.Height * 3 && source.Height >= 16
             && (long)source.Width * source.Height <= 250_000;
 
+    internal static Rectangle BandGeometryBounds(Rectangle source, int width, int height)
+        => Rectangle.Intersect(new Rectangle(0, 0, width, height),
+            Rectangle.Inflate(source, Math.Max(6, (int)Math.Ceiling(source.Height * .15)),
+                Math.Max(6, (int)Math.Ceiling(source.Height * .15))));
+
     internal static BandColors? MeasureBand(byte[] pixels, int width, int height,
-        Rectangle source, CancellationToken token)
+        Rectangle source, CancellationToken token, bool measureGeometry = false)
     {
         // ponytail: yellow/white lettering on red bands only. Other textures need separately qualified masks and fill sampling.
         if (!CanMeasureBand(source) || !new Rectangle(0, 0, width, height).Contains(source)
@@ -80,11 +86,83 @@ internal sealed record DisplayLettering(SourceCoverPlan Cover, Color Ink, Color 
             return null;
         var outline = Color.FromRgb((byte)(rb / bandCount), (byte)(gb / bandCount), (byte)(bb / bandCount));
         var ink = Color.FromRgb((byte)(ri / inkCount), (byte)(gi / inkCount), (byte)(bi / inkCount));
-        return new BandColors(SampleInk(0), SampleInk(1), outline);
+        var geometry = measureGeometry ? MeasureBandGeometry(pixels, width, height, source, token) : default;
+        return new BandColors(SampleInk(0), SampleInk(1), outline, geometry.Footprint, geometry.LetterHeight);
 
         Color SampleInk(int half) => inkSamples[half] == 0 ? ink : Color.FromRgb(
             (byte)(inkRows[0, half] / inkSamples[half]), (byte)(inkRows[1, half] / inkSamples[half]),
             (byte)(inkRows[2, half] / inkSamples[half]));
+    }
+
+    private static (Rect? Footprint, double? LetterHeight) MeasureBandGeometry(byte[] pixels, int width, int height,
+        Rectangle source, CancellationToken token)
+    {
+        var area = BandGeometryBounds(source, width, height);
+        long count = (long)area.Width * area.Height;
+        if (count is <= 0 or > OwnershipMask.MaxRegionPixels) return default;
+        int length = (int)count;
+        var core = new byte[length]; var queue = new int[length];
+        for (int y = 0; y < area.Height; y++)
+        {
+            token.ThrowIfCancellationRequested();
+            for (int x = 0; x < area.Width; x++)
+            {
+                int offset = ((area.Y + y) * width + area.X + x) * 4;
+                int b = pixels[offset], g = pixels[offset + 1], r = pixels[offset + 2];
+                if (r > 215 && g > 200 && (b < 185 || Math.Min(r, Math.Min(g, b)) > 228))
+                    core[y * area.Width + x] = b < 185 ? (byte)2 : (byte)1;
+            }
+        }
+        var glyphs = new System.Collections.Generic.List<(int Height, int Area)>();
+        Rectangle footprint = Rectangle.Empty;
+        for (int seed = 0; seed < length; seed++)
+        {
+            if ((seed & 4095) == 0) token.ThrowIfCancellationRequested();
+            if (core[seed] is 0 or >= 4) continue;
+            int head = 0, tail = 1, yellow = 0, adjacent = 0;
+            int left = area.Width, right = 0, top = area.Height, bottom = 0;
+            core[seed] |= 4; queue[0] = seed;
+            while (head < tail)
+            {
+                if ((head & 1023) == 0) token.ThrowIfCancellationRequested();
+                int i = queue[head++], x = i % area.Width, y = i / area.Width;
+                if ((core[i] & 3) == 2) yellow++;
+                left = Math.Min(left, x); right = Math.Max(right, x);
+                top = Math.Min(top, y); bottom = Math.Max(bottom, y);
+                for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++)
+                {
+                    int nx = x + dx, ny = y + dy;
+                    if (nx < 0 || ny < 0 || nx >= area.Width || ny >= area.Height) continue;
+                    int offset = ((area.Y + ny) * width + area.X + nx) * 4;
+                    if (pixels[offset + 2] > pixels[offset + 1] + 40) adjacent++;
+                    int next = ny * area.Width + nx;
+                    if (core[next] is 0 or >= 4) continue;
+                    core[next] |= 4; queue[tail++] = next;
+                }
+            }
+            int w = right - left + 1, h = bottom - top + 1;
+            var bounds = new Rectangle(area.X + left, area.Y + top, w, h);
+            if (tail < 2 || left == 0 || top == 0 || right == area.Width - 1 || bottom == area.Height - 1
+                || !bounds.IntersectsWith(source) || yellow == 0 && adjacent < tail / 8
+                || tail > source.Height * source.Height / 2) continue;
+            footprint = footprint.IsEmpty ? bounds : Rectangle.Union(footprint, bounds);
+            if (tail >= 16 && Math.Min(w, h) >= 6 && w <= h * 2 && h <= w * 2.5 && tail >= w * h * .12)
+            {
+                if (glyphs.Count == 128) return default;
+                glyphs.Add((h, tail));
+            }
+        }
+        if (glyphs.Count < 3) return default;
+        int largest = 0, tallest = 0;
+        foreach (var glyph in glyphs) largest = Math.Max(largest, glyph.Area);
+        foreach (var glyph in glyphs) if (glyph.Area >= largest / 4.0) tallest = Math.Max(tallest, glyph.Height);
+        var heights = new int[glyphs.Count]; int kept = 0;
+        foreach (var glyph in glyphs)
+            if (glyph.Area >= largest / 4.0 && glyph.Height >= tallest / 1.8) heights[kept++] = glyph.Height;
+        if (kept < 3) return default;
+        Array.Sort(heights, 0, kept);
+        // shortcut: qualified band cores establish size and extent only; outlines/rotation still need ownership evidence.
+        return (new Rect(footprint.X, footprint.Y, footprint.Width, footprint.Height), heights[kept * 4 / 5]);
     }
 
     internal static DisplayLettering? TryCreate(byte[] pixels, int width, int height,
@@ -255,7 +333,33 @@ internal sealed class OutlinedTextBlock : TextBlock
     internal bool HasPaint => paint is not null;
     internal PenLineJoin LayerJoin => paint?.Terminals is Terminal.Pointed or Terminal.Square ? PenLineJoin.Miter : PenLineJoin.Round;
 
+    internal Rect HardLetteringBounds()
+    {
+        var geometry = BuildTextGeometry();
+        double radius = paint is null ? StrokeWidth / 2 : ((paint.Inner?.Width ?? 0) + (paint.Outer?.Width ?? 0)) * FontSize;
+        return radius <= 0 ? geometry.Bounds : geometry.GetRenderBounds(new Pen(Brushes.Black, radius * 2) {
+            LineJoin = LayerJoin, MiterLimit = 2.5 });
+    }
+
+    internal double LineLetterHeight()
+    {
+        var heights = new System.Collections.Generic.List<double>();
+        foreach (string line in Text.Replace("\r", "").Split('\n'))
+        {
+            var shape = new FormattedText(line, Language.GetEquivalentCulture(), FlowDirection,
+                new Typeface(FontFamily, FontStyle, FontWeight, FontStretch), FontSize, Brushes.Black,
+                VisualTreeHelper.GetDpi(this).PixelsPerDip).BuildGeometry(new Point()).Bounds;
+            if (!shape.IsEmpty) heights.Add(shape.Height);
+        }
+        heights.Sort();
+        return heights.Count == 0 ? 0 : heights[heights.Count / 2];
+    }
+
     public OutlinedTextBlock() => SizeChanged += (_, _) => DrawStroke();
+
+    // The footprint contains the transformed ink; clipping its larger uncompressed layout slot loses final glyphs.
+    protected override Geometry? GetLayoutClip(Size layoutSlotSize)
+        => Tag is DisplayFit { Fits: true } or DisplayFit { BodyFallback: true } && !ClipToBounds ? null : base.GetLayoutClip(layoutSlotSize);
 
     internal OutlinedTextBlock WithPaint(CaptionStyleProfile style)
     {
@@ -387,25 +491,35 @@ internal sealed class OutlinedTextBlock : TextBlock
     // Each line as laid out, including the per-line offsets and line height a balloon fit sets.
     internal Geometry BuildTextGeometry()
     {
-        FormattedText Format(string value)
+        (FormattedText Text, double Shift) Format(string value)
         {
+            double pixelsPerDip = VisualTreeHelper.GetDpi(this).PixelsPerDip;
             var formatted = new FormattedText(value, Language.GetEquivalentCulture(), FlowDirection,
-                new Typeface(FontFamily, FontStyle, FontWeight, FontStretch), FontSize, Foreground,
-                VisualTreeHelper.GetDpi(this).PixelsPerDip) {
-                TextAlignment = TextAlignment, MaxTextWidth = Math.Max(1, ActualWidth - Padding.Left - Padding.Right)
-            };
+                new Typeface(FontFamily, FontStyle, FontWeight, FontStretch), FontSize, Foreground, pixelsPerDip);
             if (LineHeight > 0) formatted.LineHeight = LineHeight;
-            return formatted;
+            double slot = Math.Max(1, ActualWidth - Padding.Left - Padding.Right);
+            double width = TextWrapping == TextWrapping.NoWrap
+                ? Math.Max(slot, formatted.WidthIncludingTrailingWhitespace + 1 / pixelsPerDip) : slot;
+            formatted.TextAlignment = TextAlignment;
+            formatted.MaxTextWidth = width;
+            double excess = width - slot;
+            double shift = TextAlignment == TextAlignment.Center ? -excess / 2
+                : TextAlignment == TextAlignment.Right ? -excess : 0;
+            return (formatted, shift);
         }
         string value = Text.Replace("\r", "");
         if (TextEffects is not { Count: > 0 } effects || effects.All(effect => effect.Transform is null))
-            return Format(value).BuildGeometry(new Point(Padding.Left, Padding.Top));
+        {
+            var formatted = Format(value);
+            return formatted.Text.BuildGeometry(new Point(Padding.Left + formatted.Shift, Padding.Top));
+        }
         var lines = value.Split('\n');
-        double lineHeight = LineHeight > 0 ? LineHeight : Format(value).Height / lines.Length;
+        double lineHeight = LineHeight > 0 ? LineHeight : Format(value).Text.Height / lines.Length;
         var group = new GeometryGroup();
         for (int line = 0, start = 0; line < lines.Length; start += lines[line++].Length + 1)
         {
-            var geometry = Format(lines[line]).BuildGeometry(new Point(Padding.Left, Padding.Top + line * lineHeight));
+            var formatted = Format(lines[line]);
+            var geometry = formatted.Text.BuildGeometry(new Point(Padding.Left + formatted.Shift, Padding.Top + line * lineHeight));
             geometry.Transform = effects.FirstOrDefault(effect => effect.PositionStart == start
                 && effect.PositionCount == lines[line].Length)?.Transform;
             group.Children.Add(geometry);

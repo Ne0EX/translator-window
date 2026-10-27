@@ -1133,6 +1133,13 @@ internal static class Program
                     "A cover-only completion must preserve captions and translate the source once.");
                 Require(mode.Inpainting ? SpatialOcr.InpaintCalls == 1 && !HasFallback() : SpatialOcr.InpaintCalls == 0 && HasFallback(),
                     "Best must upgrade the cover once after translation; Fast must keep its fallback without requesting inpainting.");
+                Require(overlay.StyleMatchingThreadId != 0
+                    && overlay.StyleMatchingThreadId != Environment.CurrentManagedThreadId,
+                    "Final caption and delivered-patch preparation must stay off the WPF dispatcher.");
+                var preparedFrame = (BitmapSource?)typeof(SubtitleOverlay)
+                    .GetField("maskFrame", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(overlay);
+                Require(InpaintedArt.PreparedRevision(preparedFrame) == (mode.Inpainting ? 1 : 0),
+                    "The final rendered frame must prove its one delivered patch before Best upgrades the cover; Fast has none.");
             }
             finally
             {

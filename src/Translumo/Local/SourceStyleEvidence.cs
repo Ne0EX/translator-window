@@ -72,13 +72,345 @@ internal sealed class SourceStyleCache
     }
     internal void Clear() { frame = null; current.Clear(); proofs.Clear(); order.Clear(); }
 
+    // Own-box geometry never establishes paint, a face, a role, or the worker's vertical flag.
+    internal static (SourceStyleEvidence Evidence, int SampledPixels) MeasureRegionGeometry(byte[] pixels, int width, int height,
+        Rectangle source, Rectangle context, int pixelBudget = MaxRegionPixels, CancellationToken token = default)
+    {
+        token.ThrowIfCancellationRequested();
+        var image = new Rectangle(0, 0, width, height);
+        if (source.Width <= 0 || source.Height <= 0 || !image.Contains(source)
+            || pixels.LongLength != (long)width * height * 4 || pixelBudget < 64) return (SourceStyleEvidence.Unknown, 0);
+        pixelBudget = Math.Min(pixelBudget, MaxRegionPixels);
+        int sampledPixels = 0;
+        int margin = Math.Max(6, (int)Math.Ceiling(Math.Min(source.Width, source.Height) * .15));
+        var own = Rectangle.Intersect(image, Rectangle.Inflate(source, margin, margin));
+        int ownStride = Stride(own, pixelBudget / 2);
+        var ownPixels = Sample(own, ownStride);
+        int ownWidth = (own.Width + ownStride - 1) / ownStride, ownHeight = (own.Height + ownStride - 1) / ownStride;
+        var modes = new List<(int R, int G, int B)> { (-1, 0, 0), (-2, 0, 0), (-3, 0, 0) };
+        var histogram = new int[4096];
+        for (int i = 0; i < ownWidth * ownHeight; i++)
+        {
+            if ((i & 4095) == 0) token.ThrowIfCancellationRequested();
+            int at = i * 4;
+            if (ownPixels[at + 3] != 255) return (SourceStyleEvidence.Unknown, sampledPixels);
+            histogram[(ownPixels[at + 2] >> 4) * 256 + (ownPixels[at + 1] >> 4) * 16 + (ownPixels[at] >> 4)]++;
+        }
+        for (int pick = 0; pick < 6; pick++)
+        {
+            int best = -1;
+            for (int k = 0; k < histogram.Length; k++)
+            {
+                int r = (k / 256) * 16 + 7, g = (k / 16 % 16) * 16 + 7, b = (k % 16) * 16 + 7;
+                if (Math.Max(r, Math.Max(g, b)) - Math.Min(r, Math.Min(g, b)) < 64) continue;
+                if (histogram[k] >= 16 && (best < 0 || histogram[k] > histogram[best])) best = k;
+            }
+            if (best < 0) break;
+            var color = ((best / 256) * 16 + 7, (best / 16 % 16) * 16 + 7, (best % 16) * 16 + 7);
+            modes.Add(color);
+            for (int k = 0; k < histogram.Length; k++)
+                if (Math.Abs((k / 256) * 16 + 7 - color.Item1) <= 32
+                    && Math.Abs((k / 16 % 16) * 16 + 7 - color.Item2) <= 32
+                    && Math.Abs((k % 16) * 16 + 7 - color.Item3) <= 32) histogram[k] = 0;
+        }
+        var bestOwn = Measure(ownPixels, ownWidth, ownHeight, own, ownStride, modes);
+        bestOwn = (CompleteColumnFragments(bestOwn.Evidence, bestOwn.Color), bestOwn.Color);
+        // A single recovered colour must not crop a multicolour recognized line to only that colour's glyphs.
+        if (bestOwn.Color.R == -2 && bestOwn.Evidence.Footprint is { } partial && source.Width > source.Height * 2.5
+            && partial.Width < source.Width * .7 && partial.Height >= source.Height * .6)
+            bestOwn.Evidence = bestOwn.Evidence with { Footprint = new System.Windows.Rect(
+                Math.Min(partial.Left, source.Left), partial.Top,
+                Math.Max(partial.Right, source.Right) - Math.Min(partial.Left, source.Left), partial.Height) };
+        if (bestOwn.Evidence.Footprint is null || bestOwn.Color.R < 0) return (bestOwn.Evidence, sampledPixels);
+
+        // A repeated chromatic run can continue beyond an incomplete OCR box. The seed colour
+        // and transverse alignment must still come from the region's own pixels.
+        int contextMargin = Math.Max(6, (int)Math.Ceiling(context.Height * .15));
+        var broad = Rectangle.Intersect(image, Rectangle.Inflate(context, contextMargin, contextMargin));
+        int remainingPixels = pixelBudget - ownWidth * ownHeight;
+        if (broad.IsEmpty || broad == own || remainingPixels < 64) return (bestOwn.Evidence, sampledPixels);
+        int broadStride = Stride(broad, remainingPixels);
+        var broadPixels = Sample(broad, broadStride);
+        var extended = Measure(broadPixels, (broad.Width + broadStride - 1) / broadStride,
+            (broad.Height + broadStride - 1) / broadStride, broad, broadStride, new[] { bestOwn.Color });
+        return (extended.Evidence.Footprint is not null ? extended.Evidence : bestOwn.Evidence, sampledPixels);
+
+        // Complete disconnected radicals only inside an already qualified narrow column.
+        // The dominant core and column alignment remain the seed; geometry does not claim
+        // worker Vertical, ownership or paint. Broad/multiple-column OCR boxes abstain.
+        SourceStyleEvidence CompleteColumnFragments(SourceStyleEvidence candidate, (int R, int G, int B) color)
+        {
+            if (candidate.Footprint is not { } footprint || candidate.LetterHeight is not { } measuredHeight
+                || source.Height <= source.Width * 2.5 || source.Width > footprint.Width * 1.35
+                || footprint.Height < source.Height * .45) return candidate;
+            int minor = Math.Max(1, source.Width / ownStride);
+            int bridge = Math.Max(1, minor / 12);
+            int transverse = Math.Min(margin, (int)Math.Ceiling(footprint.Width * .25));
+            int fromX = Math.Max(0, (int)Math.Floor((footprint.Left - transverse - own.Left) / ownStride));
+            int toX = Math.Min(ownWidth, (int)Math.Ceiling((footprint.Right + transverse - own.Left) / ownStride));
+            var lefts = new int[ownHeight]; var rights = new int[ownHeight]; var counts = new int[ownHeight];
+            Array.Fill(lefts, int.MaxValue);
+            int total = 0;
+            for (int y = 0; y < ownHeight; y++)
+            {
+                token.ThrowIfCancellationRequested();
+                for (int x = fromX; x < toX; x++)
+                {
+                    int at = (y * ownWidth + x) * 4, b = ownPixels[at], g = ownPixels[at + 1], r = ownPixels[at + 2];
+                    bool ink = color.R == -1 ? Math.Max(r, Math.Max(g, b)) <= 64
+                        : color.R == -2 ? Math.Min(r, Math.Min(g, b)) >= 224
+                        : color.R == -3 ? Math.Max(r, Math.Max(g, b)) < 128
+                        : Math.Abs(r - color.R) <= 24 && Math.Abs(g - color.G) <= 24 && Math.Abs(b - color.B) <= 24;
+                    if (!ink) continue;
+                    lefts[y] = Math.Min(lefts[y], x); rights[y] = Math.Max(rights[y], x); counts[y]++; total++;
+                }
+            }
+            var heights = new int[64];
+            int count = 0, support = 0, left = ownWidth, right = 0, top = ownHeight, bottom = 0;
+            for (int row = 0; row < ownHeight;)
+            {
+                if (counts[row] == 0) { row++; continue; }
+                int start = row, end = row, runLeft = ownWidth, runRight = 0, area = 0;
+                for (; row < ownHeight; row++)
+                {
+                    if (counts[row] == 0)
+                    {
+                        if (row - end > bridge) break;
+                        continue;
+                    }
+                    end = row; runLeft = Math.Min(runLeft, lefts[row]); runRight = Math.Max(runRight, rights[row]); area += counts[row];
+                }
+                int extent = end - start + 1;
+                if (extent < Math.Max(3, minor * .4) || extent > minor * 1.5) continue;
+                if (count == heights.Length) return candidate;
+                heights[count++] = extent; support += area;
+                left = Math.Min(left, runLeft); right = Math.Max(right, runRight);
+                top = Math.Min(top, start); bottom = Math.Max(bottom, end);
+            }
+            if (count < 2 || support < total * .8) return candidate;
+            Array.Sort(heights, 0, count);
+            double glyphHeight = heights[count * 4 / 5] * ownStride;
+            var completed = new System.Windows.Rect(own.Left + left * ownStride, own.Top + top * ownStride,
+                (right - left + 1) * ownStride, (bottom - top + 1) * ownStride);
+            if (!completed.Contains(footprint) || completed.Width > footprint.Width * 1.35
+                || completed.Height > footprint.Height * 1.15 || glyphHeight < measuredHeight
+                || Math.Abs(completed.X + completed.Width / 2 - footprint.X - footprint.Width / 2) > footprint.Width * .15)
+                return candidate;
+            return candidate with { LetterHeight = glyphHeight, Footprint = completed };
+        }
+
+        static int Stride(Rectangle crop, int budget)
+        {
+            int stride = 1;
+            while ((long)((crop.Width + stride - 1) / stride) * ((crop.Height + stride - 1) / stride) > budget) stride++;
+            return stride;
+        }
+        byte[] Sample(Rectangle crop, int stride)
+        {
+            int sw = (crop.Width + stride - 1) / stride, sh = (crop.Height + stride - 1) / stride;
+            sampledPixels += sw * sh;
+            var copy = new byte[sw * sh * 4];
+            for (int y = 0; y < sh; y++)
+            {
+                token.ThrowIfCancellationRequested();
+                for (int x = 0; x < sw; x++)
+                {
+                    int from = ((crop.Top + y * stride) * width + crop.Left + x * stride) * 4, to = (y * sw + x) * 4;
+                    copy[to] = pixels[from]; copy[to + 1] = pixels[from + 1];
+                    copy[to + 2] = pixels[from + 2]; copy[to + 3] = pixels[from + 3];
+                }
+            }
+            return copy;
+        }
+        (SourceStyleEvidence Evidence, (int R, int G, int B) Color) Measure(byte[] copy, int sw, int sh,
+            Rectangle crop, int stride, IReadOnlyList<(int R, int G, int B)> colors)
+        {
+            int length = sw * sh;
+            var seen = new byte[length]; var queue = new int[length];
+            var components = new List<(Rectangle Bounds, int Area, double Seed)>();
+            double fx = (source.Left - crop.Left) / (double)stride, fy = (source.Top - crop.Top) / (double)stride;
+            double fw = source.Width / (double)stride, fh = source.Height / (double)stride;
+            double bestScore = 0;
+            SourceStyleEvidence best = SourceStyleEvidence.Unknown;
+            (int R, int G, int B) bestColor = default;
+            foreach (var color in colors)
+            {
+                components.Clear();
+                bool Ink(int i)
+                {
+                    int at = i * 4, b = copy[at], g = copy[at + 1], r = copy[at + 2];
+                    return color.R == -1 ? Math.Max(r, Math.Max(g, b)) <= 64
+                        : color.R == -2 ? Math.Min(r, Math.Min(g, b)) >= 224
+                        : color.R == -3 ? Math.Max(r, Math.Max(g, b)) < 128
+                        : Math.Abs(r - color.R) <= 24 && Math.Abs(g - color.G) <= 24 && Math.Abs(b - color.B) <= 24;
+                }
+                for (int i = 0; i < length; i++)
+                {
+                    if ((i & 4095) == 0) token.ThrowIfCancellationRequested();
+                    seen[i] = Ink(i) ? (byte)0 : (byte)1;
+                }
+                for (int seed = 0; seed < length; seed++)
+                {
+                    if ((seed & 4095) == 0) token.ThrowIfCancellationRequested();
+                    if (seen[seed] != 0) continue;
+                    int head = 0, tail = 1, left = sw, top = sh, right = 0, bottom = 0;
+                    queue[0] = seed; seen[seed] = 1;
+                    while (head < tail)
+                    {
+                        if ((head & 4095) == 0) token.ThrowIfCancellationRequested();
+                        int i = queue[head++], x = i % sw, y = i / sw;
+                        left = Math.Min(left, x); right = Math.Max(right, x); top = Math.Min(top, y); bottom = Math.Max(bottom, y);
+                        for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++)
+                        {
+                            int nx = x + dx, ny = y + dy;
+                            if ((uint)nx >= sw || (uint)ny >= sh) continue;
+                            int n = ny * sw + nx;
+                            if (seen[n] == 0) { seen[n] = 1; queue[tail++] = n; }
+                        }
+                    }
+                    int w = right - left + 1, h = bottom - top + 1;
+                    if (left == 0 || top == 0 || right == sw - 1 || bottom == sh - 1 || tail < 9
+                        || Math.Min(w, h) < 3 || w > h * 6 || h > w * 6
+                        || w > Math.Max(fw, fh) * .9 || h > Math.Max(fw, fh) * .9) continue;
+                    if (fh > fw * 1.5 && Math.Abs(left + w / 2.0 - fx - fw / 2) > fw * .8
+                        || fw > fh * 1.5 && Math.Abs(top + h / 2.0 - fy - fh / 2) > fh * .8) continue;
+                    double overlap = Math.Max(0, Math.Min(right + 1, fx + fw) - Math.Max(left, fx))
+                        * Math.Max(0, Math.Min(bottom + 1, fy + fh) - Math.Max(top, fy));
+                    components.Add((new Rectangle(left, top, w, h), tail, overlap));
+                    if (components.Count > 128) break;
+                }
+                if (components.Count is < 2 or > 128) continue;
+                var heights = new int[components.Count];
+                foreach (var reference in components)
+                {
+                    int count = 0; double score = 0; Rectangle bounds = Rectangle.Empty;
+                    foreach (var component in components)
+                    {
+                        if (component.Bounds.Height < reference.Bounds.Height / 1.8
+                            || component.Bounds.Height > reference.Bounds.Height || component.Area < reference.Area / 4.0) continue;
+                        bounds = count == 0 ? component.Bounds : Rectangle.Union(bounds, component.Bounds);
+                        heights[count++] = component.Bounds.Height; score += component.Seed;
+                    }
+                    if (count < 2 || score <= bestScore) continue;
+                    Array.Sort(heights, 0, count);
+                    double letterHeight = heights[count * 4 / 5] * stride;
+                    if (bounds.Width > bounds.Height * 2.5 && bounds.Height > letterHeight * 1.8
+                        || bounds.Height > bounds.Width * 2.5 && bounds.Width > letterHeight * 1.8) continue;
+                    bestScore = score; bestColor = color;
+                    best = new SourceStyleEvidence(LetterHeight: letterHeight, SampleStride: stride,
+                        Footprint: new System.Windows.Rect(crop.X + bounds.X * stride, crop.Y + bounds.Y * stride,
+                            bounds.Width * stride, bounds.Height * stride));
+                }
+            }
+            return (best, bestColor);
+        }
+    }
+
+    // A short isolated line can be a source heading without naming its words. A nearby
+    // page/panel corner supplies two long straight ground boundaries; a curved balloon
+    // supplies neither. This measures context only, never paint, scale or glyph ownership.
+    internal static (bool Heading, int SampledPixels) MeasureHeadingContext(byte[] pixels, int width, int height,
+        IReadOnlyList<TextRegion> regions, int index, SourceStyleEvidence evidence, double bodyHeight,
+        int pixelBudget = 16_384, CancellationToken token = default, bool knownBalloon = false)
+    {
+        token.ThrowIfCancellationRequested();
+        if ((uint)index >= regions.Count || knownBalloon || regions[index].KeepOriginal
+            || evidence is not { LetterHeight: > 0, ScaleIsEstimate: false }
+            || !double.IsFinite(evidence.LetterHeight.Value) || !double.IsFinite(bodyHeight) || bodyHeight <= 0
+            || evidence.LetterHeight.Value <= bodyHeight * 1.15
+            || pixels.LongLength != (long)width * height * 4 || pixelBudget <= 0) return (false, 0);
+        var source = regions[index].Bounds;
+        var image = new Rectangle(0, 0, width, height);
+        double letterHeight = evidence.LetterHeight.Value;
+        if (!image.Contains(Rectangle.Inflate(source, 6, 6)) || source.Top >= height / 3.0
+            || Math.Min(source.Width, source.Height) > letterHeight * 2
+            || Math.Max(source.Width, source.Height) > letterHeight * 14) return (false, 0);
+        int characters = 0;
+        foreach (char character in regions[index].Text)
+        {
+            if (character is '\r' or '\n') return (false, 0);
+            if (!char.IsWhiteSpace(character) && !char.IsLowSurrogate(character)) characters++;
+        }
+        if (characters is < 2 or > 14) return (false, 0);
+        var isolated = Rectangle.Inflate(source, Math.Max(4, (int)Math.Ceiling(bodyHeight * .5)),
+            Math.Max(4, (int)Math.Ceiling(bodyHeight * .5)));
+        for (int i = 0; i < regions.Count; i++)
+            if (i != index && !regions[i].KeepOriginal && isolated.IntersectsWith(regions[i].Bounds)) return (false, 0);
+
+        int sampled = 0;
+        bool exhausted = false;
+        pixelBudget = Math.Min(pixelBudget, 16_384);
+        Span<int> samples = stackalloc int[12];
+        for (int i = 0; i < samples.Length; i++)
+        {
+            int fraction = i % 3 + 1;
+            int x = (i / 3) switch { 0 => source.Left - 3, 1 => source.Right + 2,
+                _ => source.Left + source.Width * fraction / 4 };
+            int y = (i / 3) switch { 2 => source.Top - 3, 3 => source.Bottom + 2,
+                _ => source.Top + source.Height * fraction / 4 };
+            samples[i] = Read(x, y);
+        }
+        int ground = -1, support = 0;
+        for (int i = 0; i < samples.Length; i++)
+        {
+            int count = 0;
+            for (int j = 0; j < samples.Length; j++) if (Same(samples[i], samples[j])) count++;
+            if (count > support) { ground = samples[i]; support = count; }
+        }
+        if (exhausted || support < 8) return (false, sampled);
+        bool horizontal = Boundary(0, -1, source.Left + source.Width / 2, source.Top - 3);
+        bool vertical = Boundary(1, 0, source.Right + 2, source.Top + source.Height / 2);
+        if (!horizontal) horizontal = Boundary(0, 1, source.Left + source.Width / 2, source.Bottom + 2);
+        if (!vertical) vertical = Boundary(-1, 0, source.Left - 3, source.Top + source.Height / 2);
+        return (!exhausted && horizontal && vertical, sampled);
+
+        int Read(int x, int y)
+        {
+            if (exhausted || sampled == pixelBudget) { exhausted = true; return -1; }
+            if ((sampled++ & 127) == 0) token.ThrowIfCancellationRequested();
+            int at = (y * width + x) * 4;
+            return pixels[at + 3] == 255 ? pixels[at] | pixels[at + 1] << 8 | pixels[at + 2] << 16 : -1;
+        }
+        static bool Same(int a, int b) => a >= 0 && b >= 0
+            && Math.Abs((a & 255) - (b & 255)) <= 24
+            && Math.Abs((a >> 8 & 255) - (b >> 8 & 255)) <= 24
+            && Math.Abs((a >> 16 & 255) - (b >> 16 & 255)) <= 24;
+        bool Boundary(int dx, int dy, int startX, int startY)
+        {
+            if (exhausted || !Same(Read(startX, startY), ground)) return false;
+            int reach = (int)Math.Min(Math.Max(width, height), Math.Ceiling(letterHeight * 8));
+            for (int distance = 1; distance <= reach && !exhausted; distance++)
+            {
+                int x = startX + dx * distance, y = startY + dy * distance;
+                if (x < 6 || y < 6 || x >= width - 6 || y >= height - 6) return false;
+                if (Same(Read(x, y), ground)) continue;
+                if (distance < letterHeight * .75) return false;
+                int half = (int)Math.Ceiling(letterHeight * 3), step = Math.Max(1, (2 * half + 127) / 128);
+                int total = 0, straight = 0;
+                for (int along = -half; along <= half && !exhausted; along += step)
+                {
+                    int px = x + (dy == 0 ? 0 : along), py = y + (dx == 0 ? 0 : along);
+                    if (px < 6 || py < 6 || px >= width - 6 || py >= height - 6) continue;
+                    total++;
+                    for (int offset = -2; offset <= 2; offset++)
+                        if (!Same(Read(px + dx * offset, py + dy * offset), ground)
+                            && Same(Read(px + dx * (offset - 3), py + dy * (offset - 3)), ground))
+                        { straight++; break; }
+                }
+                return !exhausted && total >= 32 && straight >= total * .85;
+            }
+            return false;
+        }
+    }
+
     internal static SourceStyleEvidence?[] ForPage(IReadOnlyList<SourceStyleEvidence?> evidence,
         IReadOnlyList<TextRegion> regions, IReadOnlyList<bool> balloons, IReadOnlyList<bool> bands, int height,
-        bool containersKnown = false)
+        bool containersKnown = false, double? bodyReference = null)
     {
         var heights = evidence.Where(value => value is { LetterHeight: > 0, ScaleIsEstimate: false })
             .Select(value => value!.LetterHeight!.Value).Order().ToArray();
-        double? body = heights.Length >= 3 ? heights[heights.Length / 2] : null;
+        double? body = heights.Length >= 3 ? heights[heights.Length / 2]
+            : bodyReference is > 0 && double.IsFinite(bodyReference.Value) ? bodyReference : null;
         var roles = new LetteringRole?[evidence.Count];
         var cues = new string?[evidence.Count];
         for (int i = 0; i < evidence.Count; i++)
@@ -148,11 +480,21 @@ internal sealed class SourceStyleCache
         for (int y = 0; y < crop.Height; y++)
         {
             token.ThrowIfCancellationRequested();
-            hash.AppendData(pixels, ((crop.Top + y) * width + crop.Left) * 4, crop.Width * 4);
+            int sourceRow = ((crop.Top + y) * width + crop.Left) * 4;
+            hash.AppendData(pixels, sourceRow, crop.Width * 4);
             if (y % stride != 0) continue;
+            int targetRow = y / stride * sampledWidth * 4;
+            if (stride == 1)
+            {
+                Array.Copy(pixels, sourceRow, copy, targetRow, crop.Width * 4);
+                continue;
+            }
             for (int x = 0; x < sampledWidth; x++)
-                Array.Copy(pixels, ((crop.Top + y) * width + crop.Left + x * stride) * 4, copy,
-                    (y / stride * sampledWidth + x) * 4, 4);
+            {
+                int from = sourceRow + x * stride * 4, to = targetRow + x * 4;
+                copy[to] = pixels[from]; copy[to + 1] = pixels[from + 1];
+                copy[to + 2] = pixels[from + 2]; copy[to + 3] = pixels[from + 3];
+            }
         }
         // Complete source/context bytes prove scroll reuse; coordinates and readiness are absent.
         string pixelsKey = crop.Width + ":" + crop.Height + ":" + Convert.ToHexString(hash.GetHashAndReset());
@@ -230,6 +572,7 @@ internal sealed class SourceStyleCache
         }
         double? measured = null;
         var candidates = new List<(bool Light, Rectangle Bounds, int Area, Color Ink)>();
+        var brightnessCounts = new int[766];
         foreach (bool light in new[] { false, true })
         {
             var seen = new bool[length]; var queue = new int[length];
@@ -256,9 +599,31 @@ internal sealed class SourceStyleCache
                 glyphs.Add((h, tail));
                 long r = 0, g = 0, b = 0;
                 int coreCount = Math.Max(1, tail / 3);
-                foreach (int i in queue.Take(tail).OrderBy(i => (light ? -1 : 1)
-                             * (pixels[i * 4] + pixels[i * 4 + 1] + pixels[i * 4 + 2])).Take(coreCount))
-                { int at = i * 4; b += pixels[at]; g += pixels[at + 1]; r += pixels[at + 2]; }
+                Array.Clear(brightnessCounts);
+                for (int n = 0; n < tail; n++)
+                {
+                    if ((n & 4095) == 0) token.ThrowIfCancellationRequested();
+                    int at = queue[n] * 4;
+                    brightnessCounts[pixels[at] + pixels[at + 1] + pixels[at + 2]]++;
+                }
+                int cutoff = light ? 765 : 0, remaining = coreCount;
+                while (remaining > brightnessCounts[cutoff])
+                {
+                    remaining -= brightnessCounts[cutoff];
+                    cutoff += light ? -1 : 1;
+                }
+                for (int n = 0; n < tail; n++)
+                {
+                    if ((n & 4095) == 0) token.ThrowIfCancellationRequested();
+                    int at = queue[n] * 4, brightness = pixels[at] + pixels[at + 1] + pixels[at + 2];
+                    if (light ? brightness < cutoff : brightness > cutoff) continue;
+                    if (brightness == cutoff)
+                    {
+                        if (remaining == 0) continue;
+                        remaining--;
+                    }
+                    b += pixels[at]; g += pixels[at + 1]; r += pixels[at + 2];
+                }
                 candidates.Add((light, new Rectangle(left, top, w, h), tail,
                     Color.FromRgb((byte)(r / coreCount), (byte)(g / coreCount), (byte)(b / coreCount))));
             }

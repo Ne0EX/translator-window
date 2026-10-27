@@ -33,6 +33,7 @@ public sealed record CaptionStyleProfile(
 {
     internal FaceMatch? Match { get; init; }
     internal CaptionPaint? Paint { get; init; }
+    internal DisplayFit? DisplayFit { get; init; }
     public bool ForegroundExplicit => Choices is null || CaptionStyles.TryParseColor(Choices.Foreground, out _);
     public bool WeightExplicit => Choices is null || Choices.Weight is not null;
     public bool EffectExplicit => Choices is null || Choices.Effect is not null;
