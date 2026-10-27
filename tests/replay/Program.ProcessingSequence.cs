@@ -14,13 +14,12 @@ internal static partial class Program
     private static SpatialOcr CreateProcessingOcr(string root) => new(Path.Combine(root, "models", "tessdata"),
         Path.Combine(root, ".venv", "Scripts", "python.exe"), Path.Combine(root, "local-ocr", "worker.py"),
         Path.Combine(root, "models", "comic-text-detector", "comictextdetector.onnx"), reading: _reading);
-    private static string? _replaySeries;
 
     private static LocalTranslator CreateProcessingTranslator(string root) => new(Path.Combine(root, ".venv", "Scripts", "python.exe"),
         // REPLAY_WORKER swaps in a protocol-compatible worker (e.g. a QA-only API model) for one QA round.
         Environment.GetEnvironmentVariable("REPLAY_WORKER") ?? Path.Combine(root, "local-model", "worker.py"),
         // REPLAY_MODEL_DIR swaps the translation model for benchmarks (e.g. another GGUF) without touching models/.
-        Environment.GetEnvironmentVariable("REPLAY_MODEL_DIR") ?? Path.Combine(root, "models", "hy-mt2")) { Series = () => _replaySeries };
+        Environment.GetEnvironmentVariable("REPLAY_MODEL_DIR") ?? Path.Combine(root, "models", "hy-mt2"));
 
     private static ProcessingInput ReadProcessingInput(string path)
     {
@@ -58,7 +57,7 @@ internal static partial class Program
         StartProcessingMeasurement(args, path, root, sequence: true);
         _processingMeasurement!.Record("sequence-inputs", new {
             fixtures = trials.Select(trial => trial.FixturePath).Distinct().Select(ProcessingFileIdentity).ToArray(),
-            workerLifetime = "Same OCR/translation wrapper instances across trials; observed owner points, not assumed PID continuity.",
+            workerLifetime = "Same OCR/translation wrapper instances across trials; OCR receives the session-start warmup before trials; observed owner points, not assumed PID continuity.",
             ocrCache = "OCR reruns each view with no known regions; no OCR-result or live-caption cache reuse.",
             translationCache = "Existing worker cache may serve previously completed matching keys; hits/eviction/restarts are not exposed."
         });
@@ -67,7 +66,12 @@ internal static partial class Program
         var chromeEvidence = new ScrollAlignment.ChromeEvidence();
         try
         {
-            RunProcessingTrials(trials, root, _processingMeasurement, (trial, index, ocr, translator) => {
+            RunProcessingTrials(trials, root, _processingMeasurement,
+                ocr => {
+                    using var warmDeadline = new System.Threading.CancellationTokenSource(TimeSpan.FromMinutes(5));
+                    ocr.WarmAsync(warmDeadline.Token).GetAwaiter().GetResult();
+                },
+                (trial, index, ocr, translator) => {
                 var input = ReadProcessingInput(trial.FixturePath);
                 bool sameCapture = !string.IsNullOrWhiteSpace(trial.CaptureIdentity)
                     && trial.CaptureIdentity == previousCapture;
@@ -84,10 +88,11 @@ internal static partial class Program
 
     // Shared boundary also supports a bounded model-free control: constructors start no workers.
     private static void RunProcessingTrials(ProcessingTrial[] trials, string root, ProcessingMeasurement measurement,
-        Action<ProcessingTrial, int, SpatialOcr, LocalTranslator> run)
+        Action<SpatialOcr> warm, Action<ProcessingTrial, int, SpatialOcr, LocalTranslator> run)
     {
         using var ocr = CreateProcessingOcr(root);
         using var translator = CreateProcessingTranslator(root);
+        warm(ocr);
         var failures = new List<Exception>();
         for (int index = 0; index < trials.Length; index++)
         {
@@ -152,9 +157,12 @@ internal static partial class Program
             var trials = ReadProcessingSequence(manifest);
             var measurement = new ProcessingMeasurement(new { mode = "sequence-self-check" }, folder) { IsSequence = true, SampleCount = 0 };
             SpatialOcr? firstOcr = null; LocalTranslator? firstTranslator = null;
-            int calls = 0;
+            int calls = 0, warmCalls = 0;
             try {
-                RunProcessingTrials(trials, folder, measurement, (_, index, ocr, translator) => {
+                RunProcessingTrials(trials, folder, measurement, ocr => {
+                    warmCalls++;
+                    firstOcr = ocr;
+                }, (_, index, ocr, translator) => {
                     firstOcr ??= ocr; firstTranslator ??= translator;
                     Require(ReferenceEquals(ocr, firstOcr) && ReferenceEquals(translator, firstTranslator), "Sequence must retain the same worker wrappers.");
                     calls++;
@@ -175,7 +183,7 @@ internal static partial class Program
                 && cache[2].GetProperty("data").GetProperty("previouslyCompletedDistinctKeys").GetInt32() == 1
                 && cache[2].GetProperty("data").GetProperty("cacheHits").ValueKind == JsonValueKind.Null,
                 "Completed request-key history must distinguish new/revisited keys without fabricating cache-hit telemetry.");
-            Require(calls == 3 && ended.Length == 3 && ended[0].GetProperty("data").GetProperty("processingCompleted").GetBoolean()
+            Require(warmCalls == 1 && calls == 3 && ended.Length == 3 && ended[0].GetProperty("data").GetProperty("processingCompleted").GetBoolean()
                 && !ended[0].GetProperty("data").GetProperty("succeeded").GetBoolean()
                 && !ended[2].GetProperty("data").GetProperty("processingCompleted").GetBoolean()
                 && ended.Select(item => item.GetProperty("trial").GetProperty("trialClass").GetString())

@@ -948,6 +948,7 @@ def reconcile_known_regions(regions, known, width, height, strip_scope=None, chr
         passage_metadata(item)
         cleaning_reference(item)
         title_metadata(item)
+        accent_lines(item)
         if type(item.get('stripOnly', False)) is not bool:
             raise ValueError('Invalid strip detection provenance.')
         core = (x, y, box_width, box_height)
@@ -994,7 +995,7 @@ def reconcile_known_regions(regions, known, width, height, strip_scope=None, chr
             item = claimed[index]
             output.append(contain_lettering({**region, "x": item["x"], "y": item["y"], "width": item["width"],
                            "height": item["height"], "text": item["text"],
-                           **cleaning_reference(item), **title_metadata(item),
+                           **cleaning_reference(item), **title_metadata(item), **accent_lines(item),
                            **(passage_metadata(item) if all(region.get(key) == item.get(key) for key in
                                ("passageOrder", "passageCount", "membershipEvidence", "membershipConfidence", "sourceAssociationId"))
                               else passage_metadata(region))}))
@@ -1002,7 +1003,7 @@ def reconcile_known_regions(regions, known, width, height, strip_scope=None, chr
             output.append(region)
     output.extend({"x": item["x"], "y": item["y"], "width": item["width"],
                    "height": item["height"], "text": item["text"], **passage_metadata(item),
-                   **cleaning_reference(item), **title_metadata(item), **strip_origin(item)} for item in missed)
+                   **cleaning_reference(item), **title_metadata(item), **accent_lines(item), **strip_origin(item)} for item in missed)
     return output, len(claimed) + len(missed)
 
 
@@ -1028,6 +1029,25 @@ def title_metadata(item):
             raise ValueError('Invalid title substitution.')
         result['titleSubstitution'] = sub
     return result
+
+
+def accent_lines(item):
+    lines = item.get('accentLines')
+    if lines is None:
+        return {}
+    if (not isinstance(lines, list) or not 1 <= len(lines) <= 16
+            or any(not isinstance(line, dict) or not isinstance(line.get('text'), str)
+                   or not line['text'] or not isinstance(line.get('vertical'), bool)
+                   or not isinstance(line.get('bounds'), list) or len(line['bounds']) != 4
+                   or any(type(value) is not int for value in line['bounds']) for line in lines)):
+        raise ValueError('Invalid accent lines.')
+    for line in lines:
+        x, y, width, height = line['bounds']
+        if min(x, y) < 0 or min(width, height) <= 0 or x + width > item['width'] or y + height > item['height']:
+            raise ValueError('Accent line outside region.')
+    if ''.join(line['text'] for line in lines) != item.get('text'):
+        raise ValueError('Accent lines do not match recognized text.')
+    return {'accentLines': lines}
 
 
 def cleaning_reference(item):
@@ -2520,7 +2540,8 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
         if not pending:
             return complete()
         recognizer = get_recognizer()
-        crops = [recognition_images(image, region) for _, region in pending]
+        line_parts = [recognition_parts(image, region) for _, region in pending]
+        crops = [prepare_recognition_images([crop for crop, _ in group]) for group in line_parts]
         verify_titles = (TITLE_SCORE_LIMITS is not None and hasattr(recognizer, 'score_candidates')
                          and len(regions) <= 128)
         heights = [min(region['width'], region['height']) for region in regions]
@@ -2537,15 +2558,28 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
                 raise ValueError("Local manga recognizer returned invalid text.")
             recognized = []
             cursor = 0
-            for (index, region), group in zip(batch, groups):
+            for ((index, region), group, boxes) in zip(batch, groups, line_parts[offset:offset + batch_size]):
                 parts = texts[cursor:cursor + len(group)]
                 cursor += len(group)
                 text = "".join(parts) if all(part.strip() for part in parts) else ""
                 if text.strip():
                     region["text"] = text
+                    vertical = region.get('vertical', False)
+                    lines = []
+                    for part, (_, box) in zip(parts, boxes):
+                        if box is None:
+                            break
+                        x, y, w, h = box
+                        if (vertical and h < 2*w) or (not vertical and w < 2*h):
+                            break
+                        lines.append({'text': part, 'bounds': [x-region['x'], y-region['y'], w, h], 'vertical': vertical})
+                    if len(lines) == len(parts):
+                        region['accentLines'] = lines
                     if ownership or cleaning_masks:
                         attach([region])
                     item = {"index": index, "text": text}
+                    if 'accentLines' in region:
+                        item['accentLines'] = region['accentLines']
                     if region.get("ownershipReason") is not None:
                         item["ownershipReason"] = region["ownershipReason"]
                     if 'cleaningMaskRef' in region:
@@ -2580,6 +2614,12 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
                 if substitution is not None:
                     region['text'] = item['text'] = substitution['to']
                     region['titleSubstitution'] = item['titleSubstitution'] = substitution
+                    lines = region.get('accentLines')
+                    if lines is not None and len(lines) == 1:
+                        lines[0]['text'] = substitution['to']
+                    else:
+                        region.pop('accentLines', None)
+                        item.pop('accentLines', None)
                 if score is not None:
                     region['recognitionScore'] = item['recognitionScore'] = score
                     # shortcut: display geometry cannot prove a logo; calibrate keep decisions on labelled pages.

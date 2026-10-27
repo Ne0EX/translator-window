@@ -352,33 +352,21 @@ def main():
     check_manga_output_language()
     import names
     import vocabulary
-    names.self_check()
     vocabulary.self_check()
-    with mock.patch('names.available', return_value=True), mock.patch('names.glossary', return_value=[('赤城', 'อากากิ')]):
-        for prompt in (
-            Translator._canonical_prompt('ja', 'th', True, '赤城さん', series='mada-kimi-wo-miageteru'),
-            Translator._canonical_prompt('ja', 'th', True, '赤城さん\n元気?', series='mada-kimi-wo-miageteru', balloons=2),
-            Translator._prompt('ja', 'th', True, '赤城さん', context='赤城さん元気?', series='mada-kimi-wo-miageteru'),
-        ):
-            assert prompt.count('赤城 translates to ') == 1 and '赤城 translates to อาคากิ\n' in prompt, prompt
-        assert '赤城 translates to อากากิ\n' in Translator._canonical_prompt('ja', 'th', True, '赤城さん'), 'series overrides stay scoped'
-    for spelling in ('อากางิ', 'อากากิ'):
-        assert vocabulary.edit(spelling, '赤城', series='mada-kimi-wo-miageteru') == 'อาคากิ'
-        assert vocabulary.edit(spelling, '赤城') == spelling, 'series edits stay scoped'
-    for text in ('อากางิและอากากิ', 'อาคากิและอากางิ', 'อากางิและอากางิ'):
-        assert vocabulary.edit(text, '赤城と赤城', series='mada-kimi-wo-miageteru') == 'อาคากิและอาคากิ'
-        assert vocabulary.edit(text, '別の人', series='mada-kimi-wo-miageteru') == text, 'aliases need a matched source term'
-    with mock.patch('vocabulary._sheet', return_value=[('言語', 'ภาษาไทย', None, ['ไทย'])]):
-        assert vocabulary.edit('ภาษาไทยและไทย', '言語') == 'ภาษาไทยและภาษาไทย', 'existing preferred spelling is not replaced inside itself'
-    if names.available():
-        assert names.glossary('美咲は健太に赤い傘を貸した。日本の牛田さん') == [('美咲', 'มิซากิ'), ('健太', 'เคนตะ'), ('牛田', 'อุชิดะ')]
-        assert names.glossary('妹が兄を助けたんだ。') == []
-        prompt = Translator._canonical_prompt('ja', 'th', True, '牛田さん!!')
-        assert prompt.startswith('Reference the following translations:\n牛田 translates to อุชิดะ\n'), prompt
+    with mock.patch('vocabulary._load', return_value=[('TESTTERM', 'TESTPREFERRED', None, ['TESTWRONG'])]):
+        prompt = Translator._canonical_prompt('ja', 'th', True, 'TESTTERM')
+        assert 'TESTTERM translates to TESTPREFERRED\n' in prompt
+        assert vocabulary.edit('TESTWRONG and TESTPREFERRED', 'TESTTERM') == 'TESTPREFERRED and TESTPREFERRED'
+        assert vocabulary.edit('TESTWRONG', 'TESTTERM', terms=False) == 'TESTWRONG'
+        assert 'TESTTERM translates to' not in Translator._canonical_prompt('ja', 'th', True, 'TESTTERM', use_sheet=False)
+    with mock.patch('names.available', return_value=True), mock.patch('names.glossary', return_value=[('TESTNAME', 'TESTNAMEOUTPUT')]):
+        for prompt in (Translator._canonical_prompt('ja', 'th', True, 'TESTNAME'),
+                       Translator._prompt('ja', 'th', True, 'TESTNAME', context='TESTNAME')):
+            assert 'TESTNAME translates to' not in prompt, 'proper names must not be injected as vocabulary'
     prompt = Translator._canonical_prompt('ja', 'th', True, 'あー\nこっちに落ちてる', balloons=2)
     assert prompt.endswith(':\n\nあー こっちに落ちてる') and Translator._balloon_count('joined:2', 'a\nb') == 2
     assert Translator._balloon_count('independent', 'a\nb') == 1 and Translator._balloon_count('joined:3', 'a\nb') == 1
-    print('PASS: source-derived name glossary readings, country/common-word exclusion and terminology prompt; connected balloons translated as one utterance.')
+    print('PASS: general terminology and no-sheet prompt; connected balloons translated as one utterance.')
     with tempfile.TemporaryDirectory() as empty:
         replies = run(empty, [
             'invalid json',
@@ -648,6 +636,30 @@ def check_canonical_protocol():
         frames = [json.loads(line) for line in output.getvalue().splitlines()]
         assert len(frames) == 4 and all('canonical' in frame for frame in frames)
         assert frames[-1]['activeConfigurationIdentity'] == original_identity
+
+        class SheetNative(CanonicalNative):
+            def complete_many(self, jobs, grammar=None, strict_completion=False):
+                assert strict_completion
+                self.calls.extend(jobs)
+                for key, _, _ in jobs: yield key, 'ผิด.'
+        sheet_native = SheetNative()
+        sheet_probe = Translator(model, 'auto', native_path)
+        sheet_probe.engine, sheet_probe.using_native, sheet_probe.using_cuda = sheet_native, True, True
+        sheet_request = {'texts': ['人名', '人名'], 'blocks': [['人名'], ['人名']],
+                         'scopes': ['independent', 'independent'], 'source': 'ja-comic', 'target': 'th',
+                         'canonical': True, 'cache': False, 'suppressSheet': [False, True]}
+        with mock.patch('names.available', return_value=False), \
+                mock.patch('vocabulary._load', return_value=[('人名', 'ถูก', None, ['ผิด'])]):
+            assert sheet_probe.translate(sheet_request) == ['ถูก', 'ผิด.']
+            assert len(sheet_native.calls) == 2
+            assert '人名 translates to ถูก' in sheet_native.calls[0][1]
+            assert '人名 translates to ถูก' not in sheet_native.calls[1][1]
+            for invalid in ([], [True], [False, 1], 'yes'):
+                try:
+                    sheet_probe.translate({**sheet_request, 'suppressSheet': invalid})
+                    raise AssertionError('Invalid sheet suppression flags accepted')
+                except ValueError: pass
+        sheet_probe.close()
 
         engine = CanonicalEngine()
         probe = Translator(model, 'cpu', native_path)

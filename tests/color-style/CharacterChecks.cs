@@ -173,6 +173,17 @@ internal static partial class Program
 
     private static void CheckInlineEmphasisContract()
     {
+        var accents = new[] { new SourceAccent("友達", Colors.Pink), new SourceAccent("待つ", Colors.Purple) };
+        var mapped = InlineEmphasis.MapAsync("友達を待つ", "เพื่อนของฉัน", accents,
+            (word, _) => System.Threading.Tasks.Task.FromResult(word == "友達" ? "เพื่อน" : "รอ"), default).GetAwaiter().GetResult();
+        Require(mapped is { Count: 1 } && mapped[0].SourceText == "友達" && mapped[0].TargetText == "เพื่อน"
+            && mapped[0].Foreground == Colors.Pink, "A located standalone translation colours only its canonical span.");
+        var normalized = InlineEmphasis.MapAsync("友達", "เพื่ อนอยู่", new[] { accents[0] },
+            (_, _) => System.Threading.Tasks.Task.FromResult("เพื่อน"), default).GetAwaiter().GetResult();
+        Require(normalized is { Count: 1 } && normalized[0].TargetText == "เพื่ อน", "Whitespace-normalized matches retain the original canonical substring.");
+        var repeated = InlineEmphasis.MapAsync("友達", "เพื่อนกับเพื่อน", new[] { accents[0] },
+            (_, _) => System.Threading.Tasks.Task.FromResult("เพื่อน"), default).GetAwaiter().GetResult();
+        Require(repeated is null, "An ambiguous target phrase stays uniform.");
         const string source = "彼は友達と学校へ行った", canonical = "เขาไปโรงเรียนกับเพื่อนที่ดี";
         var span = new EmphasisSpan("友達", "เพื่อน", canonical.IndexOf("เพื่อน", StringComparison.Ordinal), Colors.Red);
         var verified = InlineEmphasis.Verify(source, canonical, new[] { span });

@@ -1963,8 +1963,6 @@ internal static partial class Program
         ScrollAlignment.ChromeEvidence? chromeEvidence = null)
     {
         var input = ReadProcessingInput(manifestPath);
-        // The live window picks the series term sheet from its title; a recorded scene carries the title it was captured under.
-        _replaySeries = ReadingSeries.Resolve(input.WindowTitle, Path.Combine(root, "local-model", "series.json"));
         string viewPath = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(manifestPath))!, input.CapturedView));
         _processingMeasurement?.Record("source-input", new { input.Id, input.Dpi, input.Zoom, input.AutoStyle, reading = _reading, input.SourceLanguage, input.TargetLanguage, image = ProcessingFileIdentity(viewPath), settingsSha256 = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(input, _jsonOptions))) });
         using var bitmap = new Drawing.Bitmap(viewPath);
@@ -1973,7 +1971,7 @@ internal static partial class Program
         using var cancellation = new CancellationTokenSource(TimeSpan.FromMinutes(5));
         using var ownedOcr = sharedOcr is null ? CreateProcessingOcr(root) : null;
         var ocr = sharedOcr ?? ownedOcr!;
-        ocr.TitleCandidates = () => ReadingSeries.TitleCandidates(input.WindowTitle, Path.Combine(root, "local-model", "series.json"));
+        ocr.TitleCandidates = () => ReadingSeries.TitleCandidates(input.WindowTitle);
         ocr.CleaningDiagnostics = diagnostics is not null && ocr.Reading.Inpainting ? response => {
             Directory.CreateDirectory(diagnostics);
             File.WriteAllText(Path.Combine(diagnostics, input.Id + ".cleaning-worker.json"), response);
@@ -2072,7 +2070,8 @@ internal static partial class Program
         _coverOnlyPath = diagnostics is not null && ocr.Reading.Inpainting
             ? Path.Combine(diagnostics, input.Id + ".cover-only.png") : null;
         try { result = Replay(fixture, frame, canonical: canonical, observedRegions: regions,
-            placementTrace: placementTrace is null ? null : placementTrace.Add); _processingMeasurement?.End("replay-call", true); }
+            placementTrace: placementTrace is null ? null : placementTrace.Add, emphasisTranslator: translator,
+            cancellationToken: cancellation.Token); _processingMeasurement?.End("replay-call", true); }
         catch (SubtitleLayoutException error)
         {
             _processingMeasurement?.End("replay-call", false);
@@ -2154,7 +2153,8 @@ internal static partial class Program
         bool allowMissing = false, bool allowLayoutRejection = false, int? pendingRegionIndex = null,
         CaptionStyleProfile? overrideStyle = null, IReadOnlyList<CanonicalPassageResult>? canonical = null,
         IReadOnlyList<TextRegion>? observedRegions = null, ReadingSessionOptions? reading = null, bool pendingPatches = false,
-        Action<string>? placementTrace = null, Action<double>? layoutMeasured = null)
+        Action<string>? placementTrace = null, Action<double>? layoutMeasured = null,
+        LocalTranslator? emphasisTranslator = null, CancellationToken cancellationToken = default)
     {
         var screen = Forms.Screen.PrimaryScreen?.Bounds ?? throw new InvalidOperationException("No primary display is available.");
         Require(fixture.Width <= screen.Width && fixture.Height <= screen.Height,
@@ -2231,7 +2231,8 @@ internal static partial class Program
             {
                 RenderComplete(overlay, capture, regions, fixture.Regions.Select(region => region.Translation).ToArray(),
                     SubtitleStyle.Overwrite, 6, frame, japaneseToThai, allowMissingTranslations: allowMissing,
-                    captionStyle: captionStyle, canonicalPassages: canonical);
+                    captionStyle: captionStyle, canonicalPassages: canonical, emphasisTranslator: emphasisTranslator,
+                    source: fixture.SourceLanguage, target: fixture.TargetLanguage, cancellationToken: cancellationToken);
             }
             catch (SubtitleLayoutException) when (allowLayoutRejection)
             {

@@ -24,6 +24,32 @@ public sealed class LiveTranslationSession
 {
     private readonly SpatialOcr _ocr;
     private readonly LocalTranslator _translator;
+
+    internal static async Task<PreparedCaptionStyles> MapPreparedEmphasisAsync(PreparedCaptionStyles prepared,
+        IReadOnlyList<TextRegion> regions, IReadOnlyList<CanonicalPassageResult> passages,
+        LocalTranslator translator, string source, string target, CancellationToken token)
+    {
+        if (!source.StartsWith("ja", StringComparison.OrdinalIgnoreCase)
+            || !target.StartsWith("th", StringComparison.OrdinalIgnoreCase)) return prepared;
+        var mapped = new IReadOnlyList<EmphasisSpan>?[regions.Count];
+        for (int i = 0; i < regions.Count; i++)
+        {
+            if (prepared.Evidence[i]?.Accents is not { Length: > 0 } accents || prepared.Profiles[i].ForegroundExplicit) continue;
+            var passage = passages.FirstOrDefault(item => item.RegionIndices.Length == 1 && item.RegionIndices[0] == i
+                && item.Translation.Source.Blocks.Length == 1 && item.Translation.Text == prepared.Targets[i]);
+            if (passage is null) continue;
+            try
+            {
+                mapped[i] = await InlineEmphasis.MapAsync(passage.Translation.Source.SourceText, passage.Translation.Text, accents,
+                    async (span, cancellation) => (await translator.TranslateCanonicalAsync(
+                        new CanonicalSourcePassage(System.Collections.Immutable.ImmutableArray.Create(span), "independent") { NoSheet = true },
+                        source, target, cancellation).ConfigureAwait(false)).Text, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+            catch (Exception error) { System.Diagnostics.Trace.TraceWarning("Accent translation unavailable: {0}", error.Message); }
+        }
+        return prepared with { Emphasis = mapped };
+    }
     private readonly SubtitleOverlay _overlay;
     private readonly Action<string> _status;
     private readonly NavigationInputObserver? _navigation;
@@ -1399,6 +1425,9 @@ public sealed class LiveTranslationSession
             finally { captionPreparationGate.Release(); }
             if (version != _version || token.IsCancellationRequested) return null;
         }
+        if (preparedCaptions is not null)
+            preparedCaptions = await MapPreparedEmphasisAsync(preparedCaptions, regions, canonicalPassages,
+                _translator, source, target, token);
         return new(version, bounds, regions, translations, captureMs, ocrTimer.ElapsedMilliseconds,
             translationTimer.ElapsedMilliseconds,
             frame, unreadable, FingerprintRegions(bitmap, regions), ocrProofs,

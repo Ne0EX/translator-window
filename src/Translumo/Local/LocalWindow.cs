@@ -190,7 +190,6 @@ public sealed class LocalWindow : Window
         {
             Func<Rectangle?> getBounds;
             nint selectedWindow = 0;
-            Func<string?>? seriesTitle = null;
             if (mode.SelectedIndex == 0)
             {
                 if (area.Width < 4 || area.Height < 4) throw new InvalidOperationException("Select an area first.");
@@ -201,8 +200,6 @@ public sealed class LocalWindow : Window
                 if (windows.SelectedItem is not WindowTarget selected) throw new InvalidOperationException("Select a visible application window.");
                 getBounds = () => ScreenCapture.GetWindowBounds(selected.Handle);
                 selectedWindow = selected.Handle;
-                var seriesFile = Path.Combine(root, "local-model", "series.json");
-                seriesTitle = () => ReadingSeries.Resolve(ScreenCapture.WindowTitle(selected.Handle), seriesFile);
             }
             else
             {
@@ -214,7 +211,7 @@ public sealed class LocalWindow : Window
             var saved = CurrentSettings();
             SaveSettings();
             translator?.Dispose();
-            translator = new LocalTranslator(python.Text, Path.Combine(root, "local-model", "worker.py"), model.Text) { Series = seriesTitle };
+            translator = new LocalTranslator(python.Text, Path.Combine(root, "local-model", "worker.py"), model.Text);
             cancellation = new CancellationTokenSource();
             settings.IsEnabled = false; start.IsEnabled = false; stop.IsEnabled = true;
             var sourceCode = (string)source.SelectedValue;
@@ -225,7 +222,7 @@ public sealed class LocalWindow : Window
                 Path.Combine(root, "local-ocr", "worker.py"), Path.Combine(root, "models", "comic-text-detector", "comictextdetector.onnx"),
                 saved.Session());
             if (selectedWindow != 0)
-                ocr.TitleCandidates = () => ReadingSeries.TitleCandidates(ScreenCapture.WindowTitle(selectedWindow), Path.Combine(root, "local-model", "series.json"));
+                ocr.TitleCandidates = () => ReadingSeries.TitleCandidates(ScreenCapture.WindowTitle(selectedWindow));
             var windowSource = PresentationSource.FromVisual(this) as HwndSource
                 ?? throw new InvalidOperationException("The translation window is not ready.");
             nint overlayWindow = new WindowInteropHelper(overlay).EnsureHandle();

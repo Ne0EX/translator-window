@@ -451,6 +451,16 @@ internal sealed class OutlinedTextBlock : TextBlock
                 if (paint.Outer is { } outside) draw.DrawGeometry(null, Pen(outside.Color, outer), geometry);
                 if (paint.Inner is { } inside) draw.DrawGeometry(null, Pen(inside.Color, inner), geometry);
                 draw.DrawGeometry(paint.Brush(bounds), null, geometry);
+                if (TextEffects is not null)
+                    foreach (var effect in TextEffects)
+                        if (effect.Foreground is not null && !ReferenceEquals(effect.Foreground, SuppressedFill)
+                            && effect.PositionStart >= 0 && effect.PositionCount > 0
+                            && effect.PositionStart + effect.PositionCount <= Text.Length)
+                        {
+                            var highlight = BuildTextGeometry(effect.PositionStart, effect.PositionCount);
+                            draw.DrawGeometry(effect.Foreground, null,
+                                Geometry.Combine(geometry, highlight, GeometryCombineMode.Intersect, null));
+                        }
             }
             layers.Children.Add(hard);
             layersDirty = false;
@@ -486,7 +496,7 @@ internal sealed class OutlinedTextBlock : TextBlock
     }
 
     // Each line as laid out, including the per-line offsets and line height a balloon fit sets.
-    internal Geometry BuildTextGeometry()
+    internal Geometry BuildTextGeometry(int? selectionStart = null, int selectionLength = 0)
     {
         (FormattedText Text, double Shift) Format(string value)
         {
@@ -505,10 +515,16 @@ internal sealed class OutlinedTextBlock : TextBlock
             return (formatted, shift);
         }
         string value = Text.Replace("\r", "");
+        int startSelection = selectionStart.HasValue
+            ? Text[..selectionStart.Value].Count(character => character != '\r') : 0;
+        int endSelection = selectionStart.HasValue
+            ? Text[..(selectionStart.Value + selectionLength)].Count(character => character != '\r') : 0;
         if (TextEffects is not { Count: > 0 } effects || effects.All(effect => effect.Transform is null))
         {
             var formatted = Format(value);
-            return formatted.Text.BuildGeometry(new Point(Padding.Left + formatted.Shift, Padding.Top));
+            var origin = new Point(Padding.Left + formatted.Shift, Padding.Top);
+            return selectionStart.HasValue ? formatted.Text.BuildHighlightGeometry(origin, startSelection, endSelection - startSelection)
+                : formatted.Text.BuildGeometry(origin);
         }
         var lines = value.Split('\n');
         double lineHeight = LineHeight > 0 ? LineHeight : Format(value).Text.Height / lines.Length;
@@ -516,7 +532,12 @@ internal sealed class OutlinedTextBlock : TextBlock
         for (int line = 0, start = 0; line < lines.Length; start += lines[line++].Length + 1)
         {
             var formatted = Format(lines[line]);
-            var geometry = formatted.Text.BuildGeometry(new Point(Padding.Left + formatted.Shift, Padding.Top + line * lineHeight));
+            var origin = new Point(Padding.Left + formatted.Shift, Padding.Top + line * lineHeight);
+            int first = Math.Max(start, startSelection), last = Math.Min(start + lines[line].Length, endSelection);
+            var geometry = selectionStart.HasValue
+                ? last > first ? formatted.Text.BuildHighlightGeometry(origin, first - start, last - first) : Geometry.Empty
+                : formatted.Text.BuildGeometry(origin);
+            if (geometry == Geometry.Empty) continue;
             geometry.Transform = effects.FirstOrDefault(effect => effect.PositionStart == start
                 && effect.PositionCount == lines[line].Length)?.Transform;
             group.Children.Add(geometry);

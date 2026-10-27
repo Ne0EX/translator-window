@@ -3,6 +3,7 @@ using System.Collections.Immutable;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Translumo.Local;
@@ -28,13 +29,34 @@ internal static class CanonicalChecks
             var same = await Translate(Source(" first unchanged ", "second"));
             Require(Calls() == calls + 1 && ReferenceEquals(first, same), "Identical immutable semantic source did not reuse canonical text");
             Require(first.Source.SourceText == " first unchanged \nsecond" && first.FinishReason == "stop"
-                && first.ConfigurationIdentity.Length == 64 && first.PromptTokens + first.OutputTokenLimit <= first.ContextTokenLimit, "Provenance/source/capacity lost");
+                && first.ConfigurationIdentity.Length == 64 && first.GlossaryIdentity == "vocab-0123abcd"
+                && first.PromptTokens + first.OutputTokenLimit <= first.ContextTokenLimit, "Provenance/source/capacity lost");
             await Translate(Source("second", " first unchanged "));
             await Translate(Source(" first corrected ", "second"));
             await translator.TranslateCanonicalAsync(passage with { Scope = "other" }, "ja-comic", "th", default);
             await translator.TranslateCanonicalAsync(passage, "en", "th", default);
             await translator.TranslateCanonicalAsync(passage, "ja-comic", "ko", default);
             Require(Calls() == calls + 6, "Source/order/scope/language changes reused stale meaning");
+
+            calls = Calls();
+            var label = Source("same source");
+            await Translate(label);
+            await Translate(label with { VerifiedTitle = "same source" });
+            await Translate(label with { NoSheet = true });
+            await Translate(label with { NoSheet = true });
+            Require(Calls() == calls + 3, "Title and accent requests must not reuse sheet-influenced translations");
+            var requests = File.ReadLines(worker + ".calls").Skip(calls).Select(line => JsonDocument.Parse(line)).ToArray();
+            try
+            {
+                Require(requests.Select(request => request.RootElement.GetProperty("suppressSheet")[0].GetBoolean()).SequenceEqual(new[] { false, true, true }),
+                    "Title and accent requests must suppress sheet terminology");
+            }
+            finally { foreach (var request in requests) request.Dispose(); }
+            calls = Calls();
+            await Translate(Source("page title") with { VerifiedTitle = "page title" });
+            using (var request = JsonDocument.Parse(File.ReadLines(worker + ".calls").Last()))
+                Require(Calls() == calls + 1 && request.RootElement.GetProperty("suppressSheet")[0].GetBoolean(),
+                    "Page-verified titles must suppress sheet terminology without a window series");
 
             TextRegion Region(string text, string? group, int order, int count, int x) => new(text, new Rectangle(x, 10, 40, 80), group, order, count,
                 SourceCompleteness.Complete, SourceCompleteness.Complete,
@@ -80,7 +102,7 @@ internal static class CanonicalChecks
             using (var canceled = new CancellationTokenSource(100)) await Canceled(Translate(Source("canon-slow"), canceled.Token));
             await Translate(Source("canon-slow"));
             Require(Calls() == calls + 2 && translator.CanonicalCacheState.Inflight == 0, "Canceled generation was cached or left an orphaned job");
-            foreach (string failure in new[] { "canon-error", "canon-duplicate", "canon-mismatch", "canon-bad-proof", "canon-limit" })
+            foreach (string failure in new[] { "canon-error", "canon-duplicate", "canon-mismatch", "canon-bad-proof", "canon-limit", "canon-bad-glossary", "canon-short-glossary", "canon-old-glossary" })
             {
                 int publications = 0;
                 await Invalid(async () => { await translator.TranslatePassagesAsync(new[] { Region(failure, null, 0, 1, 0) }, "ja-comic", "th", default,

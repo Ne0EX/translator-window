@@ -460,8 +460,14 @@ def check_title_verification():
     recognizer = Recognizer()
     page = {0: ['同じ領域よ'], 1: ['2026年04月12日', title], 2: ['別の題名よ']}
     events = []
+    original_parts = worker.recognition_parts
+    def parts(image, region):
+        if region['x'] == 10:
+            return [(image[10:30, 10:90], (10, 10, 80, 20))]
+        return original_parts(image, region)
     with patch.object(worker, 'split_chart_regions', side_effect=lambda _image, items: items), \
             patch.object(worker, 'visual_regions', side_effect=lambda _image, items: items), \
+            patch.object(worker, 'recognition_parts', side_effect=parts), \
             patch.object(worker, 'page_candidate_texts', return_value=page):
         final = worker.process_image(image, 'ja', known, Detector(), lambda: recognizer, True,
                                      lambda event: events.append(json.loads(json.dumps(event))))
@@ -470,6 +476,8 @@ def check_title_verification():
     assert chunks[-1]['titleSubstitution'] == final['regions'][0]['titleSubstitution'] == {
         'from': beam, 'to': title, 'score': -1.2, 'beamScore': -0.84, 'source': 'page:1'}
     assert chunks[-1]['recognitionScore'] == -0.84
+    assert chunks[-1]['accentLines'] == final['regions'][0]['accentLines'] == [
+        {'text': title, 'bounds': [0, 0, 80, 20], 'vertical': False}]
     assert final['regions'][2]['text'] == '既知の文字' and final['reused'] == 1
     assert 'titleSubstitution' not in final['regions'][2]
 
@@ -501,9 +509,18 @@ def check_title_verification():
     assert worker.verify_page_title(image, 0, s1, {1: ['お嬢の様子がおかしい']}, crop, Confident(), limits)[0] is None
     low = [dict(source[0], text='古事記事書子'), *source[1:]]
     assert worker.verify_page_title(image, 0, low, {1: [title, '別の題名よ']}, crop, recognizer, limits)[0] is None
-    original = {**regions[0], 'text': title, 'titleSubstitution': chunks[-1]['titleSubstitution'], 'recognitionScore': -0.84}
+    original = {**regions[0], 'text': title, 'titleSubstitution': chunks[-1]['titleSubstitution'],
+                'recognitionScore': -0.84, 'accentLines': chunks[-1]['accentLines']}
     reused, count = worker.reconcile_known_regions([regions[0]], [original], 400, 300)
     assert count == 1 and reused[0]['titleSubstitution'] == original['titleSubstitution'] and reused[0]['recognitionScore'] == -0.84
+    assert reused[0]['accentLines'] == original['accentLines']
+    for bad in [[{'text': title, 'bounds': [79, 0, 2, 20], 'vertical': False}],
+                [{'text': '別', 'bounds': [0, 0, 80, 20], 'vertical': False}]]:
+        try:
+            worker.accent_lines({**original, 'accentLines': bad})
+            assert False, 'invalid accent evidence was accepted'
+        except ValueError:
+            pass
     # Large body text on paper and punctuated speech over art must not be held as unreadable logos.
     for text, art, score, expect_keep in [(beam, False, -0.84, False), ('怖いよ！', True, -0.84, False),
                                           (beam, True, -0.84, True), ('古事記事書子', True, -0.55, False)]:

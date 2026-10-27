@@ -16,6 +16,7 @@ public enum PassageMembershipConfidence { Unknown, Confirmed }
 internal enum PatchFailure { Disabled, WeightsMissing, LoadFailed, NotProduced, InferenceFailed, Rejected, ArtUnavailable, DeadlineExceeded }
 internal enum SourceTextDisposition { None, LatinKept, LatinMixed }
 internal sealed record TitleSubstitution(string From, string To, double Score, double BeamScore, string Source);
+internal sealed record SourceTextLine(string Text, Rectangle Bounds, bool Vertical);
 
 /// <summary>Whether the worker rebuilt the art under one piece of lettering. Pending exists only during progress; a final
 /// reply ends every needed patch Delivered (ArtKey proves the source pixels) or Missing with its reason.</summary>
@@ -66,6 +67,8 @@ public sealed record TextRegion(string Text, Rectangle Bounds,
     internal TitleSubstitution? TitleSubstitution { get; init; }
     internal bool TitleUnreadable { get; init; }
     internal double? RecognitionScore { get; init; }
+    // Bounds are relative to the region, so verified scroll reuse retains the line geometry.
+    internal SourceTextLine[]? AccentLines { get; init; }
     // Only verified source movement may retain an already complete passage outside the view.
     internal string? VerifiedPassageContext { get; init; }
     internal bool StripOnly { get; init; }

@@ -27,7 +27,7 @@ for line in sys.stdin:
             value = ''.join(f'{len(text.encode("utf-8"))}:{text}' for text in [scope, *blocks])
             proofs.append({'sourceRevision': hashlib.sha256(value.encode('utf-8')).hexdigest().upper(),
                 'configurationIdentity': 'A' * 64, 'promptRevision': 'canonical-passage-v5',
-                'glossaryIdentity': 'none', 'finishReason': 'stop',
+                'glossaryIdentity': 'vocab-0123abcd', 'finishReason': 'stop',
                 'mangaMode': request['source'].endswith(('-comic', '-vert')),
                 'promptTokens': 40, 'outputTokenLimit': 128, 'contextTokenLimit': 2048})
         if texts == ['canon-error']:
@@ -35,6 +35,9 @@ for line in sys.stdin:
             continue
         if texts == ['canon-limit']: proofs[0]['finishReason'] = 'length'
         if texts == ['canon-bad-proof']: proofs[0]['sourceRevision'] = 'B' * 64
+        if texts == ['canon-bad-glossary']: proofs[0]['glossaryIdentity'] = 'vocab-0123abcg'
+        if texts == ['canon-short-glossary']: proofs[0]['glossaryIdentity'] = 'vocab-123abcd'
+        if texts == ['canon-old-glossary']: proofs[0]['glossaryIdentity'] = 'unidic-names-v1+vocab-0123abcd'
         for index in reversed(range(len(texts))):
             item = {'index': index, 'translation': translations[index], 'canonical': proofs[index]}
             print(json.dumps(item), flush=True)

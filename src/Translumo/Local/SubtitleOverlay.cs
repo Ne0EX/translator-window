@@ -907,7 +907,29 @@ public sealed class SubtitleOverlay : Window
                         var style = SourceStyleMeasurements.MeasurePatch(original, clean, sampledWidth, sampledHeight,
                             regions[i].Ownership?.Vertical ?? supportMask.Vertical,
                             regions[i].Ownership?.RotationDeg ?? supportMask.RotationDeg, token, stride, support, excluded);
-                        if (style is null) { Reason("patch:measurement"); continue; }
+                        double? lineWeight = null;
+                        if (style?.StrokeEm is null && stride == 1 && regions[i].AccentLines is { Length: > 0 } lines)
+                        {
+                            var weights = new List<double>();
+                            foreach (var line in lines)
+                            {
+                                var bounds = line.Bounds; bounds.Offset(regions[i].Bounds.Location);
+                                if (!crop.Contains(bounds)) continue;
+                                bounds.Offset(-crop.X, -crop.Y);
+                                if (SourceStyleMeasurements.MeasureLineWeight(original, clean, sampledWidth, sampledHeight,
+                                    bounds, line.Vertical, token, excluded) is { } lineStroke) weights.Add(lineStroke);
+                            }
+                            if (weights.Count > 0 && (weights.Max() - weights.Min()) / weights.Max() <= .2)
+                            { weights.Sort(); lineWeight = weights[weights.Count / 2]; }
+                        }
+                        if (style is null)
+                        {
+                            Reason("patch:measurement");
+                            if (lineWeight is { } measured && patched[i] is { } current)
+                                patched[i] = current with { StrokeEm = measured, WeightClass = ThaiFonts.ClassifyWeight(measured),
+                                    WeightSource = "patch-line-dark", PatchEvidence = true };
+                            continue;
+                        }
                         var prior = patched[i] ?? SourceStyleEvidence.Unknown;
                         patched[i] = prior with {
                             Foreground = style.Foreground ?? prior.Foreground, Outline = style.Outline ?? prior.Outline,
@@ -915,10 +937,34 @@ public sealed class SubtitleOverlay : Window
                             Fill = style.Fill ?? prior.Fill, Outlines = style.Outlines ?? prior.Outlines, Effects = style.Effects ?? prior.Effects,
                             Weight = style.Weight ?? prior.Weight,
                             WeightIsRelative = style.Weight is null && prior.WeightIsRelative,
-                            StrokeEm = style.StrokeEm ?? prior.StrokeEm, WeightClass = style.WeightClass ?? prior.WeightClass,
-                            WeightSource = style.WeightSource ?? prior.WeightSource, PatchEvidence = true };
+                            StrokeEm = style.StrokeEm ?? lineWeight ?? prior.StrokeEm,
+                            WeightClass = style.WeightClass ?? (lineWeight is { } weight ? ThaiFonts.ClassifyWeight(weight) : prior.WeightClass),
+                            WeightSource = style.WeightSource ?? (lineWeight is null ? prior.WeightSource : "patch-line-dark"), PatchEvidence = true };
                     }
                     page = patched;
+                    if (regions.Any(region => region.AccentLines is { Length: > 0 }))
+                    {
+                        if (!ReferenceEquals(preparation.Frame, frame))
+                        {
+                            BitmapSource bgra = frame.Format == PixelFormats.Bgra32 ? frame
+                                : new FormatConvertedBitmap(frame, PixelFormats.Bgra32, null, 0);
+                            preparation.Pixels = new byte[checked(frame.PixelWidth * frame.PixelHeight * 4)];
+                            bgra.CopyPixels(preparation.Pixels, frame.PixelWidth * 4, 0); preparation.Frame = frame;
+                        }
+                        for (int i = 0; i < regions.Count; i++)
+                        {
+                            if (page[i] is not { Foreground: { } dominant } current
+                                || regions[i].AccentLines is not { Length: > 0 } lines) continue;
+                            var accents = new List<SourceAccent>();
+                            foreach (var line in lines)
+                            {
+                                var bounds = line.Bounds; bounds.Offset(regions[i].Bounds.Location);
+                                accents.AddRange(SourceStyleMeasurements.MeasureAccents(preparation.Pixels!, frame.PixelWidth,
+                                    frame.PixelHeight, bounds, line.Text, line.Vertical, dominant, token));
+                            }
+                            if (accents.Count > 0) page[i] = current with { Accents = accents.ToArray() };
+                        }
+                    }
                 }
                 if (!ReferenceEquals(preparation.MatchFrame, frame) || preparation.MatchPixelsPerDip != pixelsPerDip)
                 { preparation.Matches.Clear(); preparation.MatchFrame = frame; preparation.MatchPixelsPerDip = pixelsPerDip; }
@@ -3328,6 +3374,21 @@ public sealed class SubtitleOverlay : Window
         canvas.Children.Clear();
         foreach (var (border, bounds) in visuals)
         {
+            if (border.Tag is int owner && owner >= 0 && owner < preparedCaptions.Targets.Length
+                && border.Child is TextBlock text)
+            {
+                var spans = preparedCaptions.Emphasis is { } emphasis && owner < emphasis.Length ? emphasis[owner] : null;
+                var accents = spans is null ? null : InlineEmphasis.Effects(text.Text, preparedCaptions.Targets[owner], spans);
+                if (accents is not null || text.TextEffects?.Any(effect => effect.Foreground is not null) == true)
+                {
+                    var effects = new TextEffectCollection();
+                    if (text.TextEffects is not null)
+                        foreach (var effect in text.TextEffects)
+                            if (effect.Transform is not null) effects.Add(effect);
+                    if (accents is not null) foreach (var effect in accents) effects.Add(effect);
+                    text.TextEffects = effects;
+                }
+            }
             border.Width = bounds.Width * scaleX;
             border.Height = bounds.Height * scaleY;
             Canvas.SetLeft(border, (bounds.X - desktop.X) * scaleX);

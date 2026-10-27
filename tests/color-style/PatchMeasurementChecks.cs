@@ -6,6 +6,32 @@ internal static partial class Program
 {
     private static void CheckPatchMeasurements()
     {
+        double? LineWeight(int stroke, bool vertical = false, bool unchanged = false)
+        {
+            const int width = 152, height = 152;
+            var source = new byte[width * height * 4]; Array.Fill(source, (byte)255);
+            var clean = (byte[])source.Clone();
+            var line = vertical ? new System.Drawing.Rectangle(20, 10, 40, 120) : new System.Drawing.Rectangle(10, 20, 120, 40);
+            for (int glyph = 0; glyph < 4; glyph++)
+                for (int along = 0; along < 20; along++)
+                    for (int across = 0; across < stroke; across++)
+                    {
+                        int x = vertical ? line.X + 10 + across : line.X + glyph * 28 + along;
+                        int y = vertical ? line.Y + glyph * 28 + along : line.Y + 10 + across;
+                        SetMeasuredPixel(source, y * width + x, Colors.Black);
+                        if (unchanged) SetMeasuredPixel(clean, y * width + x, Colors.Black);
+                    }
+            return SourceStyleMeasurements.MeasureLineWeight(source, clean, width, height, line, vertical);
+        }
+        Require(LineWeight(1) is { } thin && Math.Abs(thin - 1d / 40) < .01,
+            "A one-pixel dark stroke inside the OCR line measures thin relative to its em.");
+        Require(LineWeight(3) is { } regular && Math.Abs(regular - 3d / 40) < .01
+            && LineWeight(6) is { } heavy && heavy > regular * 1.7,
+            "Thicker dark strokes measure heavier without changing line size.");
+        Require(LineWeight(3, vertical: true) is { } column && Math.Abs(column - 3d / 40) < .01,
+            "Vertical lines use width for their em scale.");
+        Require(LineWeight(3, unchanged: true) is null,
+            "Unchanged dark artwork is not evidence removed by cleaning.");
         var ground = Color.FromRgb(125, 15, 100);
         var outline = Color.FromRgb(245, 90, 170);
         var glow = Color.FromRgb(255, 190, 220);

@@ -2,6 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Documents;
 using System.Windows.Media;
 
@@ -10,10 +13,58 @@ namespace Translumo.Local;
 // An explicit, checkable claim that SourceText corresponds to TargetText. Whole-passage translation yields no such claim by
 // itself, so nothing here infers one; without a verified mapping the passage keeps one uniform style.
 internal sealed record EmphasisSpan(string SourceText, string TargetText, int TargetStart, Color Foreground);
+internal sealed record SourceAccent(string SourceText, Color Foreground);
 
 internal static class InlineEmphasis
 {
     internal const string Unreproduced = "emphasis-unreproduced";
+
+    internal static async Task<IReadOnlyList<EmphasisSpan>?> MapAsync(string source, string canonical,
+        IReadOnlyList<SourceAccent>? accents, Func<string, CancellationToken, Task<string>> translate, CancellationToken token)
+    {
+        if (accents is null || accents.Count == 0) return null;
+        var found = new List<EmphasisSpan>();
+        foreach (var accent in accents)
+        {
+            token.ThrowIfCancellationRequested();
+            if (string.IsNullOrWhiteSpace(accent.SourceText)) continue;
+            int sourceStart = source.IndexOf(accent.SourceText, StringComparison.Ordinal);
+            if (sourceStart < 0 || source.IndexOf(accent.SourceText, sourceStart + 1, StringComparison.Ordinal) >= 0) continue;
+            string translated = (await translate(accent.SourceText, token).ConfigureAwait(false)).Trim();
+            if (translated.Length == 0) continue;
+            var match = Locate(canonical, translated);
+            if (match is not { } location) continue;
+            var span = new EmphasisSpan(accent.SourceText, canonical.Substring(location.Start, location.Length), location.Start, accent.Foreground);
+            if (Verify(source, canonical, new[] { span }) is not null) found.Add(span);
+        }
+        var ordered = found.OrderBy(span => span.TargetStart).ToArray();
+        return Verify(source, canonical, ordered);
+    }
+
+    private static (int Start, int Length)? Locate(string text, string phrase)
+    {
+        int exact = text.IndexOf(phrase, StringComparison.Ordinal);
+        if (exact >= 0)
+            return text.IndexOf(phrase, exact + 1, StringComparison.Ordinal) < 0 ? (exact, phrase.Length) : null;
+        var normalized = new StringBuilder();
+        var starts = new List<int>();
+        var ends = new List<int>();
+        var elements = StringInfo.GetTextElementEnumerator(text);
+        while (elements.MoveNext())
+        {
+            int start = elements.ElementIndex;
+            string element = elements.GetTextElement();
+            string value = element.Normalize(NormalizationForm.FormKC);
+            foreach (char c in value)
+                if (!char.IsWhiteSpace(c)) { normalized.Append(c); starts.Add(start); ends.Add(start + element.Length); }
+        }
+        string needle = new string(phrase.Normalize(NormalizationForm.FormKC).Where(c => !char.IsWhiteSpace(c)).ToArray());
+        if (needle.Length == 0) return null;
+        string haystack = normalized.ToString();
+        int at = haystack.IndexOf(needle, StringComparison.Ordinal);
+        if (at < 0 || haystack.IndexOf(needle, at + 1, StringComparison.Ordinal) >= 0) return null;
+        return (starts[at], ends[at + needle.Length - 1] - starts[at]);
+    }
 
     // Returns the spans only when every one is provable against the unchanged texts; otherwise null (uniform fallback).
     internal static IReadOnlyList<EmphasisSpan>? Verify(string source, string canonical, IReadOnlyList<EmphasisSpan> spans)

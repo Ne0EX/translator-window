@@ -121,19 +121,8 @@ internal static partial class Program
             && contained[0].Cover.Equals(RegionCover.Single(new CoverPart(new Drawing.Rectangle(10, 20, 40, 60),
                 new Drawing.Rectangle(5, 15, 50, 70), new PatchState.NotNeeded()))),
             "A dropped contained read must leave its cover part on the kept region.");
-        string seriesFile = System.IO.Path.Combine(AppContext.BaseDirectory, "../../../../../local-model/series.json");
-        foreach (var dir in new[] { Environment.CurrentDirectory, AppContext.BaseDirectory })
-            for (var at = new System.IO.DirectoryInfo(dir); at is not null; at = at.Parent)
-                if (System.IO.File.Exists(System.IO.Path.Combine(at.FullName, "local-model", "series.json")))
-                { seriesFile = System.IO.Path.Combine(at.FullName, "local-model", "series.json"); goto found; }
-        found:
-        Require(ReadingSeries.Resolve("ザラメな恋は甘くない　読切 - Chapter 1 - Page 1 - Sen Manga - Comet", seriesFile) == "zarame-no-koi"
-            && ReadingSeries.Resolve("まだ君を見上げてる - コミックDAYS - Comet", seriesFile) == "mada-kimi-wo-miageteru"
-            && ReadingSeries.Resolve(null, seriesFile) is null
-            && ReadingSeries.Resolve("Google แปลภาษา - Comet", seriesFile) is null,
-            "A reader tab's title identifies its series; other windows have none.");
-        Require(ReadingSeries.TitleCandidates(null, seriesFile).Count == 0
-            && ReadingSeries.TitleCandidates("まだ君を見上げてる - コミックDAYS - Comet", seriesFile).Contains("まだ君を見上げてる"),
+        Require(ReadingSeries.TitleCandidates(null).Count == 0
+            && ReadingSeries.TitleCandidates("まだ君を見上げてる - コミックDAYS - Comet").Contains("まだ君を見上げてる"),
             "Recorded window title supplies candidates; missing metadata supplies none.");
         Require(SameSourceText("あ...・・あの・・・", "あ……あの……") && SameSourceText("今夜は２人!!", "今夜は2人!!")
             && !SameSourceText("ハイドロコーン100ミリ", "ハイドロコーン1000ミリ") && !SameSourceText("べッド", "ベッド"),

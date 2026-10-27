@@ -58,11 +58,11 @@ public sealed partial class LocalTranslator
     private sealed record CanonicalCached(CanonicalTranslation Value, int Bytes, LinkedListNode<string> Position);
     private static string BaseLanguage(string value) => value.Split('-', 2)[0].ToLowerInvariant();
     private string CanonicalKey(CanonicalSourcePassage passage, string source, string target, string? series)
-        => JsonSerializer.Serialize(new { passage.SourceRevision, passage.VerifiedTitle, source = BaseLanguage(source), target = BaseLanguage(target),
+        => JsonSerializer.Serialize(new { passage.SourceRevision, passage.VerifiedTitle, passage.NoSheet, source = BaseLanguage(source), target = BaseLanguage(target),
             comic = source.EndsWith("-comic", StringComparison.OrdinalIgnoreCase) || source.EndsWith("-vert", StringComparison.OrdinalIgnoreCase),
             model = _modelPath, worker = _workerPath, python = _pythonPath,
             device = Environment.GetEnvironmentVariable("LOCAL_TRANSLATOR_DEVICE") ?? "auto",
-            promptRevision = CanonicalPromptRevision, glossary = "source-derived-names", series });
+            promptRevision = CanonicalPromptRevision, glossary = "general-terms", series });
 
     private string RuntimeLaunchIdentity()
     {
@@ -85,29 +85,19 @@ public sealed partial class LocalTranslator
 
     public async Task<CanonicalTranslation> TranslateCanonicalAsync(CanonicalSourcePassage passage,
         string source, string target, CancellationToken token)
-        => (await TranslateCanonicalBatchAsync(new[] { passage }, source, target, token, Series?.Invoke()).ConfigureAwait(false))[0];
+        => (await TranslateCanonicalBatchAsync(new[] { passage }, source, target, token, null).ConfigureAwait(false))[0];
 
     internal bool SeriesMatches(CanonicalSourcePassage passage, string? retainedSeries)
     {
-        string? sessionSeries = Series?.Invoke();
-        string? titleSeries = passage.VerifiedTitle is { } title
-            ? ReadingSeries.ResolveVerifiedTitle(title, Path.Combine(Path.GetDirectoryName(_workerPath)!, "series.json")) : null;
-        return (sessionSeries is null || titleSeries is null || sessionSeries == titleSeries)
-            && retainedSeries == (sessionSeries ?? titleSeries);
+        return retainedSeries is null;
     }
 
     internal async Task<ImmutableArray<CanonicalPassageResult>> TranslatePassagesAsync(IReadOnlyList<TextRegion> regions,
         string source, string target, CancellationToken token,
         Func<CanonicalPassageResult, Task>? progress = null, IReadOnlyList<CanonicalPassageResult>? retained = null)
     {
-        string? sessionSeries = Series?.Invoke();
-        string? TitleSeries(CanonicalPassageBinding binding) => binding.Source.VerifiedTitle is { } title
-            ? ReadingSeries.ResolveVerifiedTitle(title, Path.Combine(Path.GetDirectoryName(_workerPath)!, "series.json")) : null;
-        var all = CanonicalPassages.Bind(regions, retained)
-            .Where(binding => sessionSeries is null || TitleSeries(binding) is not { } verifiedSeries || verifiedSeries == sessionSeries)
-            .ToImmutableArray();
-        string? EffectiveSeries(CanonicalPassageBinding binding) => sessionSeries ?? (binding.Source.VerifiedTitle is { } title
-            ? ReadingSeries.ResolveVerifiedTitle(title, Path.Combine(Path.GetDirectoryName(_workerPath)!, "series.json")) : null);
+        var all = CanonicalPassages.Bind(regions, retained).ToImmutableArray();
+        string? EffectiveSeries(CanonicalPassageBinding binding) => null;
         var result = ImmutableArray.CreateBuilder<CanonicalPassageResult>(all.Length);
         var bindings = new List<CanonicalPassageBinding>();
         foreach (var binding in all)
@@ -271,7 +261,7 @@ public sealed partial class LocalTranslator
             && value.ValueKind == JsonValueKind.String ? value.GetString()! : throw InvalidResponse();
         string configuration = Field("configurationIdentity"), glossary = Field("glossaryIdentity");
         if (Field("sourceRevision") != passage.SourceRevision || !Digest(configuration)
-            || Field("promptRevision") != CanonicalPromptRevision || glossary != "none" && !glossary.StartsWith("unidic-names-v1+", StringComparison.Ordinal) || glossary.Length > 64
+            || Field("promptRevision") != CanonicalPromptRevision || glossary != "none" && !(glossary.Length == 14 && glossary.StartsWith("vocab-", StringComparison.Ordinal) && glossary[6..].All(Uri.IsHexDigit))
             || Field("finishReason") != "stop" || string.IsNullOrWhiteSpace(text) || text.Length > 16000) throw InvalidResponse();
         int Number(string name) => proof.TryGetProperty(name, out var value) && value.TryGetInt32(out int number) ? number : throw InvalidResponse();
         bool manga = source.EndsWith("-comic", StringComparison.OrdinalIgnoreCase) || source.EndsWith("-vert", StringComparison.OrdinalIgnoreCase);

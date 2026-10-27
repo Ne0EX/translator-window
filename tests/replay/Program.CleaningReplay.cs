@@ -88,7 +88,6 @@ internal static partial class Program
         Require(fixtures.All(region => (region.CoverParts?.Length ?? 0) <= 1), "Frozen replay must not silently split a saved region.");
         using var bitmap = new Drawing.Bitmap(source);
         var frame = ToBitmapSource(bitmap);
-        _replaySeries = ReadingSeries.Resolve(input.WindowTitle, Path.Combine(root, "local-model", "series.json"));
         var responses = new List<string>();
         ocr.CleaningDiagnostics = response => {
             if (responses.Count >= 4 || response.Length > 96 * 1024 * 1024) throw new InvalidDataException("Cleaning diagnostics exceed the bounded replay sink.");

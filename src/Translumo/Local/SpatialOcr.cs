@@ -498,6 +498,8 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                 sourceAssociationId = region.SourceAssociationId, stripOnly = region.StripOnly,
                 titleSubstitution = region.TitleSubstitution is { } title ? new { from = title.From, to = title.To, score = title.Score, beamScore = title.BeamScore, source = title.Source } : null,
                 titleUnreadable = region.TitleUnreadable, recognitionScore = region.RecognitionScore,
+                accentLines = region.AccentLines?.Select(line => new { text = line.Text, vertical = line.Vertical,
+                    bounds = new[] { line.Bounds.X, line.Bounds.Y, line.Bounds.Width, line.Bounds.Height } }).ToArray(),
                 sourceEvidenceBounds = region.SourceEvidenceBounds is { } proof
                     ? new[] { Math.Max(0, proof.X), Math.Max(0, proof.Y), Math.Min(bitmap.Width, proof.Right) - Math.Max(0, proof.X), Math.Min(bitmap.Height, proof.Bottom) - Math.Max(0, proof.Y) } : null }).ToArray();
             var mapping = new { name, width = bitmap.Width, height = bitmap.Height, stride, length,
@@ -643,6 +645,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                     }
                     detected[index] = detected[index] with { Text = text, Cover = cover,
                         TitleSubstitution = ParseTitleSubstitution(item, text),
+                        AccentLines = ParseAccentLines(item, text, detected[index].Bounds),
                         TitleUnreadable = ParseTitleUnreadable(item), RecognitionScore = ParseRecognitionScore(item),
                         OwnershipReason = OwnershipReason(item) ?? detected[index].OwnershipReason,
                         Ownership = Ownership(item, detected[index]) ?? detected[index].Ownership,
@@ -676,6 +679,30 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
             || source.GetString() is not { Length: >= 1 and <= 128 } origin)
             throw new InvalidOperationException("Invalid title substitution evidence.");
         return new(oldText, newText, scoreValue, beamValue, origin);
+    }
+
+    internal static SourceTextLine[]? ParseAccentLines(JsonElement item, string text, Rectangle bounds)
+    {
+        if (!item.TryGetProperty("accentLines", out var value) || value.ValueKind == JsonValueKind.Null) return null;
+        if (value.ValueKind != JsonValueKind.Array || value.GetArrayLength() is < 1 or > 16)
+            throw new InvalidOperationException("Invalid accent lines.");
+        var lines = new List<SourceTextLine>();
+        foreach (var line in value.EnumerateArray())
+        {
+            if (line.ValueKind != JsonValueKind.Object || !line.TryGetProperty("text", out var t) || t.ValueKind != JsonValueKind.String
+                || string.IsNullOrEmpty(t.GetString()) || !line.TryGetProperty("vertical", out var v)
+                || v.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
+                || !line.TryGetProperty("bounds", out var b) || b.ValueKind != JsonValueKind.Array || b.GetArrayLength() != 4
+                || b.EnumerateArray().Any(n => !n.TryGetInt32(out _))) throw new InvalidOperationException("Invalid accent line.");
+            var coordinates = b.EnumerateArray().Select(n => n.GetInt32()).ToArray();
+            var local = new Rectangle(coordinates[0], coordinates[1], coordinates[2], coordinates[3]);
+            if (local.X < 0 || local.Y < 0 || local.Width <= 0 || local.Height <= 0
+                || (long)local.X + local.Width > bounds.Width || (long)local.Y + local.Height > bounds.Height)
+                throw new InvalidOperationException("Accent line outside region.");
+            lines.Add(new SourceTextLine(t.GetString()!, local, v.GetBoolean()));
+        }
+        if (string.Concat(lines.Select(line => line.Text)) != text) throw new InvalidOperationException("Accent lines do not match text.");
+        return lines.ToArray();
     }
 
     internal static bool ParseTitleUnreadable(JsonElement item)
@@ -774,7 +801,8 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
             Evidence<PassageMembershipEvidence>("membershipEvidence"), Evidence<PassageMembershipConfidence>("membershipConfidence"),
             association, evidenceBounds) { Cover = ParseCover(item, bounds, image, null), StripOnly = stripOnly,
                 OwnershipReason = OwnershipReason(item), TitleSubstitution = ParseTitleSubstitution(item, text),
-                TitleUnreadable = ParseTitleUnreadable(item), RecognitionScore = ParseRecognitionScore(item) };
+                TitleUnreadable = ParseTitleUnreadable(item), RecognitionScore = ParseRecognitionScore(item),
+                AccentLines = ParseAccentLines(item, text, bounds) };
     }
 
     // Progress (art null) only says whether a patch is needed; a final reply must end each needed patch delivered or
@@ -842,6 +870,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                 || final.StripOnly != detected[index].StripOnly
                 || final.TitleSubstitution != detected[index].TitleSubstitution
                 || final.TitleUnreadable != detected[index].TitleUnreadable || final.RecognitionScore != detected[index].RecognitionScore
+                || !(final.AccentLines ?? Array.Empty<SourceTextLine>()).SequenceEqual(detected[index].AccentLines ?? Array.Empty<SourceTextLine>())
                 || !final.Cover.Parts.Select(part => part.Lettering).SequenceEqual(detected[index].Cover.Parts.Select(part => part.Lettering))
                 || recognized[index] != finalRecognized
                 || recognized[index] && final.Text != detected[index].Text)

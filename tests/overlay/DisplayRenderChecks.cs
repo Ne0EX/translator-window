@@ -184,6 +184,13 @@ internal static partial class Program
         Near(actual.X, expected.X, "Wrap control X"); Near(actual.Y, expected.Y, "Wrap control Y");
         Near(actual.Width, expected.Width, "Wrap control width"); Near(actual.Height, expected.Height, "Wrap control height");
 
+        var selected = Make(thai + "\n" + thai, wide, TextAlignment.Left, TextWrapping.NoWrap, true);
+        var whole = selected.BuildTextGeometry();
+        var highlight = selected.BuildTextGeometry(0, thai.Length);
+        var selectedInk = Geometry.Combine(whole, highlight, GeometryCombineMode.Intersect, null);
+        Require(!selectedInk.IsEmpty() && selectedInk.Bounds.Bottom < whole.Bounds.Bottom,
+            "A highlighted first line must retain its transformed ink without colouring the second line.");
+
         var timed = Enumerable.Range(0, 8).Select(_ => Make(thai, narrow, TextAlignment.Center, TextWrapping.NoWrap)).ToArray();
         foreach (var text in timed) text.BuildTextGeometry();
         var watch = System.Diagnostics.Stopwatch.StartNew();

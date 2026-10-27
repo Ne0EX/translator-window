@@ -11,6 +11,7 @@ namespace Translumo.Local;
 public sealed record CanonicalSourcePassage(ImmutableArray<string> Blocks, string Scope)
 {
     internal string? VerifiedTitle { get; init; }
+    internal bool NoSheet { get; init; }
     public const string Separator = "\n";
     public string SourceText => string.Join(Separator, Blocks);
     public string SourceRevision
@@ -32,9 +33,9 @@ public sealed record CanonicalSourcePassage(ImmutableArray<string> Blocks, strin
         if (SourceText.Length > 4000) throw new ArgumentException("The complete source passage exceeds the explicit input character limit.");
     }
     // ImmutableArray equality is by reference; identical source must compare equal for reuse and cache keys.
-    public bool Equals(CanonicalSourcePassage? other) => other is not null && Scope == other.Scope && VerifiedTitle == other.VerifiedTitle
+    public bool Equals(CanonicalSourcePassage? other) => other is not null && Scope == other.Scope && VerifiedTitle == other.VerifiedTitle && NoSheet == other.NoSheet
         && Blocks.AsSpan().SequenceEqual(other.Blocks.AsSpan());
-    public override int GetHashCode() => HashCode.Combine(Scope, SourceText, VerifiedTitle);
+    public override int GetHashCode() => HashCode.Combine(Scope, SourceText, VerifiedTitle, NoSheet);
 }
 
 // 'stop' is transport/completion evidence, not a semantic correctness verdict.

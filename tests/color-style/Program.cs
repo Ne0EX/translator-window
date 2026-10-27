@@ -38,6 +38,7 @@ internal static partial class Program
             if (args.Contains("--check-descriptors")) { FaceVectorChecks.CheckGeometryDescriptors(); return; }
             if (args.Contains("--check-match")) { CheckMatching(); return; }
             CheckMeasurements();
+            CheckAccentMeasurements();
             CheckMeasurementTerminalsAndEffects();
             CheckJapaneseMeasurementMatrix();
             CheckMeasureCacheAndRoles();

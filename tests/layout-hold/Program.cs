@@ -1964,6 +1964,9 @@ namespace Translumo.Local
 
     public sealed class LocalTranslator
     {
+        public Task<CanonicalTranslation> TranslateCanonicalAsync(CanonicalSourcePassage passage, string source,
+            string target, CancellationToken token) => Task.FromResult(new CanonicalTranslation(passage, source, target,
+                "test", "test", "test", "stop", passage.SourceText));
         public static TaskCompletionSource? WarmupGate;
         public static TaskCompletionSource? ProgressiveGate;
         public static TaskCompletionSource? FirstProgressDelivered;

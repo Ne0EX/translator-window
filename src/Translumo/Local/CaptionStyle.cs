@@ -269,4 +269,5 @@ internal sealed record PreparedCaptionStyles(SourceStyleEvidence?[] Evidence, Ca
     string[] Notes, CaptionHierarchy[] Hierarchies, string[] Targets)
 {
     internal bool PendingInpaint { get; init; }
+    internal IReadOnlyList<EmphasisSpan>?[]? Emphasis { get; init; }
 }
