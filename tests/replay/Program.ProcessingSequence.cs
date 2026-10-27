@@ -106,6 +106,24 @@ internal static partial class Program
         var saved = _processingMeasurement;
         try
         {
+            var frame = System.Windows.Media.Imaging.BitmapSource.Create(1, 1, 96, 96,
+                System.Windows.Media.PixelFormats.Bgra32, null, new byte[4], 4);
+            var kept = new ReplayCase("kept", "test", 1, 1, 96, 1, "ja", "th", "test",
+                new[] { new RegionFixture("latin", new Box(0, 0, 1, 1), "Latin", "", LatinDisposition: "latin-kept") },
+                Array.Empty<ContainerFixture>(), Array.Empty<ProtectedFixture>(), Array.Empty<PassageFixture>());
+            var keptResult = new ReplayResult(Array.Empty<SceneItem>(), "", frame, Array.Empty<CaptionOutcome>());
+            Verify(kept, keptResult);
+            bool keptCoverRejected = false;
+            try { Verify(kept, keptResult with { Items = new[] { new SceneItem("cover", "latin", new Box(0, 0, 1, 1),
+                null, Array.Empty<string>(), "", "", 12, "", "", null) } }); }
+            catch (InvalidOperationException) { keptCoverRejected = true; }
+            Require(keptCoverRejected, "A kept Latin region must reject a source cover.");
+            string traceDirectory = Path.Combine(folder, "new-trial");
+            WritePlacementTrace(traceDirectory, "view.placement-trace.txt", new[] { "placement" });
+            Require(File.ReadAllText(Path.Combine(traceDirectory, "view.placement-trace.txt")).Trim() == "placement",
+                "Placement trace must create a fresh trial diagnostics directory and retain its contents.");
+            File.Delete(Path.Combine(traceDirectory, "view.placement-trace.txt"));
+            Directory.Delete(traceDirectory);
             string first = Path.Combine(folder, "first.json"), second = Path.Combine(folder, "second.json");
             File.WriteAllText(first, "{}"); File.WriteAllText(second, "{}");
             string manifest = Path.Combine(folder, "sequence.json");
@@ -157,6 +175,6 @@ internal static partial class Program
             Require(rejected, "Missing expectedStage must reject before worker processing.");
             Console.WriteLine("PASS processing sequence: shared lazy worker lifetime, ordered classes, retained assertion/cancellation failures and invalid revisit label; no models.");
         }
-        finally { _processingMeasurement = saved; foreach (string file in Directory.GetFiles(folder)) File.Delete(file); Directory.Delete(folder); }
+        finally { _processingMeasurement = saved; Directory.Delete(folder, recursive: true); }
     }
 }

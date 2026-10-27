@@ -284,12 +284,35 @@ internal sealed class SourceStyleCache
                 foreach (var reference in components)
                 {
                     int count = 0; double score = 0; Rectangle bounds = Rectangle.Empty;
-                    foreach (var component in components)
+                    bool Eligible((Rectangle Bounds, int Area, double Seed) component) => component.Bounds.Height >= reference.Bounds.Height / 1.8
+                        && component.Bounds.Height <= reference.Bounds.Height && component.Area >= reference.Area / 4.0;
+                    var connected = new bool[components.Count];
+                    var pending = new int[components.Count];
+                    int head = 0, tail = 0;
+                    for (int i = 0; i < components.Count; i++)
+                        if (Eligible(components[i]) && components[i].Seed > 0)
+                        { connected[i] = true; pending[tail++] = i; }
+                    while (head < tail)
                     {
-                        if (component.Bounds.Height < reference.Bounds.Height / 1.8
-                            || component.Bounds.Height > reference.Bounds.Height || component.Area < reference.Area / 4.0) continue;
-                        bounds = count == 0 ? component.Bounds : Rectangle.Union(bounds, component.Bounds);
-                        heights[count++] = component.Bounds.Height; score += component.Seed;
+                        var seedBounds = components[pending[head++]].Bounds;
+                        for (int i = 0; i < components.Count; i++)
+                        {
+                            if (connected[i] || !Eligible(components[i])) continue;
+                            var candidate = components[i].Bounds;
+                            bool aligned = fw >= fh
+                                ? seedBounds.Top < candidate.Bottom && candidate.Top < seedBounds.Bottom
+                                    && Math.Max(seedBounds.Left, candidate.Left) - Math.Min(seedBounds.Right, candidate.Right) <= reference.Bounds.Height * 2
+                                : seedBounds.Left < candidate.Right && candidate.Left < seedBounds.Right
+                                    && Math.Max(seedBounds.Top, candidate.Top) - Math.Min(seedBounds.Bottom, candidate.Bottom) <= reference.Bounds.Height * 2;
+                            if (aligned) { connected[i] = true; pending[tail++] = i; }
+                        }
+                    }
+                    for (int i = 0; i < components.Count; i++)
+                    {
+                        if (!connected[i]) continue;
+                        var component = components[i]; var candidate = component.Bounds;
+                        bounds = count == 0 ? candidate : Rectangle.Union(bounds, candidate);
+                        heights[count++] = candidate.Height; score += component.Seed;
                     }
                     if (count < 2 || score <= bestScore) continue;
                     Array.Sort(heights, 0, count);
@@ -322,7 +345,7 @@ internal sealed class SourceStyleCache
         var source = regions[index].Bounds;
         var image = new Rectangle(0, 0, width, height);
         double letterHeight = evidence.LetterHeight.Value;
-        if (!image.Contains(Rectangle.Inflate(source, 6, 6)) || source.Top >= height / 3.0
+        if (!image.Contains(Rectangle.Inflate(source, 6, 6))
             || Math.Min(source.Width, source.Height) > letterHeight * 2
             || Math.Max(source.Width, source.Height) > letterHeight * 14) return (false, 0);
         int characters = 0;
@@ -360,7 +383,6 @@ internal sealed class SourceStyleCache
         if (exhausted || support < 8) return (false, sampled);
         bool horizontal = Boundary(0, -1, source.Left + source.Width / 2, source.Top - 3);
         bool vertical = Boundary(1, 0, source.Right + 2, source.Top + source.Height / 2);
-        if (!horizontal) horizontal = Boundary(0, 1, source.Left + source.Width / 2, source.Bottom + 2);
         if (!vertical) vertical = Boundary(-1, 0, source.Left - 3, source.Top + source.Height / 2);
         return (!exhausted && horizontal && vertical, sampled);
 

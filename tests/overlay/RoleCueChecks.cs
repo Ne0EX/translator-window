@@ -99,6 +99,20 @@ internal static partial class Program
                 && overlay.StyleRoleContainerChecks >= 2 && overlay.StyleRoleOpenPaperPerimeter == true,
                 "One measured closed balloon vetoes the top-third no-balloons cue.");
 
+            var narrationRegions = (TextRegion[])regions.Clone();
+            narrationRegions[0] = new TextRegion("\u77ed\u3044\u6587", new Rectangle(80, 65, 78, 26));
+            var narrationEvidence = (SourceStyleEvidence?[])evidence.Clone();
+            narrationEvidence[0] = new SourceStyleEvidence(LetterHeight: 26);
+            var narration = Paper();
+            Fill(narration, new Rectangle(60, 45, 120, 2), Colors.Black);
+            Fill(narration, new Rectangle(60, 110, 120, 2), Colors.Black);
+            Fill(narration, new Rectangle(60, 45, 2, 67), Colors.Black);
+            Fill(narration, new Rectangle(178, 45, 2, 67), Colors.Black);
+            Glyphs(narration, narrationRegions);
+            var boxed = overlay.PrepareCaptionStylesAsync(Frame(narration), narrationRegions, targets, narrationEvidence, profile, default).GetAwaiter().GetResult();
+            Require(boxed.Evidence[0]?.Role != LetteringRole.Heading,
+                "A short isolated 1.3x line in a rectangular narration box is not a heading.");
+
             var wideRegions = (TextRegion[])regions.Clone();
             wideRegions[1] = new TextRegion(regions[1].Text, new Rectangle(50, 200, 80, 20));
             var wide = Paper();

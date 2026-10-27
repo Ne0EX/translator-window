@@ -76,44 +76,6 @@ class Detector:
                                       os.environ.get("LOCAL_OCR_DETECTOR_DEVICE", "cpu"))
         self.input_name = self.session.get_inputs()[0].name
 
-    def ownership_crop_segmentation(self, image, scale, virtual_bounds=None):
-        # A page-wide 1024px plane can erase small strokes; segment the bounded source crop itself.
-        if virtual_bounds is None:
-            height, width = image.shape[:2]
-        else:
-            left, top, right, bottom = virtual_bounds
-            width, height = right - left, bottom - top
-        factor = 1024 / max(height, width)
-        sw, sh = max(1, round(width * factor)), max(1, round(height * factor))
-        if virtual_bounds is None:
-            resized = cv2.resize(image, (sw, sh), interpolation=cv2.INTER_LINEAR)
-        else:
-            # Map virtual padded pixel centers onto the native frame without copying its crop.
-            xs = np.clip(left + (np.arange(sw, dtype=np.float32) + .5) * (width / sw) - .5,
-                         max(0, left), right - 1)
-            ys = np.clip(top + (np.arange(sh, dtype=np.float32) + .5) * (height / sh) - .5,
-                         max(0, top), bottom - 1)
-            x0, y0 = np.floor(xs).astype(np.int32), np.floor(ys).astype(np.int32)
-            source_x = np.unique(np.concatenate((x0, np.minimum(x0 + 1, right - 1))))
-            source_y = np.unique(np.concatenate((y0, np.minimum(y0 + 1, bottom - 1))))
-            sampled = image[source_y[:, None], source_x[None, :]]
-            map_x, map_y = np.meshgrid(np.searchsorted(source_x, x0).astype(np.float32) + xs - x0.astype(np.float32),
-                                       np.searchsorted(source_y, y0).astype(np.float32) + ys - y0.astype(np.float32))
-            resized = cv2.remap(sampled, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-        canvas = np.zeros((1024, 1024, 3), dtype=np.uint8)
-        canvas[:sh, :sw] = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
-        blob = np.ascontiguousarray(canvas.transpose(2, 0, 1)[None], dtype=np.float32) / 255
-        if self.line_session is None:
-            self.line_session = ort.InferenceSession(self.full_model_path, self.options,
-                                                     providers=["CPUExecutionProvider"])
-        seg = self.line_session.run(["seg"], {self.line_session.get_inputs()[0].name: blob})[0]
-        probability = seg[0, 0, :sh, :sw]
-        sx, sy = width / sw, height / sh
-        transform = np.float32([[sx / scale, 0, (sx - 1) / (2 * scale)],
-                                [0, sy / scale, (sy - 1) / (2 * scale)]])
-        return cv2.warpAffine(probability, transform, ((width - 1) // scale + 1, (height - 1) // scale + 1),
-                              flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-
     def detect(self, image, ownership=False):
         height, width = image.shape[:2]
         if min(height, width) < 4 or max(height, width) > 20000 or height * width > 100_000_000:
@@ -2020,24 +1982,18 @@ def attach_ownership(image, regions, candidates, detector, used=0, stop=None, cl
                     region['_cleaningMask'] = {'png': cache[key][2], 'scale': scale}
                     region['maskKind'] = 'seg'
                 continue
-            crop_segment = getattr(detector, "ownership_crop_segmentation", None)
-            if crop_segment is not None:
-                probability = (crop_segment(image, scale, (left, top, right, bottom)) if virtual_padding
-                               else crop_segment(crop, scale))
-            else:
-                # Lightweight detector doubles may supply a precomputed frame plane.
-                frame = getattr(detector, "frame_segmentation", None)
-                if frame is None:
-                    continue
-                probability, frame_width, frame_height = frame
-                if (frame_width, frame_height) != (width, height):
-                    continue
-                scale_x, scale_y = width / probability.shape[1], height / probability.shape[0]
-                transform = np.float32([[scale_x / scale, 0, ((scale_x - 1) / 2 - left) / scale],
-                                        [0, scale_y / scale, ((scale_y - 1) / 2 - top) / scale]])
-                probability = cv2.warpAffine(probability, transform,
-                                             ((right - left - 1) // scale + 1, (bottom - top - 1) // scale + 1),
-                                             flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            frame = getattr(detector, "frame_segmentation", None)
+            if frame is None:
+                continue
+            probability, frame_width, frame_height = frame
+            if (frame_width, frame_height) != (width, height):
+                continue
+            scale_x, scale_y = width / probability.shape[1], height / probability.shape[0]
+            transform = np.float32([[scale_x / scale, 0, ((scale_x - 1) / 2 - left) / scale],
+                                    [0, scale_y / scale, ((scale_y - 1) / 2 - top) / scale]])
+            probability = cv2.warpAffine(probability, transform,
+                                         ((right - left - 1) // scale + 1, (bottom - top - 1) // scale + 1),
+                                         flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
             if virtual_padding:
                 xs = np.clip(np.arange(left, right, scale), 0, width - 1)
                 ys = np.clip(np.arange(top, bottom, scale), 0, height - 1)
@@ -2102,8 +2058,7 @@ def attach_inpainting(image, regions, inpainter, cache, stop=None, mask_cache=No
     covering the box and a margin for the lettering's outline. Repeated pixels (a scrolled page) reuse earlier patches."""
     if inpainter is None:
         return
-    from cleaning import plan, MAX_VIEW_TILES, AllocationLimit
-    remaining_tiles = MAX_VIEW_TILES
+    from cleaning import plan, AllocationLimit
     def check():
         if stop is not None and stop.is_set():
             raise Cancelled()
@@ -2116,16 +2071,24 @@ def attach_inpainting(image, regions, inpainter, cache, stop=None, mask_cache=No
             continue
         try:
             resolved = mask_cache.resolve(image, region, check) if mask_cache is not None else None
-            others = protected + tuple(tuple(other[key] for key in ('x', 'y', 'width', 'height'))
-                                       for other in regions if other is not region)
-            labels, scale, kind = resolved or (None, 1, 'rect')
+            core = tuple(region[key] for key in ('x', 'y', 'width', 'height'))
+            own_text = ''.join(char for char in str(region.get('text', '')) if char.isalnum())
+            others = list(protected)
+            for other in regions:
+                if other is region:
+                    continue
+                other_box = tuple(other[key] for key in ('x', 'y', 'width', 'height'))
+                other_text = ''.join(char for char in str(other.get('text', '')) if char.isalnum())
+                if (region.get('passageId') is None and other.get('passageId') is None
+                        and len(other_text) >= 2 and other_text in own_text
+                        and core[2] * core[3] > other_box[2] * other_box[3]
+                        and overlap(core, other_box) >= other_box[2] * other_box[3] * .8):
+                    continue
+                others.append(other_box)
             # The worker has neither clean ground truth nor a protected-art plane;
             # segmentation alone cannot prove it is safer than the rectangle.
-            unverified_seg = kind == 'seg'
-            if unverified_seg:
-                labels, scale, kind = None, 1, 'rect'
-            proposal = plan(image, box, labels, scale, protected=others, mask_kind=kind,
-                            remaining_tiles=remaining_tiles, check=check)
+            unverified_seg = resolved is not None and resolved[2] == 'seg'
+            proposal = plan(image, box, protected=others, check=check)
             if proposal is None:
                 continue
             if unverified_seg:
@@ -2133,10 +2096,8 @@ def attach_inpainting(image, regions, inpainter, cache, stop=None, mask_cache=No
             key = proposal.key(image, check)
             hit = key in cache
             if key not in cache:
-                # The old fake generator boundary remains valid; real Inpainter supports the planned path.
-                patches = [inpainter.clean_patch(image, proposal, check)] if hasattr(inpainter, 'clean_patch') else inpainter.patches(image, [box])
+                patches = [inpainter.clean_patch(image, proposal, check)]
                 check()
-                remaining_tiles -= len(proposal.tiles)
                 cached = None if not patches else (patches[0][0] - proposal.box[0], patches[0][1] - proposal.box[1],
                                                    base64.b64encode(cv2.imencode(".png", patches[0][2])[1]).decode("ascii"))
                 # Keep the existing entry cap and additionally bound encoded patch memory.

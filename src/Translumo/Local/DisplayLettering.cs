@@ -334,28 +334,6 @@ internal sealed class OutlinedTextBlock : TextBlock
     internal CaptionPaint? Paint => paint;
     internal PenLineJoin LayerJoin => paint?.Terminals is Terminal.Pointed or Terminal.Square ? PenLineJoin.Miter : PenLineJoin.Round;
 
-    internal Rect HardLetteringBounds()
-    {
-        var geometry = BuildTextGeometry();
-        double radius = paint is null ? StrokeWidth / 2 : ((paint.Inner?.Width ?? 0) + (paint.Outer?.Width ?? 0)) * FontSize;
-        return radius <= 0 ? geometry.Bounds : geometry.GetRenderBounds(new Pen(Brushes.Black, radius * 2) {
-            LineJoin = LayerJoin, MiterLimit = 2.5 });
-    }
-
-    internal double LineLetterHeight()
-    {
-        var heights = new System.Collections.Generic.List<double>();
-        foreach (string line in Text.Replace("\r", "").Split('\n'))
-        {
-            var shape = new FormattedText(line, Language.GetEquivalentCulture(), FlowDirection,
-                new Typeface(FontFamily, FontStyle, FontWeight, FontStretch), FontSize, Brushes.Black,
-                VisualTreeHelper.GetDpi(this).PixelsPerDip).BuildGeometry(new Point()).Bounds;
-            if (!shape.IsEmpty) heights.Add(shape.Height);
-        }
-        heights.Sort();
-        return heights.Count == 0 ? 0 : heights[heights.Count / 2];
-    }
-
     public OutlinedTextBlock() => SizeChanged += (_, _) => DrawStroke();
 
     // The footprint contains the transformed ink; clipping its larger uncompressed layout slot loses final glyphs.

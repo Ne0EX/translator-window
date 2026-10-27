@@ -13,6 +13,8 @@ import numpy as np
 cv2.setNumThreads(1)
 sys.modules.setdefault('onnxruntime',SimpleNamespace(disable_telemetry_events=lambda:None))
 import cleaning
+sys.path.insert(0,str(Path(__file__).resolve().parent.parent / "tests"))
+import qa_cleaning
 import worker
 from inpainter import Inpainter
 
@@ -100,10 +102,10 @@ def check_segmentation_cleaning():
     assert np.array_equal(cleaning.segmentation_mask(page,probability,protected,1),expected)
     empty=cleaning.segmentation_mask(page,np.zeros_like(probability),protected,1)
     assert empty[4,7]==5 and np.count_nonzero(empty)==1
-    proposal=cleaning.plan(page,(0,0,14,9),empty,mask_kind='seg')
-    assert proposal.kind=='seg' and not proposal.hole.any(), 'An empty available map is not a rectangle.'
+    proposal=qa_cleaning.plan(page,(0,0,14,9),empty,mask_kind='seg')
+    assert proposal is None, 'An empty segmentation must not deliver a no-op patch.'
     assert cleaning.segmentation_mask(page,np.full_like(probability,np.nan),protected,1) is None
-    assert cleaning.plan(page,(0,0,14,9)).kind=='rect'
+    assert qa_cleaning.plan(page,(0,0,14,9)).kind=='rect'
     # Thin confident strokes and a broader low-confidence halo must not make
     # the native-resolution decision use the halo's width as the stroke width.
     frame=np.zeros((1200,1600,3),np.uint8)
@@ -115,14 +117,14 @@ def check_segmentation_cleaning():
         probability[15:45,x-1]=probability[15:45,x+2]=.5
     labels=cleaning.segmentation_mask(region,probability,np.zeros_like(probability,dtype=np.uint8),1)
     assert np.count_nonzero(labels==1)==180 and np.count_nonzero(labels==4)==180
-    proposal=cleaning.plan(frame,(200,400,900,60),labels,mask_kind='seg')
+    proposal=qa_cleaning.plan(frame,(200,400,900,60),labels,mask_kind='seg')
     assert proposal.stroke==2 and proposal.working_stroke<2 and len(proposal.tiles)==2
 
 
 def check_opaque_hole():
     page=np.zeros((17,17,3),np.uint8)
     labels=np.zeros((17,17),np.uint8);labels[8,8]=1;labels[8,9]=5
-    proposal=cleaning.plan(page,(0,0,17,17),labels,mask_kind='seg')
+    proposal=qa_cleaning.plan(page,(0,0,17,17),labels,mask_kind='seg')
     assert proposal.dilation==2
     assert [float(proposal.alpha[8,x]) for x in (8,7,6,5,4,3)]==[1,1,1,.5,0,0]
     assert [int(proposal.hole[8,x]) for x in (8,7,6,5,4,3)]==[255,255,255,255,255,0]
@@ -130,9 +132,31 @@ def check_opaque_hole():
     def infer(image,mask):
         assert np.array_equal(mask,proposal.hole)
         return np.full_like(image,120)
-    _,_,result=cleaning.render(page,proposal,infer)
+    _,_,result=qa_cleaning.render(page,proposal,infer)
     assert [int(result[8,x,0]) for x in (8,7,6,5,4,3,9)]==[120,120,120,60,0,0,0]
     assert np.array_equal(result[proposal.hole==0],page[proposal.hole==0])
+
+
+def check_contained_duplicate():
+    page=np.full((100,100,3),80,np.uint8)
+    main=dict(x=20,y=20,width=50,height=50,text='abcdef',needsPatch=True)
+    duplicate=dict(x=30,y=30,width=10,height=10,text='bcd',needsPatch=True)
+    neighbour=dict(x=60,y=30,width=10,height=10,text='xyz',needsPatch=True)
+    plans=[]
+    class Capture(Inpainter):
+        def __init__(self): pass
+        def clean_patch(self,image,proposal,check):
+            plans.append(proposal)
+            return super().clean_patch(image,proposal,check)
+        def inpaint(self,image,mask): return np.full_like(image,17)
+    worker.attach_inpainting(page,[main,duplicate,neighbour],Capture(),{})
+    hole=plans[0].hole
+    assert np.all(hole[16:26,16:26]==255), 'Contained repeated text must not punch a hole in the kept region.'
+    assert np.all(hole[16:26,46:56]==0), 'Distinct overlapping text must remain protected.'
+    main['passageId']='passage'
+    plans.clear()
+    worker.attach_inpainting(page,[main,duplicate],Capture(),{})
+    assert np.all(plans[0].hole[16:26,16:26]==0), 'Passage members are not deduplicated.'
 
 
 def check_overlapping_tile_masks():
@@ -140,7 +164,7 @@ def check_overlapping_tile_masks():
     labels=np.zeros((7,12),np.uint8)
     labels[3,3]=labels[3,7]=1
     labels[3,5]=5
-    proposal=cleaning.plan(page,(2,2,12,7),labels,protected=((8,5,1,1),))
+    proposal=qa_cleaning.plan(page,(2,2,12,7),labels,protected=((8,5,1,1),))
     expected=np.zeros((7,12),np.uint8)
     for x in (3,7):
         for y,radius in ((0,2),(1,3),(2,3),(3,4),(4,3),(5,3),(6,2)):
@@ -159,7 +183,7 @@ def check_overlapping_tile_masks():
         assert mask[5,7-tx]==0 and mask[5,8-tx]==0
         calls.append(tx)
         return np.full_like(image,16+len(calls))
-    _,_,result=cleaning.render(page,proposal,infer)
+    _,_,result=qa_cleaning.render(page,proposal,infer)
     assert calls==[0,2]
     assert np.all(result[3,3]==17) and np.all(result[3,7]==18)
     assert np.array_equal(result[proposal.hole==0],original[2:9,2:14][proposal.hole==0])
@@ -170,7 +194,7 @@ def check_feathered_tile_split():
     page=np.zeros((1200,1600,3),np.uint8)
     labels=np.zeros((50,650),np.uint8)
     labels[20:22,10:310]=1;labels[20:22,315:615]=1
-    proposal=cleaning.plan(page,(200,300,650,50),labels)
+    proposal=qa_cleaning.plan(page,(200,300,650,50),labels)
     assert proposal.working_stroke<2 and proposal.fallback is None
     assert [(ox,oy,ow,oh) for _,_,_,_,ox,oy,ow,oh in proposal.tiles]==[(206,316,306,10),(512,316,307,10)]
     assert np.all(proposal.hole[20,10:615])
@@ -189,11 +213,11 @@ def check_feathered_tile_split():
         assert np.array_equal(mask,expected)
         calls.append(1)
         return np.full_like(image,120)
-    _,_,result=cleaning.render(page,proposal,infer)
+    _,_,result=qa_cleaning.render(page,proposal,infer)
     assert len(calls)==2 and np.all(result[proposal.alpha==1]==120)
     assert np.all(result[proposal.hole==0]==0)
     labels[20:22,310:315]=1
-    joined=cleaning.plan(page,(200,300,650,50),labels)
+    joined=qa_cleaning.plan(page,(200,300,650,50),labels)
     assert not joined.tiles and joined.tile_reason=='no-glyph-gap'
 
 
@@ -203,16 +227,16 @@ def run(report_path=None,existing_checks=True):
     # reused as expected values. T19 specifies twice the ridge radius.
     for width,expected in ((1,2),(2,2),(3,4),(4,4),(5,6),(6,6),(7,8),(8,8)):
         bar=np.zeros((140,60),np.uint8);bar[10:130,20:20+width]=1
-        assert cleaning.stroke_p10(bar)==expected,(width,cleaning.stroke_p10(bar))
-        assert cleaning.stroke_p10(bar.T)==expected
+        assert qa_cleaning.stroke_p10(bar)==expected,(width,qa_cleaning.stroke_p10(bar))
+        assert qa_cleaning.stroke_p10(bar.T)==expected
     yy,xx=np.indices((100,100));diagonal=(abs(xx-yy)<=1)&(xx>10)&(xx<90)&(yy>10)&(yy<90)
-    assert abs(cleaning.stroke_p10(diagonal)-2*np.sqrt(2))<0.00001
+    assert abs(qa_cleaning.stroke_p10(diagonal)-2*np.sqrt(2))<0.00001
     layers=np.zeros((80,240),np.uint8)
     layers[10:16,20:220]=3;layers[16:20,20:220]=2;layers[20:40,20:220]=1
-    assert cleaning.outline_width(layers)==10
-    assert cleaning.outline_width(np.where(layers==3,0,layers).astype(np.uint8))==4
-    assert cleaning.stroke_p10(np.zeros((3,3),np.uint8)) is None
-    assert cleaning.outline_width(np.ones((3,3),np.uint8))==0
+    assert qa_cleaning.outline_width(layers)==10
+    assert qa_cleaning.outline_width(np.where(layers==3,0,layers).astype(np.uint8))==4
+    assert qa_cleaning.stroke_p10(np.zeros((3,3),np.uint8)) is None
+    assert qa_cleaning.outline_width(np.ones((3,3),np.uint8))==0
     checks.append('literal horizontal/vertical/diagonal ridge calibration and summed outline-layer widths')
 
     huge=np.broadcast_to(np.zeros((1,1,3),np.uint8),(10_000,10_000,3))
@@ -224,7 +248,7 @@ def run(report_path=None,existing_checks=True):
     assert cleaning.bounded_geometry(huge[:2000,:2000],(0,0,2000,2000))[1]==(0,0,2000,2000)
     small=np.zeros((100,100,3),np.uint8)
     with patch.object(cleaning.np,'repeat',side_effect=AssertionError('unbounded scale repeat')):
-        expanded=cleaning.plan(small,(30,30,40,40),np.ones((1,1),np.uint8),scale=1_000_000_000)
+        expanded=qa_cleaning.plan(small,(30,30,40,40),np.ones((1,1),np.uint8),scale=1_000_000_000)
         assert expanded.hole.shape==(40,40)
     item=dict(x=30,y=30,width=40,height=40,letteringBounds=[30,30,40,40])
     masks=cleaning.MaskCache();support=np.ones((40,40),np.uint8)
@@ -242,43 +266,43 @@ def run(report_path=None,existing_checks=True):
     for box,expected in [((-4,-3,10,9),(0,0,6,6)),((17,16,9,9),(17,16,3,4)),
                          ((-2,7,8,6),(0,7,6,6)),((7,-2,6,8),(7,0,6,6)),
                          ((7,17,6,8),(7,17,6,3)),((17,7,8,6),(17,7,3,6))]:
-        x,y,result=model.patches(page,[box])[0]
+        x,y,result=model.clean_patch(page,cleaning.plan(page,box))
         assert (x,y,result.shape[1],result.shape[0])==expected,(box,result.shape)
-    assert model.patches(page,[(-8,-8,2,2)])==[]
+    assert cleaning.plan(page,(-8,-8,2,2)) is None
     checks.append('all-edge literal clip and far-edge preservation')
 
     page=np.zeros((200,200,3),np.uint8)
     labels=np.zeros((40,40),np.uint8); labels[15:25,15:25]=1; labels[17:20,17:20]=5
-    proposal=cleaning.plan(page,(40,40,40,40),labels,protected=((64,55,2,10),),measured_outline=8)
+    proposal=qa_cleaning.plan(page,(40,40,40,40),labels,protected=((64,55,2,10),),measured_outline=8)
     assert proposal.dilation==2 and proposal.hole[18,18]==0 and proposal.hole[16,25]==0
-    _,_,result=cleaning.render(page,proposal,lambda a,b:np.full_like(a,120))
+    _,_,result=qa_cleaning.render(page,proposal,lambda a,b:np.full_like(a,120))
     assert result[15,16,0]==result[14,16,0]==result[13,16,0]==120
     assert result[12,16,0]==60 and result[11,16,0]==0 and proposal.hole[10,16]==0
     assert np.array_equal(result[proposal.hole==0],page[40:80,40:80][proposal.hole==0])
-    assert cleaning.plan(page,(40,40,40,40),labels,measured_outline=12).dilation==3
+    assert qa_cleaning.plan(page,(40,40,40,40),labels,measured_outline=12).dilation==3
     checks.append('glyph dilation2/quarter outline, label5/external protection, literal feather, outside exact')
 
     page=fake_page(1200,1600)
     labels=np.zeros((90,1100),np.uint8)
     for x in (20,360,700,1040): labels[20:70,x:x+3]=1
-    proposal=cleaning.plan(page,(200,300,1100,90),labels)
+    proposal=qa_cleaning.plan(page,(200,300,1100,90),labels)
     assert len(proposal.tiles)==4 and proposal.fallback is None
     for tx,ty,tw,th,ox,oy,ow,oh in proposal.tiles:
         assert tw==th==512 and min(ox-tx,oy-ty,tx+tw-ox-ow,ty+th-oy-oh)>=96
-    fallback=cleaning.plan(page,(200,300,1100,90),labels,remaining_tiles=3)
+    fallback=qa_cleaning.plan(page,(200,300,1100,90),labels,remaining_tiles=3)
     assert not fallback.tiles and fallback.fallback=='tile-budget' and fallback.tile_reason=='view-cap'
     thick=np.zeros_like(labels)
     for x in (20,360,700,1040): thick[20:70,x:x+32]=1
-    assert not cleaning.plan(page,(200,300,1100,90),thick).tiles
+    assert not qa_cleaning.plan(page,(200,300,1100,90),thick).tiles
     scale=512/max(cleaning.context_box((200,300,1100,90),1600,1200)[2:])
-    with patch.object(cleaning,'stroke_p10',return_value=2/scale):
-        assert not cleaning.plan(page,(200,300,1100,90),labels).tiles
+    with patch.object(qa_cleaning,'stroke_p10',return_value=2/scale):
+        assert not qa_cleaning.plan(page,(200,300,1100,90),labels).tiles
     original=page.copy(); calls=[]
     def infer(image,mask):
         calls.append(image.copy())
         assert any(np.array_equal(image,original[ty:ty+th,tx:tx+tw]) for tx,ty,tw,th,*_ in proposal.tiles)
         return np.full_like(image,17+len(calls))
-    cleaning.render(page,proposal,infer)
+    qa_cleaning.render(page,proposal,infer)
     assert len(calls)==4 and np.array_equal(page,original)
     checks.append('thin-only branch, exact2px boundary, native512 context96, region4, remaining-view cap, original tile reads')
     check_overlapping_tile_masks()
@@ -287,22 +311,22 @@ def run(report_path=None,existing_checks=True):
     checks.append('feather-joined hole splits at opaque gap, covers every hole pixel once, true opaque join does not split')
 
     continuous=np.zeros_like(labels);continuous[40:43,20:700]=1
-    no_gap=cleaning.plan(page,(200,300,1100,90),continuous)
+    no_gap=qa_cleaning.plan(page,(200,300,1100,90),continuous)
     assert not no_gap.tiles and no_gap.fallback=='tile-no-glyph-gap' and no_gap.tile_reason=='no-glyph-gap'
-    edge=cleaning.plan(page,(0,0,1100,90),labels)
+    edge=qa_cleaning.plan(page,(0,0,1100,90),labels)
     assert not edge.tiles and edge.fallback=='tile-edge-context' and edge.tile_reason=='edge-context'
     support=np.zeros((90,1500),np.uint8)
     for left in (20,360,700,1040,1380):support[20:70,left:left+3]=1
-    over=cleaning.plan(np.zeros((1200,2000,3),np.uint8),(200,300,1500,90),support)
+    over=qa_cleaning.plan(np.zeros((1200,2000,3),np.uint8),(200,300,1500,90),support)
     assert not over.tiles and over.fallback=='tile-budget' and over.tile_reason=='region-cap'
     threshold_page=np.zeros((1024,1024,3),np.uint8)
     threshold=np.zeros((90,900),np.uint8)
     for left in (60,400,740):threshold[20:70,left:left+4]=1
-    exact=cleaning.plan(threshold_page,(62,400,900,90),threshold)
+    exact=qa_cleaning.plan(threshold_page,(62,400,900,90),threshold)
     assert exact.stroke==4 and exact.working_stroke==2 and not exact.tiles
     thin=threshold.copy()
     for left in (60,400,740):thin[20:70,left+2:left+4]=0
-    assert len(cleaning.plan(threshold_page,(62,400,900,90),thin).tiles)==3
+    assert len(qa_cleaning.plan(threshold_page,(62,400,900,90),thin).tiles)==3
     checks.append('literal non-mocked2px tile boundary and precise no-gap, edge-context, region/view-cap reasons')
 
     region={'x':220,'y':320,'width':760,'height':50,'text':'字'}
@@ -313,15 +337,15 @@ def run(report_path=None,existing_checks=True):
     changed=page.copy();context=cleaning.context_box(region['letteringBounds'],1600,1200)
     changed[context[1]+1,context[0]+1]^=255
     assert cache.resolve(changed,region) is None
-    before=cleaning.plan(page,region['letteringBounds'],mask).key(page)
-    assert before!=cleaning.plan(changed,region['letteringBounds'],mask).key(changed)
+    before=qa_cleaning.plan(page,region['letteringBounds'],mask).key(page)
+    assert before!=qa_cleaning.plan(changed,region['letteringBounds'],mask).key(changed)
     mask2=mask.copy();mask2[30:35,30:35]=1
-    assert before!=cleaning.plan(page,region['letteringBounds'],mask2).key(page)
-    assert before==cleaning.plan(page,region['letteringBounds'],mask).key(page)
+    assert before!=qa_cleaning.plan(page,region['letteringBounds'],mask2).key(page)
+    assert before==qa_cleaning.plan(page,region['letteringBounds'],mask).key(page)
     assert worker.reconcile_known_regions([], [region],1600,1200)[0][0]['cleaningMaskRef']==reference
     checks.append('same-input hit, context-only miss, mask-only miss, scalar deferred known reference')
 
-    # Three independent 4-tile candidates may issue only8 native calls in one view.
+    # Unverified masks use the actual rectangle path, with one bounded context each.
     large=fake_page(2400,1600);regions=[];masks=cleaning.MaskCache();plans=[]
     for top in (300,1000,1700):
         item=dict(x=200,y=top,width=1100,height=90,text='字')
@@ -329,12 +353,14 @@ def run(report_path=None,existing_checks=True):
         _,_,w,h=item['letteringBounds'];support=np.zeros((h,w),np.uint8)
         for left in (25,365,705,1045):support[25:75,left:left+3]=1
         item['cleaningMaskRef']=masks.remember(large,item,encoded(support));regions.append(item)
-    class Planned:
+    class Planned(Inpainter):
+        def __init__(self): pass
         def clean_patch(self,image,proposal,check):
-            plans.append(proposal);return proposal.box[0],proposal.box[1],cleaning.crop(image,proposal.box).copy()
+            plans.append(proposal);return super().clean_patch(image,proposal,check)
+        def inpaint(self,image,mask): return image.copy()
     worker.attach_inpainting(large,regions,Planned(),{},mask_cache=masks)
-    assert [len(p.tiles) for p in plans]==[4,4,0]
-    assert regions[2]['cleaning']['fallback']=='tile-budget'
+    assert [len(p.tiles) for p in plans]==[0,0,0]
+    assert all(p.kind=='rect' for p in plans)
     small=np.zeros((800,800,3),np.uint8);bounded=cleaning.MaskCache();support=np.ones((256,256),np.uint8)
     ownership_png=encoded(support);items=[]
     for offset in range(15):
@@ -351,7 +377,7 @@ def run(report_path=None,existing_checks=True):
     assert bounded.resolve(small,items[0]) is not None and bounded.resolve(small,items[1]) is None
     assert all(bounded.resolve(small,item) is not None for item in current), \
         'Evict old masks individually without losing a reference already emitted for this view.'
-    checks.append('literal4+4+0 native budget, LRU preserves current references across the1,048,576-pixel cache cap')
+    checks.append('real rectangle inference and LRU preserves current references across the1,048,576-pixel cache cap')
 
     events=[];detector=SimpleNamespace(detect=lambda image,**kwargs:[dict(x=20,y=20,width=25,height=25)])
     def ownership(image,regions,candidates,detector,used=0,stop=None,cleaning_masks=False):
@@ -371,6 +397,7 @@ def run(report_path=None,existing_checks=True):
     check_ownership_reaches_patch()
     check_segmentation_cleaning()
     check_opaque_hole()
+    check_contained_duplicate()
     checks.append('segmentation independent of unknown ownership, progressive reference, halo, protection and exact outside pixels')
     from check_inpainter_channels import check_inpainter_channels
     check_inpainter_channels()
@@ -384,14 +411,14 @@ def run(report_path=None,existing_checks=True):
     def canceled_infer(image,mask): stop.set();return image.copy()
     def check():
         if stop.is_set():raise worker.Cancelled()
-    try: cleaning.render(page,proposal,canceled_infer,check)
+    try: qa_cleaning.render(page,proposal,canceled_infer,check)
     except worker.Cancelled: pass
     else: raise AssertionError('Tile cancellation swallowed')
     checks.append('cancellation before request and immediately after tile')
 
-    class Legacy:
-        def patches(self,image,boxes):
-            x,y,w,h=boxes[0];return [(x,y,np.zeros((h,w,3),np.uint8))]
+    class Legacy(Inpainter):
+        def __init__(self): pass
+        def inpaint(self,image,mask): return np.zeros_like(image)
     region=dict(x=50,y=50,width=20,height=20,text='字',needsPatch=True)
     worker.attach_inpainting(np.full((100,100,3),80,np.uint8),[region],Legacy(),{})
     assert set(region['inpaint'])=={'x','y','png'} and region['inpaint']['x']==46 and region['inpaint']['y']==46
@@ -403,7 +430,7 @@ def run(report_path=None,existing_checks=True):
     assert 'inpaint' in good and set(good['inpaint'])=={'x','y','png'}
     assert good['cleaning']['version']=='lama-11d30fbb3000/cleaning-v7-opaque-gap-native512'
     assert len(good['cleaning']['maskSha256'])==64
-    checks.append('legacy fake generator boundary and exact x/y/png payload unchanged')
+    checks.append('real per-crop planning and exact x/y/png payload unchanged')
 
     code="import sys;from types import SimpleNamespace;sys.modules['onnxruntime']=SimpleNamespace(disable_telemetry_events=lambda:None);import worker,numpy as np,threading;owner=worker.Inpainting('absent','cpu',threading.Event());owner.finish(np.zeros((8,8,3),np.uint8),[dict(needsPatch=True)],False);assert 'inpainter' not in sys.modules;assert 'torch' not in sys.modules"
     subprocess.run([sys.executable,'-c',code],cwd=Path(__file__).parent,check=True,capture_output=True)
@@ -416,7 +443,7 @@ def run(report_path=None,existing_checks=True):
         checks.append('existing frozen patch-outcomes and inpaint-only checks unchanged')
     durations=[]
     for _ in range(6):
-        start=time.perf_counter();cleaning.plan(page,(200,300,1100,90),labels);durations.append((time.perf_counter()-start)*1000)
+        start=time.perf_counter();qa_cleaning.plan(page,(200,300,1100,90),labels);durations.append((time.perf_counter()-start)*1000)
     assert float(np.percentile(durations,95))<=50, durations
     report=dict(passed=checks,count=len(checks),planningMilliseconds=durations,planningP95BudgetMs=50,modelsLoaded=False,gpuUsed=False)
     if report_path is not None:

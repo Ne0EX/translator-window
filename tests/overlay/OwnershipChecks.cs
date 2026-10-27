@@ -181,13 +181,61 @@ internal static partial class Program
             var stale = overlay.PrepareCaptionStylesAsync(frame, measuredRegions, new[] { "Old" }, prepared,
                 profile, default).GetAwaiter().GetResult();
             stale = stale with { Profiles = new[] { stale.Profiles[0] with { Foreground = Colors.Magenta } } };
-            overlay.RenderPrepared(new Rectangle(0, 0, 200, 100), measuredRegions, new[] { "Test" },
-                SubtitleStyle.Overlay, prepared, frame: frame, captionStyle: profile, preparedCaptions: stale);
+            var preparationGate = typeof(SubtitleOverlay).GetField("stylePreparation",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(overlay)!;
+            using var preparing = new System.Threading.ManualResetEventSlim();
+            using var unblock = new System.Threading.ManualResetEventSlim();
+            var locked = System.Threading.Tasks.Task.Run(() => {
+                lock (preparationGate) { preparing.Set(); unblock.Wait(TimeSpan.FromSeconds(2)); }
+            });
+            preparing.Wait();
+            var renderWatch = System.Diagnostics.Stopwatch.StartNew();
+            try { overlay.RenderPrepared(new Rectangle(0, 0, 200, 100), measuredRegions, new[] { "Test" },
+                SubtitleStyle.Overlay, prepared, frame: frame, captionStyle: profile, preparedCaptions: stale); }
+            finally { renderWatch.Stop(); unblock.Set(); locked.GetAwaiter().GetResult(); }
+            Require(renderWatch.ElapsedMilliseconds < 500,
+                "A mismatched target must render without waiting for dispatcher-side style preparation.");
             var text = ((System.Windows.Controls.Canvas)overlay.Content).Children
                 .OfType<System.Windows.Controls.Border>().Select(border => border.Child)
                 .OfType<System.Windows.Controls.TextBlock>().Single();
             Require(text.Text == "Test" && ((SolidColorBrush)text.Foreground).Color == Colors.Black,
-                "A prepared style for Old cannot paint Test magenta; rendering must prepare the actual target.");
+                "A prepared style for Old cannot paint Test magenta; rendering uses the selected style while preparing the actual target.");
+            var generationField = typeof(SubtitleOverlay).GetField("renderGeneration",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            long Generation() => (long)generationField.GetValue(overlay)!;
+            void PumpUntil(Func<bool> done)
+            {
+                var pump = new System.Windows.Threading.DispatcherFrame();
+                var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(20) };
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                timer.Tick += (_, _) => { if (done() || watch.ElapsedMilliseconds >= 2000) { timer.Stop(); pump.Continue = false; } };
+                timer.Start(); System.Windows.Threading.Dispatcher.PushFrame(pump);
+            }
+            overlay.ConfirmRender();
+            long initial = Generation();
+            PumpUntil(() => Generation() != initial);
+            Require(Generation() != initial && typeof(SubtitleOverlay).GetField("rollbackChildren",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(overlay) is null,
+                "A completed deferred render must commit its rollback snapshot.");
+            using var rejectedEntered = new System.Threading.ManualResetEventSlim();
+            using var rejectedRelease = new System.Threading.ManualResetEventSlim();
+            var rejectedPreparation = System.Threading.Tasks.Task.Run(() => {
+                lock (preparationGate) { rejectedEntered.Set(); rejectedRelease.Wait(); }
+            });
+            rejectedEntered.Wait();
+            try
+            {
+                overlay.RenderPrepared(new Rectangle(0, 0, 200, 100), measuredRegions, new[] { "Rejected" },
+                    SubtitleStyle.Overlay, prepared, frame: frame, captionStyle: profile, preparedCaptions: stale);
+                overlay.RestorePrevious();
+            }
+            finally { rejectedRelease.Set(); rejectedPreparation.GetAwaiter().GetResult(); }
+            long restored = Generation();
+            PumpUntil(() => Generation() != restored);
+            Require(Generation() == restored && ((System.Windows.Controls.Canvas)overlay.Content).Children
+                .OfType<System.Windows.Controls.Border>().Select(border => border.Child)
+                .OfType<System.Windows.Controls.TextBlock>().Single().Text == "Test",
+                "Rollback invalidates pending preparation so a rejected caption cannot reappear.");
             var joined = new[] {
                 new TextRegion("one", new Rectangle(10, 20, 80, 40), "joined", 0, 2,
                     SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation,
@@ -229,6 +277,22 @@ internal static partial class Program
                 "Clearing for navigation must replace the style state within 100ms without waiting for an old measurement.");
         }
         finally { overlay.Clear(); overlay.Close(); }
+        var closedOverlay = new SubtitleOverlay { Opacity = 0, ShowActivated = false };
+        var gate = typeof(SubtitleOverlay).GetField("stylePreparation",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(closedOverlay)!;
+        using var started = new System.Threading.ManualResetEventSlim();
+        using var releaseClosed = new System.Threading.ManualResetEventSlim();
+        var blocked = System.Threading.Tasks.Task.Run(() => { lock (gate) { started.Set(); releaseClosed.Wait(); } });
+        started.Wait();
+        closedOverlay.RenderPrepared(new Rectangle(0, 0, 200, 100),
+            new[] { new TextRegion("source", new Rectangle(20, 20, 120, 40)) }, new[] { "test" },
+            SubtitleStyle.Overlay, new SourceStyleEvidence?[1]);
+        closedOverlay.Close();
+        releaseClosed.Set(); blocked.GetAwaiter().GetResult();
+        var closedPump = new System.Windows.Threading.DispatcherFrame();
+        var closedTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+        closedTimer.Tick += (_, _) => { closedTimer.Stop(); closedPump.Continue = false; };
+        closedTimer.Start(); System.Windows.Threading.Dispatcher.PushFrame(closedPump);
         Console.WriteLine("PASS: check-ownership: PNG validation, per-region/frame bounds, transient labels, OCR and ContentRevision retained.");
     }
 

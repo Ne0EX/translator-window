@@ -1166,10 +1166,10 @@ def check_inpainting():
     class Fake:
         calls = 0
 
-        def patches(self, image, boxes):
+        def clean_patch(self, image, proposal, check):
             Fake.calls += 1
-            x, y, w, h = boxes[0]
-            return [(x, y, np.full((h, w, 3), 128, np.uint8))]
+            x, y, w, h = proposal.box
+            return (x, y, np.full((h, w, 3), 128, np.uint8))
     regions = [{"x": 40, "y": 60, "width": 31, "height": 121, "text": "白"},
                {"x": 220, "y": 60, "width": 31, "height": 121, "text": "絵"},
                {"x": 220, "y": 60, "width": 31, "height": 121}]
@@ -1184,8 +1184,9 @@ def check_inpainting():
 
     weights = Path(__file__).resolve().parent.parent / "models" / "inpainting" / MODEL_FILE
     if weights.is_file():
+        from cleaning import plan
         clean = np.repeat(np.linspace(40, 200, 240, dtype=np.uint8)[:, None], 320, 1)[..., None].repeat(3, 2)
-        (x, y, rebuilt), = Inpainter(weights).patches(page, [(214, 54, 43, 133)])
+        x, y, rebuilt = Inpainter(weights).clean_patch(page, plan(page, (214, 54, 43, 133)))
         error = np.abs(rebuilt.astype(int) - clean[y:y + rebuilt.shape[0], x:x + rebuilt.shape[1]].astype(int)).mean()
         assert error < 20, f"Inpainted gradient differs from the art by {error:.1f}"
         print(f"PASS: inpainting rebuilds art under lettering (mean error {error:.1f}); paper and unrecognized boxes skipped.")
@@ -1255,12 +1256,12 @@ def check_patch_outcomes():
 
         class Fake:
             calls = 0
-            def patches(self, image, boxes):
+            def clean_patch(self, image, proposal, check):
                 self.calls += 1
                 if self.calls == 1:
                     raise RuntimeError('one bad region')
-                x, y, w, h = boxes[0]
-                return [(x, y, np.full((h, w, 3), 128, np.uint8))]
+                x, y, w, h = proposal.box
+                return (x, y, np.full((h, w, 3), 128, np.uint8))
         with patch.dict(sys.modules, {'inpainter': SimpleNamespace(Inpainter=lambda *a, **k: Fake()), 'torch': None}):
             owner = worker.Inpainting(weights.name, 'cpu', stop)
             owner.finish(dark, regions, True)
@@ -1295,7 +1296,7 @@ def check_patch_outcomes():
             pass
     assert len(calls) == 1
     stop.clear()
-    model = SimpleNamespace(patches=lambda *a: (stop.set() or []))
+    model = SimpleNamespace(clean_patch=lambda *a: (stop.set() or None))
     try:
         worker.attach_inpainting(dark, regions, model, {}, stop)
         assert False, 'Expected cancellation between regions'
@@ -1336,11 +1337,12 @@ def check_inpaint_only():
                   sourceAssociationId=text, sourceEvidenceBounds=[x, 40, 20, 60]) for x, text in ((150, 'first'), (40, 'second'))]
     original, original_known = image.copy(), json.loads(json.dumps(known))
     calls = []
-    def patches(page, boxes):
-        calls.extend(boxes)
-        return [(x, y, np.full((h, w, 3), 128, np.uint8)) for x, y, w, h in boxes]
+    def clean_patch(page, proposal, check):
+        x, y, w, h = proposal.box
+        calls.append(proposal.box)
+        return (x, y, np.full((h, w, 3), 128, np.uint8))
     owner = worker.Inpainting('unused', 'cpu', threading.Event())
-    owner.model = SimpleNamespace(patches=patches)
+    owner.model = SimpleNamespace(clean_patch=clean_patch)
     forbidden = Mock(side_effect=AssertionError('Patch-only processing must not detect, group, annotate or recognize.'))
     detector = SimpleNamespace(detect=forbidden)
     with patch.object(worker, 'split_chart_regions', forbidden), patch.object(worker, 'visual_regions', forbidden), \
@@ -1404,7 +1406,7 @@ def check_warm_inpainting():
     encoded = base64.b64encode(worker.cv2.imencode('.png', np.full((64, 64, 3), 255, np.uint8))[1]).decode('ascii')
     warm = dict(image=encoded, language='ja', warm=True)
     recognize = Mock(return_value=[''])
-    model = SimpleNamespace(patches=Mock(side_effect=AssertionError('Warmup has no lettering to patch.')))
+    model = SimpleNamespace(clean_patch=Mock(side_effect=AssertionError('Warmup has no lettering to patch.')))
     loader = Mock(return_value=model)
     with tempfile.NamedTemporaryFile() as weights:
         owner = worker.Inpainting(weights.name, 'cpu', threading.Event())
@@ -1658,32 +1660,8 @@ def check_ownership():
     protected_expected[17:27, 197:202] = 5
     assert mask.dtype == np.uint8 and np.array_equal(mask, protected_expected)
     assert np.array_equal(original, image), 'Mask construction must not modify capture pixels.'
-    crop_calls = []
-    def crop_segmentation(crop, scale):
-        crop_calls.append((crop.shape, scale))
-        return frame_probability[1:79:scale, 1:219:scale]
-    crop_detector = SimpleNamespace(ownership_crop_segmentation=crop_segmentation)
-    crop_region = dict(x=10, y=10, width=200, height=60, vertical=False, text='literal')
-    worker.classify_patch_need(image, [crop_region])
-    worker.attach_ownership(image, [crop_region, protected], [crop_region], crop_detector)
-    crop_mask = cv2.imdecode(np.frombuffer(base64.b64decode(crop_region['ownership']['png']), np.uint8), cv2.IMREAD_UNCHANGED)
-    assert crop_calls == [((78, 218, 3), 1)] and np.array_equal(crop_mask, protected_expected), \
-        'Use the padded source crop and preserve its coordinates, even when the frame plane is unavailable.'
-    worker.attach_ownership(image, [crop_region, protected], [crop_region], crop_detector)
-    assert len(crop_calls) == 1 and crop_detector.ownership_cache_hits == 1, 'A reused mask does not rerun the head.'
-
-    head_calls = []
-    def infer_crop(outputs, inputs):
-        head_calls.append((outputs, inputs['image'].shape))
-        plane = np.zeros((1, 1, 1024, 1024), np.float32)
-        plane[0, 0, 2, 4], plane[0, 0, 6, 1022] = .7, .9
-        return [plane]
-    crop_head = worker.Detector.__new__(worker.Detector)
-    crop_head.line_session = SimpleNamespace(run=infer_crop, get_inputs=lambda: [SimpleNamespace(name='image')])
-    sampled = crop_head.ownership_crop_segmentation(np.zeros((8, 1024, 3), np.uint8), 2)
-    assert head_calls == [(['seg'], (1, 3, 1024, 1024))] and sampled.shape == (4, 512)
-    assert sampled[1, 2] == np.float32(.7) and sampled[3, 511] == np.float32(.9) and np.count_nonzero(sampled) == 2, \
-        'The bounded head plane maps native pixel centers to the strided mask without shifting either edge.'
+    worker.attach_ownership(image, [region, protected], [region], detector)
+    assert detector.ownership_cache_hits == 1, 'A reused mask does not repeat layer extraction.'
     paper = image.copy()
     paper[np.all(paper == (45, 80, 110), axis=2)] = 255
     paper_region = dict(x=10, y=10, width=200, height=60, vertical=False, text='日本語')
@@ -1763,9 +1741,39 @@ def check_ownership():
     check_ownership_frame_budget(image, expected, frame_probability)
     check_ownership_large_title()
     check_ownership_evidence_sampling()
+    check_ownership_many_regions()
     from ownership_core_checks import run as check_eroded_core
     check_eroded_core()
     print('PASS: check-ownership recovers nested layers and halo, abstains on art/noise/clipping, bounds allocation, preserves OCR and sends each transient PNG once.')
+
+
+def check_ownership_many_regions():
+    from types import SimpleNamespace
+    import time
+    import cv2
+    import numpy as np
+    import worker
+
+    image = np.full((2160, 3840, 3), 220, np.uint8)
+    plane = np.zeros((540, 960), np.float32)
+    regions = []
+    for i in range(20):
+        x, y = 100 + (i % 5) * 700, 100 + (i // 5) * 500
+        cv2.putText(image, str(i), (x + 10, y + 40), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 0), 2)
+        plane[y//4:(y+60)//4, x//4:(x+80)//4] = .9
+        regions.append(dict(x=x, y=y, width=80, height=60, text=str(i)))
+    crop_calls = []
+    def forbidden_crop(*args):
+        crop_calls.append(args)
+        raise AssertionError('Per-region detector pass')
+    detector = SimpleNamespace(frame_segmentation=(plane, 3840, 2160),
+                               ownership_crop_segmentation=forbidden_crop)
+    worker.classify_patch_need(image, regions)
+    start = time.perf_counter()
+    worker.attach_ownership(image, regions, regions, detector)
+    elapsed = (time.perf_counter() - start) * 1000
+    assert not crop_calls, 'Ownership must reuse the shared frame plane.'
+    assert elapsed < 3000, f'20 cold ownership crops exceeded 3000 ms: {elapsed:.1f} ms'
 
 
 def check_ownership_evidence_sampling():
@@ -1783,10 +1791,6 @@ def check_ownership_evidence_sampling():
     huge = dict(x=1, y=1, width=90, height=100, text='literal',
                 sourceEvidenceBounds=[0, 0, 100, 9000], letteringBounds=[1, 1, 90, 100])
     protected_virtual = dict(x=33, y=33, width=1, height=1, text='Latin')
-    virtual_calls = []
-    def virtual_segment(frame, scale, bounds):
-        virtual_calls.append((frame.shape, scale, bounds))
-        return np.zeros((1251, 183), np.float32)
     def virtual_layers(crop, probability):
         assert crop.shape == (1251, 183, 3) and crop.size // 3 <= ownership.REGION_PIXELS
         assert [int(crop[y, x, 0]) for y, x in ((0, 0), (1, 1), (2, 2))] == [0, 2, 18]
@@ -1797,8 +1801,7 @@ def check_ownership_evidence_sampling():
             patch.object(worker, 'ownership_crop_key', return_value=b'virtual'), \
             patch.object(ownership, 'ownership_mask', side_effect=virtual_layers):
         used = worker.attach_ownership(huge_frame, [huge, protected_virtual], [huge],
-                                       SimpleNamespace(ownership_crop_segmentation=virtual_segment))
-    assert virtual_calls == [((10000, 2500, 3), 8, (-7, -7, 1450, 10000))]
+                                       SimpleNamespace(frame_segmentation=(np.zeros((1024, 256), np.float32), 2500, 10000)))
     assert used == 156 and huge['text'] == 'literal' and huge['maskKind'] == 'glyph'
     mask = cv2.imdecode(np.frombuffer(base64.b64decode(huge['ownership']['png']), np.uint8), cv2.IMREAD_UNCHANGED)
     expected_virtual = np.zeros((13, 12), np.uint8)
@@ -1807,28 +1810,10 @@ def check_ownership_evidence_sampling():
     assert huge['ownership']['scale'] == 8 and np.array_equal(mask, expected_virtual), \
         'Virtual padding must preserve the native mask grid without allocating the padded crop.'
 
-    head_inputs = []
-    def infer_virtual(_, inputs):
-        head_inputs.append(inputs['image'].copy())
-        return [np.zeros((1, 1, 1024, 1024), np.float32)]
-    head = worker.Detector.__new__(worker.Detector)
-    head.line_session = SimpleNamespace(run=infer_virtual, get_inputs=lambda: [SimpleNamespace(name='image')])
-    small = np.arange(6 * 8 * 3, dtype=np.uint8).reshape(6, 8, 3)
-    padded = cv2.copyMakeBorder(small, 1, 0, 2, 0, cv2.BORDER_REPLICATE)
-    ordinary = head.ownership_crop_segmentation(padded, 2)
-    virtual = head.ownership_crop_segmentation(small, 2, (-2, -1, 8, 6))
-    assert np.array_equal(ordinary, virtual)
-    assert np.max(np.abs(head_inputs[0] - head_inputs[1])) <= 2 / 255, \
-        'Virtual resize keeps the native pixel-center phase within OpenCV interpolation rounding.'
-
     image = np.full((900, 1300, 3), (45, 80, 110), np.uint8)
     region = dict(x=401, y=301, width=80, height=30, text='literal',
                   sourceEvidenceBounds=[100, 51, 1001, 700], letteringBounds=[397, 297, 88, 38])
     protected = dict(x=421, y=306, width=4, height=4, text='Latin')
-    calls = []
-    def segmentation(crop, scale):
-        calls.append((crop.shape, scale))
-        return np.zeros(((crop.shape[0] - 1) // scale + 1, (crop.shape[1] - 1) // scale + 1), np.float32)
     def layers(crop, _probability, crossing=False):
         result = np.zeros(crop.shape[:2], np.uint8)
         result[153, 210] = 1
@@ -1836,10 +1821,10 @@ def check_ownership_evidence_sampling():
         if crossing:
             result[154, 198] = 3
         return result
-    detector = SimpleNamespace(ownership_crop_segmentation=segmentation)
+    detector = SimpleNamespace(frame_segmentation=(np.zeros((900, 1300), np.float32), 1300, 900))
     with patch.object(ownership, 'ownership_mask', side_effect=layers):
         used = worker.attach_ownership(image, [region, protected], [region], detector)
-    assert calls == [((857, 1207, 3), 2)] and used == 836
+    assert used == 836
     assert region['ownership']['scale'] == 2 and region['maskKind'] == 'glyph'
     actual = cv2.imdecode(np.frombuffer(base64.b64decode(region['ownership']['png']), np.uint8), cv2.IMREAD_UNCHANGED)
     expected = np.zeros((19, 44), np.uint8)
@@ -1850,11 +1835,11 @@ def check_ownership_evidence_sampling():
 
     crossing = dict(region)
     with patch.object(ownership, 'ownership_mask', side_effect=lambda crop, probability: layers(crop, probability, True)):
-        worker.attach_ownership(image, [crossing], [crossing], SimpleNamespace(ownership_crop_segmentation=segmentation))
+        worker.attach_ownership(image, [crossing], [crossing], SimpleNamespace(frame_segmentation=(np.zeros((900, 1300), np.float32), 1300, 900)))
     assert crossing['maskKind'] == 'rect' and 'ownership' not in crossing, 'Support just outside the mask edge stays Unknown.'
     blocked = dict(region)
     with patch.object(ownership, 'ownership_mask', side_effect=AssertionError('Frame budget was exceeded.')):
-        used = worker.attach_ownership(image, [blocked], [blocked], SimpleNamespace(ownership_crop_segmentation=segmentation),
+        used = worker.attach_ownership(image, [blocked], [blocked], SimpleNamespace(frame_segmentation=(np.zeros((900, 1300), np.float32), 1300, 900)),
                                        used=1_048_576 - 835)
     assert used == 1_048_576 - 835 and blocked['maskKind'] == 'rect' and 'ownership' not in blocked
 

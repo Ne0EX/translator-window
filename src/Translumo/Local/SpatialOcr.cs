@@ -331,7 +331,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
             ComicRequest? request = await Task.Run(() => EncodeComicRequest(bitmap, language, knownRegions,
                 progress is not null, warm, Reading.Inpainting && !deferInpainting, inpaintOnly,
                 !warm && !inpaintOnly && Reading.AutoStyling,
-                !warm && !inpaintOnly && Reading.Inpainting, protectedRegions,
+                !warm && !inpaintOnly && Reading.Inpainting && CleaningDiagnostics is not null, protectedRegions,
                 CleaningDiagnostics is not null && Reading.Inpainting && !deferInpainting), token);
             ComicReply? response;
             try

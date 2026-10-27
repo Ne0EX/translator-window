@@ -57,6 +57,14 @@ internal static partial class Program
         var plain = new byte[width * height * 4]; Array.Fill(plain, (byte)255);
         Require(!SourceStyleCache.MeasureHeadingContext(plain, width, height, contents, 0, measured, 20).Heading,
             "Open paper and top-third position alone do not establish a framed heading.");
+        var shifted = new byte[width * height * 4];
+        Array.Fill(shifted, (byte)80);
+        for (int y = 260; y < height; y++) for (int x = 80; x < 720; x++)
+        { int at = (y * width + x) * 4; shifted[at] = shifted[at + 1] = shifted[at + 2] = shifted[at + 3] = 255; }
+        var lower = new[] { new TextRegion("??", new Rectangle(610, 310, 30, 90)),
+            new TextRegion("?????", new Rectangle(400, 380, 30, 200)) };
+        Require(SourceStyleCache.MeasureHeadingContext(shifted, width, height, lower, 0, measured, 20).Heading,
+            "A line near its panel top keeps its heading cue even below the capture's top third.");
         var denied = SourceStyleCache.MeasureHeadingContext(white, width, height, contents, 0, measured, 20, pixelBudget: 40);
         Require(!denied.Heading && denied.SampledPixels == 40, "A denied 40-pixel context budget abstains exactly at its limit.");
         using var cancel = new CancellationTokenSource(); cancel.Cancel(); bool cancelled = false;

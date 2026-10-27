@@ -49,7 +49,7 @@ internal static partial class Program
         var overlay = new SubtitleOverlay();
         double[] Render((TextRegion[] Regions, BitmapSource Frame) view)
         {
-            overlay.Render(new Drawing.Rectangle(0, 0, width, height), view.Regions,
+            RenderComplete(overlay, new Drawing.Rectangle(0, 0, width, height), view.Regions,
                 view.Regions.Select(_ => "ข้อความ").ToArray(), SubtitleStyle.Overwrite, frame: view.Frame,
                 japaneseToThai: true, captionStyle: profile);
             overlay.ConfirmRender();
@@ -133,7 +133,7 @@ internal static partial class Program
             "ja", "th", "private", regions, Array.Empty<ContainerFixture>(), Array.Empty<ProtectedFixture>(), Array.Empty<PassageFixture>(), AutoStyle: true);
         var trace = new System.Collections.Generic.List<string>();
         var result = Replay(fixture, frame, placementTrace: trace.Add);
-        if (diagnostics is not null) File.WriteAllLines(Path.Combine(diagnostics, "placement-trace.txt"), trace);
+        if (diagnostics is not null) WritePlacementTrace(diagnostics, "placement-trace.txt", trace);
         if (diagnostics is not null) WriteDiagnostics(diagnostics, fixture, frame, result, "fixed-text");
         var caption = result.Items.Single(item => item.Kind == "caption" && item.RegionId == frozen.Id);
         Console.WriteLine($"Frozen stack: fs{caption.FontSize}, {caption.Lines.Length} lines [{string.Join(" / ", caption.Lines)}], {caption.Bounds}, penalty {SubtitleOverlay.LineBreakPenalty(StackRegressionText, caption.Text!)}.");

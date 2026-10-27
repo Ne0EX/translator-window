@@ -25,6 +25,8 @@ internal static partial class Program
             ("ＡＢＣＤが", SourceTextDisposition.LatinMixed), ("caféが", SourceTextDisposition.LatinMixed),
             ("\U00020000Bob", SourceTextDisposition.LatinMixed), ("😀abcdが", SourceTextDisposition.LatinKept),
             ("20261027年", SourceTextDisposition.LatinKept), ("日本語。", SourceTextDisposition.None),
+            ("12:30〜15:00に", SourceTextDisposition.None), ("12:30〜15:00", SourceTextDisposition.LatinKept),
+            ("AM 12:30〜15:00に", SourceTextDisposition.LatinMixed),
             ("", SourceTextDisposition.None), ("  \u3000", SourceTextDisposition.None) })
         {
             Require(TextRegion.ClassifySourceText(text, "ja-comic") == expected, $"Literal Latin classification: {text} -> {expected}.");
@@ -35,6 +37,12 @@ internal static partial class Program
             TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.IndependentDetection,
             MembershipConfidence: PassageMembershipConfidence.Confirmed);
         var original = new[] { Region("Next"), Region("Bobが来た"), Region("行く") };
+        var times = TextRegion.ClassifySourceText(new[] { Region("12:30〜15:00に"), Region("AM 12:30〜15:00に"),
+            Region("12:30〜15:00") }, "ja");
+        Require(TextRegion.TranslationReady(times).SequenceEqual(new[] { true, true, false })
+            && CanonicalPassages.Bind(times).Select(binding => binding.Source.SourceText)
+                .SequenceEqual(new[] { "12:30〜15:00に", "AM 12:30〜15:00に" }),
+            "Numeric ranges with Japanese meaning reach translation, while a range alone stays visible.");
         var classified = TextRegion.ClassifySourceText(original, "ja-comic");
         Require(classified.Select(region => region.LatinDisposition).SequenceEqual(new string?[] { "latin-kept", "latin-mixed", null })
             && TextRegion.TranslationReady(classified).SequenceEqual(new[] { false, true, true })

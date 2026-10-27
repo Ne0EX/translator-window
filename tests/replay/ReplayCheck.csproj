@@ -9,6 +9,7 @@
     <ApplicationManifest>../../src/Translumo/app.manifest</ApplicationManifest>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../LetteringInspection.cs" />
     <ProjectReference Include="../../src/Translumo/Translumo.csproj" />
     <Content Include="fixtures/cases.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>

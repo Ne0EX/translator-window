@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Threading;
@@ -248,6 +249,34 @@ internal static partial class Program
             reused.Stop();
             Require(warm.Contexts == 0 && warm.Pixels == 0 && warm.Unproved == 0 && reused.ElapsedMilliseconds < 50,
                 $"A fully proved frame reuses zero pixels within50ms; got {reused.Elapsed.TotalMilliseconds:F1}ms.");
+            var liveFrame = Frame(source).Frame;
+            var overlay = new SubtitleOverlay { Opacity = 0, ShowActivated = false };
+            try
+            {
+                var targets = Enumerable.Repeat("test", regions.Length).ToArray();
+                var evidence = new SourceStyleEvidence?[regions.Length];
+                var profile = CaptionStyles.ResolveInstalled(new CaptionStyleOptions());
+                var styles = overlay.PrepareCaptionStylesAsync(liveFrame, regions, targets, evidence, profile, default).GetAwaiter().GetResult();
+                Require(styles.PendingInpaint && InpaintedArt.PreparedRevision(liveFrame) == 4,
+                    "The first production preparation leaves the fifth context pending.");
+                overlay.RenderPrepared(new Rectangle(0, 0, 2004, 2000), regions, targets, SubtitleStyle.Overlay,
+                    evidence, frame: liveFrame, captionStyle: profile, preparedCaptions: styles);
+                var generation = typeof(SubtitleOverlay).GetField("renderGeneration",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                long initialRender = (long)generation.GetValue(overlay)!;
+                var deadline = Stopwatch.StartNew();
+                while ((InpaintedArt.PreparedRevision(liveFrame) < 5 || (long)generation.GetValue(overlay)! == initialRender)
+                    && deadline.ElapsedMilliseconds < 5000)
+                {
+                    var pump = new System.Windows.Threading.DispatcherFrame();
+                    var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(20) };
+                    timer.Tick += (_, _) => { timer.Stop(); pump.Continue = false; };
+                    timer.Start(); System.Windows.Threading.Dispatcher.PushFrame(pump);
+                }
+                Require(InpaintedArt.PreparedRevision(liveFrame) == 5 && (long)generation.GetValue(overlay)! > initialRender,
+                    "Rendering a pending production preparation proves the remaining context and rerenders automatically.");
+            }
+            finally { overlay.Clear(); overlay.Close(); }
             Console.WriteLine($"cleaning-prepare-budget: pixels={first.Pixels} unproved={first.Unproved} coldMs={cold.Elapsed.TotalMilliseconds:F1} resumedPixels={second.Pixels} reusedMs={reused.Elapsed.TotalMilliseconds:F1}");
         }
         InpaintedArt.Clear();

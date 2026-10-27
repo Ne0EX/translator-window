@@ -58,7 +58,7 @@ internal static class ReadablePlacement
 
     internal static Rectangle PageArea(byte[] pixels, int width, int height, Rectangle source)
     {
-        // White gutters disappear in the viewer-chrome test. Require a sustained blank strip beside the source.
+        // A gutter has ruled edges on both sides; a panel's white interior margin has only one.
         int top = Math.Max(0, source.Top - 32), bottom = Math.Min(height, source.Bottom + 32);
         int left = 0, right = width, start = -1;
         for (int x = 0; x < width + 4; x += 4)
@@ -70,10 +70,10 @@ internal static class ReadablePlacement
                 blank = Math.Min(pixels[at], Math.Min(pixels[at + 1], pixels[at + 2])) >= 248;
             }
             if (blank) { if (start < 0) start = x; continue; }
-            if (start >= 0 && x - start >= 12)
+            if (start >= 0 && x - start >= 12 && Rule(start - 8, start) && Rule(x, x + 8))
             {
-                if (x <= source.Left && Rule(start - 8, start)) left = x;
-                if (start >= source.Right && Rule(x, x + 8)) right = Math.Min(right, start);
+                if (x <= source.Left) left = x;
+                if (start >= source.Right) right = Math.Min(right, start);
             }
             start = -1;
         }
@@ -371,6 +371,14 @@ internal static class ReadablePlacement
         Require(PageArea(spread, width, height, new Rectangle(28, 32, 16, 50)).Right == 48
             && PageArea(spread, width, height, new Rectangle(72, 32, 16, 50)).Left == 64,
             "Captions on either page of a spread must stop at the white gutter.");
+        var panel = (byte[])page.Clone();
+        for (int y = 0; y < height; y++)
+            foreach (int x in new[] { 8, 9, 110, 111 })
+                for (int c = 0; c < 3; c++) panel[(y * width + x) * 4 + c] = 0;
+        for (int y = 36; y < 84; y += 16) for (int x = 56; x < 64; x++)
+            for (int c = 0; c < 3; c++) panel[(y * width + x) * 4 + c] = 0;
+        Require(PageArea(panel, width, height, new Rectangle(56, 32, 8, 56)) == new Rectangle(0, 0, width, height),
+            "White margins inside a ruled panel are usable paper, not gutters beside its lettering.");
         void Ink(int x, int y) { int at = (y * width + x) * 4; page[at] = page[at + 1] = page[at + 2] = 0; }
         for (int x = 20; x <= 60; x++) { Ink(x, 20); Ink(x, 21); Ink(x, 100); Ink(x, 101); }
         for (int y = 20; y <= 101; y++) { Ink(20, y); Ink(21, y); Ink(59, y); Ink(60, y); }

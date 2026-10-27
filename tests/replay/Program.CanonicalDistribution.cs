@@ -194,7 +194,7 @@ internal static partial class Program
             ReplayResult Publish(ReplayCase fixture, BitmapSource frame, TextRegion[] regions, CanonicalPassageResult canonical,
                 Drawing.Rectangle? target = null, CancellationToken token = default, string[]? translations = null)
             {
-                overlay.Render(target ?? capture, regions, translations ?? Enumerable.Repeat("", regions.Length).ToArray(),
+                RenderComplete(overlay, target ?? capture, regions, translations ?? Enumerable.Repeat("", regions.Length).ToArray(),
                     SubtitleStyle.Overwrite, 6, frame, japaneseToThai: true, allowMissingTranslations: true,
                     captionStyle: style, cancellationToken: token, canonicalPassages: new[] { canonical });
                 overlay.ConfirmRender();

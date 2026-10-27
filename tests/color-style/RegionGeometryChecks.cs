@@ -171,6 +171,25 @@ internal static partial class Program
         var extended = SourceStyleCache.MeasureRegionGeometry(chromatic, width, height, incomplete, context);
         Require(extended.Evidence.LetterHeight == 40 && extended.Evidence.Footprint == new Rect(50, 50, 20, 160),
             "A same-colour column continues past an incomplete OCR seed; off-column art is excluded.");
+        var unrelated = (byte[])chromatic.Clone();
+        Fill(unrelated, new Rectangle(110, 120, 20, 40), pink);
+        var isolatedArt = SourceStyleCache.MeasureRegionGeometry(unrelated, width, height, incomplete, context).Evidence;
+        Require(isolatedArt.Footprint == new Rect(50, 50, 20, 160),
+            "Same-height off-column art with no connected seed must not extend the lettering footprint.");
+        var distant = Frame();
+        foreach (int y in new[] { 55, 90, 195 }) Fill(distant, new Rectangle(50, y, 20, 20), pink);
+        var seed = new Rectangle(45, 50, 30, 75);
+        var seededOnly = SourceStyleCache.MeasureRegionGeometry(distant, width, height, seed, context).Evidence;
+        Require(seededOnly.Footprint == new Rect(50, 55, 20, 55),
+            "A distant same-height component aligned with the seed but separated by more than two glyph heights is not lettering.");
+        var between = Frame();
+        foreach (int y in new[] { 30, 210 }) Fill(between, new Rectangle(76, y, 20, 20), pink);
+        Fill(between, new Rectangle(70, 120, 10, 20), pink);
+        var longSeed = new Rectangle(80, 20, 20, 220);
+        var separatedArt = SourceStyleCache.MeasureRegionGeometry(between, width, height, longSeed,
+            new Rectangle(40, 20, 100, 220)).Evidence;
+        Require(separatedArt.Footprint == new Rect(76, 30, 20, 200),
+            "An unseeded component between distant seeds must connect to a seed, not just their combined bounds.");
         Require(extended.SampledPixels <= 65_536, "Both geometry passes share the65,536-pixel region budget.");
         var bounded = SourceStyleCache.MeasureRegionGeometry(chromatic, width, height, incomplete, context, 1024);
         Require(bounded.SampledPixels <= 1024, "A caller's remaining frame budget bounds both passes before allocation.");

@@ -153,16 +153,6 @@ class Inpainter:
             result = cv2.resize(result, (width, height), interpolation=cv2.INTER_CUBIC)
         return np.where(mask[..., None] > 0, result, image)
 
-    def patches(self, image, boxes):
-        """Rebuilds the art under each box (x, y, w, h); returns (x, y, patch) with patch the box's pixels."""
-        from cleaning import plan
-        out = []
-        for box in boxes:
-            proposal = plan(image, box)
-            if proposal is not None:
-                out.append(self.clean_patch(image, proposal))
-        return out
-
     def clean_patch(self, image, proposal, check=None):
         from cleaning import render
         return render(image, proposal, self.inpaint, check)

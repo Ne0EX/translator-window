@@ -394,7 +394,8 @@ internal static class DisplayFootprint
             double paintedWidth = (shape.Ink.Width * ratio + 2 * Math.Max(pad.Left, pad.Right)) * compression
                 + Math.Abs(Math.Tan(skew * Math.PI / 180)) * (shape.Ink.Height * ratio + 2 * Math.Max(pad.Top, pad.Bottom));
             double paintedHeight = shape.Ink.Height * ratio + 2 * Math.Max(pad.Top, pad.Bottom);
-            bool fits = size >= bodySize && paintedWidth <= footprint.Width && paintedHeight <= footprint.Height;
+            var rotatedExtent = new RotateTransform(rotation).TransformBounds(new Rect(-paintedWidth / 2, -paintedHeight / 2, paintedWidth, paintedHeight));
+            bool fits = size >= bodySize && rotatedExtent.Width <= footprint.Width && rotatedExtent.Height <= footprint.Height;
             double heightOfLetter = fits || measureLetter ? LetterHeight(text) * ratio : 0;
             if (fits && heightOfLetter < .75 * letter && !taken.Contains("fit-limited", StringComparison.Ordinal))
                 taken = Join(taken, "fit-limited");
@@ -461,7 +462,9 @@ internal static class DisplayFootprint
                 var result = nominal with { FontSize = size, Ink = ink, Width = width, Height = height,
                     PadLeft = left, PadTop = top, PadRight = pad.Right + Math.Max(0, raw.Right - textWidth),
                     PadBottom = pad.Bottom + Math.Max(0, raw.Bottom - textHeight),
-                    Fits = size >= bodySize && paintWidth <= footprint.Width && paintHeight <= footprint.Height,
+                    Fits = size >= bodySize && new RotateTransform(rotation).TransformBounds(
+                        new Rect(-paintWidth / 2, -paintHeight / 2, paintWidth, paintHeight)) is var rotated
+                        && rotated.Width <= footprint.Width && rotated.Height <= footprint.Height,
                     PaintedExtent = new Rect(-paintWidth / 2, -paintHeight / 2, paintWidth, paintHeight),
                     PixelsPerDip = pixelsPerDip };
                 actuals[size] = result;

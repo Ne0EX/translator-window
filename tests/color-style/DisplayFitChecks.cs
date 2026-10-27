@@ -22,6 +22,10 @@ internal static partial class Program
         var rotated = Fit("กากา", new Rect(30, 40, 300, 100), angle: -30, slant: 6);
         Require(rotated.Fits && rotated.Rotation == -30 && rotated.Skew == 6,
             "The inclusive rotation/slant boundaries are copied literally.");
+        var banner = Fit("\u0e01\u0e32\u0e01\u0e32\u0e01\u0e32\u0e01\u0e32", new Rect(30, 40, 600, 80), height: 80, angle: 15);
+        var painted = new RotateTransform(banner.Rotation).TransformBounds(banner.PaintedExtent);
+        Require(!banner.Fits || painted.Width <= 600 && painted.Height <= 80,
+            "A 15-degree 600x80 banner keeps its rotated paint inside its source footprint.");
         var horizontal = Fit("กากา", new Rect(30, 40, 300, 100), angle: 30.01, slant: 5.99);
         Require(horizontal.Rotation == 0 && horizontal.Skew == 0 && horizontal.Steps.Contains("rotation-out-of-range"),
             "An unsupported angle is horizontal and reported; sub-threshold slant is not copied.");

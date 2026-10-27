@@ -149,11 +149,20 @@ internal static partial class Program
         var overlay = new SubtitleOverlay();
         try
         {
+            void RenderComplete(BitmapSource frame, TextRegion[] regions, string[] translations, bool allowMissing = false)
+            {
+                new System.Windows.Interop.WindowInteropHelper(overlay).EnsureHandle();
+                var profile = CaptionStyles.ResolveInstalled(new CaptionStyleOptions(CaptionRole.Auto));
+                var evidence = overlay.PrepareStyleEvidenceAsync(frame, regions, profile.AutoStyling, default).GetAwaiter().GetResult();
+                var targets = SubtitleOverlay.CaptionTargets(regions, translations, null);
+                var prepared = overlay.PrepareCaptionStylesAsync(frame, regions, targets, evidence, profile, default).GetAwaiter().GetResult();
+                overlay.RenderPrepared(new Drawing.Rectangle(0, 0, width, height), regions, translations,
+                    SubtitleStyle.Overwrite, evidence, 6, frame, japaneseToThai: true,
+                    allowMissingTranslations: allowMissing, captionStyle: profile, preparedCaptions: prepared);
+            }
             (CaptionOutcome Outcome, Border[] Fallbacks) Render(BitmapSource frame, PatchState patch)
             {
-                overlay.Render(new Drawing.Rectangle(0, 0, width, height), new[] { Region(patch) }, new[] { "ข้อความ" },
-                    SubtitleStyle.Overwrite, 6, frame, japaneseToThai: true,
-                    captionStyle: CaptionStyles.ResolveInstalled(new CaptionStyleOptions(CaptionRole.Auto)));
+                RenderComplete(frame, new[] { Region(patch) }, new[] { "ข้อความ" });
                 return (overlay.Outcomes.Single(), ((Canvas)overlay.Content).Children.OfType<Border>()
                     .Where(border => border.Uid == "cover-fallback").ToArray());
             }
@@ -183,23 +192,21 @@ internal static partial class Program
                     $"A fallback cover and its transparent caption must share one centre: caption={Canvas.GetLeft(caption)},{Canvas.GetTop(caption)},{caption.Width},{caption.Height}; cover={Canvas.GetLeft(cover)},{Canvas.GetTop(cover)},{cover.Width},{cover.Height}.");
             }
             CheckFallbackCenter();
-            overlay.Render(new Drawing.Rectangle(0, 0, width, height), new[] {
+            RenderComplete(frame, new[] {
                     Region(new PatchState.Missing(PatchFailure.Disabled)) with {
                         Cover = RegionCover.Single(new CoverPart(new(0, 0, 40, 120), new(-5, -5, 80, 130),
                             new PatchState.Missing(PatchFailure.Disabled))) },
                     new TextRegion("pending", new Drawing.Rectangle(330, 90, 20, 120)) }, new[] { "ดี", "" },
-                SubtitleStyle.Overwrite, 6, frame, japaneseToThai: true,
-                captionStyle: CaptionStyles.ResolveInstalled(new CaptionStyleOptions(CaptionRole.Auto)), allowMissingTranslations: true);
+                allowMissing: true);
             CheckFallbackCenter();
 
-            overlay.Render(new Drawing.Rectangle(0, 0, width, height), new[] {
+            RenderComplete(frame, new[] {
                     Region(new PatchState.Missing(PatchFailure.Disabled)) with {
                         Bounds = new Drawing.Rectangle(280, 90, 60, 120),
                         Cover = new RegionCover(new[] {
                             new CoverPart(new(0, 0, 40, 120), new(-5, -5, 50, 130), new PatchState.Missing(PatchFailure.Disabled)),
                             new CoverPart(new(40, 0, 20, 120), new(35, -5, 30, 130), new PatchState.Missing(PatchFailure.Disabled)) }) } },
-                new[] { "ดี" }, SubtitleStyle.Overwrite, 6, frame, japaneseToThai: true,
-                captionStyle: CaptionStyles.ResolveInstalled(new CaptionStyleOptions(CaptionRole.Auto)));
+                new[] { "ดี" });
             CheckFallbackCenter();
 
             var flat = Render(Frame(Page(flat: true)), new PatchState.Missing(PatchFailure.Disabled));
@@ -233,10 +240,9 @@ internal static partial class Program
             var best = Render(Frame(textured), delivered);
             Require(best.Outcome.CoverKind == "inpainted" && best.Fallbacks.Length == 0,
                 $"Delivered art for these pixels is the cover (got {delivered}, {best.Outcome}).");
-            overlay.Render(new Drawing.Rectangle(0, 0, width, height), new[] { Region(delivered),
+            RenderComplete(Frame(textured), new[] { Region(delivered),
                     new TextRegion("pending", new Drawing.Rectangle(323, 90, 20, 120)) }, new[] { "ดี", "" },
-                SubtitleStyle.Overwrite, 6, Frame(textured), japaneseToThai: true,
-                captionStyle: CaptionStyles.ResolveInstalled(new CaptionStyleOptions(CaptionRole.Auto)), allowMissingTranslations: true);
+                allowMissing: true);
             Require(overlay.Outcomes[0] is { CoverKind: "inpainted", CoverComplete: true },
                 $"A protected neighbour touching only the art patch margin must not discard the whole validated patch (got {overlay.Outcomes[0]}).");
             // A session ends with the overlay cleared; the next one starts with no inpainted art.
@@ -1852,8 +1858,12 @@ internal static partial class Program
                 "A dense vertical contents page must keep every heading covered and readable in two page columns.");
             var prepared = regions.Select((_, index) => (SourceStyleEvidence?)new SourceStyleEvidence(
                 LetterHeight: index == 0 ? 40 : 20, Weight: index == 0 ? .2 : .1, GlyphOwnership: true)).ToArray();
+            var profile = CaptionStyles.ResolveInstalled(new CaptionStyleOptions());
+            var preparedCaptions = overlay.PrepareCaptionStylesAsync(frame, regions, translations, prepared, profile,
+                default).GetAwaiter().GetResult();
             overlay.RenderPrepared(new Drawing.Rectangle(0, 0, width, height), regions, translations,
-                SubtitleStyle.Overwrite, prepared, 6, frame, japaneseToThai: true);
+                SubtitleStyle.Overwrite, prepared, 6, frame, japaneseToThai: true, captionStyle: profile,
+                preparedCaptions: preparedCaptions);
             Require(overlay.Outcomes.All(outcome => outcome.Cover == "specialized-index" && outcome.MaskKind == "glyph")
                 && overlay.Outcomes[0].MeasuredStyle is { Role: LetteringRole.Title, RoleCue: "double-body-scale",
                     Weight: 2, WeightIsRelative: true }

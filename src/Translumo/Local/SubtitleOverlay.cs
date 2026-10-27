@@ -358,6 +358,7 @@ public sealed class SubtitleOverlay : Window
         Topmost = true;
         Width = Height = 1;
         Content = canvas;
+        Closed += (_, _) => renderGeneration++;
         displayPixelsPerDip = VisualTreeHelper.GetDpi(this).PixelsPerDip;
         SourceInitialized += (_, _) => {
             var source = HwndSource.FromHwnd(new WindowInteropHelper(this).Handle);
@@ -411,9 +412,12 @@ public sealed class SubtitleOverlay : Window
         return completion.Task;
     }
 
+    private long renderGeneration;
+
     public void Clear()
     {
         Dispatcher.VerifyAccess();
+        renderGeneration++;
         rollbackChildren = null;
         rollbackOutcomes = null;
         rollbackReveals = null;
@@ -659,6 +663,7 @@ public sealed class SubtitleOverlay : Window
     internal void RestorePrevious()
     {
         Dispatcher.VerifyAccess();
+        renderGeneration++;
         if (rollbackCalibration is { } calibration)
         {
             bodyCalibration = calibration.Body;
@@ -689,6 +694,13 @@ public sealed class SubtitleOverlay : Window
         rollbackOutcomes = null;
         rollbackChildren = null;
         if (canvas.Children.Count == 0) Hide(); else Show();
+    }
+
+    private void FinishDeferredRender(Action render)
+    {
+        try { render(); ConfirmRender(); }
+        catch (SubtitleLayoutException) { RestorePrevious(); }
+        catch (OperationCanceledException) { RestorePrevious(); }
     }
 
     internal sealed record FrameComparisonMeasurement(long DurationTicks, double DurationMilliseconds,
@@ -753,10 +765,28 @@ public sealed class SubtitleOverlay : Window
         TextRegion.ValidatePassages(regions);
         PrepareWindow();
         var profile = captionStyle ?? CaptionStyles.ResolveInstalled(new CaptionStyleOptions());
-        // Synchronous callers (offline rendering) share the worker path; live OCR supplies prepared evidence.
-        var evidence = PrepareStyleEvidenceAsync(frame, regions, profile.AutoStyling, cancellationToken).GetAwaiter().GetResult();
-        RenderPrepared(captureBounds, regions, translations, style, evidence, padding, frame, japaneseToThai,
-            allowMissingTranslations, profile, cancellationToken, canonicalPassages, reveal);
+        if (frame is { IsFrozen: false }) { frame = frame.Clone(); frame.Freeze(); }
+        var heldRegions = regions.ToArray(); var heldTranslations = translations.ToArray();
+        var heldPassages = canonicalPassages?.ToArray();
+        var evidence = new SourceStyleEvidence?[regions.Count];
+        RenderPrepared(captureBounds, heldRegions, heldTranslations, style, evidence, padding, frame, japaneseToThai,
+            allowMissingTranslations, profile, cancellationToken, heldPassages, reveal, schedulePreparation: false);
+        long generation = renderGeneration;
+        _ = PrepareAsync().ContinueWith(task => {
+            if (task.IsFaulted) { System.Diagnostics.Trace.TraceError("Caption preparation failed: {0}", task.Exception); return; }
+            if (task.IsCanceled || cancellationToken.IsCancellationRequested) return;
+            Dispatcher.BeginInvoke(new Action(() => {
+                if (generation != renderGeneration || cancellationToken.IsCancellationRequested) return;
+                FinishDeferredRender(() => RenderPrepared(captureBounds, heldRegions, heldTranslations, style, task.Result.Evidence, padding, frame,
+                    japaneseToThai, allowMissingTranslations, profile, cancellationToken, heldPassages, reveal, task.Result));
+            }));
+        }, TaskScheduler.Default);
+        async Task<PreparedCaptionStyles> PrepareAsync()
+        {
+            var measured = await PrepareStyleEvidenceAsync(frame, heldRegions, profile.AutoStyling, cancellationToken).ConfigureAwait(false);
+            return await PrepareCaptionStylesAsync(frame, heldRegions, CaptionTargets(heldRegions, heldTranslations, heldPassages),
+                measured, profile, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     internal Task<SourceStyleEvidence?[]> PrepareStyleEvidenceAsync(BitmapSource? frame, IReadOnlyList<TextRegion> regions,
@@ -801,8 +831,9 @@ public sealed class SubtitleOverlay : Window
             {
                 token.ThrowIfCancellationRequested();
                 StyleMatchingThreadId = Environment.CurrentManagedThreadId;
+                var inpaint = (Contexts: 0, Pixels: 0L, ThreadId: 0, Unproved: 0);
                 using (measuredWork?.Time("prepareInpaint"))
-                    if (frame is not null) InpaintedArt.Prepare(frame, regions, token);
+                    if (frame is not null) inpaint = InpaintedArt.Prepare(frame, regions, token);
                 if (!ReferenceEquals(preparation.MatchFrame, frame) || preparation.MatchPixelsPerDip != pixelsPerDip)
                 { preparation.Matches.Clear(); preparation.MatchFrame = frame; preparation.MatchPixelsPerDip = pixelsPerDip; }
                 (SourceStyleEvidence?[] Evidence, CaptionHierarchy[] Hierarchies) roleEvidence;
@@ -882,7 +913,8 @@ public sealed class SubtitleOverlay : Window
                             && (held.DisplayFit is null || held.DisplayFit.PixelsPerDip == pixelsPerDip))
                         && preparation.Matches.Count < SourceStyleCache.MaxEntries)
                         preparation.Matches[(regions[i].Bounds, regions[i].ContentRevision, targets[i], selected)] = profiles[i];
-                return new PreparedCaptionStyles(page, profiles, notes, roleEvidence.Hierarchies, targets.ToArray());
+                return new PreparedCaptionStyles(page, profiles, notes, roleEvidence.Hierarchies, targets.ToArray())
+                { PendingInpaint = inpaint.Unproved > 0 && inpaint.Contexts > 0 };
             }
         }, token);
     }
@@ -1019,6 +1051,17 @@ public sealed class SubtitleOverlay : Window
             preparation.HeadingRegions = new (Drawing.Rectangle, bool)[regions.Count];
             for (int i = 0; i < regions.Count; i++) preparation.HeadingRegions[i] = (regions[i].Bounds, regions[i].KeepOriginal);
         }
+        bool sameRegions = preparation.CueRegions.Length == regions.Count;
+        for (int i = 0; sameRegions && i < regions.Count; i++)
+            sameRegions = preparation.CueRegions[i] == (regions[i].Bounds, regions[i].PassageId);
+        if (!sameRegions)
+        {
+            preparation.Containers.Clear();
+            preparation.CueRegions = new (Drawing.Rectangle, string?)[regions.Count];
+            for (int i = 0; i < regions.Count; i++) preparation.CueRegions[i] = (regions[i].Bounds, regions[i].PassageId);
+        }
+        var sources = new Drawing.Rectangle[regions.Count];
+        for (int i = 0; i < regions.Count; i++) sources[i] = regions[i].Bounds;
         var page = CandidatePage();
         SourceStyleEvidence?[] CandidatePage(bool containersKnown = false)
         {
@@ -1035,7 +1078,7 @@ public sealed class SubtitleOverlay : Window
                     var result = SourceStyleCache.MeasureHeadingContext(Pixels(), width, height, regions, i, value, bodyReference,
                         SourceStyleCache.MaxFramePixels - preparation.FootprintPixels, token, balloon);
                     preparation.FootprintPixels += result.SampledPixels;
-                    preparation.Headings[key] = heading = result.Heading;
+                    preparation.Headings[key] = heading = result.Heading && Container(regions[i].Bounds) != true;
                 }
                 if (heading) candidate[i] = value with { Role = LetteringRole.Heading, RoleCue = "isolated-framed-heading" };
             }
@@ -1099,34 +1142,19 @@ public sealed class SubtitleOverlay : Window
             }
         }
 
-        bool sameRegions = preparation.CueRegions.Length == regions.Count;
-        for (int i = 0; sameRegions && i < regions.Count; i++)
-            sameRegions = preparation.CueRegions[i] == (regions[i].Bounds, regions[i].PassageId);
-        if (!sameRegions)
+        bool? Container(Drawing.Rectangle source)
         {
-            preparation.Containers.Clear();
-            preparation.CueRegions = new (Drawing.Rectangle, string?)[regions.Count];
-            for (int i = 0; i < regions.Count; i++) preparation.CueRegions[i] = (regions[i].Bounds, regions[i].PassageId);
-        }
-        var sources = new Drawing.Rectangle[regions.Count];
-        for (int i = 0; i < regions.Count; i++) sources[i] = regions[i].Bounds;
-        bool containersKnown = true;
-        for (int i = 0; i < regions.Count; i++)
-        {
-            token.ThrowIfCancellationRequested();
-            var source = sources[i];
-            if (string.IsNullOrWhiteSpace(regions[i].Text) || !image.Contains(source)
-                || !SourceCover.IsWithinBudget(source)) { containersKnown = false; continue; }
+            if (!image.Contains(source) || !SourceCover.IsWithinBudget(source)) return null;
             if (!preparation.Containers.TryGetValue(source, out bool? balloon))
             {
-                if (preparation.Containers.Count >= SourceStyleCache.MaxEntries) { containersKnown = false; continue; }
+                if (preparation.Containers.Count >= SourceStyleCache.MaxEntries) { return null; }
                 var mask = Drawing.Rectangle.Intersect(image, Drawing.Rectangle.Inflate(source, 6, 6));
                 int margin = Math.Max(16, Math.Min(source.Width, source.Height) / 4);
                 var possiblePaper = Drawing.Rectangle.Intersect(image,
                     Drawing.Rectangle.Inflate(source, Math.Max(margin, source.Width / 2), margin));
                 long footprintPixels = Math.Max((long)mask.Width * mask.Height, (long)possiblePaper.Width * possiblePaper.Height);
                 if (preparation.FootprintPixels + footprintPixels > SourceStyleCache.MaxFramePixels)
-                { containersKnown = false; continue; }
+                { return null; }
                 preparation.FootprintPixels += (int)footprintPixels;
                 preparation.ContainerChecks++;
                 var pixels = Pixels();
@@ -1144,10 +1172,20 @@ public sealed class SubtitleOverlay : Window
                     count => preparation.ContainerBudget!.TryBubble(count) || !(denied = true), token,
                     observedOpenPaper: () => openPaper = true);
                 balloon = container is { Classification: SourceCoverClass.Plain }
-                    ? Balloon(container.FootprintBounds, source) ? true : null
+                    ? (long)container.FootprintBounds.Width * container.FootprintBounds.Height < 6L * source.Width * source.Height ? true : null
                     : container is null && !denied && openPaper ? false : null;
                 preparation.Containers[source] = balloon;
             }
+            return balloon;
+        }
+        bool containersKnown = true;
+        for (int i = 0; i < regions.Count; i++)
+        {
+            token.ThrowIfCancellationRequested();
+            var source = sources[i];
+            if (string.IsNullOrWhiteSpace(regions[i].Text) || !image.Contains(source)
+                || !SourceCover.IsWithinBudget(source)) { containersKnown = false; continue; }
+            bool? balloon = Container(source);
             if (balloon is null) containersKnown = false;
             else if (balloon.Value) return Finish();
         }
@@ -1164,16 +1202,34 @@ public sealed class SubtitleOverlay : Window
         int padding = 6, BitmapSource? frame = null, bool japaneseToThai = false, bool allowMissingTranslations = false,
         CaptionStyleProfile? captionStyle = null, CancellationToken cancellationToken = default,
         IReadOnlyList<CanonicalPassageResult>? canonicalPassages = null, bool reveal = false,
-        PreparedCaptionStyles? preparedCaptions = null)
+        PreparedCaptionStyles? preparedCaptions = null, bool schedulePreparation = true)
     {
         var profile = captionStyle ?? CaptionStyles.ResolveInstalled(new CaptionStyleOptions());
         var targets = CaptionTargets(regions, translations, canonicalPassages);
-        if (preparedCaptions is null || !preparedCaptions.Targets.SequenceEqual(targets))
-            preparedCaptions = PrepareCaptionStylesAsync(frame, regions, targets, sourceEvidence,
-                profile, cancellationToken).GetAwaiter().GetResult();
+        long generation = ++renderGeneration;
+        bool needsPreparation = preparedCaptions is null || !preparedCaptions.Targets.SequenceEqual(targets);
+        if (needsPreparation)
+            preparedCaptions = new PreparedCaptionStyles(sourceEvidence.ToArray(),
+                regions.Select(_ => profile).ToArray(), regions.Select(_ => "body").ToArray(),
+                CaptionStyles.Hierarchies(sourceEvidence), targets);
+        if (schedulePreparation && (needsPreparation || preparedCaptions!.PendingInpaint))
+        {
+            var heldRegions = regions.ToArray(); var heldTranslations = translations.ToArray();
+            var heldEvidence = sourceEvidence.ToArray(); var heldPassages = canonicalPassages?.ToArray();
+            _ = PrepareCaptionStylesAsync(frame, heldRegions, targets, heldEvidence, profile, cancellationToken)
+                .ContinueWith(task => {
+                    if (task.IsFaulted) { System.Diagnostics.Trace.TraceError("Caption preparation failed: {0}", task.Exception); return; }
+                    if (task.IsCanceled || cancellationToken.IsCancellationRequested) return;
+                    Dispatcher.BeginInvoke(new Action(() => {
+                        if (generation != renderGeneration || cancellationToken.IsCancellationRequested) return;
+                        FinishDeferredRender(() => RenderPrepared(captureBounds, heldRegions, heldTranslations, style, heldEvidence, padding, frame,
+                            japaneseToThai, allowMissingTranslations, profile, cancellationToken, heldPassages, reveal, task.Result));
+                    }));
+                }, TaskScheduler.Default);
+        }
         RenderCore(captureBounds, regions, translations, style, padding, frame,
             japaneseToThai, allowMissingTranslations, profile,
-            cancellationToken, canonicalPassages, reveal, preparedCaptions);
+            cancellationToken, canonicalPassages, reveal, preparedCaptions!);
         if (canvas.Children.Count == 0) Hide();
         else if (!IsVisible) Show();
     }
@@ -2191,7 +2247,9 @@ public sealed class SubtitleOverlay : Window
 
         bool StaysInPanel(int index, Drawing.Rectangle bounds, Drawing.Rectangle? ownedFootprint = null)
         {
-            if (!displaySizes.ContainsKey(index) && !ChapterHeading.IsMatch(regions[index].Text)) return true;
+            if (!displaySizes.ContainsKey(index) && !ChapterHeading.IsMatch(regions[index].Text)
+                && regionEvidence[index]?.Role is not (LetteringRole.Heading or LetteringRole.Credit)
+                && regionStyles[index].DisplayFit?.BodyFallback != true) return true;
             if (!captureBounds.Contains(bounds)) return false;
             if (backgroundPixels is null) return true;
             var local = bounds; local.Offset(-captureBounds.X, -captureBounds.Y);
@@ -2649,12 +2707,14 @@ public sealed class SubtitleOverlay : Window
                 extent.Offset(bounds.Left + bounds.Width / 2.0, bounds.Top + bounds.Height / 2.0);
                 var painted = Drawing.Rectangle.FromLTRB((int)Math.Floor(extent.Left), (int)Math.Floor(extent.Top),
                     (int)Math.Ceiling(extent.Right), (int)Math.Ceiling(extent.Bottom));
-                bool stays = StaysInPanel(i, painted, bounds);
+                bool stays = StaysInPanel(i, painted, bounds)
+                    && (fittedDisplay.Rotation == 0 || bounds.Contains(painted));
                 bool overlaps = placed.Any(painted.IntersectsWith);
                 bool crossesSource = sources.Where((_, index) => index != i).Any(painted.IntersectsWith);
                 if (stays && !overlaps && !crossesSource)
                 {
-                    var border = DisplayCaption(i, regionStyles[i], fittedDisplay, bounds, scaleX, scaleY);
+                    var border = DisplayCaption(i, regionStyles[i], fittedDisplay, bounds, scaleX, scaleY,
+                        regionEvidence[i]?.Role is LetteringRole.Heading or LetteringRole.Credit);
                     placed.Add(painted); visuals.Add((border, bounds));
                     continue;
                 }
@@ -3234,7 +3294,7 @@ public sealed class SubtitleOverlay : Window
     }
 
     private static Border DisplayCaption(int index, CaptionStyleProfile fitStyle, DisplayFit fittedDisplay,
-        Drawing.Rectangle bounds, double scaleX, double scaleY)
+        Drawing.Rectangle bounds, double scaleX, double scaleY, bool clip = false)
     {
         var appearance = CaptionAppearance(fitStyle);
         var text = new OutlinedTextBlock {
@@ -3243,7 +3303,8 @@ public sealed class SubtitleOverlay : Window
             Language = XmlLanguage.GetLanguage("th-TH"), TextWrapping = TextWrapping.NoWrap,
             TextAlignment = TextAlignment.Center, LineHeight = fittedDisplay.FontSize * scaleY * 1.05,
             LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
-            HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top
+            HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top,
+            ClipToBounds = clip || fittedDisplay.BodyFallback
         }.WithPaint(fitStyle);
         if (!text.HasPaint && fitStyle.Effect == CaptionEffect.Outline)
             text.SetStroke(new SolidColorBrush(fitStyle.EffectColor), Math.Max(1.2, text.FontSize * .07));

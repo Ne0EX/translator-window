@@ -119,6 +119,13 @@ for line in sys.stdin:
             using var diagnostic = JsonDocument.Parse(rawReplies[0]);
             Require(diagnostic.RootElement.GetProperty("regions").GetArrayLength() == 2,
                 "QA captures only the final deferred-cleaning response without retaining extra request frames.");
+            ocr.CleaningDiagnostics = null;
+            await ocr.RecognizeTextFrameAsync(bitmap, "ja-comic", CancellationToken.None,
+                Array.Empty<TextRegion>(), regions => Task.CompletedTask);
+            using var productRequest = JsonDocument.Parse(File.ReadAllLines(requests).Last());
+            Require(!productRequest.RootElement.TryGetProperty("cleaningMasks", out _)
+                && productRequest.RootElement.TryGetProperty("ownership", out _) == styling,
+                "Product recognition requests ownership only for styling and never asks for unusable cleaning masks.");
         }
         Console.WriteLine("PASS: Best/Custom deferred scalar refs, progressive retention, malformed-ref fallback, Latin protection, final mask precedence and QA reply capture.");
     }

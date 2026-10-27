@@ -99,13 +99,15 @@ public sealed record TextRegion(string Text, Rectangle Bounds,
             if (Rune.IsWhiteSpace(rune)) continue;
             characters++;
             int value = rune.Value;
-            if (value is >= 0x3000 and <= 0x30FF or >= 0x31F0 and <= 0x31FF
+            if (value != 0x301C && (value is >= 0x3000 and <= 0x30FF or >= 0x31F0 and <= 0x31FF
                 or >= 0x3400 and <= 0x4DBF or >= 0x4E00 and <= 0x9FFF or >= 0xF900 and <= 0xFAFF
                 or >= 0xFF61 and <= 0xFF9F or >= 0x1B000 and <= 0x1B16F
-                or >= 0x20000 and <= 0x2FA1F or >= 0x30000 and <= 0x323AF) japanese++;
+                or >= 0x20000 and <= 0x2FA1F or >= 0x30000 and <= 0x323AF)) japanese++;
             else if (Rune.IsLetter(rune) && (value is >= 0x0041 and <= 0x024F
                 or >= 0x1E00 and <= 0x1EFF or >= 0xFF21 and <= 0xFF5A)) latin = true;
         }
+        if (japanese > 0 && System.Text.RegularExpressions.Regex.IsMatch(text, @"\d[\p{P}\p{S}]\d"))
+            return latin ? SourceTextDisposition.LatinMixed : SourceTextDisposition.None;
         if (japanese == 0 || japanese <= 2 && japanese * 5 < characters)
             return SourceTextDisposition.LatinKept;
         return latin ? SourceTextDisposition.LatinMixed : SourceTextDisposition.None;

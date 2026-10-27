@@ -257,4 +257,7 @@ public static class CaptionStyles
 }
 
 internal sealed record PreparedCaptionStyles(SourceStyleEvidence?[] Evidence, CaptionStyleProfile[] Profiles,
-    string[] Notes, CaptionHierarchy[] Hierarchies, string[] Targets);
+    string[] Notes, CaptionHierarchy[] Hierarchies, string[] Targets)
+{
+    internal bool PendingInpaint { get; init; }
+}

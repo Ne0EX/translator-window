@@ -4,7 +4,9 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Markup;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using Translumo.Local;
+using Drawing = System.Drawing;
 
 internal static partial class Program
 {
@@ -77,7 +79,51 @@ internal static partial class Program
             $"A 256-caption retained-DPI scan must stay below 0.1ms/frame ({dpiTiming.Elapsed.TotalMilliseconds / 10000:F4}).");
         Console.WriteLine($"PASS retained DPI: 256 captions {dpiTiming.Elapsed.TotalMilliseconds / 10000:F4} ms/frame.");
         CheckNoWrapGeometry();
+        CheckHeadingPanel();
         Console.WriteLine("PASS display rendering: 700px text / 600px slot / 0.85 compression preserve native and rich raster pixels; body, failed-fit and explicit clips remain active.");
+    }
+
+    private static void CheckHeadingPanel()
+    {
+        const int width = 320, height = 200;
+        var pixels = Enumerable.Repeat((byte)255, width * height * 4).ToArray();
+        for (int y = 0; y < height; y++)
+            for (int x = 200; x < 203; x++)
+            { int at = (y * width + x) * 4; pixels[at] = pixels[at + 1] = pixels[at + 2] = 0; }
+        var frame = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, pixels, width * 4);
+        frame.Freeze();
+        var region = new TextRegion("heading", new Drawing.Rectangle(100, 60, 90, 26),
+            TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation,
+            MembershipConfidence: PassageMembershipConfidence.Confirmed);
+        var evidence = new SourceStyleEvidence?[] { new(LetterHeight: 26, Role: LetteringRole.Heading) };
+        var profile = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto), new[] { "Leelawadee UI" })
+            with { AutoStyling = true };
+        var fit = new DisplayFit("Heading", 26, 1, 0, 0, "heading", new Rect(100, 60, 90, 26),
+            new Rect(0, 0, 90, 26), 26, 90, 26, 0, 0, 0, 0, 20, true) {
+            PaintedExtent = new Rect(-60, -10, 120, 20) };
+        var traces = new System.Collections.Generic.List<string>();
+        var overlay = new SubtitleOverlay { Opacity = 0, ShowActivated = false, PlacementTrace = traces.Add };
+        try
+        {
+            void Render(DisplayFit display)
+            {
+                var prepared = new PreparedCaptionStyles(evidence, new[] { profile with { DisplayFit = display } },
+                    new[] { "heading" }, new[] { CaptionHierarchy.Body }, new[] { "Heading" });
+                overlay.RenderPrepared(new Drawing.Rectangle(0, 0, width, height), new[] { region }, new[] { "Heading" },
+                    SubtitleStyle.Overwrite, evidence, 6, frame, captionStyle: profile, preparedCaptions: prepared,
+                    schedulePreparation: false);
+            }
+            Render(fit);
+            Require(traces.Any(line => line.Contains("display=0 refused") && line.Contains("panel=False")),
+                "A 26px heading beside a 20px body must reject painted text crossing the panel's x=200 rule.");
+            Render(fit with { PaintedExtent = new Rect(-40, -10, 80, 20) });
+            var text = ((Canvas)overlay.Content).Children.OfType<Border>()
+                .Where(border => border.Uid == "caption-display-fit").Select(border => (OutlinedTextBlock)border.Child).Single();
+            overlay.UpdateLayout();
+            Require(text.ClipToBounds && VisualTreeHelper.GetClip(text) is not null,
+                "The safely placed 1.3x heading retains its WPF layout clip next to the panel rule.");
+        }
+        finally { overlay.Close(); }
     }
 
     private static void CheckNoWrapGeometry()

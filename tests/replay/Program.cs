@@ -225,7 +225,7 @@ internal static partial class Program
         {
             ReplayResult Publish(bool allowMissing)
             {
-                overlay.Render(capture, regions, translations, SubtitleStyle.Overwrite, 6, frame,
+                RenderComplete(overlay, capture, regions, translations, SubtitleStyle.Overwrite, 6, frame,
                     japaneseToThai: true, allowMissingTranslations: allowMissing, captionStyle: captionStyle);
                 overlay.ConfirmRender();
                 overlay.UpdateLayout();
@@ -2080,7 +2080,7 @@ internal static partial class Program
             _coverOnlyPath = null;
             ocr.CleaningDiagnostics = null;
             if (placementTrace is not null)
-                File.WriteAllLines(Path.Combine(diagnostics!, input.Id + ".placement-trace.txt"), placementTrace);
+                WritePlacementTrace(diagnostics!, input.Id + ".placement-trace.txt", placementTrace);
         }
         layoutClock.Stop();
         _processingMeasurement?.End("processing", true);
@@ -2104,6 +2104,12 @@ internal static partial class Program
         var members = joined.SelectMany(passage => passage.RegionIndices).Select(index => index.ToString()).ToHashSet();
         Verify(fixture with { Regions = fixture.Regions.Where(region => !members.Contains(region.Id)).ToArray() }, result);
         Console.WriteLine($"PASS complete processing: {regions.Count} recognized regions reached {result.Items.Count(item => item.Kind == "caption")} captions in {layoutClock.ElapsedMilliseconds} ms of layout.");
+    }
+
+    private static void WritePlacementTrace(string directory, string name, IEnumerable<string> trace)
+    {
+        Directory.CreateDirectory(directory);
+        File.WriteAllLines(Path.Combine(directory, name), trace);
     }
 
     private static void WriteFailureDiagnostics(string? directory, ProcessingInput input, BitmapSource frame,
@@ -2166,7 +2172,7 @@ internal static partial class Program
                 if (pendingRegionIndex is not int pendingIndex) return;
                 var partialTranslations = fixture.Regions.Select((region, index) =>
                     index == pendingIndex ? "" : region.Translation).ToArray();
-                overlay.Render(capture, regions, partialTranslations, SubtitleStyle.Overwrite, 6, frame,
+                RenderComplete(overlay, capture, regions, partialTranslations, SubtitleStyle.Overwrite, 6, frame,
                     japaneseToThai, allowMissingTranslations: true, captionStyle: captionStyle);
                 overlay.UpdateLayout();
                 var pendingTransform = HwndSource.FromHwnd(new WindowInteropHelper(overlay).Handle)?.CompositionTarget?.TransformFromDevice
@@ -2182,7 +2188,7 @@ internal static partial class Program
                     Require(pendingItems.All(item => !fixture.Regions.Any(region => region.PassageId == passage
                         && region.Id == item.RegionId)), "A pending Auto passage must preserve every lobe until its full plan is ready.");
                     var retained = Enumerable.Range(0, regions.Length).Where(index => index != pendingIndex).ToArray();
-                    overlay.Render(capture, retained.Select(index => regions[index]).ToArray(),
+                    RenderComplete(overlay, capture, retained.Select(index => regions[index]).ToArray(),
                         retained.Select(index => fixture.Regions[index].Translation).ToArray(),
                         SubtitleStyle.Overwrite, 6, frame, japaneseToThai, allowMissingTranslations: true, captionStyle: captionStyle);
                     Require(retained.Select((index, position) => (index, position))
@@ -2207,7 +2213,7 @@ internal static partial class Program
             {
                 var pending = regions.Select(region => region with { Cover = new RegionCover(region.Cover.Parts.Select(part =>
                     part with { Patch = part.Patch is PatchState.NotNeeded ? part.Patch : new PatchState.Pending() }).ToArray()) }).ToArray();
-                overlay.Render(capture, pending, fixture.Regions.Select(region => region.Translation).ToArray(),
+                RenderComplete(overlay, capture, pending, fixture.Regions.Select(region => region.Translation).ToArray(),
                     SubtitleStyle.Overwrite, 6, frame, japaneseToThai, captionStyle: captionStyle);
                 Require(overlay.Outcomes.All(outcome => outcome.CoverKind != "fallback-square"),
                     "Pending patches must not draw a fallback square in any reading mode.");
@@ -2217,7 +2223,7 @@ internal static partial class Program
             var firstRender = Stopwatch.StartNew();
             try
             {
-                overlay.Render(capture, regions, fixture.Regions.Select(region => region.Translation).ToArray(),
+                RenderComplete(overlay, capture, regions, fixture.Regions.Select(region => region.Translation).ToArray(),
                     SubtitleStyle.Overwrite, 6, frame, japaneseToThai, allowMissingTranslations: allowMissing,
                     captionStyle: captionStyle, canonicalPassages: canonical);
             }
@@ -2242,7 +2248,7 @@ internal static partial class Program
                     var nextFrame = frame.Clone();
                     nextFrame.Freeze();
                     var watch = Stopwatch.StartNew();
-                    overlay.Render(capture, regions, translations, SubtitleStyle.Overwrite, 6, nextFrame,
+                    RenderComplete(overlay, capture, regions, translations, SubtitleStyle.Overwrite, 6, nextFrame,
                         japaneseToThai, captionStyle: captionStyle, canonicalPassages: canonical);
                     overlay.UpdateLayout();
                     watch.Stop();
@@ -2293,7 +2299,7 @@ internal static partial class Program
                         && text.Effect is System.Windows.Media.Effects.DropShadowEffect,
                         $"{fixture.Id}/{id}: heading needs a sampled fill, solid glyph stroke and glow.");
                 }
-                overlay.Render(capture, regions, fixture.Regions.Select(region => region.Translation).ToArray(),
+                RenderComplete(overlay, capture, regions, fixture.Regions.Select(region => region.Translation).ToArray(),
                     SubtitleStyle.Overwrite, 6, frame, japaneseToThai, captionStyle: captionStyle, canonicalPassages: canonical);
                 overlay.UpdateLayout();
                 Require(visuals.Where(border => border.Child is TextBlock).All(border => canvas.Children.Contains(border)),
@@ -2329,7 +2335,7 @@ internal static partial class Program
             var rendered = RenderCapturedView(frame, visuals, items, fixture.Width, fixture.Height);
             if (pendingRegionIndex is not null)
             {
-                overlay.Render(capture, regions, fixture.Regions.Select(region => region.Translation).ToArray(),
+                RenderComplete(overlay, capture, regions, fixture.Regions.Select(region => region.Translation).ToArray(),
                     SubtitleStyle.Overwrite, 6, frame, japaneseToThai, captionStyle: captionStyle, canonicalPassages: canonical);
                 overlay.UpdateLayout();
                 var repeatedVisuals = canvas.Children.OfType<Border>().ToArray();
@@ -2347,7 +2353,7 @@ internal static partial class Program
             {
                 var obstructed = BuildFrame(fixture with { Background = "dense-margins" });
                 var translations = fixture.Regions.Select(region => region.Translation).ToArray();
-                overlay.Render(capture, regions, translations, SubtitleStyle.Overwrite, 6, obstructed,
+                RenderComplete(overlay, capture, regions, translations, SubtitleStyle.Overwrite, 6, obstructed,
                     japaneseToThai, captionStyle: captionStyle, canonicalPassages: canonical);
                 overlay.UpdateLayout();
                 var overArt = canvas.Children.OfType<Border>().ToArray();
@@ -2355,7 +2361,7 @@ internal static partial class Program
                     && Enumerable.Range(0, regions.Length).All(index => overArt.Any(border => Equals(border.Tag, index)
                         && border.Child is TextBlock { FontSize: >= 12 })),
                     "Readable text over artwork must be typeset on the page over its source, never as side text.");
-                overlay.Render(capture, regions, translations, SubtitleStyle.Overwrite, 6, frame,
+                RenderComplete(overlay, capture, regions, translations, SubtitleStyle.Overwrite, 6, frame,
                     japaneseToThai, captionStyle: captionStyle, canonicalPassages: canonical);
                 overlay.UpdateLayout();
                 var restored = canvas.Children.OfType<Border>()
@@ -2367,7 +2373,7 @@ internal static partial class Program
             {
                 var custom = CaptionStyles.ResolveInstalled(new CaptionStyleOptions(CaptionRole.Auto,
                     Foreground: "#0066FF", Effect: CaptionEffect.None)) with { AutoStyling = captionStyle.AutoStyling };
-                overlay.Render(capture, regions, fixture.Regions.Select(region => region.Translation).ToArray(),
+                RenderComplete(overlay, capture, regions, fixture.Regions.Select(region => region.Translation).ToArray(),
                     SubtitleStyle.Overwrite, 6, frame, japaneseToThai, captionStyle: custom);
                 overlay.UpdateLayout();
                 foreach (var text in canvas.Children.OfType<Border>()
@@ -2378,7 +2384,7 @@ internal static partial class Program
                         $"{fixture.Id}: explicit color and no-effect settings must replace the automatic treatment.");
                 if (fixture.Background == "display-band")
                 {
-                    overlay.Render(capture, regions, fixture.Regions.Select(region => region.Translation).ToArray(),
+                    RenderComplete(overlay, capture, regions, fixture.Regions.Select(region => region.Translation).ToArray(),
                         SubtitleStyle.Overwrite, 6, frame, japaneseToThai, captionStyle: captionStyle, canonicalPassages: canonical);
                     var changedPixels = Pixels(frame);
                     foreach (var region in fixture.Regions)
@@ -2387,7 +2393,7 @@ internal static partial class Program
                     var changed = BitmapSource.Create(fixture.Width, fixture.Height, fixture.Dpi, fixture.Dpi,
                         PixelFormats.Bgra32, null, changedPixels, fixture.Width * 4);
                     changed.Freeze();
-                    overlay.Render(capture, regions, fixture.Regions.Select(region => region.Translation).ToArray(),
+                    RenderComplete(overlay, capture, regions, fixture.Regions.Select(region => region.Translation).ToArray(),
                         SubtitleStyle.Overwrite, 6, changed, japaneseToThai, captionStyle: captionStyle, canonicalPassages: canonical);
                     overlay.UpdateLayout();
                     Require(canvas.Children.OfType<Border>().Select(border => border.Child).OfType<TextBlock>()
@@ -2430,6 +2436,12 @@ internal static partial class Program
             $"{fixture.Id}: caption layer escaped the captured view.");
         foreach (var region in fixture.Regions)
         {
+            if (region.LatinDisposition == "latin-kept")
+            {
+                Require(!result.Items.Any(item => item.RegionId == region.Id && item.Kind is "caption" or "cover"),
+                    $"{fixture.Id}/{region.Id}: kept source acquired a caption or cover.");
+                continue;
+            }
             var caption = result.Items.SingleOrDefault(item => item.Kind == "caption" && item.RegionId == region.Id);
             Require(caption is not null, $"{fixture.Id}/{region.Id}: translation did not reach a caption.");
             Require(CaptionText(caption!.Text) == region.Translation,
