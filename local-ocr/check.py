@@ -1711,6 +1711,24 @@ def check_ownership():
         assert used == 65_792 and measure.call_count == 1, 'An oversized native region uses a bounded categorical plane.'
         assert measure.call_args.args[0].shape == (256, 257, 3), 'Layer extraction must respect the decoded-pixel cap.'
 
+    # Both the smaller region with an oversized padded crop and the larger region
+    # must reach the same bounded glyph-mask path.
+    for side in (500, 520):
+        frame = np.full((800, 800, 3), 255, np.uint8)
+        plane = np.zeros((800, 800), np.float32)
+        for left in (200, 300, 400):
+            frame[200:240, left:left+40] = 0
+            plane[200:240, left:left+40] = .9
+        item = dict(x=100, y=100, width=side, height=side, text='日本語',
+                    letteringBounds=[100, 100, side, side])
+        worker.attach_ownership(frame, [item], [item],
+            SimpleNamespace(frame_segmentation=(plane, 800, 800)))
+        mask = cv2.imdecode(np.frombuffer(base64.b64decode(item['ownership']['png']), np.uint8), cv2.IMREAD_UNCHANGED)
+        assert item['maskKind'] == 'glyph' and item['ownership']['scale'] == 2
+        assert mask.shape == ((side + 1) // 2, (side + 1) // 2)
+        assert np.count_nonzero(mask == 1) == 1200
+        assert [int(mask[55, x]) for x in (55, 105, 155, 180)] == [1, 1, 1, 0]
+
     events = []
     detected = dict(x=10, y=10, width=200, height=60, vertical=False)
     detector.detect = lambda _, ownership=False: [detected.copy()]

@@ -617,21 +617,24 @@ public static class SourceCover
         }
         int covered = 0, ink = 0;
         var holes = new bool[count];
-        for (int index = 0; index < count; index++)
+        for (int y = 0, index = 0; y < search.Height; y++)
         {
-            int offset = ((index / search.Width + search.Top) * width + index % search.Width + search.Left) * 4;
-            // Enclosed white counters belong to the bubble fill, not the glyph's ink density.
-            holes[index] = !exterior[index] && !inside[index]
-                && (Math.Abs(pixels[offset] - fill.B) > 16 || Math.Abs(pixels[offset + 1] - fill.G) > 16
-                    || Math.Abs(pixels[offset + 2] - fill.R) > 16);
-            if (holes[index]) ink++;
-            // ponytail: pale neutral islands inside a closed white contour are paper; textured artwork needs segmentation.
-            int darkest = Math.Min(pixels[offset], Math.Min(pixels[offset + 1], pixels[offset + 2]));
-            if (whitePaper && darkest >= 210
-                && Math.Max(pixels[offset], Math.Max(pixels[offset + 1], pixels[offset + 2])) - darkest <= 8)
-                holes[index] = false;
-            inside[index] = !exterior[index];
-            if (inside[index]) covered++;
+            int offset = ((y + search.Top) * width + search.Left) * 4;
+            for (int x = 0; x < search.Width; x++, index++, offset += 4)
+            {
+                // Enclosed white counters belong to the bubble fill, not the glyph's ink density.
+                holes[index] = !exterior[index] && !inside[index]
+                    && (Math.Abs(pixels[offset] - fill.B) > 16 || Math.Abs(pixels[offset + 1] - fill.G) > 16
+                        || Math.Abs(pixels[offset + 2] - fill.R) > 16);
+                if (holes[index]) ink++;
+                // ponytail: pale neutral islands inside a closed white contour are paper; textured artwork needs segmentation.
+                int darkest = whitePaper ? Math.Min(pixels[offset], Math.Min(pixels[offset + 1], pixels[offset + 2])) : 0;
+                if (whitePaper && darkest >= 210
+                    && Math.Max(pixels[offset], Math.Max(pixels[offset + 1], pixels[offset + 2])) - darkest <= 8)
+                    holes[index] = false;
+                inside[index] = !exterior[index];
+                if (inside[index]) covered++;
+            }
         }
         // Charge the closed contour, not the empty corners of its enclosing rectangle.
         bool coloredFrame = !whitePaper && covered >= (long)bounds.Width * bounds.Height * .9;
@@ -674,11 +677,9 @@ public static class SourceCover
         // Neutral near-white paper uses white reconstruction; retain the sampled color for qualification and tinted fills.
         var reconstructionFill = whitePaper ? new Pixel(255, 255, 255) : fill;
         var reconstruction = new byte[count * 4];
-        for (int i = 0; i < count; i++)
-        {
-            reconstruction[i * 4] = reconstructionFill.B; reconstruction[i * 4 + 1] = reconstructionFill.G;
-            reconstruction[i * 4 + 2] = reconstructionFill.R; reconstruction[i * 4 + 3] = 255;
-        }
+        uint pixel = (uint)(reconstructionFill.B | reconstructionFill.G << 8 | reconstructionFill.R << 16) | 0xff000000u;
+        if (!BitConverter.IsLittleEndian) pixel = System.Buffers.Binary.BinaryPrimitives.ReverseEndianness(pixel);
+        System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(reconstruction).Fill(pixel);
         var plan = new SourceCoverPlan(SourceCoverClass.Plain, new Rectangle(0, 0, width, height),
             search, bounds, inside, reconstruction, covered) { ClippedLettering = clippedLettering };
         if (whitePaper && !relaxedPaper && UncoveredInk() && !plan.ContainsLettering(pixels, width, text, _ => { }, cancellationToken, contour: true))

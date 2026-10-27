@@ -6,7 +6,7 @@ namespace Translumo.Local;
 
 // Fixed slots keep caption equality independent of the arrays held by source evidence.
 internal sealed record CaptionPaint(Color Start, Color? Middle, Color? End, double Angle,
-    Stroke? Inner, Stroke? Outer, Halo? Glow, Halo? Shadow, Terminal? Terminals)
+    Stroke? Inner, Stroke? Outer, Halo? Glow, Halo? Shadow, Terminal? Terminals, bool FollowForeground = false)
 {
     internal static bool Agree(CaptionPaint? a, CaptionPaint? b)
     {
@@ -25,7 +25,7 @@ internal sealed record CaptionPaint(Color Start, Color? Middle, Color? End, doub
         // The legacy band path owns its existing stroke/glow until glyph layers are independently measured.
         if (evidence.RoleCue == "display-band" && !evidence.GlyphOwnership) return null;
         if (evidence.Role is not (LetteringRole.Title or LetteringRole.Banner or LetteringRole.Heading or LetteringRole.Credit))
-            return evidence.Role is null ? style.Paint : null;
+            return null;
         var fill = !style.ForegroundExplicit ? evidence.Fill : null;
         Color start = fill is { Stops.Length: > 0 } ? fill.Stops[0] : style.Gradient?.Top ?? style.Foreground;
         Color? middle = fill is { Stops.Length: 3 } ? fill.Stops[1] : null;
@@ -52,7 +52,8 @@ internal sealed record CaptionPaint(Color Start, Color? Middle, Color? End, doub
         }
         if (style.EffectExplicit && style.Effect == CaptionEffect.Shadow)
             shadow = new Halo(style.EffectColor, .06, 1, .02, .02);
-        return new CaptionPaint(start, middle, end, angle, inner, outer, glow, shadow, evidence.Terminals);
+        return new CaptionPaint(start, middle, end, angle, inner, outer, glow, shadow, evidence.Terminals,
+            fill is null && style.Gradient is null);
     }
 
     internal Thickness Padding(double size, bool reserveReadability = false)

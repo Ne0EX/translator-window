@@ -1228,46 +1228,52 @@ public sealed class LiveTranslationSession
             currentRegions = ReadingScope.Keep(currentRegions, await scope, bounds);
             if (version != _version || token.IsCancellationRequested) return;
             frame ??= await Task.Run(() => Snapshot(bitmap), token);
-            styles = await _overlay.PrepareStyleEvidenceAsync(frame, currentRegions, captionProfile.AutoStyling, token);
-            preparedCaptions = await _overlay.PrepareCaptionStylesAsync(frame, currentRegions,
-                progressiveTranslations ?? new string[currentRegions.Count], styles, captionProfile, token);
             string[]? translations = null;
             TextRegion[]? stableRegions = null;
-            await _overlay.Dispatcher.InvokeAsync(() =>
+            await captionPreparationGate.WaitAsync(token);
+            try
             {
-                if (version != _version || token.IsCancellationRequested) return;
-                if (progressiveRegions is null)
+                styles = await _overlay.PrepareStyleEvidenceAsync(frame, currentRegions, captionProfile.AutoStyling, token);
+                preparedCaptions = await _overlay.PrepareCaptionStylesAsync(frame, currentRegions,
+                    SubtitleOverlay.CaptionTargets(currentRegions, progressiveTranslations ?? new string[currentRegions.Count], canonicalPassages),
+                    styles, captionProfile, token);
+                await _overlay.Dispatcher.InvokeAsync(() =>
                 {
-                    progressiveRegions = currentRegions.ToArray();
-                    progressiveTranslations = new string[currentRegions.Count];
-                }
-                else
-                {
-                    if (progressiveRegions.Length != currentRegions.Count)
-                        throw new InvalidOperationException("Progressive OCR changed the detected region count.");
-                    for (int index = 0; index < currentRegions.Count; index++)
+                    if (version != _version || token.IsCancellationRequested) return;
+                    if (progressiveRegions is null)
                     {
-                        if (progressiveRegions[index].Bounds != currentRegions[index].Bounds)
-                            throw new InvalidOperationException("Progressive OCR changed detected region geometry.");
-                        progressiveRegions[index] = currentRegions[index];
+                        progressiveRegions = currentRegions.ToArray();
+                        progressiveTranslations = new string[currentRegions.Count];
                     }
-                }
-                stableRegions = progressiveRegions;
-                translations = progressiveTranslations;
-                if (!progressFramePublished)
-                {
-                    var fingerprints = FingerprintRegions(bitmap, stableRegions);
-                    var proofs = ScrollAlignment.FingerprintOcrInputs(bitmap, stableRegions);
-                    progressFramePublished = true;
-                    recognized(new(version, bounds, stableRegions, translations!, captureMs,
-                        ocrTimer.ElapsedMilliseconds, 0, frame,
-                        stableRegions.Count(region => string.IsNullOrWhiteSpace(region.Text)),
-                        fingerprints, proofs, frameHash, scanStarted, Styles: styles, CaptionStyles: preparedCaptions));
-                }
-                int pending = stableRegions.Count(region => !region.KeepOriginal && !string.IsNullOrWhiteSpace(region.Text))
-                    - translations!.Count(value => !string.IsNullOrWhiteSpace(value));
-                _status($"Translating {Math.Max(0, pending)} recognized text blocks while reading the page…");
-            });
+                    else
+                    {
+                        if (progressiveRegions.Length != currentRegions.Count)
+                            throw new InvalidOperationException("Progressive OCR changed the detected region count.");
+                        for (int index = 0; index < currentRegions.Count; index++)
+                        {
+                            if (progressiveRegions[index].Bounds != currentRegions[index].Bounds)
+                                throw new InvalidOperationException("Progressive OCR changed detected region geometry.");
+                            progressiveRegions[index] = currentRegions[index];
+                        }
+                    }
+                    stableRegions = progressiveRegions;
+                    translations = progressiveTranslations;
+                    if (!progressFramePublished)
+                    {
+                        var fingerprints = FingerprintRegions(bitmap, stableRegions);
+                        var proofs = ScrollAlignment.FingerprintOcrInputs(bitmap, stableRegions);
+                        progressFramePublished = true;
+                        recognized(new(version, bounds, stableRegions, translations!, captureMs,
+                            ocrTimer.ElapsedMilliseconds, 0, frame,
+                            stableRegions.Count(region => string.IsNullOrWhiteSpace(region.Text)),
+                            fingerprints, proofs, frameHash, scanStarted, Styles: styles, CaptionStyles: preparedCaptions));
+                    }
+                    int pending = stableRegions.Count(region => !region.KeepOriginal && !string.IsNullOrWhiteSpace(region.Text))
+                        - translations!.Count(value => !string.IsNullOrWhiteSpace(value));
+                    _status($"Translating {Math.Max(0, pending)} recognized text blocks while reading the page…");
+                });
+            }
+            finally { captionPreparationGate.Release(); }
             if (stableRegions is not null && translations is not null)
                 await TranslateAvailableAsync(stableRegions, translations, false);
         }
@@ -1311,9 +1317,15 @@ public sealed class LiveTranslationSession
                 0, null, 0, FingerprintRegions(bitmap, regions), ocrProofs, frameHash, scanStarted);
         }
         frame ??= await Task.Run(() => Snapshot(bitmap));
-        styles = await _overlay.PrepareStyleEvidenceAsync(frame, regions, captionProfile.AutoStyling, token);
-        preparedCaptions = await _overlay.PrepareCaptionStylesAsync(frame, regions,
-            progressiveTranslations ?? new string[regions.Count], styles, captionProfile, token);
+        await captionPreparationGate.WaitAsync(token);
+        try
+        {
+            styles = await _overlay.PrepareStyleEvidenceAsync(frame, regions, captionProfile.AutoStyling, token);
+            preparedCaptions = await _overlay.PrepareCaptionStylesAsync(frame, regions,
+                SubtitleOverlay.CaptionTargets(regions, progressiveTranslations ?? new string[regions.Count], canonicalPassages),
+                styles, captionProfile, token);
+        }
+        finally { captionPreparationGate.Release(); }
         if (reusableTranslation?.Frame is { } previousFrame && knownRegions.Length > 0)
             await _overlay.Dispatcher.InvokeAsync(() => {
                 if (version == _version && !token.IsCancellationRequested)
@@ -1360,9 +1372,14 @@ public sealed class LiveTranslationSession
             // Complete captions already use the Fast cover while optional reconstruction runs.
             regions = await _ocr.InpaintFrameAsync(bitmap, regions, token);
             if (version != _version || token.IsCancellationRequested) return null;
-            preparedCaptions = await _overlay.PrepareCaptionStylesAsync(frame, regions,
-                SubtitleOverlay.CaptionTargets(regions, translations, canonicalPassages),
-                styles, captionProfile, token, verifiedStyleRegions, verifiedStyles);
+            await captionPreparationGate.WaitAsync(token);
+            try
+            {
+                preparedCaptions = await _overlay.PrepareCaptionStylesAsync(frame, regions,
+                    SubtitleOverlay.CaptionTargets(regions, translations, canonicalPassages),
+                    styles, captionProfile, token, verifiedStyleRegions, verifiedStyles);
+            }
+            finally { captionPreparationGate.Release(); }
             if (version != _version || token.IsCancellationRequested) return null;
         }
         return new(version, bounds, regions, translations, captureMs, ocrTimer.ElapsedMilliseconds,

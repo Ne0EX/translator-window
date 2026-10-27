@@ -29,6 +29,7 @@ internal static class Program
             try
             {
                 if (args.Contains("--style-scroll-only")) StyleScrollChecks.Run();
+                else if (args.Contains("--preparation-targets-only")) await CheckPreparationTargets();
                 else if (args.Contains("--atomic-publication-only")) await CheckAtomicPublication();
                 else if (args.Contains("--frame-validation-only")) await CheckFrameValidation();
                 else if (args.Contains("--deferred-inpaint-only")) await CheckDeferredInpainting();
@@ -45,6 +46,7 @@ internal static class Program
     static async Task Check()
     {
         StyleScrollChecks.Run();
+        await CheckPreparationTargets();
         await CheckFrameValidation();
         await CheckDeferredInpainting();
         using (var still = new Bitmap(100, 100))
@@ -1330,6 +1332,56 @@ internal static class Program
             }
         }
         Console.WriteLine("PASS: reading scope removes out-of-scope regions before translation and captions.");
+    }
+
+    static async Task CheckPreparationTargets()
+    {
+        var overlay = new SubtitleOverlay { Opacity = 0, ShowActivated = false };
+        using var bitmap = new Bitmap(600, 300);
+        using (var graphics = Graphics.FromImage(bitmap)) graphics.Clear(Color.White);
+        ScreenCapture.Marker = 19;
+        var published = new List<string[]>();
+        try
+        {
+            var delivered = new HashSet<string>();
+            LocalTranslator.DeliverPassage = async (passage, progress) => {
+                if (passage.Translation.Source.Blocks.Length == 2)
+                    passage = passage with { Translation = passage.Translation with { Text = "Alpha\nBeta" } };
+                if (delivered.Add(passage.Translation.Source.SourceRevision)) await progress(passage);
+            };
+            var session = new LiveTranslationSession(new LocalTranslator(), overlay, _ => { });
+            var frameType = typeof(LiveTranslationSession).GetNestedType("TranslatedFrame", BindingFlags.NonPublic)!;
+            void Record(object frame)
+            {
+                var passages = (IReadOnlyList<CanonicalPassageResult>?)frameType.GetProperty("CanonicalPassages")!.GetValue(frame);
+                if (passages?.Any(item => item.Translation.Source.Blocks.Length == 2) != true) return;
+                var prepared = (PreparedCaptionStyles)frameType.GetProperty("CaptionStyles")!.GetValue(frame)!;
+                published.Add(prepared.Targets.ToArray());
+            }
+            var argument = System.Linq.Expressions.Expression.Parameter(frameType);
+            var callback = System.Linq.Expressions.Expression.Lambda(typeof(Action<>).MakeGenericType(frameType),
+                System.Linq.Expressions.Expression.Invoke(System.Linq.Expressions.Expression.Constant((Action<object>)Record),
+                    System.Linq.Expressions.Expression.Convert(argument, typeof(object))), argument).Compile();
+            var method = typeof(LiveTranslationSession).GetMethod("TranslateFrameAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var profile = CaptionStyles.ResolveInstalled(new CaptionStyleOptions());
+            var task = (Task)method.Invoke(session, new object?[] { bitmap, new Rectangle(0, 0, 600, 300), 0,
+                "ja-comic", "th", SubtitleStyle.Overwrite, 6, CancellationToken.None, true, null, true,
+                0L, new byte[32], 0L, callback, (Func<BitmapSource?, bool>)(_ => true), Task.CompletedTask,
+                profile, (Action<string, object?>)((_, _) => { }) })!;
+            await task;
+            var final = task.GetType().GetProperty("Result")!.GetValue(task)!;
+            var finalStyles = (PreparedCaptionStyles)frameType.GetProperty("CaptionStyles")!.GetValue(final)!;
+            Require(published.Count > 0 && published.All(targets => targets[0] == "Alpha" && targets[1] == "Beta")
+                && finalStyles.Targets.SequenceEqual(new[] { "Alpha", "Beta", "Recovered caption" }),
+                "Progress and final preparation must retain the two literal canonical targets and the independent translation.");
+            Console.WriteLine("PASS: session progress and final styles retain Alpha, Beta and Recovered caption targets.");
+        }
+        finally
+        {
+            LocalTranslator.DeliverPassage = null;
+            ScreenCapture.Marker = 1;
+            overlay.Close();
+        }
     }
 
     sealed record PublishedVisual(int? Tag, string Uid, bool Cover, string? Text);

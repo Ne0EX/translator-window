@@ -100,8 +100,34 @@ internal static partial class Program
             style, "กากากา", new[] { "กา", "กา", "กา" }, default);
         Require(oneBody.Text == "กากากา" && oneBody.FontSize == 23.5,
             "A contained single body row wins over overflowing multi-line alternatives.");
+        var sixWords = new[] { "กา", "กา", "กา", "กา", "กา", "กา" };
+        var parallelBody = DisplayFootprint.FitBodyFallback(failedBody with { Footprint = new Rect(0, 0, 50, 200) },
+            style, "กากากากากากา", sixWords, default);
+        Require(parallelBody.Text == "กากา\nกากา\nกากา" && parallelBody.FontSize == 23.5,
+            "The parallel fallback chooses the contained balanced three-row partition at the original body size.");
+        var parallelSingle = DisplayFootprint.FitBodyFallback(failedBody with { Footprint = new Rect(0, 0, 1000, 25) },
+            style, "กากากากากากา", sixWords, default);
+        Require(parallelSingle.Text == "กากากากากากา" && parallelSingle.FontSize == 23.5,
+            "The parallel fallback keeps a contained single row when multiple rows overflow.");
+        var tiedBody = DisplayFootprint.FitBodyFallback(failedBody with { Footprint = new Rect(0, 0, 25, 200) },
+            style, "กากากากา", new[] { "กา", "กา", "กา", "กา" }, default);
+        Require(tiedBody.Text == "กา\nกา\nกากา" && tiedBody.FontSize == 23.5,
+            "Equal-overlap fallback partitions in different lanes retain the earliest original partition.");
         var overflowBody = DisplayFootprint.FitBodyFallback(failedBody with { Footprint = new Rect(123, 456, 1, 1) },
             style, "กา กา กา", new[] { "กา ", "กา ", "กา" }, default);
+        foreach (var (probeStyle, footprint, skew, expected, width, height) in new[] {
+            (style, new Rect(0, 0, 1, 1), 0d, "กา กา กา", 84.130, 12.925),
+            (outlined, new Rect(0, 0, 40, 100), 12d, "กา \nกา \nกา", 23.735, 62.272),
+            (outlined with { Paint = outlined.Paint! with { Terminals = Terminal.Pointed } }, new Rect(0, 0, 160, 50), -15d,
+                "กา \nกา กา", 53.933, 37.598)
+        })
+        {
+            var actual = DisplayFootprint.FitBodyFallback(failedBody with { Footprint = footprint, Skew = skew },
+                probeStyle, "กา กา กา", new[] { "กา ", "กา ", "กา" }, default);
+            Require(actual.Text == expected && actual.FontSize == 23.5 && actual.Skew == skew
+                && Math.Abs(actual.Ink.Width - width) < .001 && Math.Abs(actual.Ink.Height - height) < .001,
+                $"Exact fallback selection and ink geometry must survive containment, round and pointed outlines: {actual}.");
+        }
         Require(overflowBody.BodyFallback && !overflowBody.Fits && overflowBody.FontSize == 23.5
             && overflowBody.Text.Replace("\n", "") == "กา กา กา"
             && overflowBody.Text.Split('\n').Length is >= 1 and <= 3

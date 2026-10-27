@@ -103,7 +103,7 @@ public static class CaptionStyles
         var gradient = !selected.ForegroundExplicit ? evidence.ForegroundGradient : null;
         var measuredPaint = !selected.ForegroundExplicit && evidence.Role is LetteringRole.Title or LetteringRole.Banner or LetteringRole.Heading or LetteringRole.Credit
             ? evidence.Fill : null;
-        var foreground = measuredPaint is { Stops.Length: > 0 } ? measuredPaint.Stops[measuredPaint.Stops.Length / 2]
+        var foreground = evidence.RoleCue != "display-band" && measuredPaint is { Stops.Length: > 0 } ? measuredPaint.Stops[measuredPaint.Stops.Length / 2]
             : !selected.ForegroundExplicit && evidence.Foreground is { } ink ? ink
             : gradient is { } pair ? Color.FromRgb((byte)((pair.Top.R + pair.Bottom.R) / 2), (byte)((pair.Top.G + pair.Bottom.G) / 2),
                 (byte)((pair.Top.B + pair.Bottom.B) / 2)) : selected.Foreground;
@@ -139,33 +139,47 @@ public static class CaptionStyles
 
     // Explicit family and weight always win. Aside keeps the readable body face (size floor is the placer's).
     internal static CaptionStyleProfile ForHierarchy(CaptionStyleProfile style, CaptionHierarchy hierarchy, SourceStyleEvidence? evidence,
-        IEnumerable<string> installed, string? targetText = null)
+        IEnumerable<string> installed, string? targetText = null, bool matchFaces = false, double scale = 1, Rect? fallbackBounds = null)
     {
         if (!style.AutoStyling) return style;
-        if (evidence?.Role is not null) return ThaiFaceMatcher.Match(style, evidence, targetText);
+        var matched = matchFaces ? ThaiFaceMatcher.Match(style, evidence, targetText, scale, fallbackBounds) : null;
         var category = evidence?.FontCategory ?? (hierarchy == CaptionHierarchy.Shout ? ThaiTypefaceCategory.Heavy : ThaiTypefaceCategory.Regular);
-        if (category == ThaiTypefaceCategory.Regular && style.TypefaceExplicit) return style;
+        bool rich = evidence?.Role is LetteringRole.Title or LetteringRole.Banner or LetteringRole.Heading or LetteringRole.Credit;
+        if (matched is not null && rich && hierarchy != CaptionHierarchy.Shout
+            && (matched.Match?.AbstainReason is null || category == ThaiTypefaceCategory.Regular)) return matched;
+        if (category == ThaiTypefaceCategory.Regular)
+        {
+            if (matched?.Match?.AbstainReason == "explicit-family") return matched;
+            return matched is null ? style : style with { Match = matched.Match is { } fallbackMatch ? fallbackMatch with {
+                Family = style.Typeface, Weight = style.Weight.ToOpenTypeWeight(), FileSha256 = null,
+                Distance = null, Fit = "hierarchy" } : null };
+        }
         var (family, weight, _) = ThaiTypefaces.Pick(category, installed, targetText);
-        return style with
+        var resolved = (matched ?? style) with
         {
             Typeface = style.TypefaceExplicit ? style.Typeface : family,
             Weight = style.WeightExplicit ? style.Weight : weight
         };
+        return resolved.Match is { } match ? resolved with { Match = match with {
+            Family = resolved.Typeface, Weight = resolved.Weight.ToOpenTypeWeight(),
+            FileSha256 = ThaiFonts.Faces.FirstOrDefault(face => face.Family == resolved.Typeface
+                && face.Weight == resolved.Weight.ToOpenTypeWeight())?.Sha256,
+            Distance = null, Fit = "hierarchy" } } : resolved;
     }
 
     // Each passage keeps one readable treatment: differing per-block source treatment is emphasis this path cannot place
     // phrase-by-phrase, so the passage falls back to the shared style and reports it.
     internal static CaptionStyleProfile[] ForPassages(CaptionStyleProfile selected, IReadOnlyList<SourceStyleEvidence?> evidence,
         IReadOnlyList<string?> passages, IReadOnlyList<string?> targets, IReadOnlyCollection<string> installed, out string[] notes,
-        IReadOnlyList<CaptionStyleProfile?>? retained = null, bool matchFaces = false)
+        IReadOnlyList<CaptionStyleProfile?>? retained = null, bool matchFaces = false, double scale = 1,
+        IReadOnlyList<Rect>? fallbackBounds = null)
     {
         var hierarchies = Hierarchies(evidence);
         var styles = new CaptionStyleProfile[evidence.Count];
         notes = new string[evidence.Count];
         for (int i = 0; i < styles.Length; i++)
         {
-            styles[i] = retained?[i] ?? (matchFaces ? ThaiFaceMatcher.Match(FromSource(selected, evidence[i]), evidence[i], targets[i])
-                : ForHierarchy(FromSource(selected, evidence[i]), hierarchies[i], evidence[i], installed, targets[i]));
+            styles[i] = retained?[i] ?? ForHierarchy(FromSource(selected, evidence[i]), hierarchies[i], evidence[i], installed, targets[i], matchFaces, scale, fallbackBounds?[i]);
             notes[i] = hierarchies[i] == CaptionHierarchy.Body ? "body" : "hierarchy:" + hierarchies[i].ToString().ToLowerInvariant();
         }
         foreach (var group in Enumerable.Range(0, styles.Length).Where(i => passages[i] is not null).GroupBy(i => passages[i]))

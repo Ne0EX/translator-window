@@ -74,7 +74,33 @@ internal static partial class Program
         Require(SourceStyleCache.ForPage(evidence, regions, new bool[8], bands, 600, containersKnown: true)[4]!.Role == LetteringRole.Title,
             "Top third and no balloons supplies the second title cue.");
         CheckMeasureCacheRecovery();
+        CheckScaledOwnershipAlignment();
         Console.WriteLine("PASS: check-measure cache: stride 2/60000 samples, transient masks, immutable callbacks, complete proofs, 256 entries; independent source roles, relative weight, legacy stroke isolation and mask recovery.");
+    }
+
+    private static void CheckScaledOwnershipAlignment()
+    {
+        var raster = MeasurementRaster();
+        const int width = 600, height = 340, scale = 2;
+        var bounds = new Rectangle(31, 27, raster.Width * scale, raster.Height * scale);
+        var pixels = Enumerable.Repeat((byte)185, width * height * 4).ToArray();
+        for (int at = 3; at < pixels.Length; at += 4) pixels[at] = 255;
+        for (int y = 0; y < raster.Height; y++) for (int x = 0; x < raster.Width; x++)
+            Array.Copy(raster.Pixels, (y * raster.Width + x) * 4, pixels,
+                ((bounds.Top + y * scale) * width + bounds.Left + x * scale) * 4, 4);
+        var region = new TextRegion("display", bounds) {
+            Ownership = new OwnershipMask(bounds, raster.Labels, scale: scale) };
+        var cache = new SourceStyleCache(); cache.BeginFrame(new object());
+        var result = cache.Get(pixels, width, height, region, default);
+        Require(result.GlyphOwnership && result.SampleStride == 2
+            && result.Fill?.Stops[0] == System.Windows.Media.Color.FromRgb(220, 35, 45),
+            $"Scale-2 labels at odd x/y origins sample the literal red glyphs on the same grid as their pixels: ownership={result.GlyphOwnership}, stride={result.SampleStride}, fill={result.Fill?.Stops[0]}, reasons={string.Join(',', result.UnknownReasons ?? Array.Empty<string>())}.");
+        pixels[0] = 186;
+        cache.BeginFrame(new object()); cache.Get(pixels, width, height, region, default);
+        Require(cache.AnalysisCount == 2, "Changing the clipped image corner invalidates the scale-2 crop proof.");
+        pixels[2 * width * 4] = 186;
+        cache.BeginFrame(new object()); cache.Get(pixels, width, height, region, default);
+        Require(cache.AnalysisCount == 3, "Changing the clipped left edge below the first row invalidates the scale-2 crop proof.");
     }
 
     private static void CheckMeasureCacheRecovery()

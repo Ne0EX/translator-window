@@ -766,7 +766,9 @@ public sealed class SubtitleOverlay : Window
         if (!frame.IsFrozen) { frame = frame.Clone(); frame.Freeze(); }
         var capture = frame;
         var preparation = Volatile.Read(ref stylePreparation);
+        var measuredWork = MeasuredWork;
         return Task.Run(() => {
+            using var timing = measuredWork?.Time("prepareEvidence");
             lock (preparation)
             {
                 token.ThrowIfCancellationRequested();
@@ -792,15 +794,20 @@ public sealed class SubtitleOverlay : Window
         if (frame is { IsFrozen: false }) { frame = frame.Clone(); frame.Freeze(); }
         var preparation = Volatile.Read(ref stylePreparation);
         double pixelsPerDip = Volatile.Read(ref displayPixelsPerDip);
+        var measuredWork = MeasuredWork;
         return Task.Run(() => {
+            using var timing = measuredWork?.Time("prepareCaptions");
             lock (preparation)
             {
                 token.ThrowIfCancellationRequested();
                 StyleMatchingThreadId = Environment.CurrentManagedThreadId;
-                if (frame is not null) InpaintedArt.Prepare(frame, regions, token);
+                using (measuredWork?.Time("prepareInpaint"))
+                    if (frame is not null) InpaintedArt.Prepare(frame, regions, token);
                 if (!ReferenceEquals(preparation.MatchFrame, frame) || preparation.MatchPixelsPerDip != pixelsPerDip)
                 { preparation.Matches.Clear(); preparation.MatchFrame = frame; preparation.MatchPixelsPerDip = pixelsPerDip; }
-                var roleEvidence = PrepareRoleEvidence(preparation, frame, regions, evidence, selected.AutoStyling, token);
+                (SourceStyleEvidence?[] Evidence, CaptionHierarchy[] Hierarchies) roleEvidence;
+                using (measuredWork?.Time("prepareRoles"))
+                    roleEvidence = PrepareRoleEvidence(preparation, frame, regions, evidence, selected.AutoStyling, token);
                 var page = roleEvidence.Evidence;
                 foreach (var key in preparation.Matches.Keys.ToArray())
                 {
@@ -822,34 +829,59 @@ public sealed class SubtitleOverlay : Window
                                 && targets[i] == retained.Targets[prior])
                             { heldProfiles[i] = retained.Profiles[prior]; break; }
                 }
-                var profiles = CaptionStyles.ForPassages(selected, page, regions.Select(region => region.PassageId).ToArray(),
-                    targets, InstalledFamilies.Value, out var notes, heldProfiles, matchFaces: true);
+                double scale = frame is null ? 1 : 96 / frame.DpiY;
+                CaptionStyleProfile[] profiles;
+                string[] notes;
+                using (measuredWork?.Time("matchFaces"))
+                    profiles = CaptionStyles.ForPassages(selected, page, regions.Select(region => region.PassageId).ToArray(),
+                        targets, InstalledFamilies.Value, out notes, heldProfiles, matchFaces: true, scale: scale,
+                        fallbackBounds: regions.Select(region => new Rect(region.Bounds.X, region.Bounds.Y, region.Bounds.Width, region.Bounds.Height)).ToArray());
                 for (int i = 0; i < notes.Length; i++)
                     if (notes[i] == "body" || notes[i].StartsWith("hierarchy:", StringComparison.Ordinal))
                         notes[i] = roleEvidence.Hierarchies[i] == CaptionHierarchy.Body ? "body"
                             : "hierarchy:" + roleEvidence.Hierarchies[i].ToString().ToLowerInvariant();
-                double scale = frame is null ? 1 : 96 / frame.DpiY;
-                double body = PrepareBodySize(preparation, frame, regions, selected.AutoStyling, token);
+                double body;
+                using (measuredWork?.Time("prepareBody"))
+                    body = PrepareBodySize(preparation, frame, regions, selected.AutoStyling, token);
+                var fitIndices = new List<int>();
                 for (int i = 0; i < regions.Count; i++)
                 {
                     token.ThrowIfCancellationRequested();
                     if (!selected.AutoStyling || string.IsNullOrWhiteSpace(targets[i])) continue;
-                    var key = (regions[i].Bounds, regions[i].ContentRevision, targets[i], selected);
                     if (heldProfiles[i] is { } held && (held.DisplayFit is null || held.DisplayFit.PixelsPerDip == pixelsPerDip))
                         profiles[i] = held;
                     else
                     {
                         if (heldProfiles[i] is { } stale) profiles[i] = stale with { DisplayFit = null };
-                        var bounds = regions[i].Bounds;
-                        if (page[i]?.Role is LetteringRole.Title or LetteringRole.Banner or LetteringRole.Heading or LetteringRole.Credit)
-                            profiles[i] = profiles[i] with { DisplayFit = DisplayFootprint.Fit(page[i], profiles[i], targets[i],
-                                new Rect(bounds.X, bounds.Y, bounds.Width, bounds.Height), body, scale, ThaiWords(targets[i]), token, pixelsPerDip) };
-                        if (profiles[i].DisplayFit is { Fits: false } failed)
-                            profiles[i] = profiles[i] with {
-                                DisplayFit = DisplayFootprint.FitBodyFallback(failed, selected, targets[i], ThaiWords(targets[i]), token) };
-                        if (preparation.Matches.Count < SourceStyleCache.MaxEntries) preparation.Matches[key] = profiles[i];
+                        if (page[i]?.Role is LetteringRole.Title or LetteringRole.Banner or LetteringRole.Heading or LetteringRole.Credit
+                            || profiles[i].DisplayFit is { Fits: false }) fitIndices.Add(i);
                     }
                 }
+                using (measuredWork?.Time("displayFits"))
+                {
+                    void Fit(int i)
+                    {
+                        var bounds = regions[i].Bounds;
+                        var words = ThaiWords(targets[i]);
+                        if (page[i]?.Role is LetteringRole.Title or LetteringRole.Banner or LetteringRole.Heading or LetteringRole.Credit)
+                            profiles[i] = profiles[i] with { DisplayFit = DisplayFootprint.Fit(page[i], profiles[i], targets[i],
+                                new Rect(bounds.X, bounds.Y, bounds.Width, bounds.Height), body, scale, words, token, pixelsPerDip) };
+                        if (profiles[i].DisplayFit is { Fits: false } failed)
+                            profiles[i] = profiles[i] with { DisplayFit = DisplayFootprint.FitBodyFallback(failed, selected, targets[i], words, token) };
+                    }
+                    if (fitIndices.Count == 1) Fit(fitIndices[0]);
+                    else if (fitIndices.Count > 1)
+                    {
+                        try { Parallel.ForEach(fitIndices, new ParallelOptions { MaxDegreeOfParallelism = 2, CancellationToken = token }, Fit); }
+                        catch (AggregateException error) when (error.InnerExceptions.Count == 1)
+                        { System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error.InnerExceptions[0]).Throw(); }
+                    }
+                }
+                for (int i = 0; i < regions.Count && selected.AutoStyling; i++)
+                    if (!string.IsNullOrWhiteSpace(targets[i]) && !(heldProfiles[i] is { } held
+                            && (held.DisplayFit is null || held.DisplayFit.PixelsPerDip == pixelsPerDip))
+                        && preparation.Matches.Count < SourceStyleCache.MaxEntries)
+                        preparation.Matches[(regions[i].Bounds, regions[i].ContentRevision, targets[i], selected)] = profiles[i];
                 return new PreparedCaptionStyles(page, profiles, notes, roleEvidence.Hierarchies, targets.ToArray());
             }
         }, token);
@@ -1135,8 +1167,10 @@ public sealed class SubtitleOverlay : Window
         PreparedCaptionStyles? preparedCaptions = null)
     {
         var profile = captionStyle ?? CaptionStyles.ResolveInstalled(new CaptionStyleOptions());
-        preparedCaptions ??= PrepareCaptionStylesAsync(frame, regions, CaptionTargets(regions, translations, canonicalPassages), sourceEvidence,
-            profile, cancellationToken).GetAwaiter().GetResult();
+        var targets = CaptionTargets(regions, translations, canonicalPassages);
+        if (preparedCaptions is null || !preparedCaptions.Targets.SequenceEqual(targets))
+            preparedCaptions = PrepareCaptionStylesAsync(frame, regions, targets, sourceEvidence,
+                profile, cancellationToken).GetAwaiter().GetResult();
         RenderCore(captureBounds, regions, translations, style, padding, frame,
             japaneseToThai, allowMissingTranslations, profile,
             cancellationToken, canonicalPassages, reveal, preparedCaptions);
@@ -1491,7 +1525,7 @@ public sealed class SubtitleOverlay : Window
         // Use the same measured page body as layout; sparse style samples must not redefine it after a scroll.
         double measuredBody = bodyCalibration ?? (letterHeights.Count >= 3 ? letterHeights.Values.Order().ElementAt(letterHeights.Count / 2) : 0);
         var displaySizes = Enumerable.Range(0, regions.Count)
-            .Where(i => captionStyle.AutoStyling && regionEvidence[i]?.LetterHeight is { } height
+            .Where(i => captionStyle.AutoStyling && regionEvidence[i] is { LetterHeight: { } height, ScaleIsEstimate: false }
                 && (measuredBody > 0 ? height * scaleY >= measuredBody * 1.5
                     : hierarchies[i] is CaptionHierarchy.Title or CaptionHierarchy.Shout))
             .ToDictionary(i => i, i => Math.Clamp(Math.Round(regionEvidence[i]!.LetterHeight!.Value * scaleY), 12,
@@ -2696,6 +2730,14 @@ public sealed class SubtitleOverlay : Window
                     continue;
                 }
                 var headingStyle = regionStyles[i];
+                if (captionStyle.AutoStyling && preparedCaptions.Evidence[i]?.RoleCue != "display-band")
+                {
+                    var paint = headingStyle.Paint;
+                    headingStyle = CaptionStyles.FromSource(headingStyle, DisplayLettering.Evidence(display));
+                    if (paint is not null)
+                        headingStyle = headingStyle with { Paint = headingStyle.ForegroundExplicit ? paint
+                            : paint with { Start = display.Ink, Middle = null, End = display.Highlight, Angle = 90, FollowForeground = false } };
+                }
                 double displaySize = captionStyle.AutoStyling ? Math.Min(72, Math.Floor(source.Height * scaleY * 0.72))
                     : SubtitleLayout.BodySize(letterHeights.Values);
                 for (double size = displaySize; size >= 12; size--)
@@ -3000,6 +3042,8 @@ public sealed class SubtitleOverlay : Window
                         bareStyle = bareStyle with { Foreground = Colors.White, EffectColor = Colors.Black };
                         nearBlackGround.Add(index);
                     }
+                    else bareStyle = bareStyle with { Foreground = Colors.Black,
+                        EffectColor = bareStyle.EffectExplicit ? bareStyle.EffectColor : Colors.White };
                 }
                 if (backgroundPixels is not null && bareStyle.AutoStyling && bareStyle.SourceForegroundQualified)
                 {
@@ -3489,10 +3533,9 @@ public sealed class SubtitleOverlay : Window
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (border.Child is not TextBlock text || border.Tag is not int owner || border.Uid == "association-badge"
-                || border.Background is ImageBrush || border.Uid is "caption-outline" or "caption-display" or "caption-display-fit" || text.Foreground is not SolidColorBrush current
+                || border.Background is ImageBrush || border.Uid is "caption-outline" or "caption-display" or "caption-display-fit"
                 || !automatic(owner, bounds)) continue;
             static double Luma(Color c) => 0.299 * c.R + 0.587 * c.G + 0.114 * c.B;
-            double ink = Luma(current.Color);
             // Source colours are copied from the lettering, but the caption may sit on other ground: on its own plate,
             // in its balloon or in a box, a fill that vanishes into the ground becomes black or white with the opposite
             // outline (no white-on-white, no black-on-black).
@@ -3509,7 +3552,13 @@ public sealed class SubtitleOverlay : Window
                         new Drawing.Rectangle(0, 0, paper.Width, paper.Height)).Mean;
                 }
                 // Only a fill that vanishes is replaced; dark lettering on mid-grey paper is the source style and stays.
-                if (Math.Abs(ink - ground) >= 60) continue;
+                var paint = (text as OutlinedTextBlock)?.Paint;
+                bool vanishes = paint is not null
+                    ? Math.Abs(Luma(paint.Start) - ground) < 60
+                        || paint.Middle is { } middle && Math.Abs(Luma(middle) - ground) < 60
+                        || paint.End is { } end && Math.Abs(Luma(end) - ground) < 60
+                    : text.Foreground is SolidColorBrush current && Math.Abs(Luma(current.Color) - ground) < 60;
+                if (!vanishes) continue;
                 bool darkGround = ground < 128;
                 text.Foreground = darkGround ? Brushes.White : Brushes.Black;
                 if (plate) text.Effect = null;

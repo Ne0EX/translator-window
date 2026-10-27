@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -37,6 +38,30 @@ internal static partial class Program
         var overlay = new SubtitleOverlay { Opacity = 0, ShowActivated = false };
         try
         {
+            var flatPixels = new byte[width * height * 4];
+            Array.Fill(flatPixels, (byte)255);
+            var heavyRegions = new[] { regions[0] with { Bounds = new Rectangle(20, 90, 180, 60) }, regions[1], regions[2], regions[3] };
+            for (int region = 0; region < heavyRegions.Length; region++)
+                for (int glyph = 0; glyph < 3; glyph++)
+                    for (int y = heavyRegions[region].Bounds.Y + 6; y < heavyRegions[region].Bounds.Y + 6 + (region == 0 ? 30 : 20); y++)
+                        for (int x = heavyRegions[region].Bounds.X + 6 + glyph * 22; x < heavyRegions[region].Bounds.X + 16 + glyph * 22; x++)
+                        { int at = (y * width + x) * 4; flatPixels[at] = flatPixels[at + 1] = flatPixels[at + 2] = 0; }
+            var flat = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, flatPixels, width * 4);
+            flat.Freeze();
+            var heavyEvidence = new SourceStyleEvidence?[] { new(LetterHeight: 30, NormalizedStroke: .09),
+                new(LetterHeight: 20, NormalizedStroke: .05), new(LetterHeight: 20, NormalizedStroke: .05),
+                new(LetterHeight: 20, NormalizedStroke: .05) };
+            var shout = overlay.PrepareCaptionStylesAsync(flat, heavyRegions, targets, heavyEvidence, profile, default).GetAwaiter().GetResult();
+            Require(shout.Hierarchies[0] == CaptionHierarchy.Shout && shout.Evidence[0]?.Role == LetteringRole.Display
+                && shout.Profiles[0].Typeface == "Leelawadee UI" && shout.Profiles[0].Weight == FontWeights.Bold,
+                "A flat-paper Display shout retains the literal bold hierarchy treatment through preparation.");
+            foreach (var (role, expected) in new[] { (CaptionRole.Narration, FontWeights.SemiBold), (CaptionRole.Emphasis, FontWeights.Bold) })
+            {
+                var preset = CaptionStyles.Resolve(new CaptionStyleOptions(role), new[] { "Leelawadee UI" }) with { AutoStyling = true };
+                var body = overlay.PrepareCaptionStylesAsync(flat, heavyRegions, targets, heavyEvidence, preset, default).GetAwaiter().GetResult();
+                Require(body.Profiles[1].Typeface == "Leelawadee UI" && body.Profiles[1].Weight == expected,
+                    $"{role} body captions retain the literal preset weight through preparation.");
+            }
             var display = overlay.PrepareCaptionStylesAsync(Frame(30), regions, targets, evidence, profile, default).GetAwaiter().GetResult();
             Require(display.Evidence[0] is { LetterHeight: 60, ScaleIsEstimate: true, Role: null, Footprint: null }
                 && display.Hierarchies[0] == CaptionHierarchy.Title && display.Profiles[0].DisplayFit is null
@@ -47,6 +72,53 @@ internal static partial class Program
                     && display.Hierarchies[i] == CaptionHierarchy.Body && display.Notes[i] == "body",
                     "New geometry must leave each original 20px body evidence, hierarchy and note unchanged.");
 
+            var renderRegions = Array.ConvertAll(regions, region => region with {
+                TextCompleteness = SourceCompleteness.Complete, MembershipEvidence = PassageMembershipEvidence.SourceAnnotation,
+                MembershipConfidence = PassageMembershipConfidence.Confirmed });
+            overlay.RenderPrepared(new Rectangle(0, 0, width, height), renderRegions, targets, SubtitleStyle.Overwrite,
+                display.Evidence, 6, Frame(30), japaneseToThai: true, captionStyle: profile, preparedCaptions: display);
+            Require(overlay.Outcomes[0].CaptionBranch != "auto:display"
+                && !(overlay.Outcomes[0].StyleEvidence?.Contains("display-scale") ?? false),
+                "An unqualified 60px context estimate must render as body, without display-scale promotion.");
+
+            var unknownFootprint = new SourceStyleEvidence?[] { new(LetterHeight: 40),
+                new(LetterHeight: 20), new(LetterHeight: 20), new(LetterHeight: 20) };
+            var wide = overlay.PrepareCaptionStylesAsync(null, regions, targets, unknownFootprint, profile, default).GetAwaiter().GetResult();
+            Require(wide.Evidence[0] is { Role: LetteringRole.Title, Footprint: null }
+                && wide.Profiles[0] is { Typeface: "Kanit", Weight: var bold, Match.Fit: "role-default" }
+                && bold == FontWeights.Bold,
+                "An unknown footprint uses the 180x60 OCR box to fit the literal Kanit Bold role default without claiming measured geometry.");
+            var tinyRegions = (TextRegion[])regions.Clone();
+            tinyRegions[0] = tinyRegions[0] with { Bounds = new Rectangle(20, 20, 12, 12) };
+            var tiny = overlay.PrepareCaptionStylesAsync(null, tinyRegions, targets, unknownFootprint, profile, default).GetAwaiter().GetResult();
+            Require(tiny.Evidence[0] is { Role: LetteringRole.Title, Footprint: null }
+                && tiny.Profiles[0] is { Typeface: "Kanit", Match.Fit: "role-default-limited" },
+                "A literal 12x12 OCR box keeps Kanit only after proving a positive limited fit.");
+            tinyRegions[0] = tinyRegions[0] with { Bounds = new Rectangle(20, 20, 1, 1) };
+            var empty = overlay.PrepareCaptionStylesAsync(null, tinyRegions, targets, unknownFootprint, profile, default).GetAwaiter().GetResult();
+            Require(empty.Profiles[0] is { Typeface: "Leelawadee UI", Match.Fit: "role-default-unfit" },
+                "A literal 1x1 OCR box cannot contain the minimum painted padding and keeps the body face.");
+            var kanit = ThaiFonts.Faces.Single(face => face.Family == "Kanit" && face.Weight == 700);
+            var strongDisplay = new SourceStyleEvidence?[] { new(LetterHeight: 30, NormalizedStroke: .09,
+                    Weight: kanit.Vector.Weight, FaceVector: kanit.Vector, Footprint: new Rect(20, 20, 180, 60)),
+                new(LetterHeight: 20, NormalizedStroke: .05), new(LetterHeight: 20, NormalizedStroke: .05),
+                new(LetterHeight: 20, NormalizedStroke: .05) };
+            var matchedDisplay = overlay.PrepareCaptionStylesAsync(null, regions, targets, strongDisplay, profile, default).GetAwaiter().GetResult();
+            var directMatch = ThaiFaceMatcher.Match(profile, matchedDisplay.Evidence[0], targets[0]);
+            Require(directMatch is { Typeface: "Kanit", Match: { AbstainReason: null, Fit: "first-fit" } }
+                && matchedDisplay.Evidence[0]?.Role == LetteringRole.Display
+                && matchedDisplay.Hierarchies[0] == CaptionHierarchy.Shout
+                && matchedDisplay.Profiles[0].Typeface == "Leelawadee UI" && matchedDisplay.Profiles[0].Weight == FontWeights.Bold,
+                "Even a successful Kanit match for a Display shout uses the literal Leelawadee UI Bold hierarchy treatment in preparation.");
+            var shoutTitleRegions = (TextRegion[])regions.Clone();
+            shoutTitleRegions[0] = shoutTitleRegions[0] with { Bounds = new Rectangle(21, 20, 180, 60) };
+            var shoutTitleEvidence = (SourceStyleEvidence?[])strongDisplay.Clone();
+            shoutTitleEvidence[0] = strongDisplay[0]! with { LetterHeight = 40, Footprint = new Rect(21, 20, 180, 60) };
+            var shoutTitle = overlay.PrepareCaptionStylesAsync(null, shoutTitleRegions, targets, shoutTitleEvidence, profile, default).GetAwaiter().GetResult();
+            Require(ThaiFaceMatcher.Match(profile, shoutTitle.Evidence[0], targets[0]) is { Typeface: "Kanit", Match.AbstainReason: null }
+                && shoutTitle.Evidence[0]?.Role == LetteringRole.Title && shoutTitle.Hierarchies[0] == CaptionHierarchy.Shout
+                && shoutTitle.Profiles[0].Typeface == "Leelawadee UI" && shoutTitle.Profiles[0].Weight == FontWeights.Bold,
+                "A successful rich-title match also yields the literal bold hierarchy treatment for a shout.");
             var title = overlay.PrepareCaptionStylesAsync(Frame(40), regions, targets, evidence, profile, default).GetAwaiter().GetResult();
             Require(title.Evidence[0] is { LetterHeight: 40, ScaleIsEstimate: false, Role: LetteringRole.Title,
                 RoleCue: "double-body-scale", Footprint: { } footprint }

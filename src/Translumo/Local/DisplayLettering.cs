@@ -331,6 +331,7 @@ internal sealed class OutlinedTextBlock : TextBlock
     private TextEffect? fillSuppression;
     internal Rect PaintedBounds { get; private set; }
     internal bool HasPaint => paint is not null;
+    internal CaptionPaint? Paint => paint;
     internal PenLineJoin LayerJoin => paint?.Terminals is Terminal.Pointed or Terminal.Square ? PenLineJoin.Miter : PenLineJoin.Round;
 
     internal Rect HardLetteringBounds()
@@ -364,7 +365,8 @@ internal sealed class OutlinedTextBlock : TextBlock
     internal OutlinedTextBlock WithPaint(CaptionStyleProfile style)
     {
         if (style.Paint is not { } selected) return this;
-        paint = selected;
+        paint = selected.FollowForeground && Foreground is SolidColorBrush fill
+            ? selected with { Start = fill.Color } : selected;
         Effect = null;
         Background = null;
         reserveReadability = style.AutoStyling && !style.ForegroundExplicit && !style.EffectExplicit;
@@ -372,9 +374,9 @@ internal sealed class OutlinedTextBlock : TextBlock
         if (layers is null)
         {
             layers = new ContainerVisual(); AddVisualChild(layers);
-            LayoutUpdated += (_, _) => { if (layersDirty) DrawLayers(); };
         }
         layersDirty = true;
+        ScheduleLayers();
         InvalidateVisual();
         return this;
     }
@@ -388,6 +390,7 @@ internal sealed class OutlinedTextBlock : TextBlock
         Effect = null;
         SetPaintPadding();
         layersDirty = true;
+        ScheduleLayers();
         InvalidateVisual();
     }
 
@@ -416,8 +419,24 @@ internal sealed class OutlinedTextBlock : TextBlock
     {
         var text = (OutlinedTextBlock)owner;
         if (text.paint is null || text.drawingLayers) return;
+        if (change.Property == ForegroundProperty && text.paint.FollowForeground && change.NewValue is SolidColorBrush fill)
+            text.paint = text.paint with { Start = fill.Color };
         text.layersDirty = true;
+        text.ScheduleLayers();
         text.InvalidateVisual();
+    }
+
+    private void ScheduleLayers()
+    {
+        if (ActualWidth <= 0 || ActualHeight <= 0) return;
+        LayoutUpdated -= UpdateLayers;
+        LayoutUpdated += UpdateLayers;
+    }
+
+    private void UpdateLayers(object? sender, EventArgs e)
+    {
+        LayoutUpdated -= UpdateLayers;
+        if (layersDirty) DrawLayers();
     }
 
     private void DrawLayers()
@@ -529,7 +548,7 @@ internal sealed class OutlinedTextBlock : TextBlock
 
     private void DrawStroke()
     {
-        if (paint is not null) { layersDirty = true; InvalidateVisual(); return; }
+        if (paint is not null) { layersDirty = true; ScheduleLayers(); InvalidateVisual(); return; }
         if (Stroke is null || StrokeWidth <= 0 || ActualWidth <= 0 || ActualHeight <= 0) { Background = null; return; }
         var drawing = new GeometryDrawing(null, new Pen(Stroke, StrokeWidth) { LineJoin = PenLineJoin.Round }, BuildTextGeometry());
         drawing.Freeze();

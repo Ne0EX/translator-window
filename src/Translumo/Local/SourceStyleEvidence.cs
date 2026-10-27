@@ -468,8 +468,18 @@ internal sealed class SourceStyleCache
         if (source.Width <= 0 || source.Height <= 0 || !image.Contains(source)) return SourceStyleEvidence.Unknown;
         int margin = Math.Max(6, (int)Math.Ceiling(source.Height * .15));
         var crop = Rectangle.Intersect(image, Rectangle.Inflate(source, margin, margin));
+        var proofCrop = crop;
         int stride = ownership?.Scale ?? 1;
-        while ((long)((crop.Width + stride - 1) / stride) * ((crop.Height + stride - 1) / stride) > MaxRegionPixels) stride++;
+        if (ownership is { Scale: > 1 })
+        {
+            int left = crop.Left - (crop.Left - ownership.Bounds.Left % stride + stride) % stride;
+            int top = crop.Top - (crop.Top - ownership.Bounds.Top % stride + stride) % stride;
+            if (left < 0) left += stride;
+            if (top < 0) top += stride;
+            crop = Rectangle.FromLTRB(left, top, crop.Right, crop.Bottom);
+        }
+        while ((long)((crop.Width + stride - 1) / stride) * ((crop.Height + stride - 1) / stride) > MaxRegionPixels)
+            stride += ownership?.Scale ?? 1;
         int sampledWidth = (crop.Width + stride - 1) / stride, sampledHeight = (crop.Height + stride - 1) / stride;
         int area = sampledWidth * sampledHeight;
         if (area > remaining || pixels.LongLength < (long)width * height * 4)
@@ -477,6 +487,11 @@ internal sealed class SourceStyleCache
         remaining -= area;
         var copy = new byte[area * 4];
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        for (int y = proofCrop.Top; y < crop.Top; y++)
+            hash.AppendData(pixels, (y * width + proofCrop.Left) * 4, proofCrop.Width * 4);
+        if (crop.Left > proofCrop.Left)
+            for (int y = Math.Max(proofCrop.Top, crop.Top); y < proofCrop.Bottom; y++)
+                hash.AppendData(pixels, (y * width + proofCrop.Left) * 4, (crop.Left - proofCrop.Left) * 4);
         for (int y = 0; y < crop.Height; y++)
         {
             token.ThrowIfCancellationRequested();

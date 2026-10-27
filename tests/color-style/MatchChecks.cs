@@ -38,7 +38,7 @@ internal static partial class Program
         var random = new Random(711);
         for (int i = 0; i < noiseLabels.Length; i++)
         { noisePixels[i * 4] = (byte)random.Next(256); noisePixels[i * 4 + 1] = (byte)random.Next(256); noisePixels[i * 4 + 2] = (byte)random.Next(256); noisePixels[i * 4 + 3] = 255; }
-        var noise = SourceStyleMeasurements.Measure(noisePixels, 128, 128, noiseLabels) with { Role = LetteringRole.Title, LetterHeight = 64 };
+        var noise = SourceStyleMeasurements.Measure(noisePixels, 128, 128, noiseLabels) with { Role = LetteringRole.Title, LetterHeight = 64, Footprint = new Rect(0, 0, 640, 160) };
         var abstained = ThaiFaceMatcher.Match(selected, noise, target);
         Require(abstained is { Typeface: "Kanit", Match.AbstainReason: "insufficient-dimensions" } && abstained.Weight == FontWeights.Bold,
             "Unowned noise must abstain to Kanit Bold with its actual reason.");
@@ -53,6 +53,10 @@ internal static partial class Program
         var explicitBoth = explicitFamily with { Choices = explicitFamily.Choices! with { Weight = CaptionWeight.Normal }, Weight = FontWeights.Normal };
         Require(ThaiFaceMatcher.Match(explicitBoth, mincho with { Weight = .9 }, target).Weight == FontWeights.Normal,
             "Explicit Normal wins independently of the source's heavy weight.");
+        var synthesized = explicitBoth with { Typeface = "Sriracha", Weight = FontWeights.Bold,
+            Choices = new CaptionStyleOptions(CaptionRole.Auto, Typeface: "Sriracha", Weight: CaptionWeight.Bold) };
+        Require(ThaiFaceMatcher.Match(synthesized, mincho, target).Match is { Family: "Sriracha", Weight: 700, FileSha256: null },
+            "Synthesized Sriracha Bold must not claim the shipped 400-weight file's hash.");
         var noEffects = selected with { Choices = new CaptionStyleOptions(CaptionRole.Auto, Foreground: "#008000", Effect: CaptionEffect.None),
             Foreground = Colors.Green, Effect = CaptionEffect.None };
         var untouched = ThaiFaceMatcher.Match(noEffects, mincho, target);
@@ -72,9 +76,13 @@ internal static partial class Program
         Require(ThaiFaceMatcher.KnownDimensions(independent) == 2
             && Math.Abs(ThaiFaceMatcher.Distance(independent, independentFace) - Math.Sqrt(.375)) < 1e-12,
             "A known pointed channel contributes literal 1.5*(.75-.25)^2; unknown round, square and brush channels contribute nothing.");
+        var allTerminals = new SourceStyleEvidence(FaceVector: new FaceVector(null, null, 1, 1, 1, 1, null, null, null));
+        var opposite = new FaceVector(null, null, 0, 0, 0, 0, null, null, null);
+        Require(Math.Abs(ThaiFaceMatcher.Distance(allTerminals, opposite) - Math.Sqrt(6)) < 1e-12,
+            "Four terminal channels each contribute the literal 1.5 weight.");
         Require(ThaiFaceMatcher.KnownDimensions(independent with { FaceVector = independent.FaceVector! with { Contrast = null, Brush = .5 } }) == 1,
             "Independent terminal channels remain one dimension group for the two-dimension confidence floor.");
-        Console.WriteLine("PASS check-match independent channels: literal distance=sqrt(.375); partial terminal support counts once.");
+        Console.WriteLine("PASS check-match independent channels: per-channel weights; terminal evidence counts once for confidence.");
         Require(ThaiFaceMatcher.Fits(kanit, "กิ้ กึ๋ กุ่", mincho)
             && !ThaiFaceMatcher.Fits(kanit, "กิ้ กึ๋ กุ่", mincho with { Footprint = new Rect(0, 0, 1, 1) })
             && !ThaiFaceMatcher.Fits(kanit, "กิ้ กึ๋ กุ่", mincho, paint: new CaptionPaint(Colors.Black, null, null, 0,
@@ -82,6 +90,13 @@ internal static partial class Program
             "Real Thai shaping fits stacked marks and rejects both undersized footprints and paint extending outside them.");
         Require(ThaiFaceMatcher.Match(selected, mincho with { LetterHeight = 17 }, target) is { Typeface: "Kanit", Match.AbstainReason: "size-role-gate" },
             "An effective height below 18px steps down to Kanit with a size-gate reason.");
+        Require(ThaiFaceMatcher.Fits(kanit, "\u0e01\u0e34\u0e49", mincho with { Footprint = new Rect(0, 0, 30, 32) }, scale: 1)
+            && !ThaiFaceMatcher.Fits(kanit, "\u0e01\u0e34\u0e49", mincho with { Footprint = new Rect(0, 0, 30, 32) }, scale: .5),
+            "The same capture-pixel footprint fits at 96 DPI but fails at 192 DPI after converting the floor to capture pixels.");
+        Require(ThaiFaceMatcher.Match(selected, mincho with { LetterHeight = 30 }, target, scale: .5).Match?.AbstainReason == "size-role-gate",
+            "A 30-capture-pixel letter at 192 DPI is below the literal 18-pixel effective gate.");
+        Require(ThaiFaceMatcher.Match(selected, mincho, target, scale: 0).Match?.Fit == "role-default-unfit",
+            "An invalid zero display scale cannot start a role-default size search.");
         var kanitTypeface = new Typeface(ThaiFonts.Family("Kanit"), FontStyles.Normal, FontWeights.Bold, FontStretches.Normal);
         Require(kanitTypeface.TryGetGlyphTypeface(out var kanitGlyph) && ThaiFonts.IsBundleGlyph("Kanit", kanitGlyph)
             && kanitGlyph.Weight == FontWeights.Bold && kanitGlyph.CharacterToGlyphMap.ContainsKey(0x0e01),
@@ -96,9 +111,12 @@ internal static partial class Program
             AbstainReason: null, FileSha256.Length: 64, Margin: >= .08 } } && exemplarMatch.Weight == FontWeights.Bold,
             "Kanit Bold rendered through the measurement path must match Kanit Bold without abstention and complete actual shaping.");
         var unfit = ThaiFaceMatcher.Match(selected, exemplar with { Footprint = new Rect(0, 0, 1, 1) }, target);
-        Require(unfit.Match is { Fit: "role-default", AbstainReason: "top-two-unfit", Distance: null,
+        Require(unfit.Typeface == "Kanit" && unfit.Match is { Fit: "role-default-limited", AbstainReason: "top-two-unfit", Distance: null,
             BestCandidate: "Kanit", BestCandidateDistance: 0, Margin: >= .08 },
-            "A failed real fit records the ranked candidate separately from the chosen fallback.");
+            "A positive proven fit below the role-default floor keeps Kanit and records the ranked candidate separately.");
+        var impossibleDefault = ThaiFaceMatcher.Match(selected, exemplar with { Footprint = new Rect(0, 0, 0, 0) }, target);
+        Require(impossibleDefault.Typeface == "Leelawadee UI" && impossibleDefault.Match?.Fit == "role-default-unfit",
+            "A zero-area footprint admits no positive shaped fit and keeps the body face.");
         var fahkwang = ThaiFonts.Faces.Single(face => face.Family == "Fahkwang" && face.Weight == 400);
         foreach (string fitFamily in new[] { "Fahkwang", "Trirong" })
         {

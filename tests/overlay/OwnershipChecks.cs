@@ -166,7 +166,10 @@ internal static partial class Program
             var pixels = Enumerable.Repeat((byte)255, 200 * 100 * 4).ToArray();
             var frame = BitmapSource.Create(200, 100, 96, 96, PixelFormats.Bgra32, null, pixels, 200 * 4);
             frame.Freeze();
-            var measuredRegions = new[] { new TextRegion("source", new Rectangle(20, 20, 120, 40)) };
+            var measuredRegions = new[] { new TextRegion("source", new Rectangle(20, 20, 120, 40),
+                TextCompleteness: SourceCompleteness.Complete,
+                MembershipEvidence: PassageMembershipEvidence.IndependentDetection,
+                MembershipConfidence: PassageMembershipConfidence.Confirmed) };
             var prepared = overlay.PrepareStyleEvidenceAsync(frame, measuredRegions, true, default).GetAwaiter().GetResult();
             Require(overlay.StyleAnalysisCount == 1 && overlay.StyleAnalysisThreadId != Environment.CurrentManagedThreadId,
                 "Style measurement must run on a worker thread before dispatcher rendering.");
@@ -174,6 +177,43 @@ internal static partial class Program
                 SubtitleStyle.Overlay, prepared, frame: frame);
             Require(overlay.StyleAnalysisCount == 1,
                 "Rendering prepared evidence must perform zero additional measurements.");
+            var profile = CaptionStyles.ResolveInstalled(new CaptionStyleOptions());
+            var stale = overlay.PrepareCaptionStylesAsync(frame, measuredRegions, new[] { "Old" }, prepared,
+                profile, default).GetAwaiter().GetResult();
+            stale = stale with { Profiles = new[] { stale.Profiles[0] with { Foreground = Colors.Magenta } } };
+            overlay.RenderPrepared(new Rectangle(0, 0, 200, 100), measuredRegions, new[] { "Test" },
+                SubtitleStyle.Overlay, prepared, frame: frame, captionStyle: profile, preparedCaptions: stale);
+            var text = ((System.Windows.Controls.Canvas)overlay.Content).Children
+                .OfType<System.Windows.Controls.Border>().Select(border => border.Child)
+                .OfType<System.Windows.Controls.TextBlock>().Single();
+            Require(text.Text == "Test" && ((SolidColorBrush)text.Foreground).Color == Colors.Black,
+                "A prepared style for Old cannot paint Test magenta; rendering must prepare the actual target.");
+            var joined = new[] {
+                new TextRegion("one", new Rectangle(10, 20, 80, 40), "joined", 0, 2,
+                    SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation,
+                    MembershipConfidence: PassageMembershipConfidence.Confirmed),
+                new TextRegion("two", new Rectangle(110, 20, 80, 40), "joined", 1, 2,
+                    SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation,
+                    MembershipConfidence: PassageMembershipConfidence.Confirmed)
+            };
+            var source = new CanonicalSourcePassage(System.Collections.Immutable.ImmutableArray.Create("one", "two"), "test");
+            var passage = new CanonicalPassageResult(new CanonicalTranslation(source, "ja", "en", "test", "test", "none", "stop", "First Second"),
+                System.Collections.Immutable.ImmutableArray.Create(0, 1), System.Collections.Immutable.ImmutableArray.Create(0, 1), "joined",
+                BlockTexts: System.Collections.Immutable.ImmutableArray.Create("First", "Second"));
+            var emptyTargets = new[] { "", "" };
+            var joinedEvidence = new SourceStyleEvidence?[2];
+            var staleJoined = overlay.PrepareCaptionStylesAsync(frame, joined, emptyTargets, joinedEvidence,
+                profile, default).GetAwaiter().GetResult();
+            staleJoined = staleJoined with { Profiles = staleJoined.Profiles.Select(item => item with { Foreground = Colors.Magenta }).ToArray() };
+            overlay.RenderPrepared(new Rectangle(0, 0, 200, 100), joined, emptyTargets,
+                SubtitleStyle.Overlay, joinedEvidence, frame: frame, allowMissingTranslations: true,
+                captionStyle: profile, canonicalPassages: new[] { passage }, preparedCaptions: staleJoined);
+            var joinedText = ((System.Windows.Controls.Canvas)overlay.Content).Children
+                .OfType<System.Windows.Controls.Border>().Select(border => border.Child)
+                .OfType<System.Windows.Controls.TextBlock>().OrderBy(item => item.Text).ToArray();
+            Require(joinedText.Select(item => item.Text).SequenceEqual(new[] { "First", "Second" })
+                && joinedText.All(item => ((SolidColorBrush)item.Foreground).Color == Colors.Black),
+                "The two canonical members must render First and Second in black, never the empty-target magenta styles.");
             var pendingState = typeof(SubtitleOverlay).GetField("stylePreparation",
                 System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(overlay)!;
             using var entered = new System.Threading.ManualResetEventSlim();

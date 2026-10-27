@@ -3,12 +3,13 @@ using System.Diagnostics;
 using System.Linq;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Controls;
 using Translumo.Local;
 using Rectangle = System.Drawing.Rectangle;
 
 internal static partial class Program
 {
-    private static void CheckPreparedRoleCues()
+    private static void CheckPreparedRoleCues(bool bandOnly = false)
     {
         const int width = 480, height = 360;
         var regions = new[] {
@@ -175,6 +176,44 @@ internal static partial class Program
                 "A real red/yellow band prepares its literal legacy colours, gradient and Banner cue before rendering.");
             Require(overlay.StyleRoleBandPixels == 18_000 && overlay.StyleRoleContainerChecks == 0,
                 "Band qualification visits only its bounded 18000 pixels and does no container work.");
+            var coloredEvidence = (SourceStyleEvidence?[])body.Clone();
+            coloredEvidence[0] = new SourceStyleEvidence(LetterHeight: 20,
+                Fill: new Paint(new[] { Colors.Blue, Colors.Cyan }, 90));
+            var coloredBand = overlay.PrepareCaptionStylesAsync(Frame(bandPixels), bandRegions, targets, coloredEvidence, profile, default).GetAwaiter().GetResult();
+            Require(coloredBand.Profiles[0].Foreground == Color.FromRgb(255, 230, 30)
+                && coloredBand.Profiles[0].Gradient == (Color.FromRgb(255, 230, 30), Color.FromRgb(255, 205, 50)),
+                "A display band's sampled ink and highlight take precedence over an unrelated measured fill midpoint.");
+            var renderBand = bandRegions[0] with { TextCompleteness = SourceCompleteness.Complete,
+                MembershipEvidence = PassageMembershipEvidence.SourceAnnotation, MembershipConfidence = PassageMembershipConfidence.Confirmed };
+            overlay.RenderPrepared(new Rectangle(0, 0, width, height), new[] { renderBand }, new[] { "คำ" },
+                SubtitleStyle.Overwrite, new SourceStyleEvidence?[] { null }, 6, Frame(bandPixels),
+                japaneseToThai: true, captionStyle: profile);
+            var bandText = ((Canvas)overlay.Content).Children.OfType<Border>()
+                .Where(border => border.Uid == "caption-display").Select(border => (TextBlock)border.Child).Single();
+            Require(bandText.Foreground is LinearGradientBrush { GradientStops.Count: 2 } bandFill
+                && bandFill.GradientStops[0].Color == Color.FromRgb(255, 230, 30)
+                && bandFill.GradientStops[1].Color == Color.FromRgb(255, 205, 50),
+                "A rendered display band with no prepared evidence retains its sampled yellow ink and highlight.");
+            var crowded = Enumerable.Range(1, 58).Select(offset => renderBand with {
+                Bounds = new Rectangle(60 + offset, 40, 300, 60) }).Append(renderBand).ToArray();
+            var crowdedTargets = Enumerable.Repeat("คำ", crowded.Length).ToArray();
+            var crowdedEvidence = Enumerable.Repeat<SourceStyleEvidence?>(new SourceStyleEvidence(LetterHeight: 20), crowded.Length).ToArray();
+            var crowdedFrame = Frame(bandPixels);
+            var budgeted = overlay.PrepareCaptionStylesAsync(crowdedFrame, crowded, crowdedTargets, crowdedEvidence, profile, default).GetAwaiter().GetResult();
+            Require(overlay.StyleRoleBandPixels == 1_044_000 && budgeted.Evidence[^1]?.RoleCue != "display-band",
+                "Fifty-eight 18000px scans exhaust the band budget before the final source.");
+            var finalStyle = new PreparedCaptionStyles(new[] { budgeted.Evidence[^1] }, new[] { budgeted.Profiles[^1] },
+                new[] { budgeted.Notes[^1] }, new[] { budgeted.Hierarchies[^1] }, new[] { "คำ" });
+            overlay.RenderPrepared(new Rectangle(0, 0, width, height), new[] { renderBand }, new[] { "คำ" },
+                SubtitleStyle.Overwrite, new[] { crowdedEvidence[^1] }, 6, crowdedFrame,
+                japaneseToThai: true, captionStyle: profile, preparedCaptions: finalStyle);
+            var deferredBand = ((Canvas)overlay.Content).Children.OfType<Border>()
+                .Where(border => border.Uid == "caption-display").Select(border => (TextBlock)border.Child).Single();
+            Require(deferredBand.Foreground is LinearGradientBrush { GradientStops.Count: 2 } deferredFill
+                && deferredFill.GradientStops[0].Color == Color.FromRgb(255, 230, 30)
+                && deferredFill.GradientStops[1].Color == Color.FromRgb(255, 205, 50),
+                "A display band deferred by the preparation budget still renders its sampled ink and highlight.");
+            if (bandOnly) return;
 
             var fullRegions = new TextRegion[256];
             var fullEvidence = new SourceStyleEvidence?[256];

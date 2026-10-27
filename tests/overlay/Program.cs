@@ -682,6 +682,7 @@ internal static partial class Program
     {
         SetProcessDpiAwarenessContext(new nint(-4));
         ThaiFontChecks.Run();
+        if (args.Contains("--check-u67-paint")) { CheckLayeredReadability(); CheckPreparedRoleCues(bandOnly: true); return; }
         if (args.Contains("--check-fonts")) return;
         if (args.Contains("--check-index-protection")) { CheckIndexProtection(); return; }
         CheckLatin();
@@ -705,6 +706,7 @@ internal static partial class Program
         if (args.Contains("--check-ownership")) return;
         CheckPreparedRoleCues();
         if (args.Contains("--check-role-cues")) return;
+        CheckLayeredReadability();
         CheckVisibilityCommit();
         CheckCaptionReveal();
         CheckLargeMaskGradient();
@@ -1085,6 +1087,52 @@ internal static partial class Program
         }
         finally { overlay.Close(); }
         Console.WriteLine("Colored manga overwrite rendering passed.");
+    }
+
+    private static void CheckLayeredReadability()
+    {
+        const int width = 600, height = 300;
+        var overlay = new SubtitleOverlay();
+        try
+        {
+            foreach (var (ground, role, initial, expected) in new[] {
+                (Colors.Black, CaptionRole.Dialogue, Colors.Black, Colors.White),
+                (Colors.White, CaptionRole.Emphasis, Colors.White, Colors.Black) })
+            {
+                var pixels = new byte[width * height * 4];
+                for (int at = 0; at < pixels.Length; at += 4)
+                { pixels[at] = ground.B; pixels[at + 1] = ground.G; pixels[at + 2] = ground.R; pixels[at + 3] = 255; }
+                var frame = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, pixels, width * 4);
+                frame.Freeze();
+                var regions = new[] { new TextRegion("見出し", new Drawing.Rectangle(250, 110, 100, 60),
+                    TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation,
+                    MembershipConfidence: PassageMembershipConfidence.Confirmed) };
+                var targets = new[] { "คำแปล" };
+                var evidence = new SourceStyleEvidence?[] { new(Role: LetteringRole.Title) };
+                var selected = CaptionStyles.Resolve(new CaptionStyleOptions(role), new[] { "Leelawadee UI" })
+                    with { AutoStyling = true, Foreground = initial };
+                var resolved = CaptionStyles.FromSource(selected, evidence[0]);
+                var prepared = new PreparedCaptionStyles(evidence, new[] { resolved }, new[] { "body" },
+                    new[] { CaptionHierarchy.Body }, targets);
+                overlay.RenderPrepared(new Drawing.Rectangle(0, 0, width, height), regions, targets,
+                    SubtitleStyle.Overwrite, evidence, 6, frame, japaneseToThai: true,
+                    captionStyle: selected, preparedCaptions: prepared);
+                overlay.UpdateLayout();
+                var caption = ((Canvas)overlay.Content).Children.OfType<Border>()
+                    .Where(border => border.Child is OutlinedTextBlock).Select(border => (OutlinedTextBlock)border.Child).Single();
+                var layers = Enumerable.Range(0, VisualTreeHelper.GetChildrenCount(caption))
+                    .Select(index => VisualTreeHelper.GetChild(caption, index)).OfType<ContainerVisual>().Single();
+                var fills = Enumerable.Range(0, VisualTreeHelper.GetChildrenCount(layers))
+                    .Select(index => VisualTreeHelper.GetChild(layers, index)).OfType<DrawingVisual>()
+                    .SelectMany(visual => visual.Drawing.Children.OfType<GeometryDrawing>())
+                    .Select(drawing => drawing.Brush).OfType<SolidColorBrush>();
+                Require(caption.Foreground is SolidColorBrush actual && actual.Color == expected
+                    && caption.Paint is { Start: var painted } && painted == expected
+                    && fills.Any(fill => fill.Color == expected),
+                    $"Layered {role} on {ground} must paint literal {expected}: foreground={caption.Foreground}, paint={caption.Paint?.Start}, drawn={string.Join(',', fills.Select(fill => fill.Color))}.");
+            }
+        }
+        finally { overlay.Close(); }
     }
 
     private static void CheckLargeMaskGradient()
