@@ -913,16 +913,20 @@ public sealed class SubtitleOverlay : Window
                         {
                             linePatches[i] = (original, clean, excluded, crop);
                             var inks = new List<Color>();
+                            var lineRidges = new List<double?>();
                             foreach (var line in lines)
                             {
                                 var bounds = line.Bounds; bounds.Offset(regions[i].Bounds.Location);
-                                if (!crop.Contains(bounds)) continue;
+                                if (!crop.Contains(bounds)) { lineRidges.Add(null); continue; }
                                 bounds.Offset(-crop.X, -crop.Y);
-                                SourceStyleMeasurements.MeasureLineWeight(original, clean, sampledWidth, sampledHeight,
-                                    bounds, line.Vertical, out var lineInk, token, excluded);
+                                lineRidges.Add(SourceStyleMeasurements.MeasureLineWeight(original, clean, sampledWidth, sampledHeight,
+                                    bounds, line.Vertical, out var lineInk, token, excluded,
+                                    System.Globalization.StringInfo.ParseCombiningCharacters(line.Text).Length));
                                 if (lineInk is { } ink) inks.Add(ink);
                             }
                             if (inks.Count > 0 && inks.All(ink => SourceStyleMeasurements.DeltaE(ink, inks[0]) < 12)) lineInks[i] = inks[0];
+                            patched[i] = (patched[i] ?? SourceStyleEvidence.Unknown) with { LineRidgeRatios = lineRidges.ToArray(),
+                                LineRidgeLineSizes = lines.Select(line => (double)(line.Vertical ? line.Bounds.Width : line.Bounds.Height)).ToArray() };
                         }
                         if (style is null)
                         {
@@ -991,13 +995,14 @@ public sealed class SubtitleOverlay : Window
                 {
                     if (string.IsNullOrWhiteSpace(targets[i])) continue;
                     var key = (regions[i].Bounds, regions[i].ContentRevision, targets[i], selected);
-                    if (page[i]?.PatchEvidence == true) { preparation.Matches.Remove(key); continue; }
+                    if (page[i]?.PatchEvidence == true || page[i]?.LineRidgeRatios is not null) { preparation.Matches.Remove(key); continue; }
                     if (preparation.Matches.TryGetValue(key, out var cached)) heldProfiles[i] = cached;
                     else if (retainedRegions is not null && retained is not null)
                         for (int prior = 0; prior < retainedRegions.Count; prior++)
                             if (regions[i].Bounds == retainedRegions[prior].Bounds
                                 && regions[i].ContentRevision == retainedRegions[prior].ContentRevision
-                                && targets[i] == retained.Targets[prior] && retained.Evidence[prior]?.PatchEvidence != true)
+                                && targets[i] == retained.Targets[prior] && retained.Evidence[prior]?.PatchEvidence != true
+                                && retained.Evidence[prior]?.LineRidgeRatios is null)
                             { heldProfiles[i] = retained.Profiles[prior]; break; }
                 }
                 double scale = frame is null ? 1 : 96 / frame.DpiY;

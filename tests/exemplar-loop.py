@@ -94,7 +94,7 @@ def target_diagnostics(data, box):
             cleaningMaskKind=outcome.get('maskKind', region.get('maskKind')),
             ownershipReason=region.get('ownershipReason'),
             measuredWeightClass=measured.get('weightClass'), weightSource=measured.get('weightSource'),
-            strokeEm=measured.get('strokeEm'),
+            strokeEm=measured.get('strokeEm'), lineRidgeRatios=measured.get('lineRidgeRatios'),
             face=[c.get('typeface') for c in related] or None,
             colorRuns=outcome.get('colorRuns', region.get('colorRuns')),
             ocrText=region.get('recognizedText'), thai=region.get('translation'),
@@ -150,9 +150,11 @@ def self_check():
     item = target_diagnostics(data, box)[0]
     assert item['maskKind'] == 'rect' and item['measuredWeightClass'] is None and item['colorRuns'] is None
     data['regions'][0].update(ownershipKind='ink', ownershipReason='ownership:layers;ink:accepted',
-                              measuredStyle={'weightClass': 'Thin', 'weightSource': 'ink', 'strokeEm': .04})
+                              measuredStyle={'weightClass': 'Thin', 'weightSource': 'ink', 'strokeEm': .04,
+                                             'lineRidgeRatios': [.05, None]})
     item = target_diagnostics(data, box)[0]
     assert (item['maskKind'], item['measuredWeightClass'], item['weightSource'], item['strokeEm']) == ('ink', 'Thin', 'ink', .04)
+    assert item['lineRidgeRatios'] == [.05, None]
     assert item['ocrText'] == 'ja' and item['thai'] == 'th' and item['face'] == ['Test']
     data['regions'][0].update(titleSubstitution={'from': 'bad', 'to': 'ja'}, recognitionScore=-3.7,
                               titleUnreadable=False)

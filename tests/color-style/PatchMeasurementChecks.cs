@@ -6,22 +6,38 @@ internal static partial class Program
 {
     private static void CheckPatchMeasurements()
     {
-        double? LineWeight(int stroke, bool vertical = false, bool unchanged = false)
+        double? LineWeight(int stroke, bool vertical = false, bool unchanged = false, bool art = false,
+            bool cropEdge = false, bool tallArt = false)
         {
             const int width = 152, height = 152;
             var source = new byte[width * height * 4]; Array.Fill(source, (byte)255);
             var clean = (byte[])source.Clone();
-            var line = vertical ? new System.Drawing.Rectangle(20, 10, 40, 120) : new System.Drawing.Rectangle(10, 20, 120, 40);
+            var line = vertical ? new System.Drawing.Rectangle(20, 10, 40, 120)
+                : new System.Drawing.Rectangle(cropEdge ? 0 : 10, 20, 120, tallArt ? 80 : 40);
             for (int glyph = 0; glyph < 4; glyph++)
                 for (int along = 0; along < 20; along++)
                     for (int across = 0; across < stroke; across++)
                     {
-                        int x = vertical ? line.X + 10 + across : line.X + glyph * 28 + along;
-                        int y = vertical ? line.Y + glyph * 28 + along : line.Y + 10 + across;
+                        int x = vertical ? line.X + 10 + across : line.X + 2 + glyph * 28 + along;
+                        int y = vertical ? line.Y + 2 + glyph * 28 + along : line.Y + 10 + across;
                         SetMeasuredPixel(source, y * width + x, Colors.Black);
                         if (unchanged) SetMeasuredPixel(clean, y * width + x, Colors.Black);
                     }
-            var weight = SourceStyleMeasurements.MeasureLineWeight(source, clean, width, height, line, vertical, out var baseInk);
+            if (art && !vertical)
+            {
+                for (int y = line.Top; y < line.Top + 6; y++) for (int x = line.Left + 5; x < line.Right - 5; x++)
+                    SetMeasuredPixel(source, y * width + x, Colors.Black);
+                for (int y = line.Bottom - 10; y < line.Bottom - 2; y++) for (int x = line.Left + 15; x < line.Right - 15; x++)
+                    SetMeasuredPixel(source, y * width + x, Colors.Black);
+            }
+            if (cropEdge)
+                for (int y = line.Top; y < line.Bottom; y++) SetMeasuredPixel(source, y * width + line.Left, Colors.Black);
+            if (tallArt)
+                for (int glyph = 0; glyph < 4; glyph++)
+                    for (int y = line.Top + 1; y < line.Top + 61; y++)
+                        for (int x = line.Left + 24 + glyph * 28; x < line.Left + 28 + glyph * 28; x++)
+                            SetMeasuredPixel(source, y * width + x, Colors.Black);
+            var weight = SourceStyleMeasurements.MeasureLineWeight(source, clean, width, height, line, vertical, out var baseInk, characterCount: 4);
             Require(unchanged ? baseInk is null : baseInk == Colors.Black, "The dark patch cluster supplies the line's base ink only when cleaning changed it.");
             return weight;
         }
@@ -34,6 +50,14 @@ internal static partial class Program
             "Vertical lines use width for their em scale.");
         Require(LineWeight(3, unchanged: true) is null,
             "Unchanged dark artwork is not evidence removed by cleaning.");
+        Require(LineWeight(3, art: true) is { } cleanWeight && LineWeight(3) is { } baseline
+            && Math.Abs(cleanWeight - baseline) < .001,
+            "Edge-touching and oversized changed artwork cannot change the lettering ridge estimate.");
+        Require(LineWeight(3, cropEdge: true) is { } edgeWeight && LineWeight(3) is { } interiorWeight
+            && Math.Abs(edgeWeight - interiorWeight) < .001,
+            "A line at the crop edge retains interior lettering while discarding edge-connected art.");
+        Require(LineWeight(3, tallArt: true) is { } tallWeight && Math.Abs(tallWeight - 3d / 80) < .01,
+            "Components much taller than a character cell cannot dominate the line ridge estimate.");
         {
             const int width = 48, height = 48;
             var source = new byte[width * height * 4]; Array.Fill(source, (byte)255);

@@ -31,7 +31,7 @@ internal sealed record SourceStyleEvidence(Color? Foreground = null, Color? Outl
     string[]? UnknownReasons = null, int SampleStride = 1, string? RoleCue = null,
     bool WeightIsRelative = false, bool GlyphOwnership = false, FaceVector? FaceVector = null, bool ScaleIsEstimate = false,
     double? StrokeEm = null, WeightClass? WeightClass = null, string? WeightSource = null, bool PatchEvidence = false,
-    SourceAccent[]? Accents = null)
+    SourceAccent[]? Accents = null, double?[]? LineRidgeRatios = null, double[]? LineRidgeLineSizes = null)
 {
     internal SourceStyleConfidence GradientConfidence => ForegroundGradient is null ? SourceStyleConfidence.Unknown : SourceStyleConfidence.Qualified;
     internal SourceStyleConfidence ForegroundConfidence => Foreground is null ? SourceStyleConfidence.Unknown : SourceStyleConfidence.Qualified;

@@ -85,7 +85,8 @@ internal static class SourceStyleMeasurements
 
     // A line box supplies the em scale; the dark cluster samples strokes without claiming the surrounding artwork.
     internal static double? MeasureLineWeight(byte[] source, byte[] clean, int width, int height,
-        System.Drawing.Rectangle line, bool vertical, out Color? baseInk, CancellationToken token = default, bool[]? excluded = null)
+        System.Drawing.Rectangle line, bool vertical, out Color? baseInk, CancellationToken token = default, bool[]? excluded = null,
+        int characterCount = 0)
     {
         baseInk = null;
         long area = (long)width * height;
@@ -93,26 +94,51 @@ internal static class SourceStyleMeasurements
             || clean.LongLength != area * 4 || excluded is not null && excluded.LongLength != area || line.Width < 3 || line.Height < 3
             || !(new System.Drawing.Rectangle(0, 0, width, height)).Contains(line)) return null;
         var candidates = new List<int>();
-        for (int y = Math.Max(1, line.Top); y < Math.Min(height - 1, line.Bottom); y++)
+        var inkCandidates = new List<int>();
+        bool unusableBoundary = false;
+        for (int y = line.Top; y < line.Bottom; y++)
         {
             token.ThrowIfCancellationRequested();
-            for (int x = Math.Max(1, line.Left); x < Math.Min(width - 1, line.Right); x++)
+            for (int x = line.Left; x < line.Right; x++)
             {
                 int i = y * width + x;
                 if (excluded?[i] == true) continue;
-                if (source[i * 4 + 3] != 255 || clean[i * 4 + 3] != 255) return null;
+                bool boundary = x == 0 || y == 0 || x == width - 1 || y == height - 1;
+                if (source[i * 4 + 3] != 255 || clean[i * 4 + 3] != 255)
+                {
+                    if (!boundary) return null;
+                    unusableBoundary = true;
+                    continue;
+                }
                 Color color = At(source, i);
-                if (Lab(color).L < 35 && DeltaE(color, At(clean, i)) >= 20) candidates.Add(i);
+                if (Lab(color).L < 35 && DeltaE(color, At(clean, i)) >= 20)
+                {
+                    candidates.Add(i);
+                    if (!boundary) inkCandidates.Add(i);
+                }
             }
         }
-        if (candidates.Count < 30 || candidates.Count > line.Width * line.Height * .5) return null;
-        var mode = candidates.GroupBy(i => { var c = At(source, i); return (c.R >> 4, c.G >> 4, c.B >> 4); })
+        if (inkCandidates.Count < 30 || inkCandidates.Count > line.Width * line.Height * .5) return null;
+        var mode = inkCandidates.GroupBy(i => { var c = At(source, i); return (c.R >> 4, c.G >> 4, c.B >> 4); })
             .OrderByDescending(group => group.Count()).First();
         if (mode.Count() < 20) return null;
         Color ink = MedianColor(mode.Select(i => At(source, i)));
         baseInk = ink;
         var mask = new bool[(int)area];
         foreach (int i in candidates) if (DeltaE(At(source, i), ink) <= 12) mask[i] = true;
+        if (unusableBoundary || characterCount < 2 || characterCount > 128) return null;
+        double cell = (vertical ? line.Height : line.Width) / (double)characterCount;
+        var components = Components(mask, width, height, token).Where(component =>
+            component.Bounds.Left > line.Left && component.Bounds.Top > line.Top
+            && component.Bounds.Right < line.Right && component.Bounds.Bottom < line.Bottom
+            && component.Bounds.Width <= cell * 1.5 && component.Bounds.Height <= cell * 1.5).ToArray();
+        if (components.Length < 3) return null;
+        int largest = components.Max(component => component.Pixels.Length);
+        var lettering = components.Where(component => component.Pixels.Length >= largest / 5d).ToArray();
+        if (lettering.Length < 3) return null;
+        Array.Clear(mask);
+        foreach (var component in lettering)
+            foreach (int index in component.Pixels) mask[index] = true;
         var distance = Distance(mask, width, height, token);
         var skeleton = Thin(mask, width, height, token);
         var widths = RidgeWidths(distance, skeleton, width, height);

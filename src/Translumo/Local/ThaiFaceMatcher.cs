@@ -20,6 +20,9 @@ internal static class ThaiFaceMatcher
     {
         if (!selected.AutoStyling) return selected;
         var role = source?.Role ?? LetteringRole.Body;
+        int? lineWeight = role is LetteringRole.Display or LetteringRole.Heading or LetteringRole.Title or LetteringRole.Credit or LetteringRole.Banner
+            && source?.StrokeEm is null && source?.LineRidgeRatios is { } ratios && source.LineRidgeLineSizes is { } sizes
+            ? LineRidgeWeight(ratios, sizes) : null;
         (ThaiFace? Face, double Distance) best = default;
         (ThaiFace? Face, double Distance) runner = default;
         if (selected.TypefaceExplicit)
@@ -106,6 +109,7 @@ internal static class ThaiFaceMatcher
                     || (source?.LetterHeight ?? 0) * scale < offered.MinimumPixelSize
                     || source?.StrokeEm is null && (source?.LetterHeight ?? 0) * scale < 18)) continue;
                 double error = selected.WeightExplicit ? Math.Abs(offered.Weight - selected.Weight.ToOpenTypeWeight())
+                    : lineWeight is { } calibrated ? Math.Abs(offered.Weight - calibrated)
                     : source?.StrokeEm is double stroke && stroke > 0 && ThaiFonts.CrossScriptFactor is double factor && factor > 0
                         && offered.StrokeEm is double measured && measured > 0
                         ? Math.Abs(Math.Log(measured / (stroke * factor)))
@@ -134,6 +138,21 @@ internal static class ThaiFaceMatcher
                     best.Face?.Family, best.Face is null ? null : best.Distance,
                     runner.Face is null ? null : runner.Distance - best.Distance, chosenFace?.StrokeEm, gap) };
         }
+    }
+
+    internal static int? LineRidgeWeight(double?[] ratios, double[] sizes)
+    {
+        // shortcut: calibration covers 39–49 px line boxes; expand it before selecting weights outside that range.
+        if (ratios.Length < 2 || ratios.Length != sizes.Length || sizes.Any(size => !double.IsFinite(size) || size < 39 || size > 49)
+            || ratios.Any(ratio => ratio is null || !double.IsFinite(ratio.Value) || ratio <= 0)) return null;
+        var values = ratios.Select(value => value!.Value).ToArray();
+        double mean = values.Average();
+        if ((values.Max() - values.Min()) / mean > .20) return null;
+        var classes = new[] { (Weight: 300, At39: 1.0, At49: 1.0), (Weight: 400, At39: 2.0, At49: 2.0),
+            (Weight: 700, At39: Math.Sqrt(8), At49: 3.0) };
+        return classes.OrderBy(candidate => Math.Abs(mean - sizes.Select(size =>
+            (candidate.At39 + (candidate.At49 - candidate.At39) * (size - 39) / 10) / size).Average()))
+            .First().Weight;
     }
 
     internal static bool WeightGap(SourceStyleEvidence? source, ThaiFace? face)
