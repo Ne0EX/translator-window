@@ -52,6 +52,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
     public ReadingSessionOptions Reading { get; }
     // QA-only sink: absent in the product settings, no diagnostic arrays retained in regions.
     internal Action<string>? CleaningDiagnostics { get; set; }
+    internal Func<IReadOnlyList<string>>? TitleCandidates { get; set; }
     internal TimeSpan ShutdownDeadline { get; init; } = TimeSpan.FromSeconds(10);
     internal TimeSpan InpaintDeadline { get; init; } = TimeSpan.FromSeconds(8);
     public WorkerShutdown? Shutdown { get; private set; }
@@ -453,7 +454,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
         }
     }
 
-    private static ComicRequest EncodeComicRequest(Bitmap bitmap, string language,
+    private ComicRequest EncodeComicRequest(Bitmap bitmap, string language,
         IReadOnlyList<TextRegion> knownRegions, bool progressive, bool warm = false, bool inpaint = false,
         bool inpaintOnly = false, bool ownership = false, bool cleaningMasks = false,
         IReadOnlyList<Rectangle>? protectedRegions = null, bool cleaningDiagnostics = false, Rectangle[]? readingScope = null,
@@ -495,6 +496,8 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                 textCompleteness = region.TextCompleteness.ToString(), containerCompleteness = region.ContainerCompleteness.ToString(),
                 membershipEvidence = region.MembershipEvidence.ToString(), membershipConfidence = region.MembershipConfidence.ToString(),
                 sourceAssociationId = region.SourceAssociationId, stripOnly = region.StripOnly,
+                titleSubstitution = region.TitleSubstitution is { } title ? new { from = title.From, to = title.To, score = title.Score, beamScore = title.BeamScore, source = title.Source } : null,
+                titleUnreadable = region.TitleUnreadable, recognitionScore = region.RecognitionScore,
                 sourceEvidenceBounds = region.SourceEvidenceBounds is { } proof
                     ? new[] { Math.Max(0, proof.X), Math.Max(0, proof.Y), Math.Min(bitmap.Width, proof.Right) - Math.Max(0, proof.X), Math.Min(bitmap.Height, proof.Bottom) - Math.Max(0, proof.Y) } : null }).ToArray();
             var mapping = new { name, width = bitmap.Width, height = bitmap.Height, stride, length,
@@ -502,6 +505,8 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
             object shape = warm ? new { mapping, language, known, warm = true }
                 : progressive ? new { mapping, language, known, progress = true } : new { mapping, language, known };
             var body = JsonSerializer.SerializeToNode(shape)!.AsObject();
+            if (!inpaintOnly && TitleCandidates?.Invoke() is { } titleCandidates)
+                body["titleCandidates"] = JsonSerializer.SerializeToNode(titleCandidates.Where(value => value is { Length: >= 2 and <= 24 }).Distinct(StringComparer.Ordinal).Take(8).ToArray());
             // The session asked the worker to rebuild the art under lettering over art.
             if (inpaint) body["inpaint"] = true;
             if (inpaintOnly) body["inpaintOnly"] = true;
@@ -637,6 +642,8 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                         cover = new RegionCover(cover.Parts.Select(part => part with { CleaningMaskRef = reference }).ToArray());
                     }
                     detected[index] = detected[index] with { Text = text, Cover = cover,
+                        TitleSubstitution = ParseTitleSubstitution(item, text),
+                        TitleUnreadable = ParseTitleUnreadable(item), RecognitionScore = ParseRecognitionScore(item),
                         OwnershipReason = OwnershipReason(item) ?? detected[index].OwnershipReason,
                         Ownership = Ownership(item, detected[index]) ?? detected[index].Ownership,
                         StyleSupport = Support(item, detected[index]) ?? detected[index].StyleSupport };
@@ -653,6 +660,38 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
     {
         if (!item.TryGetProperty("ownershipReason", out var reason) || reason.ValueKind == JsonValueKind.Null) return null;
         return reason.ValueKind == JsonValueKind.String && reason.GetString() is { Length: <= 128 } value ? value : null;
+    }
+
+    internal static TitleSubstitution? ParseTitleSubstitution(JsonElement item, string text)
+    {
+        if (!item.TryGetProperty("titleSubstitution", out var value) || value.ValueKind == JsonValueKind.Null) return null;
+        if (value.ValueKind != JsonValueKind.Object
+            || !value.TryGetProperty("from", out var from) || from.ValueKind != JsonValueKind.String
+            || !value.TryGetProperty("to", out var to) || to.ValueKind != JsonValueKind.String
+            || !value.TryGetProperty("source", out var source) || source.ValueKind != JsonValueKind.String
+            || !value.TryGetProperty("score", out var score) || !score.TryGetDouble(out double scoreValue) || !double.IsFinite(scoreValue)
+            || !value.TryGetProperty("beamScore", out var beam) || !beam.TryGetDouble(out double beamValue) || !double.IsFinite(beamValue)
+            || from.GetString() is not { Length: >= 2 and <= 24 } oldText
+            || to.GetString() is not { Length: >= 2 and <= 24 } newText || newText != text
+            || source.GetString() is not { Length: >= 1 and <= 128 } origin)
+            throw new InvalidOperationException("Invalid title substitution evidence.");
+        return new(oldText, newText, scoreValue, beamValue, origin);
+    }
+
+    internal static bool ParseTitleUnreadable(JsonElement item)
+    {
+        if (!item.TryGetProperty("titleUnreadable", out var value)) return false;
+        if (value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            throw new InvalidOperationException("Invalid title unreadable evidence.");
+        return value.GetBoolean();
+    }
+
+    internal static double? ParseRecognitionScore(JsonElement item)
+    {
+        if (!item.TryGetProperty("recognitionScore", out var value) || value.ValueKind == JsonValueKind.Null) return null;
+        if (!value.TryGetDouble(out double score) || !double.IsFinite(score))
+            throw new InvalidOperationException("Invalid recognition score.");
+        return score;
     }
 
     private static TextRegion ParseProgressRegion(JsonElement item, Size image, bool requireVertical)
@@ -734,7 +773,8 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
             Evidence<SourceCompleteness>("textCompleteness"), Evidence<SourceCompleteness>("containerCompleteness"),
             Evidence<PassageMembershipEvidence>("membershipEvidence"), Evidence<PassageMembershipConfidence>("membershipConfidence"),
             association, evidenceBounds) { Cover = ParseCover(item, bounds, image, null), StripOnly = stripOnly,
-                OwnershipReason = OwnershipReason(item) };
+                OwnershipReason = OwnershipReason(item), TitleSubstitution = ParseTitleSubstitution(item, text),
+                TitleUnreadable = ParseTitleUnreadable(item), RecognitionScore = ParseRecognitionScore(item) };
     }
 
     // Progress (art null) only says whether a patch is needed; a final reply must end each needed patch delivered or
@@ -800,6 +840,8 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                 || final.MembershipEvidence != detected[index].MembershipEvidence || final.MembershipConfidence != detected[index].MembershipConfidence
                 || final.SourceAssociationId != detected[index].SourceAssociationId || final.SourceEvidenceBounds != detected[index].SourceEvidenceBounds
                 || final.StripOnly != detected[index].StripOnly
+                || final.TitleSubstitution != detected[index].TitleSubstitution
+                || final.TitleUnreadable != detected[index].TitleUnreadable || final.RecognitionScore != detected[index].RecognitionScore
                 || !final.Cover.Parts.Select(part => part.Lettering).SequenceEqual(detected[index].Cover.Parts.Select(part => part.Lettering))
                 || recognized[index] != finalRecognized
                 || recognized[index] && final.Text != detected[index].Text)

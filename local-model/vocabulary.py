@@ -15,6 +15,7 @@ SERIES = Path(__file__).with_name('series.json')
 _entries = None
 _digest = None
 _series = None
+_series_titles = None
 
 
 def _entry(fields):
@@ -27,11 +28,18 @@ def _entry(fields):
 
 def series_entries(tag):
     """The session's series term sheet (names, the series' own vocabulary); empty for an unknown series."""
-    global _series
+    global _series, _series_titles
     if _series is None:
         profiles = json.loads(SERIES.read_text(encoding='utf-8')) if SERIES.is_file() else []
-        _series = {profile['tag']: [entry for entry in map(_entry, profile.get('vocabulary', [])) if entry]
-                   for profile in profiles}
+        sheets = {profile['tag']: [entry for entry in map(_entry, profile.get('vocabulary', [])) if entry]
+                  for profile in profiles}
+        titles = {}
+        for profile in profiles:
+            title = profile.get('match')
+            entries = [entry for entry in sheets[profile['tag']] if entry[0] == title and entry[2] is None]
+            if len(entries) == 1 and re.escape(title) == title:
+                titles[profile['tag']] = (title, entries[0][1])
+        _series_titles, _series = titles, sheets
     return _series.get(tag or '', [])
 
 
@@ -86,7 +94,11 @@ _THAI = '฀-๿'
 def edit(thai, source='', context='', series=None):
     """Editor pass: enforce the term sheet where the model ignored it, drop Thai's non-existent sentence-final
     period, and space a ?/! before the next sentence."""
-    wrongs = {term: (preferred, wrong) for term, preferred, _, wrong in _sheet(series)}
+    sheet = _sheet(series)
+    title = _series_titles.get(series or '')
+    if thai.strip() and title is not None and source == title[0]:
+        return title[1]
+    wrongs = {term: (preferred, wrong) for term, preferred, _, wrong in sheet}
     for term, preferred in matches(source, context, series) if source else []:
         aliases = wrongs[term][1]
         if aliases:
@@ -131,6 +143,13 @@ def self_check():
     assert edit('ฉันไม่รู้ครับ!', 'あたし知らないわよ!') == 'ฉันไม่รู้!' and edit('ไปนะครับ', '行くのよ!') == 'ไปนะ'
     assert edit('ผมไม่รู้ครับ', '僕は知らない') == 'ผมไม่รู้ครับ', 'a male speaker keeps his particles'
     assert ('レン', 'เรน') in matches('レンは?', series='zarame-no-koi') and not matches('レンは?'), 'series names stay in their series'
+    title, preferred = 'まだ君を見上げてる', 'ยังคงเงยหน้ามองเธออยู่'
+    assert edit('ผิด', title, series='mada-kimi-wo-miageteru') == preferred
+    assert edit('ผิด', title, series='zarame-no-koi') == 'ผิด'
+    assert edit('ผิด', title) == 'ผิด' and edit('ผิด', title + '続き', series='mada-kimi-wo-miageteru') == 'ผิด'
+    assert edit('ผิด', title + '続き') == 'ผิด'
+    assert edit('ผิด', '啓太', series='mada-kimi-wo-miageteru') == 'ผิด'
+    assert edit('', title, series='mada-kimi-wo-miageteru') == ''
 
 
 

@@ -828,6 +828,7 @@ public sealed class LiveTranslationSession
                 regions = accepted.Regions.Select((region, index) => new {
                     id = index.ToString(), bounds = new[] { region.Bounds.X, region.Bounds.Y, region.Bounds.Width, region.Bounds.Height },
                     recognizedText = region.Text, translation = accepted.Translations[index],
+                    titleSubstitution = region.TitleSubstitution, titleUnreadable = region.TitleUnreadable, recognitionScore = region.RecognitionScore,
                     latinDisposition = region.LatinDisposition,
                     cleaning = region.Cover.Parts.Select(part => part.Cleaning).ToArray(),
                     passageId = region.PassageId, passageOrder = region.PassageOrder, passageCount = region.PassageCount,
@@ -849,7 +850,7 @@ public sealed class LiveTranslationSession
                     displayFit = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].DisplayFit : null,
                     placementOutcome = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].Placement : "unreviewed",
                     passageContext = contexts[index], semanticAccuracy = "unreviewed",
-                    groupingOutcome = region.KeepOriginal ? "latin-kept" : !ready[index] ? "unresolved-passage" : region.PassageId is null ? "independent"
+                    groupingOutcome = region.TitleUnreadable ? "title-unreadable" : region.KeepOriginal ? "latin-kept" : !ready[index] ? "unresolved-passage" : region.PassageId is null ? "independent"
                         : contexts[index].Length == 0 ? "incomplete-passage" : "ordered-passage"
                 }).ToArray(),
                 captions = borders.Select(border => {
@@ -1082,14 +1083,15 @@ public sealed class LiveTranslationSession
         return true;
     }
 
-    private static IReadOnlyList<CanonicalPassageResult> RemapCanonical(IReadOnlyList<CanonicalPassageResult>? prior, IReadOnlyList<TextRegion> regions)
+    private IReadOnlyList<CanonicalPassageResult> RemapCanonical(IReadOnlyList<CanonicalPassageResult>? prior, IReadOnlyList<TextRegion> regions)
     {
         if (prior is null) return Array.Empty<CanonicalPassageResult>();
         var result = new List<CanonicalPassageResult>();
         foreach (var binding in CanonicalPassages.Bind(regions, prior))
         {
             var old = prior.FirstOrDefault(passage => passage.AssociationId == binding.AssociationId
-                && passage.Translation.Source.SourceRevision == binding.Source.SourceRevision);
+                && passage.Translation.Source == binding.Source
+                && _translator.SeriesMatches(binding.Source, passage.Translation.Series));
             if (old is not null) result.Add(old with { RegionIndices = binding.RegionIndices, SourceOrders = binding.SourceOrders });
         }
         return result.ToArray();

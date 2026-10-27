@@ -42,6 +42,7 @@ internal static partial class Program
         try
         {
             _reading = args.Contains("--reading") ? ParseReading(Value(args, "--reading") ?? "") : null;
+            if (args.Contains("--title-verify-self-check")) { VerifyKeptTitle(); return 0; }
             if (args.Contains("--cleaning-replay-self-check")) { VerifyFrozenCleaningIdentity(); return 0; }
             if (Value(args, "--cleaning-replay") is { } cleaningInput) { RunCleaningReplay(args, cleaningInput); return 0; }
             if (Value(args, "--layout-bench") is { } savedViews) { RunLayoutBench(args, savedViews); return 0; }
@@ -392,6 +393,7 @@ internal static partial class Program
 
     private static void RunFixed(string fixturePath, string? diagnostics, bool performance, bool sourceScaleOnly)
     {
+        if (!sourceScaleOnly && !performance) VerifyKeptTitle();
         var suite = Read<ReplaySuite>(fixturePath);
         if (!sourceScaleOnly && !performance) VerifySizeContinuity();
         if (!sourceScaleOnly && !performance) VerifyReadingCombinations(diagnostics);
@@ -1971,6 +1973,7 @@ internal static partial class Program
         using var cancellation = new CancellationTokenSource(TimeSpan.FromMinutes(5));
         using var ownedOcr = sharedOcr is null ? CreateProcessingOcr(root) : null;
         var ocr = sharedOcr ?? ownedOcr!;
+        ocr.TitleCandidates = () => ReadingSeries.TitleCandidates(input.WindowTitle, Path.Combine(root, "local-model", "series.json"));
         ocr.CleaningDiagnostics = diagnostics is not null && ocr.Reading.Inpainting ? response => {
             Directory.CreateDirectory(diagnostics);
             File.WriteAllText(Path.Combine(diagnostics, input.Id + ".cleaning-worker.json"), response);
@@ -2054,7 +2057,8 @@ internal static partial class Program
             region.Cover.Parts.Select(part => new CoverPartFixture(Box.From(part.Core), Box.From(part.Lettering),
                 part.Patch.GetType().Name, part.Patch is PatchState.Missing missing ? missing.Reason.ToString() : null,
                 part.CleaningMaskRef, part.Cleaning)).ToArray(),
-            region.LatinDisposition, region.Ownership?.Kind, region.OwnershipReason)).ToArray();
+            region.LatinDisposition, region.Ownership?.Kind, region.OwnershipReason,
+            region.TitleUnreadable, region.TitleSubstitution, region.RecognitionScore)).ToArray();
         var fixture = new ReplayCase(input.Id, "complete-processing", bitmap.Width, bitmap.Height, input.Dpi,
             input.Zoom, input.SourceLanguage, input.TargetLanguage, "local-capture",
             processingRegions, Array.Empty<ContainerFixture>(), input.ProtectedArtwork,
@@ -2412,6 +2416,28 @@ internal static partial class Program
         finally { overlay.Close(); }
     }
 
+    private static void VerifyKeptTitle()
+    {
+        var region = new RegionFixture("title", new Box(0, 0, 1, 1), "見出し", "", TitleUnreadable: true);
+        var fixture = new ReplayCase("kept-title", "title", 1, 1, 96, 1, "ja", "th", "local-capture",
+            new[] { region }, Array.Empty<ContainerFixture>(), Array.Empty<ProtectedFixture>(), Array.Empty<PassageFixture>());
+        var image = BitmapSource.Create(1, 1, 96, 96, PixelFormats.Bgra32, null, new byte[4], 4);
+        var empty = new ReplayResult(Array.Empty<SceneItem>(), "", image, Array.Empty<CaptionOutcome>());
+        Verify(fixture, empty);
+        foreach (string kind in new[] { "caption", "cover" })
+        {
+            var item = new SceneItem(kind, region.Id, region.Bounds, "x", Array.Empty<string>(), "", "", 12, "", "", null);
+            bool rejected = false;
+            try { Verify(fixture, empty with { Items = new[] { item } }); }
+            catch (InvalidOperationException) { rejected = true; }
+            Require(rejected, $"A kept title must reject a {kind}.");
+        }
+        bool missingRejected = false;
+        try { Verify(fixture with { Regions = new[] { region with { TitleUnreadable = false } } }, empty); }
+        catch (InvalidOperationException) { missingRejected = true; }
+        Require(missingRejected, "A translated region must still require a caption.");
+    }
+
     private static void Verify(ReplayCase fixture, ReplayResult result)
     {
         if (fixture.Background == "bubble")
@@ -2438,7 +2464,7 @@ internal static partial class Program
             $"{fixture.Id}: caption layer escaped the captured view.");
         foreach (var region in fixture.Regions)
         {
-            if (region.LatinDisposition == "latin-kept")
+            if (region.LatinDisposition == "latin-kept" || region.TitleUnreadable)
             {
                 Require(!result.Items.Any(item => item.RegionId == region.Id && item.Kind is "caption" or "cover"),
                     $"{fixture.Id}/{region.Id}: kept source acquired a caption or cover.");
@@ -2798,7 +2824,8 @@ internal static partial class Program
         PassageMembershipEvidence MembershipEvidence = PassageMembershipEvidence.SourceAnnotation,
         PassageMembershipConfidence MembershipConfidence = PassageMembershipConfidence.Confirmed, string? SourceAssociationId = null, Box? SourceEvidenceBounds = null,
         CoverPartFixture[]? CoverParts = null, string? LatinDisposition = null,
-        string? OwnershipKind = null, string? OwnershipReason = null);
+        string? OwnershipKind = null, string? OwnershipReason = null, bool TitleUnreadable = false,
+        TitleSubstitution? TitleSubstitution = null, double? RecognitionScore = null);
     private static string? _coverOnlyPath;
     private sealed record CoverPartFixture(Box Core, Box Lettering, string PatchState, string? Failure,
         string? CleaningMaskRef = null, CleaningInfo? Cleaning = null);

@@ -1367,6 +1367,17 @@ internal static class Program
                 if (delivered.Add(passage.Translation.Source.SourceRevision)) await progress(passage);
             };
             var session = new LiveTranslationSession(new LocalTranslator(), overlay, _ => { });
+            var title = new TextRegion("title", new Rectangle(0, 0, 100, 40), TextCompleteness: SourceCompleteness.Complete,
+                MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed)
+                { TitleSubstitution = new TitleSubstitution("other", "title", -4, -5, "page") };
+            var binding = CanonicalPassages.Bind(new[] { title }).Single();
+            var translation = new CanonicalTranslation(binding.Source, "ja", "th", "config", "prompt", "glossary", "stop", "translated");
+            var retained = new[] { new CanonicalPassageResult(translation, binding.RegionIndices, binding.SourceOrders, binding.AssociationId) };
+            var remap = typeof(LiveTranslationSession).GetMethod("RemapCanonical", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            int Remapped(TextRegion region, CanonicalPassageResult[] prior) => ((IReadOnlyList<CanonicalPassageResult>)remap.Invoke(session, new object[] { prior, new[] { region } })!).Count;
+            Require(Remapped(title, retained) == 1 && Remapped(title with { TitleSubstitution = null }, retained) == 0
+                && Remapped(title, new[] { retained[0] with { Translation = translation with { Series = "different" } } }) == 0,
+                "Remapping must retain title proof and series identity.");
             var frameType = typeof(LiveTranslationSession).GetNestedType("TranslatedFrame", BindingFlags.NonPublic)!;
             void Record(object frame)
             {
@@ -2038,6 +2049,7 @@ namespace Translumo.Local
             return translations;
         }
         public static List<string[]> PassageBatches { get; } = new();
+        internal bool SeriesMatches(CanonicalSourcePassage passage, string? series) => series is null;
         public static Func<CanonicalPassageResult, Func<CanonicalPassageResult, Task>, Task>? DeliverPassage;
         private static Task Deliver(CanonicalPassageResult value, Func<CanonicalPassageResult, Task> progress)
             => DeliverPassage?.Invoke(value, progress) ?? progress(value);

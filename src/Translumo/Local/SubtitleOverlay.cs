@@ -3352,7 +3352,7 @@ public sealed class SubtitleOverlay : Window
             Outcomes = Enumerable.Range(0, regions.Count).Select(index => {
                 if (withheld.Contains(index)) return new CaptionOutcome("visible-source", "layout-failed",
                     MaskKind: FinalMaskKind(regions[index], measured[index]), MeasuredStyle: measured[index], FaceMatch: regionStyles[index].Match);
-                if (regions[index].KeepOriginal) return new CaptionOutcome("visible-source", "latin-kept", CoverReason: "latin-kept");
+                if (regions[index].KeepOriginal) return new CaptionOutcome("visible-source", regions[index].TitleUnreadable ? "title-unreadable" : "latin-kept", CoverReason: regions[index].TitleUnreadable ? "title-unreadable" : "latin-kept");
                 if (!translationReady[index]) return new CaptionOutcome("visible-source", allowMissingTranslations ? "pending" : "incomplete-source",
                     MaskKind: FinalMaskKind(regions[index], measured[index]), MeasuredStyle: measured[index], FaceMatch: regionStyles[index].Match);
                 // The leader carries the complete passage; this member is an explicit local-placement failure.

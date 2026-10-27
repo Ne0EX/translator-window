@@ -98,6 +98,9 @@ def target_diagnostics(data, box):
             face=[c.get('typeface') for c in related] or None,
             colorRuns=outcome.get('colorRuns', region.get('colorRuns')),
             ocrText=region.get('recognizedText'), thai=region.get('translation'),
+            titleSubstitution=region.get('titleSubstitution'),
+            recognitionScore=region.get('recognitionScore'),
+            titleUnreadable=region.get('titleUnreadable'),
             renderedWeight=[c.get('fontWeight') for c in related] or None))
     return result
 
@@ -151,6 +154,10 @@ def self_check():
     item = target_diagnostics(data, box)[0]
     assert (item['maskKind'], item['measuredWeightClass'], item['weightSource'], item['strokeEm']) == ('ink', 'Thin', 'ink', .04)
     assert item['ocrText'] == 'ja' and item['thai'] == 'th' and item['face'] == ['Test']
+    data['regions'][0].update(titleSubstitution={'from': 'bad', 'to': 'ja'}, recognitionScore=-3.7,
+                              titleUnreadable=False)
+    item = target_diagnostics(data, box)[0]
+    assert item['titleSubstitution']['to'] == 'ja' and item['recognitionScore'] == -3.7 and not item['titleUnreadable']
     assert target_diagnostics(data, {'x': 30, 'y': 30, 'width': 1, 'height': 1}) == []
     print('exemplar-loop self-check passed')
 

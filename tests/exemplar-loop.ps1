@@ -1,5 +1,6 @@
 ﻿param(
-    [Parameter(Mandatory = $true)][ValidateRange(1, 99)][int]$Pass
+    [Parameter(Mandatory = $true)][ValidateRange(1, 99)][int]$Pass,
+    [ValidateRange(1, 99)][int]$PreviousPass = 0
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -7,7 +8,8 @@ $repo = 'D:/Codingspace/translater-window'
 $qa = Join-Path $repo '.cache/implement-spec/qa'
 $evidence = 'C:/Users/magic/AppData/Local/Temp/claude/D--Codingspace-translater-window/ca549fa4-5735-435a-b827-04741068cc02/scratchpad/t18/t20'
 $out = Join-Path $evidence ('pass-{0:D2}' -f $Pass)
-$previous = if ($Pass -eq 1) { Join-Path $qa 't19-u12-baseline/best' } else { Join-Path $evidence ('pass-{0:D2}/replay' -f ($Pass - 1)) }
+$previousNumber = if ($PreviousPass) { $PreviousPass } else { $Pass - 1 }
+$previous = if ($Pass -eq 1) { Join-Path $qa 't19-u12-baseline/best' } else { Join-Path $evidence ('pass-{0:D2}/replay' -f $previousNumber) }
 $labels = Join-Path $qa 't19-u12-eval/labels/style-labels.json'
 $python = Join-Path $repo '.venv/Scripts/python.exe'
 $dotnet = Join-Path $repo '.tools/dotnet/dotnet.exe'

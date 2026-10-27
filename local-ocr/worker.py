@@ -5,6 +5,8 @@ GPL-3.0; see LICENSE.comic-text-detector and README.md.
 """
 import argparse
 import base64
+from collections import Counter
+from difflib import SequenceMatcher
 from functools import partial
 import gc
 import hashlib
@@ -945,6 +947,7 @@ def reconcile_known_regions(regions, known, width, height, strip_scope=None, chr
             raise ValueError("Known OCR region text must be a nonempty string of at most 4096 characters.")
         passage_metadata(item)
         cleaning_reference(item)
+        title_metadata(item)
         if type(item.get('stripOnly', False)) is not bool:
             raise ValueError('Invalid strip detection provenance.')
         core = (x, y, box_width, box_height)
@@ -991,7 +994,7 @@ def reconcile_known_regions(regions, known, width, height, strip_scope=None, chr
             item = claimed[index]
             output.append(contain_lettering({**region, "x": item["x"], "y": item["y"], "width": item["width"],
                            "height": item["height"], "text": item["text"],
-                           **cleaning_reference(item),
+                           **cleaning_reference(item), **title_metadata(item),
                            **(passage_metadata(item) if all(region.get(key) == item.get(key) for key in
                                ("passageOrder", "passageCount", "membershipEvidence", "membershipConfidence", "sourceAssociationId"))
                               else passage_metadata(region))}))
@@ -999,8 +1002,32 @@ def reconcile_known_regions(regions, known, width, height, strip_scope=None, chr
             output.append(region)
     output.extend({"x": item["x"], "y": item["y"], "width": item["width"],
                    "height": item["height"], "text": item["text"], **passage_metadata(item),
-                   **cleaning_reference(item), **strip_origin(item)} for item in missed)
+                   **cleaning_reference(item), **title_metadata(item), **strip_origin(item)} for item in missed)
     return output, len(claimed) + len(missed)
+
+
+def title_metadata(item):
+    result = {}
+    unreadable = item.get('titleUnreadable', False)
+    if type(unreadable) is not bool:
+        raise ValueError('Invalid unreadable title flag.')
+    if unreadable:
+        result['titleUnreadable'] = True
+    score = item.get('recognitionScore')
+    if score is not None:
+        if type(score) not in (float, int) or not np.isfinite(score):
+            raise ValueError('Invalid title recognition score.')
+        result['recognitionScore'] = score
+    sub = item.get('titleSubstitution')
+    if sub is not None:
+        if (not isinstance(sub, dict) or not isinstance(sub.get('from'), str)
+                or not 2 <= len(sub['from']) <= 24 or sub.get('to') != item.get('text')
+                or not isinstance(sub.get('source'), str) or not 1 <= len(sub['source']) <= 128
+                or any(type(sub.get(key)) not in (int, float) or not np.isfinite(sub[key])
+                       for key in ('score', 'beamScore')) or unreadable):
+            raise ValueError('Invalid title substitution.')
+        result['titleSubstitution'] = sub
+    return result
 
 
 def cleaning_reference(item):
@@ -1888,10 +1915,10 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
     return result
 
 
-def recognition_images(image, region):
+def prepare_recognition_images(crops):
     from PIL import Image
     group = []
-    for crop in recognition_crops(image, region):
+    for crop in crops:
         paper = np.median(crop, axis=(0, 1))
         grayscale = crop.min(axis=2)
         # ponytail: crop median approximates neutral near-white paper;
@@ -1913,6 +1940,119 @@ def recognition_images(image, region):
         else:
             group.append(Image.fromarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)))
     return group
+
+
+def recognition_images(image, region):
+    return prepare_recognition_images(recognition_crops(image, region))
+
+
+def page_candidate_texts(image, regions, recognizer):
+    """Read separate page lines without changing the regions' canonical recognition."""
+    candidates, pending = {}, []
+    median_height = float(np.median([min(r['width'], r['height']) for r in regions])) if regions else 0
+    for index, region in enumerate(regions):
+        x, y, width, height = (region[key] for key in ('x', 'y', 'width', 'height'))
+        parts = recognition_parts(image, region, all_separators=True)
+        if len(parts) == 1 and width >= height >= 24 and not region.get('vertical', False):
+            rows = np.any(cv2.cvtColor(image[y:y+height, x:x+width], cv2.COLOR_BGR2GRAY) < 160, axis=1)
+            edges = np.flatnonzero(np.diff(np.r_[0, rows.astype(np.int8), 0]))
+            lines = list(zip(edges[::2], edges[1::2]))
+            cuts = [0]
+            for (top, bottom), (next_top, next_bottom) in zip(lines, lines[1:]):
+                if (next_top - bottom >= max(6, min(bottom - top, next_bottom - next_top) / 2)
+                        and min(bottom - top, next_bottom - next_top) >= 8):
+                    cuts.append(int((bottom + next_top) // 2))
+            cuts.append(height)
+            if 2 < len(cuts) <= 17:
+                parts = [(image[max(0, y+a-(8 if a == 0 else 0)):
+                                min(image.shape[0], y+b+(8 if b == height else 0)),
+                                max(0, x-8):min(image.shape[1], x+width+8)], None)
+                         for a, b in zip(cuts, cuts[1:])]
+        if len(parts) == 1:
+            text = region.get('text', '').strip()
+            if 2 <= len(text) <= 24 and min(width, height) >= 1.2 * median_height:
+                candidates[index] = [text]
+        else:
+            # A heading can start a larger block; do not promote its author or synopsis lines.
+            heights = []
+            for crop, _ in parts:
+                ink = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) < 160
+                rows = np.flatnonzero(np.any(ink, axis=1))
+                heights.append(int(rows[-1] - rows[0] + 1) if len(rows) else 0)
+            if len(pending) < 128 and heights[0] >= 1.2 * max(heights[1:]) and heights[0] >= 8:
+                pending.append((index, prepare_recognition_images([parts[0][0]])[0]))
+    for offset in range(0, len(pending), 32):
+        batch = pending[offset:offset+32]
+        texts = recognizer.recognize([crop for _, crop in batch])
+        if len(texts) != len(batch) or any(not isinstance(text, str) for text in texts):
+            raise ValueError('Local manga recognizer returned invalid page candidate text.')
+        for (index, _), text in zip(batch, texts):
+            text = text.strip()
+            if 2 <= len(text) <= 24:
+                candidates.setdefault(index, []).append(text)
+    return candidates
+
+
+# shortcut: low-confidence cutoff is provisional; calibrate on independently labelled display crops.
+TITLE_SCORE_LIMITS = (0.35, 0.15, -0.7)
+
+
+def verify_page_title(image, index, regions, candidates, crops, recognizer, limits, title_candidates=()):
+    """Rank nearby heading text by beam similarity, with crop score only breaking ties."""
+    region = regions[index]
+    beam = region.get('text', '')
+    if len(crops) != 1 or not 2 <= len(beam) <= 24:
+        return None, None
+    options, sources = [], {}
+    def add(text, source):
+        japanese = sum('\u3040' <= ch <= '\u30ff' or '\u3400' <= ch <= '\u9fff'
+                       or '\uff66' <= ch <= '\uff9d' for ch in text)
+        if (2 <= len(text) <= 24 and japanese > len(text) / 2
+                and sum(ch.isdigit() for ch in text) < len(text) / 4
+                and re.fullmatch(r'[\d０-９一二三四五六七八九十年月日月火水木金土曜週時分・/\-\s]+', text) is None
+                and text != beam and text not in options):
+            options.append(text)
+            sources[text] = source
+    def distance(source):
+        other = regions[source]
+        dx = max(region['x'] - other['x'] - other['width'], other['x'] - region['x'] - region['width'], 0)
+        dy = max(region['y'] - other['y'] - other['height'], other['y'] - region['y'] - region['height'], 0)
+        return dx * dx + dy * dy, source
+
+    for source in sorted(candidates, key=distance):
+        if source == index or distance(source)[0] > (2 * max(region['width'], region['height'])) ** 2:
+            continue
+        for text in candidates[source]:
+            add(text, f'page:{source}')
+    for text in title_candidates:
+        add(text, 'context')
+    def similarity(text):
+        overlap = sum((Counter(beam) & Counter(text)).values()) / min(len(beam), len(text))
+        return overlap, SequenceMatcher(None, beam, text, autojunk=False).ratio()
+
+    # The model scores at most eight candidates; retain the strongest across all sources.
+    options = sorted(options, key=similarity, reverse=True)[:8]
+    scores = recognizer.score_candidates(crops[0], options + [beam])
+    def valid(score):
+        return isinstance(score, (int, float, np.floating)) and np.isfinite(score)
+
+    if len(scores) != len(options) + 1 or not valid(scores[-1]):
+        return None, None
+    beam_score = float(scores[-1])
+    if beam_score > limits[2]:
+        return None, beam_score
+    ranking = sorted(((similarity(text), float(score) if valid(score) else float('-inf'), text)
+                      for score, text in zip(scores[:-1], options)), reverse=True)
+    if len(ranking) < 2:
+        return None, beam_score
+    (overlap, edit), score, text = ranking[0]
+    runner = ranking[1][0][0]
+    minimum, margin, _ = limits
+    if (not valid(score) or not .6 * len(beam) <= len(text) <= 1.4 * len(beam) or overlap < minimum
+            or overlap - runner < margin):
+        return None, beam_score
+    return {'from': beam, 'to': text, 'score': score, 'beamScore': beam_score,
+            'source': sources[text]}, beam_score
 
 
 def over_art(image, x, y, width, height, core=None):
@@ -2298,13 +2438,19 @@ def serve(requests, emit, handle, inpainting):
 
 
 def process_image(image, language, known, detector, get_recognizer, progress=False, emit=None, finish=None, stop=None,
-                  inpaint_only=False, ownership=False, cleaning_masks=False, reading_scope=None, chrome_bands=None):
+                  inpaint_only=False, ownership=False, cleaning_masks=False, reading_scope=None, chrome_bands=None,
+                  title_candidates=None):
     if type(inpaint_only) is not bool:
         raise ValueError("Inpaint-only must be a boolean.")
     if type(ownership) is not bool:
         raise ValueError("Ownership must be a boolean.")
     if type(cleaning_masks) is not bool:
         raise ValueError('Cleaning masks must be a boolean.')
+    if title_candidates is None:
+        title_candidates = []
+    if (not isinstance(title_candidates, list) or len(title_candidates) > 8
+            or any(not isinstance(text, str) or not 2 <= len(text) <= 24 for text in title_candidates)):
+        raise ValueError('Invalid title candidates.')
     detector.ownership_cache_hits = 0
     ownership_seconds = 0
     ownership_used = 0
@@ -2375,6 +2521,11 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
             return complete()
         recognizer = get_recognizer()
         crops = [recognition_images(image, region) for _, region in pending]
+        verify_titles = (TITLE_SCORE_LIMITS is not None and hasattr(recognizer, 'score_candidates')
+                         and len(regions) <= 128)
+        heights = [min(region['width'], region['height']) for region in regions]
+        median_height = float(np.median(heights)) if heights else 0
+        held = []
         batch_size = 8 if progress else 32  # At most two crops per region; recognizer accepts 64.
         for offset in range(0, len(crops), batch_size):
             if stop is not None and stop.is_set():
@@ -2408,11 +2559,37 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
                         item["vertical"] = region.get("vertical", bool(region["height"] > region["width"] * .8))
                         if "rotationDeg" in region:
                             item["rotationDeg"] = region["rotationDeg"]
-                    recognized.append(item)
+                    if (verify_titles and min(region['width'], region['height']) >= 1.5 * median_height
+                            and not region.get('passageId')
+                            and region.get('membershipEvidence') == 'IndependentDetection'
+                            and region.get('containerCompleteness') != 'Complete'):
+                        held.append((index, region, group, item))
+                    else:
+                        recognized.append(item)
                     if progress:
                         region.pop("ownership", None)
             if progress and recognized:
                 emit({"recognized": recognized})
+        if held:
+            candidates = page_candidate_texts(image, regions, recognizer)
+            for index, region, group, item in held:
+                if stop is not None and stop.is_set():
+                    raise Cancelled()
+                substitution, score = verify_page_title(image, index, regions, candidates, group, recognizer,
+                                                        TITLE_SCORE_LIMITS, title_candidates)
+                if substitution is not None:
+                    region['text'] = item['text'] = substitution['to']
+                    region['titleSubstitution'] = item['titleSubstitution'] = substitution
+                if score is not None:
+                    region['recognitionScore'] = item['recognitionScore'] = score
+                    # shortcut: display geometry cannot prove a logo; calibrate keep decisions on labelled pages.
+                    display = (region.get('needsPatch') and min(region['width'], region['height']) >= 3 * median_height
+                               and len(item['text']) <= 12 and not re.search(r'[。！？!?、,]', item['text']))
+                    if substitution is None and score < TITLE_SCORE_LIMITS[2] and display:
+                        region['titleUnreadable'] = item['titleUnreadable'] = True
+            if progress:
+                for offset in range(0, len(held), 8):
+                    emit({'recognized': [item for _, _, _, item in held[offset:offset + 8]]})
     return complete()
 
 
@@ -2482,7 +2659,8 @@ def main():
                 inpainting.finish(page, items, inpaint, getattr(detector, 'cleaning_cache', None), protection, diagnostics)
             reply = process_image(image, language, request.get("known"), detector, get_recognizer,
                                   progress, emit, finish, stop, inpaint_only,
-                                  request.get("ownership", False), request.get('cleaningMasks', False), scope, bands)
+                                  request.get("ownership", False), request.get('cleaningMasks', False), scope, bands,
+                                  request.get('titleCandidates'))
             if request.get("warm") is True and language == "ja":
                 # Session start: load the recognizer and run it once so the first page skips model and kernel setup.
                 from PIL import Image

@@ -53,7 +53,8 @@ public sealed partial class LocalTranslator : IDisposable
 
     private async Task<TranslationReply> TranslateRequestAsync(IReadOnlyList<string> texts, string source, string target,
         Func<int, string, Task>? progress, CancellationToken token, IReadOnlyList<string>? contexts,
-        IReadOnlyList<CanonicalSourcePassage>? canonical = null, Action<int, string, JsonElement>? passageReady = null)
+        IReadOnlyList<CanonicalSourcePassage>? canonical = null, Action<int, string, JsonElement>? passageReady = null,
+        string? canonicalSeries = null)
     {
         ArgumentNullException.ThrowIfNull(texts);
         if (contexts is not null && (contexts.Count != texts.Count
@@ -76,7 +77,7 @@ public sealed partial class LocalTranslator : IDisposable
             }
             token.ThrowIfCancellationRequested();
             Process process = StartWorker();
-            string? series = Series?.Invoke();
+            string? series = canonical is null ? Series?.Invoke() : canonicalSeries;
             string request = canonical is not null
                 ? JsonSerializer.Serialize(new { texts, source, target, canonical = true, cache = false, progress = true,
                     blocks = canonical.Select(passage => passage.Blocks).ToArray(), scopes = canonical.Select(passage => passage.Scope).ToArray(), series })
@@ -93,7 +94,7 @@ public sealed partial class LocalTranslator : IDisposable
                 if (response.CanonicalProofs is null || response.CanonicalProofs.Length != canonical.Count
                     || !Digest(response.ActiveConfigurationIdentity)) throw InvalidResponse();
                 for (int index = 0; index < canonical.Count; index++)
-                    _ = CanonicalValue(canonical[index], source, target, response.Translations[index], response.CanonicalProofs[index]);
+                    _ = CanonicalValue(canonical[index], source, target, response.Translations[index], response.CanonicalProofs[index], series);
             }
             responseComplete = true;
             token.ThrowIfCancellationRequested();

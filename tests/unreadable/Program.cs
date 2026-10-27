@@ -529,11 +529,12 @@ for line in sys.stdin:
 
     private static void CheckChromeTransport()
     {
-        var encode = typeof(SpatialOcr).GetMethod("EncodeComicRequest", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var encode = typeof(SpatialOcr).GetMethod("EncodeComicRequest", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        using var ocr = new SpatialOcr();
         using var bitmap = new Bitmap(200, 100);
         JsonDocument Request(Rectangle[]? scope)
         {
-            using var request = (IDisposable)encode.Invoke(null, new object?[] { bitmap, "ja", Array.Empty<TextRegion>(),
+            using var request = (IDisposable)encode.Invoke(ocr, new object?[] { bitmap, "ja", Array.Empty<TextRegion>(),
                 false, false, false, false, false, false, null, false, scope, (10, 90) })!;
             return JsonDocument.Parse((string)request.GetType().GetProperty("Payload")!.GetValue(request)!);
         }

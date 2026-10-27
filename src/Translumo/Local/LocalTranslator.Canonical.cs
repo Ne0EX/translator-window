@@ -57,12 +57,12 @@ public sealed partial class LocalTranslator
     }
     private sealed record CanonicalCached(CanonicalTranslation Value, int Bytes, LinkedListNode<string> Position);
     private static string BaseLanguage(string value) => value.Split('-', 2)[0].ToLowerInvariant();
-    private string CanonicalKey(CanonicalSourcePassage passage, string source, string target)
-        => JsonSerializer.Serialize(new { passage.SourceRevision, source = BaseLanguage(source), target = BaseLanguage(target),
+    private string CanonicalKey(CanonicalSourcePassage passage, string source, string target, string? series)
+        => JsonSerializer.Serialize(new { passage.SourceRevision, passage.VerifiedTitle, source = BaseLanguage(source), target = BaseLanguage(target),
             comic = source.EndsWith("-comic", StringComparison.OrdinalIgnoreCase) || source.EndsWith("-vert", StringComparison.OrdinalIgnoreCase),
             model = _modelPath, worker = _workerPath, python = _pythonPath,
             device = Environment.GetEnvironmentVariable("LOCAL_TRANSLATOR_DEVICE") ?? "auto",
-            promptRevision = CanonicalPromptRevision, glossary = "source-derived-names", series = Series?.Invoke() });
+            promptRevision = CanonicalPromptRevision, glossary = "source-derived-names", series });
 
     private string RuntimeLaunchIdentity()
     {
@@ -85,18 +85,34 @@ public sealed partial class LocalTranslator
 
     public async Task<CanonicalTranslation> TranslateCanonicalAsync(CanonicalSourcePassage passage,
         string source, string target, CancellationToken token)
-        => (await TranslateCanonicalBatchAsync(new[] { passage }, source, target, token).ConfigureAwait(false))[0];
+        => (await TranslateCanonicalBatchAsync(new[] { passage }, source, target, token, Series?.Invoke()).ConfigureAwait(false))[0];
+
+    internal bool SeriesMatches(CanonicalSourcePassage passage, string? retainedSeries)
+    {
+        string? sessionSeries = Series?.Invoke();
+        string? titleSeries = passage.VerifiedTitle is { } title
+            ? ReadingSeries.ResolveVerifiedTitle(title, Path.Combine(Path.GetDirectoryName(_workerPath)!, "series.json")) : null;
+        return (sessionSeries is null || titleSeries is null || sessionSeries == titleSeries)
+            && retainedSeries == (sessionSeries ?? titleSeries);
+    }
 
     internal async Task<ImmutableArray<CanonicalPassageResult>> TranslatePassagesAsync(IReadOnlyList<TextRegion> regions,
         string source, string target, CancellationToken token,
         Func<CanonicalPassageResult, Task>? progress = null, IReadOnlyList<CanonicalPassageResult>? retained = null)
     {
-        var all = CanonicalPassages.Bind(regions, retained);
+        string? sessionSeries = Series?.Invoke();
+        string? TitleSeries(CanonicalPassageBinding binding) => binding.Source.VerifiedTitle is { } title
+            ? ReadingSeries.ResolveVerifiedTitle(title, Path.Combine(Path.GetDirectoryName(_workerPath)!, "series.json")) : null;
+        var all = CanonicalPassages.Bind(regions, retained)
+            .Where(binding => sessionSeries is null || TitleSeries(binding) is not { } verifiedSeries || verifiedSeries == sessionSeries)
+            .ToImmutableArray();
+        string? EffectiveSeries(CanonicalPassageBinding binding) => sessionSeries ?? (binding.Source.VerifiedTitle is { } title
+            ? ReadingSeries.ResolveVerifiedTitle(title, Path.Combine(Path.GetDirectoryName(_workerPath)!, "series.json")) : null);
         var result = ImmutableArray.CreateBuilder<CanonicalPassageResult>(all.Length);
         var bindings = new List<CanonicalPassageBinding>();
         foreach (var binding in all)
         {
-            if (CanonicalPassages.Reuse(binding, retained, source, target) is not { } reused)
+            if (CanonicalPassages.Reuse(binding, retained, source, target, EffectiveSeries(binding)) is not { } reused)
             {
                 // Connected bubbles are one utterance and are translated whole like any passage; the overlay splits
                 // the Thai across the lobes in reading order (ความรักของซาราเมะ / ไม่หวานเลย).
@@ -108,8 +124,9 @@ public sealed partial class LocalTranslator
         }
         // One request per group lets the worker refill its slots as passages finish, and each passage is published as it
         // arrives instead of waiting for the slowest of its group. Groups stay well under the shared inflight limit.
-        foreach (var batch in bindings.Chunk(CanonicalPendingLimit / 4))
-            await TranslateCanonicalBatchAsync(batch.Select(binding => binding.Source).ToArray(), source, target, token, async (index, translation) =>
+        foreach (var group in bindings.GroupBy(EffectiveSeries))
+        foreach (var batch in group.Chunk(CanonicalPendingLimit / 4))
+            await TranslateCanonicalBatchAsync(batch.Select(binding => binding.Source).ToArray(), source, target, token, group.Key, async (index, translation) =>
             {
                 token.ThrowIfCancellationRequested();
                 var binding = batch[index];
@@ -123,7 +140,7 @@ public sealed partial class LocalTranslator
     }
 
     private async Task<ImmutableArray<CanonicalTranslation>> TranslateCanonicalBatchAsync(IReadOnlyList<CanonicalSourcePassage> passages,
-        string source, string target, CancellationToken token, Func<int, CanonicalTranslation, Task>? staged = null)
+        string source, string target, CancellationToken token, string? series, Func<int, CanonicalTranslation, Task>? staged = null)
     {
         ArgumentNullException.ThrowIfNull(passages);
         ArgumentException.ThrowIfNullOrWhiteSpace(source); ArgumentException.ThrowIfNullOrWhiteSpace(target);
@@ -134,7 +151,7 @@ public sealed partial class LocalTranslator
         while (true)
         {
             Task[] retiring;
-            lock (_canonicalLock) retiring = passages.Select(passage => CanonicalKey(passage, source, target))
+            lock (_canonicalLock) retiring = passages.Select(passage => CanonicalKey(passage, source, target, series))
                 .Where(key => _canonicalPending.TryGetValue(key, out var item) && item.Batch!.Cancellation.IsCancellationRequested)
                 .Select(key => (Task)_canonicalPending[key].Completion.Task).Distinct().ToArray();
             if (retiring.Length == 0) break;
@@ -147,7 +164,7 @@ public sealed partial class LocalTranslator
         lock (_canonicalLock)
         {
             // Admission precedes mutation, so over-budget requests leave no orphaned inflight jobs.
-            var needed = passages.Select(passage => (Source: passage, Key: CanonicalKey(passage, source, target)))
+            var needed = passages.Select(passage => (Source: passage, Key: CanonicalKey(passage, source, target, series)))
                 .DistinctBy(item => item.Key).Where(item => !_canonicalPending.ContainsKey(item.Key)
                     && (_canonicalConfiguration is null || !_canonicalCache.ContainsKey(item.Key + _canonicalConfiguration))).ToArray();
             int requiredBytes = needed.Sum(item => RetentionAllowance(item.Source.SourceText, item.Key));
@@ -155,7 +172,7 @@ public sealed partial class LocalTranslator
                 throw new InvalidOperationException("Complete passage requests exceed the bounded inflight source budget.");
             foreach (var passage in passages)
             {
-                string key = CanonicalKey(passage, source, target);
+                string key = CanonicalKey(passage, source, target, series);
                 if (_canonicalConfiguration is not null && _canonicalCache.TryGetValue(key + _canonicalConfiguration, out var cached))
                 {
                     _canonicalOrder.Remove(cached.Position); _canonicalOrder.AddLast(cached.Position);
@@ -171,7 +188,7 @@ public sealed partial class LocalTranslator
                 pending.Waiters++; work.Add(pending);
             }
         }
-        if (batch.Work.Count != 0) _ = RunCanonicalBatchAsync(batch, source, target);
+        if (batch.Work.Count != 0) _ = RunCanonicalBatchAsync(batch, source, target, series);
         else batch.Cancellation.Dispose();
         bool canceled = false;
         try
@@ -207,18 +224,18 @@ public sealed partial class LocalTranslator
         }
     }
 
-    private async Task RunCanonicalBatchAsync(CanonicalBatch batch, string source, string target)
+    private async Task RunCanonicalBatchAsync(CanonicalBatch batch, string source, string target, string? series)
     {
         try
         {
             var inputs = batch.Work.Select(item => item.Source).ToArray();
             var reply = await TranslateRequestAsync(inputs.Select(input => input.SourceText).ToArray(), source, target,
                 null, batch.Cancellation.Token, null, inputs, (index, text, proof) =>
-                    batch.Work[index].Staged.TrySetResult(CanonicalValue(inputs[index], source, target, text, proof))).ConfigureAwait(false);
+                    batch.Work[index].Staged.TrySetResult(CanonicalValue(inputs[index], source, target, text, proof, series)), series).ConfigureAwait(false);
             if (reply.CanonicalProofs is null || reply.CanonicalProofs.Length != inputs.Length || !Digest(reply.ActiveConfigurationIdentity)) throw InvalidResponse();
             // Keep the instance already shown on arrival, so later reuse returns the very translation on screen.
             var values = inputs.Select((input, index) => batch.Work[index].Staged.Task.IsCompletedSuccessfully ? batch.Work[index].Staged.Task.Result
-                : CanonicalValue(input, source, target, reply.Translations[index], reply.CanonicalProofs[index])).ToArray();
+                : CanonicalValue(input, source, target, reply.Translations[index], reply.CanonicalProofs[index], series)).ToArray();
             lock (_canonicalLock)
             {
                 _canonicalConfiguration = reply.ActiveConfigurationIdentity;
@@ -248,7 +265,7 @@ public sealed partial class LocalTranslator
         finally { batch.Cancellation.Dispose(); }
     }
     private static bool Digest(string? value) => value is { Length: 64 } && value.All(Uri.IsHexDigit);
-    private static CanonicalTranslation CanonicalValue(CanonicalSourcePassage passage, string source, string target, string text, JsonElement proof)
+    private static CanonicalTranslation CanonicalValue(CanonicalSourcePassage passage, string source, string target, string text, JsonElement proof, string? series)
     {
         string Field(string name) => proof.ValueKind == JsonValueKind.Object && proof.TryGetProperty(name, out var value)
             && value.ValueKind == JsonValueKind.String ? value.GetString()! : throw InvalidResponse();
@@ -263,7 +280,7 @@ public sealed partial class LocalTranslator
         int prompt = Number("promptTokens"), output = Number("outputTokenLimit"), context = Number("contextTokenLimit");
         if (prompt < 1 || output is < 1 or > 512 || context != 2048 || prompt + output > context) throw InvalidResponse();
         return new(passage, BaseLanguage(source), BaseLanguage(target), configuration, CanonicalPromptRevision, glossary, "stop", text,
-            manga, prompt, output, context);
+            manga, prompt, output, context) { Series = series };
     }
     private void RemoveCanonicalCache(string key)
     {

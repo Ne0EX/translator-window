@@ -224,6 +224,8 @@ public sealed class LocalWindow : Window
             ocr = new SpatialOcr(Path.Combine(root, "models", "tessdata"), python.Text,
                 Path.Combine(root, "local-ocr", "worker.py"), Path.Combine(root, "models", "comic-text-detector", "comictextdetector.onnx"),
                 saved.Session());
+            if (selectedWindow != 0)
+                ocr.TitleCandidates = () => ReadingSeries.TitleCandidates(ScreenCapture.WindowTitle(selectedWindow), Path.Combine(root, "local-model", "series.json"));
             var windowSource = PresentationSource.FromVisual(this) as HwndSource
                 ?? throw new InvalidOperationException("The translation window is not ready.");
             nint overlayWindow = new WindowInteropHelper(overlay).EnsureHandle();

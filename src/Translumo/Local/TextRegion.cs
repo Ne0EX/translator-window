@@ -15,6 +15,7 @@ public enum PassageMembershipConfidence { Unknown, Confirmed }
 
 internal enum PatchFailure { Disabled, WeightsMissing, LoadFailed, NotProduced, InferenceFailed, Rejected, ArtUnavailable, DeadlineExceeded }
 internal enum SourceTextDisposition { None, LatinKept, LatinMixed }
+internal sealed record TitleSubstitution(string From, string To, double Score, double BeamScore, string Source);
 
 /// <summary>Whether the worker rebuilt the art under one piece of lettering. Pending exists only during progress; a final
 /// reply ends every needed patch Delivered (ArtKey proves the source pixels) or Missing with its reason.</summary>
@@ -62,6 +63,9 @@ public sealed record TextRegion(string Text, Rectangle Bounds,
     PassageMembershipConfidence MembershipConfidence = PassageMembershipConfidence.Unknown,
     string? SourceAssociationId = null, Rectangle? SourceEvidenceBounds = null)
 {
+    internal TitleSubstitution? TitleSubstitution { get; init; }
+    internal bool TitleUnreadable { get; init; }
+    internal double? RecognitionScore { get; init; }
     // Only verified source movement may retain an already complete passage outside the view.
     internal string? VerifiedPassageContext { get; init; }
     internal bool StripOnly { get; init; }
@@ -71,7 +75,7 @@ public sealed record TextRegion(string Text, Rectangle Bounds,
     internal OwnershipMask? StyleSupport { get; init; }
     internal string? OwnershipReason { get; init; }
     internal SourceTextDisposition Disposition { get; init; }
-    internal bool KeepOriginal => Disposition == SourceTextDisposition.LatinKept;
+    internal bool KeepOriginal => TitleUnreadable || Disposition == SourceTextDisposition.LatinKept;
     internal string? LatinDisposition => Disposition switch {
         SourceTextDisposition.LatinKept => "latin-kept", SourceTextDisposition.LatinMixed => "latin-mixed", _ => null
     };
@@ -87,7 +91,7 @@ public sealed record TextRegion(string Text, Rectangle Bounds,
         }
     }
     public string ContentRevision => Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
-        $"{Text}\0{(PassageId is null ? "independent" : "group")}\0{PassageOrder}\0{PassageCount}\0{TextCompleteness}\0{ContainerCompleteness}\0{MembershipEvidence}\0{MembershipConfidence}\0{SourceAssociationId}")));
+        $"{Text}\0{(PassageId is null ? "independent" : "group")}\0{PassageOrder}\0{PassageCount}\0{TextCompleteness}\0{ContainerCompleteness}\0{MembershipEvidence}\0{MembershipConfidence}\0{SourceAssociationId}\0{TitleUnreadable}\0{TitleSubstitution?.To}")));
 
     internal static bool IsJapanese(string language) => language.Equals("ja", StringComparison.OrdinalIgnoreCase)
         || language.StartsWith("ja-", StringComparison.OrdinalIgnoreCase);
