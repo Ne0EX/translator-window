@@ -17,6 +17,8 @@ internal sealed record Halo(Color Color, double Radius, double Opacity, double D
 internal enum Terminal { Rounded, Square, Pointed, Brush }
 [System.Text.Json.Serialization.JsonConverter(typeof(System.Text.Json.Serialization.JsonStringEnumConverter<LetteringRole>))]
 internal enum LetteringRole { Body, Aside, Display, Heading, Title, Credit, Banner }
+[System.Text.Json.Serialization.JsonConverter(typeof(System.Text.Json.Serialization.JsonStringEnumConverter<WeightClass>))]
+internal enum WeightClass { Thin, Light, Regular, Bold, Black }
 
 // Source observations, not a caption preset. Unknown properties never acquire confidence
 // from the other properties or from translation, geometry, paper brightness or emotion.
@@ -27,7 +29,8 @@ internal sealed record SourceStyleEvidence(Color? Foreground = null, Color? Outl
     double? Contrast = null, double? SlantDeg = null, Terminal? Terminals = null, double? Irregularity = null,
     double? RotationDeg = null, bool? Vertical = null, System.Windows.Rect? Footprint = null, LetteringRole? Role = null,
     string[]? UnknownReasons = null, int SampleStride = 1, string? RoleCue = null,
-    bool WeightIsRelative = false, bool GlyphOwnership = false, FaceVector? FaceVector = null, bool ScaleIsEstimate = false)
+    bool WeightIsRelative = false, bool GlyphOwnership = false, FaceVector? FaceVector = null, bool ScaleIsEstimate = false,
+    double? StrokeEm = null, WeightClass? WeightClass = null, string? WeightSource = null, bool PatchEvidence = false)
 {
     internal SourceStyleConfidence GradientConfidence => ForegroundGradient is null ? SourceStyleConfidence.Unknown : SourceStyleConfidence.Qualified;
     internal SourceStyleConfidence ForegroundConfidence => Foreground is null ? SourceStyleConfidence.Unknown : SourceStyleConfidence.Qualified;
@@ -545,7 +548,7 @@ internal sealed class SourceStyleCache
         }
         // Complete source/context bytes prove scroll reuse; coordinates and readiness are absent.
         string pixelsKey = crop.Width + ":" + crop.Height + ":" + Convert.ToHexString(hash.GetHashAndReset());
-        string key = pixelsKey + (ownership is null ? "" : $":{ownership.Hash}:{ownership.Bounds.X - crop.X}:{ownership.Bounds.Y - crop.Y}:{ownership.Bounds.Width}:{ownership.Bounds.Height}:{ownership.Scale}:{ownership.Vertical}:{ownership.RotationDeg}");
+        string key = pixelsKey + (ownership is null ? "" : $":{ownership.Hash}:{ownership.Kind}:{ownership.Bounds.X - crop.X}:{ownership.Bounds.Y - crop.Y}:{ownership.Bounds.Width}:{ownership.Bounds.Height}:{ownership.Scale}:{ownership.Vertical}:{ownership.RotationDeg}");
         byte[]? labels = ownership?.TakeLabels();
         bool hasProof = proofs.TryGetValue(key, out var evidence);
         if (!hasProof && ownership is not null && labels is null)
@@ -574,15 +577,15 @@ internal sealed class SourceStyleCache
                         sampled[y * sampledWidth + x] = ownership.LabelAt(labels, mx, my);
                 }
                 var measured = SourceStyleMeasurements.Measure(copy, sampledWidth, sampledHeight, sampled, stride,
-                    ownership.Vertical, ownership.RotationDeg, token);
+                    ownership.Vertical, ownership.RotationDeg, token, ownership.Kind);
                 evidence = measured with {
                     Foreground = flat.Foreground ?? measured.Foreground,
-                    Outline = flat.Outline ?? measured.Outline,
+                    Outline = ownership.Kind == "ink" ? null : flat.Outline ?? measured.Outline,
                     LetterHeight = measured.LetterHeight ?? flat.LetterHeight * stride,
                     NormalizedStroke = flat.NormalizedStroke,
                     ForegroundGradient = flat.ForegroundGradient ?? measured.ForegroundGradient,
-                    OutlineRatio = flat.OutlineRatio ?? measured.OutlineRatio,
-                    GlyphOwnership = true
+                    OutlineRatio = ownership.Kind == "ink" ? null : flat.OutlineRatio ?? measured.OutlineRatio,
+                    GlyphOwnership = ownership.Kind == "glyph"
                 };
             }
             else evidence = evidence with { Fill = evidence.Foreground is { } color ? new Paint(new[] { color }, 0)
@@ -598,7 +601,7 @@ internal sealed class SourceStyleCache
         } : evidence);
         SourceStyleEvidence Remember(SourceStyleEvidence value)
         {
-            if (current.Count < MaxEntries && (ownership is null || value.GlyphOwnership)) current[currentKey] = value;
+            if (current.Count < MaxEntries && (ownership is null || key != pixelsKey)) current[currentKey] = value;
             return value;
         }
     }

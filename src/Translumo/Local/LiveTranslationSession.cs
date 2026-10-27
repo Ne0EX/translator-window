@@ -843,6 +843,7 @@ public sealed class LiveTranslationSession
                     captionBranch = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].CaptionBranch : "none",
                     styleEvidence = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].StyleEvidence : null,
                     maskKind = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].MaskKind : region.MaskKind,
+                    ownershipKind = region.Ownership?.Kind, ownershipReason = region.OwnershipReason,
                     measuredStyle = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].MeasuredStyle : null,
                     faceMatch = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].FaceMatch : null,
                     displayFit = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].DisplayFit : null,
@@ -1042,6 +1043,8 @@ public sealed class LiveTranslationSession
             regions[i] = source.Regions[index] with { Bounds = analysis.ShiftedBounds[i],
                 SourceEvidenceBounds = evidenceBounds, VerifiedPassageContext = verifiedContext,
                 Ownership = source.Regions[index].Ownership?.Shift(analysis.ShiftedBounds[i].X - source.Regions[index].Bounds.X,
+                    analysis.ShiftedBounds[i].Y - source.Regions[index].Bounds.Y),
+                StyleSupport = source.Regions[index].StyleSupport?.Shift(analysis.ShiftedBounds[i].X - source.Regions[index].Bounds.X,
                     analysis.ShiftedBounds[i].Y - source.Regions[index].Bounds.Y) };
             translations[i] = source.Translations[index];
             styles[i] = sourceStyles[index];

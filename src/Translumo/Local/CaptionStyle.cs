@@ -145,6 +145,7 @@ public static class CaptionStyles
         var matched = matchFaces ? ThaiFaceMatcher.Match(style, evidence, targetText, scale, fallbackBounds) : null;
         var category = evidence?.FontCategory ?? (hierarchy == CaptionHierarchy.Shout ? ThaiTypefaceCategory.Heavy : ThaiTypefaceCategory.Regular);
         bool rich = evidence?.Role is LetteringRole.Title or LetteringRole.Banner or LetteringRole.Heading or LetteringRole.Credit;
+        if (matched is not null && rich && evidence?.StrokeEm is not null) return matched;
         if (matched is not null && rich && hierarchy != CaptionHierarchy.Shout
             && (matched.Match?.AbstainReason is null || category == ThaiTypefaceCategory.Regular)) return matched;
         if (category == ThaiTypefaceCategory.Regular && style.TypefaceExplicit)
@@ -167,9 +168,9 @@ public static class CaptionStyles
     internal static CaptionStyleProfile[] ForPassages(CaptionStyleProfile selected, IReadOnlyList<SourceStyleEvidence?> evidence,
         IReadOnlyList<string?> passages, IReadOnlyList<string?> targets, IReadOnlyCollection<string> installed, out string[] notes,
         IReadOnlyList<CaptionStyleProfile?>? retained = null, bool matchFaces = false, double scale = 1,
-        IReadOnlyList<Rect>? fallbackBounds = null)
+        IReadOnlyList<Rect>? fallbackBounds = null, IReadOnlyList<CaptionHierarchy>? hierarchies = null)
     {
-        var hierarchies = Hierarchies(evidence);
+        hierarchies ??= Hierarchies(evidence);
         var styles = new CaptionStyleProfile[evidence.Count];
         notes = new string[evidence.Count];
         for (int i = 0; i < styles.Length; i++)
@@ -211,7 +212,7 @@ public static class CaptionStyles
         return selected;
     }
 
-    internal static CaptionStyleProfile OnCover(CaptionStyleProfile selected, Color background)
+    internal static CaptionStyleProfile OnCover(CaptionStyleProfile selected, Color background, bool patchEvidence = false)
     {
         if (!selected.AutoStyling || !selected.SourceForegroundQualified || selected.ForegroundExplicit) return selected;
         static double Luma(Color c) => .299 * c.R + .587 * c.G + .114 * c.B;
@@ -223,6 +224,19 @@ public static class CaptionStyles
                 || rich.End is { } end && Math.Abs(Luma(end) - Luma(background)) < 60);
         if (vanishes)
         {
+            if (patchEvidence && selected.Paint is { Inner: { } edge } patchPaint && edge.Width >= .04 && edge.Color.A >= 224
+                && Math.Abs(Luma(edge.Color) - Luma(patchPaint.Start)) >= 60
+                && (patchPaint.Middle is null || Math.Abs(Luma(edge.Color) - Luma(patchPaint.Middle.Value)) >= 60)
+                && (patchPaint.End is null || Math.Abs(Luma(edge.Color) - Luma(patchPaint.End.Value)) >= 60))
+            {
+                if (Math.Abs(Luma(edge.Color) - Luma(background)) >= 60) return selected;
+                if (!selected.EffectExplicit && patchPaint.Outer is null)
+                {
+                    var guard = Luma(edge.Color) <= 195 && Luma(background) <= 195 ? Colors.White : Colors.Black;
+                    if (Math.Abs(Luma(guard) - Luma(edge.Color)) >= 60 && Math.Abs(Luma(guard) - Luma(background)) >= 60)
+                        return selected with { Paint = patchPaint with { Outer = new Stroke(guard, .07) } };
+                }
+            }
             var ink = Contrast(background);
             return selected with { Foreground = ink, Gradient = null,
                 Paint = selected.Paint is { } paint ? paint with { Start = ink, Middle = null, End = null } : null,

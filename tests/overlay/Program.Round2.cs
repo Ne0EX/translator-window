@@ -23,6 +23,23 @@ internal static partial class Program
         var explicitInk = copied with { Choices = new CaptionStyleOptions(CaptionRole.Auto, Foreground: "#FFFCFDEE", Effect: CaptionEffect.None) };
         Require(CaptionStyles.OnCover(explicitInk, Colors.White) == explicitInk,
             "A cover contrast correction must retain explicit Custom properties.");
+        var outlinedPatch = copied with { Paint = new CaptionPaint(cream, null, null, 0,
+            new Stroke(Colors.Black, .07), null, null, null, null) };
+        Require(CaptionStyles.OnCover(outlinedPatch, Colors.White, patchEvidence: true) == outlinedPatch,
+            "A qualified patch fill remains visible against its contrasting outline and cover.");
+        var yellow = Color.FromRgb(255, 255, 134);
+        var pink = Color.FromRgb(250, 81, 110);
+        var banner = outlinedPatch with { Foreground = yellow, Paint = outlinedPatch.Paint! with {
+            Start = yellow, Inner = new Stroke(pink, .07) } };
+        var guarded = CaptionStyles.OnCover(banner, Color.FromRgb(190, 190, 190), patchEvidence: true);
+        Require(guarded.Foreground == yellow && guarded.Paint is { Start: var coreColor, Inner.Color: var ring, Outer.Color: var guard }
+            && coreColor == yellow && ring == pink && guard == Colors.White,
+            "A patch's yellow core and pink ring survive on similar ground with a contrasting outer guard.");
+        Require(CaptionStyles.OnCover(outlinedPatch, Colors.White).Foreground == Colors.Black
+            && CaptionStyles.OnCover(outlinedPatch with { Paint = outlinedPatch.Paint! with { Inner = null } }, Colors.White, true).Foreground == Colors.Black
+            && CaptionStyles.OnCover(outlinedPatch with { Paint = outlinedPatch.Paint! with { Inner = new Stroke(Colors.White, .07) } }, Colors.White, true).Foreground == Colors.Black
+            && CaptionStyles.OnCover(outlinedPatch with { Paint = outlinedPatch.Paint! with { Inner = new Stroke(Colors.Black, .01) } }, Colors.White, true).Foreground == Colors.Black,
+            "Unqualified, missing, low-contrast or too-thin outlines keep the contrast fallback.");
         Require(CaptionStyles.OnCover(automatic with { AutoStyling = false }, Colors.Black).Foreground == Colors.Black,
             "Base polarity remains the separately tested near-black-ground floor.");
 

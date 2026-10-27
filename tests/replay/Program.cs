@@ -2054,7 +2054,7 @@ internal static partial class Program
             region.Cover.Parts.Select(part => new CoverPartFixture(Box.From(part.Core), Box.From(part.Lettering),
                 part.Patch.GetType().Name, part.Patch is PatchState.Missing missing ? missing.Reason.ToString() : null,
                 part.CleaningMaskRef, part.Cleaning)).ToArray(),
-            region.LatinDisposition)).ToArray();
+            region.LatinDisposition, region.Ownership?.Kind, region.OwnershipReason)).ToArray();
         var fixture = new ReplayCase(input.Id, "complete-processing", bitmap.Width, bitmap.Height, input.Dpi,
             input.Zoom, input.SourceLanguage, input.TargetLanguage, "local-capture",
             processingRegions, Array.Empty<ContainerFixture>(), input.ProtectedArtwork,
@@ -2797,7 +2797,8 @@ internal static partial class Program
         SourceCompleteness TextCompleteness = SourceCompleteness.Complete, SourceCompleteness ContainerCompleteness = SourceCompleteness.Unknown,
         PassageMembershipEvidence MembershipEvidence = PassageMembershipEvidence.SourceAnnotation,
         PassageMembershipConfidence MembershipConfidence = PassageMembershipConfidence.Confirmed, string? SourceAssociationId = null, Box? SourceEvidenceBounds = null,
-        CoverPartFixture[]? CoverParts = null, string? LatinDisposition = null);
+        CoverPartFixture[]? CoverParts = null, string? LatinDisposition = null,
+        string? OwnershipKind = null, string? OwnershipReason = null);
     private static string? _coverOnlyPath;
     private sealed record CoverPartFixture(Box Core, Box Lettering, string PatchState, string? Failure,
         string? CleaningMaskRef = null, CleaningInfo? Cleaning = null);

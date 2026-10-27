@@ -22,8 +22,8 @@ internal sealed record CaptionPaint(Color Start, Color? Middle, Color? End, doub
     internal static CaptionPaint? FromSource(CaptionStyleProfile style, SourceStyleEvidence evidence)
     {
         if (!style.AutoStyling) return null;
-        // The legacy band path owns its existing stroke/glow until glyph layers are independently measured.
-        if (evidence.RoleCue == "display-band" && !evidence.GlyphOwnership) return null;
+        // The legacy band path owns its stroke/glow until lettering layers are independently measured.
+        if (evidence.RoleCue == "display-band" && !evidence.GlyphOwnership && !evidence.PatchEvidence) return null;
         if (evidence.Role is not (LetteringRole.Title or LetteringRole.Banner or LetteringRole.Heading or LetteringRole.Credit))
             return null;
         var fill = !style.ForegroundExplicit ? evidence.Fill : null;

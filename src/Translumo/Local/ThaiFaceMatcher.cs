@@ -9,7 +9,8 @@ namespace Translumo.Local;
 
 internal sealed record FaceMatch(string Family, int Weight, string? FileSha256, double? Distance,
     string? RunnerUp, double? RunnerUpDistance, string? AbstainReason, string Fit,
-    LetteringRole Role, string? RoleCue, string? BestCandidate, double? BestCandidateDistance, double? Margin);
+    LetteringRole Role, string? RoleCue, string? BestCandidate, double? BestCandidateDistance, double? Margin,
+    double? StrokeEm = null, bool WeightGap = false);
 
 internal static class ThaiFaceMatcher
 {
@@ -45,6 +46,17 @@ internal static class ThaiFaceMatcher
             : candidates.Count == 0 ? "size-role-gate"
             : best.Distance >= .45 ? "distance-floor"
             : candidates.Count > 1 && runner.Distance - best.Distance < .08 ? "margin-floor" : null;
+        if (reason == "insufficient-dimensions" && KnownDimensions(source) == 1
+            && FaceVector.FromEvidence(source!).Contrast is { } contrast)
+        {
+            var kanit = candidates.FirstOrDefault(item => item.Face.Family == "Kanit").Face;
+            var trirong = candidates.FirstOrDefault(item => item.Face.Family == "Trirong").Face;
+            if (kanit?.Vector.Contrast is { } gothic && trirong?.Vector.Contrast is { } mincho
+                && Math.Abs(contrast - gothic) - Math.Abs(contrast - mincho) >= .15
+                && Fits(trirong, target, fitSource!, selected.WeightExplicit ? selected.Weight : null,
+                    selected.Paint, !selected.ForegroundExplicit && !selected.EffectExplicit, scale))
+                return Apply(trirong.Family, trirong.Weight, trirong.Sha256, Distance(source, trirong.Vector), null, "contrast-only");
+        }
         if (reason is null)
         {
             for (int i = 0; i < Math.Min(2, candidates.Count); i++)
@@ -62,7 +74,7 @@ internal static class ThaiFaceMatcher
         bool displayDefault = role is LetteringRole.Title or LetteringRole.Banner or LetteringRole.Heading or LetteringRole.Credit;
         bool small = source?.LetterHeight * scale is < 18;
         string fallback = displayDefault || small ? "Kanit" : "Leelawadee UI";
-        var defaultFace = ThaiFonts.Faces.FirstOrDefault(face => face.Family == fallback && face.Weight == 700);
+        var defaultFace = NearestWeight(fallback, false);
         if (fallback == "Kanit" && defaultFace is not null
             && !Fits(defaultFace, target, fitSource!, selected.WeightExplicit ? selected.Weight : null,
                 selected.Paint, !selected.ForegroundExplicit && !selected.EffectExplicit, scale))
@@ -76,12 +88,12 @@ internal static class ThaiFaceMatcher
                 double size = high / 2;
                 if (Fits(defaultFace, target, fitSource!, selected.WeightExplicit ? selected.Weight : null,
                     selected.Paint, !selected.ForegroundExplicit && !selected.EffectExplicit, scale, size))
-                    return Apply(fallback, 700, defaultFace.Sha256, null, reason, "role-default-limited");
+                    return Apply(fallback, defaultFace.Weight, defaultFace.Sha256, null, reason, "role-default-limited");
                 high = size;
             }
             return Apply("Leelawadee UI", selected.Weight.ToOpenTypeWeight(), null, null, reason, "role-default-unfit");
         }
-        return Apply(fallback, fallback == "Kanit" ? 700 : selected.Weight.ToOpenTypeWeight(), defaultFace?.Sha256,
+        return Apply(fallback, defaultFace?.Weight ?? selected.Weight.ToOpenTypeWeight(), defaultFace?.Sha256,
             null, reason, "role-default");
 
         ThaiFace? NearestWeight(string family, bool gate)
@@ -91,11 +103,15 @@ internal static class ThaiFaceMatcher
             foreach (var offered in ThaiFonts.Faces)
             {
                 if (!offered.Family.Equals(family, StringComparison.OrdinalIgnoreCase) || gate && (!offered.AllowedRoles.Contains(role)
-                    || (source?.LetterHeight ?? 0) * scale < offered.MinimumPixelSize)) continue;
+                    || (source?.LetterHeight ?? 0) * scale < offered.MinimumPixelSize
+                    || source?.StrokeEm is null && (source?.LetterHeight ?? 0) * scale < 18)) continue;
                 double error = selected.WeightExplicit ? Math.Abs(offered.Weight - selected.Weight.ToOpenTypeWeight())
-                    : source?.Weight is { } weight && offered.Vector.Weight is { } measured
-                        ? Math.Abs(measured - (source.WeightIsRelative ? weight * ThaiFonts.BodyWeight : weight))
-                        : Math.Abs(offered.Weight - (selected.TypefaceExplicit ? selected.Weight.ToOpenTypeWeight() : 700));
+                    : source?.StrokeEm is double stroke && stroke > 0 && ThaiFonts.CrossScriptFactor is double factor && factor > 0
+                        && offered.StrokeEm is double measured && measured > 0
+                        ? Math.Abs(Math.Log(measured / (stroke * factor)))
+                        : (gate || selected.TypefaceExplicit) && source?.Weight is { } weight && offered.Vector.Weight is { } prior
+                            ? Math.Abs(prior - (source.WeightIsRelative ? weight * ThaiFonts.BodyWeight : weight))
+                            : Math.Abs(offered.Weight - (selected.TypefaceExplicit ? selected.Weight.ToOpenTypeWeight() : 700));
                 if (error < weightError || error == weightError && StringComparer.Ordinal.Compare(offered.Id, face?.Id) < 0)
                 { face = offered; weightError = error; }
             }
@@ -105,15 +121,24 @@ internal static class ThaiFaceMatcher
         CaptionStyleProfile Apply(string family, int weight, string? sha, double? distance, string? abstain, string fit)
         {
             int chosenWeight = selected.WeightExplicit ? selected.Weight.ToOpenTypeWeight() : weight;
+            ThaiFace? chosenFace = null;
             if (ThaiFonts.IsBundled(family))
-                sha = ThaiFonts.Faces.FirstOrDefault(face => face.Family.Equals(family, StringComparison.OrdinalIgnoreCase) && face.Weight == chosenWeight)?.Sha256;
+            {
+                chosenFace = ThaiFonts.Faces.FirstOrDefault(face => face.Family.Equals(family, StringComparison.OrdinalIgnoreCase) && face.Weight == chosenWeight);
+                sha = chosenFace?.Sha256;
+            }
+            bool gap = !selected.WeightExplicit && WeightGap(source, chosenFace);
             return selected with { Typeface = family, Weight = FontWeight.FromOpenTypeWeight(chosenWeight),
                 Match = new FaceMatch(family, chosenWeight, sha, distance, runner.Face?.Family,
                     runner.Face is null ? null : runner.Distance, abstain, fit, role, source?.RoleCue,
                     best.Face?.Family, best.Face is null ? null : best.Distance,
-                    runner.Face is null ? null : runner.Distance - best.Distance) };
+                    runner.Face is null ? null : runner.Distance - best.Distance, chosenFace?.StrokeEm, gap) };
         }
     }
+
+    internal static bool WeightGap(SourceStyleEvidence? source, ThaiFace? face)
+        => source?.StrokeEm is double stroke && stroke > 0 && ThaiFonts.CrossScriptFactor is double factor && factor > 0
+            && face?.StrokeEm is double measured && measured > 0 && Math.Abs(measured / (stroke * factor) - 1) > .3;
 
     internal static int Compare((ThaiFace Face, double Distance) a, (ThaiFace Face, double Distance) b)
     {
@@ -121,6 +146,15 @@ internal static class ThaiFaceMatcher
         if (distance != 0) return distance;
         int decoration = Array.IndexOf(DecorationOrder, a.Face.Family).CompareTo(Array.IndexOf(DecorationOrder, b.Face.Family));
         return decoration != 0 ? decoration : StringComparer.Ordinal.Compare(a.Face.Id, b.Face.Id);
+    }
+
+    internal static ThaiFace? ReadabilityStep(CaptionStyleProfile profile, double deviceSize)
+    {
+        if (profile.WeightExplicit || !double.IsFinite(deviceSize) || deviceSize <= 0) return null;
+        var face = ThaiFonts.Faces.FirstOrDefault(f => f.Family == profile.Typeface && f.Weight == profile.Weight.ToOpenTypeWeight());
+        if (face?.StrokeEm is not { } stroke || stroke * deviceSize >= 1) return null;
+        return ThaiFonts.Faces.Where(f => f.Family == profile.Typeface && f.Weight > face.Weight)
+            .OrderBy(f => f.Weight).FirstOrDefault();
     }
 
     internal static int KnownDimensions(SourceStyleEvidence? source)
@@ -164,7 +198,7 @@ internal static class ThaiFaceMatcher
 }
 
 internal sealed record ThaiFace(string Id, string Family, int Weight, string Sha256, FaceVector Vector,
-    LetteringRole[] AllowedRoles, double MinimumPixelSize, double MarkHeightPerEm);
+    LetteringRole[] AllowedRoles, double MinimumPixelSize, double MarkHeightPerEm, double? StrokeEm = null);
 
 // Capture-pixel measurements; the renderer applies the desktop scale once.
 internal sealed record DisplayFit(string Text, double FontSize, double Compression, double Rotation, double Skew,

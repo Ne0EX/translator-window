@@ -216,6 +216,7 @@ def check_mapping_validation():
 def check_progress_protocol():
     import numpy as np
     import worker
+    from unittest.mock import patch
 
     for request, expected in (({}, False), ({"progress": False}, False), ({"progress": True}, True)):
         assert worker.request_progress(request) is expected
@@ -232,7 +233,7 @@ def check_progress_protocol():
     known = [{"x": 1, "y": 4, "width": 4, "height": 8, "text": "cached"}]
 
     class FakeDetector:
-        def detect(self, _image):
+        def detect(self, _image, **_options):
             return [region.copy() for region in detected]
 
     class FakeRecognizer:
@@ -266,6 +267,19 @@ def check_progress_protocol():
     assert [(item["x"], item["y"], item["width"], item["height"])
             for item in final["regions"]] == [(item["x"], item["y"], item["width"], item["height"])
                                          for item in events[0]["detected"]]
+
+    def support_only(_image, _regions, candidates, _detector, used, *_args, **_kwargs):
+        for candidate in candidates:
+            candidate['styleSupport'] = {'png': 'support', 'scale': 1}
+            candidate['rotationDeg'] = 12.0
+        return used
+    support_events = []
+    with patch.object(worker, 'attach_ownership', side_effect=support_only):
+        worker.process_image(image, 'ja', None, FakeDetector(), lambda: FakeRecognizer(), True,
+                             support_events.append, ownership=True)
+    support_items = [item for event in support_events[1:] for item in event['recognized']]
+    assert support_items and all(item.get('vertical') is True and item.get('rotationDeg') == 12.0
+                                 and 'styleSupport' in item and 'ownership' not in item for item in support_items), support_items
 
     final_recognizer = FakeRecognizer()
     legacy_events = []
@@ -1730,6 +1744,26 @@ def check_ownership():
     assert np.array_equal(original, image), 'Mask construction must not modify capture pixels.'
     worker.attach_ownership(image, [region, protected], [region], detector)
     assert detector.ownership_cache_hits == 1, 'A reused mask does not repeat layer extraction.'
+    assert 'styleSupport' not in region
+    with patch.object(ownership, 'ownership_mask', return_value=None), patch.object(ownership, 'ink_plane', return_value=(None, 'test')):
+        worker.attach_ownership(image, [region, protected], [region], detector, style_support=True)
+        support = region['styleSupport']
+        plane = cv2.imdecode(np.frombuffer(base64.b64decode(support['png']), np.uint8), cv2.IMREAD_UNCHANGED)
+        expected_support = np.uint8(frame_probability[3:77, 3:217] >= .35)
+        expected_support[17:27, 197:202] = 5
+        assert support['scale'] == 1 and np.array_equal(plane, expected_support)
+        assert 'ownership' not in region, 'Style support must survive rejected ownership.'
+        worker.attach_ownership(image, [region, protected], [region], detector, style_support=True)
+        assert region['styleSupport'] == support, 'Cached support must match the original plane.'
+        changed_probability = frame_probability.copy()
+        changed_probability[30:40, 50:60] = .9
+        detector.frame_segmentation = (changed_probability, 220, 80)
+        worker.attach_ownership(image, [region, protected], [region], detector, style_support=True)
+        assert region['styleSupport'] != support, 'Changed segmentation must not reuse stale support for the same crop.'
+        detector.frame_segmentation = (frame_probability, 220, 80)
+        region['sourceQuad'] = [[0, 0], [10, 2], [10, 10], [0, 10]]
+        worker.attach_ownership(image, [region, protected], [region], detector, style_support=True)
+        assert 'ownership' not in region and region.get('rotationDeg') == float(np.degrees(np.arctan2(2, 10)))
     paper = image.copy()
     paper[np.all(paper == (45, 80, 110), axis=2)] = 255
     paper_region = dict(x=10, y=10, width=200, height=60, vertical=False, text='日本語')
@@ -1744,6 +1778,21 @@ def check_ownership():
     failed = dict(region, text='kept')
     worker.attach_ownership(image, [failed], [failed], SimpleNamespace(frame_segmentation=None))
     assert failed['text'] == 'kept' and failed['maskKind'] == 'rect' and 'ownership' not in failed
+
+    # A failed layer proof still transports bounded contrast ink independently of cleaning.
+    ink_image = np.full((100, 240, 3), 255, np.uint8)
+    ink_support = np.zeros((100, 240), np.float32)
+    for ix, color in zip((40, 100, 160), ((0, 0, 0), (0, 0, 255), (255, 0, 0))):
+        ink_image[30:70, ix:ix+20] = color
+        ink_support[30:70, ix:ix+20] = .9
+    ink_region = dict(x=25, y=20, width=170, height=60, text='test', letteringBounds=[20, 10, 180, 80])
+    ink_detector = SimpleNamespace(frame_segmentation=(ink_support, 240, 100))
+    with patch.object(ownership, 'ownership_mask', return_value=None):
+        worker.attach_ownership(ink_image, [ink_region], [ink_region], ink_detector)
+        first = ink_region['ownership']
+        assert first['kind'] == 'ink' and ink_region['ownershipReason'] == 'ownership:layers;ink:accepted'
+        worker.attach_ownership(ink_image, [ink_region], [ink_region], ink_detector)
+        assert ink_detector.ownership_cache_hits == 1 and ink_region['ownership'] == first
 
     large_image = np.full((600, 600, 3), (45, 80, 110), np.uint8)
     bounded = dict(x=50, y=50, width=400, height=300, text='kept', needsPatch=True,
@@ -1973,6 +2022,9 @@ def check_ownership_large_title():
     delivered = events[1]['recognized'][0]
     assert delivered['index'] == 0 and delivered['text'] == '日本語' and delivered['ownership']['scale'] == 4
     assert delivered['letteringBounds'] == [321, 201, 3198, 790]
+    assert delivered['styleSupport']['scale'] == 4 and final['regions'][0]['styleSupport'] == delivered['styleSupport']
+    support = cv2.imdecode(np.frombuffer(base64.b64decode(delivered['styleSupport']['png']), np.uint8), cv2.IMREAD_UNCHANGED)
+    assert support.shape == (198, 800) and set(np.unique(support)) <= {0, 1, 5}
     process_expected = np.zeros((198, 800), np.uint8)
     for x in (80, 320, 560):
         process_expected[35:165, x-16:x+136] = 3

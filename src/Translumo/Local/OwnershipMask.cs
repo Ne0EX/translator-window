@@ -19,39 +19,48 @@ internal sealed class OwnershipMask : IEquatable<OwnershipMask>
     private readonly Plane plane;
     internal Rectangle Bounds { get; }
     internal int Scale { get; }
+    internal string Kind { get; }
     internal int LabelWidth => (Bounds.Width - 1) / Scale + 1;
     internal bool? Vertical { get; }
     internal double? RotationDeg { get; }
     internal string Hash { get; }
     internal bool HasLabels => Volatile.Read(ref plane.Labels) is not null;
+    internal byte[]? ReadLabels() => Volatile.Read(ref plane.Labels);
     internal byte[]? TakeLabels() => Interlocked.Exchange(ref plane.Labels, null);
     internal byte LabelAt(byte[] labels, int x, int y) => labels[y / Scale * LabelWidth + x / Scale];
 
     public bool Equals(OwnershipMask? other) => other is not null && Hash == other.Hash && Bounds == other.Bounds
-        && Scale == other.Scale && Vertical == other.Vertical && RotationDeg == other.RotationDeg;
+        && Kind == other.Kind && Scale == other.Scale && Vertical == other.Vertical && RotationDeg == other.RotationDeg;
     public override bool Equals(object? obj) => obj is OwnershipMask other && Equals(other);
-    public override int GetHashCode() => HashCode.Combine(Hash, Bounds, Scale, Vertical, RotationDeg);
+    public override int GetHashCode() => HashCode.Combine(Hash, Bounds, Scale, Vertical, RotationDeg, Kind);
 
-    internal OwnershipMask(Rectangle bounds, byte[] labels, bool? vertical = null, double? rotationDeg = null, int scale = 1)
-        : this(bounds, new Plane(labels), Convert.ToHexString(SHA256.HashData(labels)), vertical, rotationDeg, scale) { }
+    internal OwnershipMask(Rectangle bounds, byte[] labels, bool? vertical = null, double? rotationDeg = null, int scale = 1, string kind = "glyph")
+        : this(bounds, new Plane(labels), Convert.ToHexString(SHA256.HashData(labels)), vertical, rotationDeg, scale, kind) { }
 
-    private OwnershipMask(Rectangle bounds, Plane plane, string hash, bool? vertical, double? rotationDeg, int scale)
+    private OwnershipMask(Rectangle bounds, Plane plane, string hash, bool? vertical, double? rotationDeg, int scale, string kind)
     {
-        Bounds = bounds; this.plane = plane; Vertical = vertical; RotationDeg = rotationDeg; Scale = scale;
+        Bounds = bounds; this.plane = plane; Vertical = vertical; RotationDeg = rotationDeg; Scale = scale; Kind = kind;
         Hash = hash;
     }
 
     internal OwnershipMask Shift(int dx, int dy) => new(new Rectangle(Bounds.X + dx, Bounds.Y + dy, Bounds.Width, Bounds.Height),
-        plane, Hash, Vertical, RotationDeg, Scale);
+        plane, Hash, Vertical, RotationDeg, Scale, Kind);
 
     internal static OwnershipMask? Parse(JsonElement region, Size image, ref int remaining, bool retainLabels = true,
-        Rectangle? expectedBounds = null, Rectangle? sourceBounds = null, Rectangle? sourceEvidenceBounds = null)
+        Rectangle? expectedBounds = null, Rectangle? sourceBounds = null, Rectangle? sourceEvidenceBounds = null,
+        string property = "ownership")
     {
-        if (!region.TryGetProperty("ownership", out var payload) || payload.ValueKind != JsonValueKind.Object
+        if (!region.TryGetProperty(property, out var payload) || payload.ValueKind != JsonValueKind.Object
             || !payload.TryGetProperty("png", out var png) || png.ValueKind != JsonValueKind.String
             || !region.TryGetProperty("letteringBounds", out var box) || box.ValueKind != JsonValueKind.Array
             || box.GetArrayLength() != 4 || box.EnumerateArray().Any(value => value.ValueKind != JsonValueKind.Number
                 || !value.TryGetInt32(out _))) return null;
+        string kind = "glyph";
+        if (payload.TryGetProperty("kind", out var kindValue))
+        {
+            if (kindValue.ValueKind != JsonValueKind.String || kindValue.GetString() is not ("glyph" or "ink")) return null;
+            kind = kindValue.GetString()!;
+        }
         int[] values = box.EnumerateArray().Select(value => value.GetInt32()).ToArray();
         var bounds = new Rectangle(values[0], values[1], values[2], values[3]);
         if (expectedBounds is { } expected && bounds != expected) return null;
@@ -113,7 +122,7 @@ internal sealed class OwnershipMask : IEquatable<OwnershipMask>
                     for (int x = 0; x < labelWidth; x++)
                     {
                         int at = x * 4;
-                        if (row[at] > 5 || row[at] != row[at + 1] || row[at] != row[at + 2] || row[at + 3] != 255) return null;
+                        if (row[at] > 5 || (kind == "ink" || property == "styleSupport") && row[at] is not (0 or 1 or 5) || row[at] != row[at + 1] || row[at] != row[at + 2] || row[at + 3] != 255) return null;
                         labels[y * labelWidth + x] = row[at];
                     }
                 }
@@ -123,7 +132,7 @@ internal sealed class OwnershipMask : IEquatable<OwnershipMask>
                 && direction.ValueKind is JsonValueKind.True or JsonValueKind.False ? direction.GetBoolean() : null;
             double? rotation = region.TryGetProperty("rotationDeg", out var angle) && angle.ValueKind == JsonValueKind.Number
                 && angle.TryGetDouble(out double degrees) && double.IsFinite(degrees) && Math.Abs(degrees) <= 180 ? degrees : null;
-            var mask = new OwnershipMask(bounds, labels, vertical, rotation, scale);
+            var mask = new OwnershipMask(bounds, labels, vertical, rotation, scale, kind);
             if (!retainLabels) mask.TakeLabels();
             return mask;
         }

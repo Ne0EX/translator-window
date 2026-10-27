@@ -14,6 +14,7 @@ internal static partial class Program
 
     private static void CheckMeasurements()
     {
+        CheckPatchMeasurements();
         Require(Math.Abs(SourceStyleMeasurements.DeltaE((50d, 2.6772, -79.7751), (50d, 0d, -82.7485)) - 2.0425) < .0001,
             "CIEDE2000 matches the published 2.0425 reference pair.");
         Require(SourceStyleMeasurements.DeltaE(Colors.Orange, Colors.Orange) == 0,
@@ -27,6 +28,29 @@ internal static partial class Program
             Require(error <= 6, description + ": individual color error must stay within DeltaE00 6.");
         }
         var solid = Read(MeasurementRaster());
+        var inkRaster = MeasurementRaster();
+        var ink = SourceStyleMeasurements.Measure(inkRaster.Pixels, inkRaster.Width, inkRaster.Height, inkRaster.Labels, maskKind: "ink");
+        Require(ink.StrokeEm is > 0 && ink.WeightSource == "ink" && ink.Outlines is null && ink.Effects is null && ink.Terminals is null,
+            "A qualified ink plane measures weight without claiming outline, effect or terminal evidence.");
+        var inkOutline = MeasurementRaster(outline: 3);
+        for (int i = 0; i < inkOutline.Labels.Length; i++) if (inkOutline.Labels[i] == 2) inkOutline.Labels[i] = 1;
+        var inner = SourceStyleMeasurements.Measure(inkOutline.Pixels, inkOutline.Width, inkOutline.Height, inkOutline.Labels, maskKind: "ink");
+        Require(inner.WeightSource == "ink-inner" && inner.StrokeEm is { } innerWeight
+            && Math.Abs(innerWeight / ink.StrokeEm!.Value - 1) < .05,
+            "A surrounding color is excluded from the stroke measurement of its enclosed fill.");
+        var accents = MeasurementRaster();
+        PaintOwned(accents, 1, (x, _) => x < 120 ? Colors.Red : Colors.Blue);
+        var sideBySide = SourceStyleMeasurements.Measure(accents.Pixels, accents.Width, accents.Height, accents.Labels, maskKind: "ink");
+        Require(sideBySide.WeightSource == "ink", "Side-by-side colors remain one ink layer, not an outline.");
+        const int multiWidth = 240, multiHeight = 200;
+        var multiPixels = new byte[multiWidth * multiHeight * 4]; Array.Fill(multiPixels, (byte)255);
+        var multiLabels = new byte[multiWidth * multiHeight];
+        for (int row = 0; row < 2; row++) for (int glyph = 0; glyph < 4; glyph++)
+            for (int y = 15 + row * 100; y < 65 + row * 100; y++) for (int x = 20 + glyph * 50; x < 28 + glyph * 50; x++)
+            { int i = y * multiWidth + x; multiLabels[i] = 1; multiPixels[i * 4] = multiPixels[i * 4 + 1] = multiPixels[i * 4 + 2] = 0; }
+        var multi = SourceStyleMeasurements.Measure(multiPixels, multiWidth, multiHeight, multiLabels, rotation: 0, maskKind: "ink");
+        Require(multi.StrokeEm is null && multi.UnknownReasons!.Contains("weight:multiple-lines"),
+            "Two distinct lines abstain rather than combining their glyphs into incorrect cells.");
         Require(solid.Fill is { Stops.Length: 1 }, "A known ownership core establishes a solid fill.");
         ColorGate(solid.Fill!.Stops[0], Color.FromRgb(220, 35, 45), "Solid fill");
         Require(solid.Outlines is { Length: 0 } && solid.Effects is { Length: 0 },

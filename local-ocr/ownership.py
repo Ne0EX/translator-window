@@ -156,3 +156,73 @@ def ownership_mask(image, probability):
                 continue
             return None
     return None
+
+
+def delta_e00(lab, reference):
+    """CIEDE2000 distance from one Lab colour, vectorized over the crop."""
+    l1, a1, b1 = np.moveaxis(lab, -1, 0)
+    l2, a2, b2 = reference
+    c1, c2 = np.hypot(a1, b1), np.hypot(a2, b2)
+    mean_c = (c1 + c2) / 2
+    g = .5 * (1 - np.sqrt(mean_c ** 7 / (mean_c ** 7 + 25 ** 7)))
+    ap1, ap2 = (1 + g) * a1, (1 + g) * a2
+    cp1, cp2 = np.hypot(ap1, b1), np.hypot(ap2, b2)
+    h1 = np.degrees(np.arctan2(b1, ap1)) % 360
+    h2 = np.degrees(np.arctan2(b2, ap2)) % 360
+    dh = h2 - h1
+    dh = np.where(cp1 * cp2 == 0, 0, np.where(dh > 180, dh - 360, np.where(dh < -180, dh + 360, dh)))
+    dl, dc = l2 - l1, cp2 - cp1
+    dh_term = 2 * np.sqrt(cp1 * cp2) * np.sin(np.radians(dh / 2))
+    mean_l, mean_cp = (l1 + l2) / 2, (cp1 + cp2) / 2
+    mean_h = np.where(cp1 * cp2 == 0, h1 + h2,
+                      np.where(np.abs(h1 - h2) <= 180, (h1 + h2) / 2,
+                               np.where(h1 + h2 < 360, (h1 + h2 + 360) / 2, (h1 + h2 - 360) / 2)))
+    t = (1 - .17 * np.cos(np.radians(mean_h - 30)) + .24 * np.cos(np.radians(2 * mean_h))
+         + .32 * np.cos(np.radians(3 * mean_h + 6)) - .20 * np.cos(np.radians(4 * mean_h - 63)))
+    sl = 1 + .015 * (mean_l - 50) ** 2 / np.sqrt(20 + (mean_l - 50) ** 2)
+    sc, sh = 1 + .045 * mean_cp, 1 + .015 * mean_cp * t
+    rt = -2 * np.sqrt(mean_cp ** 7 / (mean_cp ** 7 + 25 ** 7)) * np.sin(
+        np.radians(60 * np.exp(-((mean_h - 275) / 25) ** 2)))
+    dl, dc, dh_term = dl / sl, dc / sc, dh_term / sh
+    return np.sqrt(np.maximum(0, dl * dl + dc * dc + dh_term * dh_term + rt * dc * dh_term))
+
+
+def otsu_valley(values, threshold):
+    counts = np.bincount(values, minlength=256).astype(np.float64)
+    low = int(np.argmax(counts[:threshold + 1]))
+    high = threshold + 1 + int(np.argmax(counts[threshold + 1:]))
+    histogram = np.convolve(counts, np.ones(5) / 5, mode='same')
+    peak = min(histogram[low], histogram[high])
+    return peak > 0 and 1 - histogram[low:high + 1].min() / peak >= .6
+
+
+def ink_plane(image, probability, letter_height, protected=None):
+    """Contrast-only ink evidence; return a reason whenever evidence is insufficient."""
+    support = hysteresis(probability)
+    if support is None or not support.any() or support.mean() > .7 or touches_edge(support):
+        return None, 'ink:support'
+    radius = max(2, int(np.ceil(.1 * letter_height)))
+    support = cv2.dilate(support, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1)))
+    if touches_edge(support):
+        return None, 'ink:clipped'
+    distance = cv2.distanceTransform(1 - support, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    ring = (distance >= 3) & (distance <= 6)
+    if protected is not None:
+        support[protected != 0] = 0
+        ring &= protected == 0
+    if np.count_nonzero(ring) < 16:
+        return None, 'ink:ground'
+    lab = cv2.cvtColor(image.astype(np.float32) / 255, cv2.COLOR_BGR2LAB).astype(np.float64)
+    ground = np.median(lab[ring], axis=0)
+    difference = delta_e00(lab, ground)
+    cut = 20.0
+    if np.percentile(difference[ring], 90) > 12:
+        values = np.uint8(np.clip(np.rint(difference[support != 0]), 0, 255))
+        otsu, _ = cv2.threshold(values, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+        if otsu >= 255 or not len(values[values <= otsu]) or not len(values[values > otsu]):
+            return None, 'ink:textured'
+        if not otsu_valley(values, int(otsu)):
+            return None, 'ink:textured'
+        cut = max(cut, otsu)
+    ink = np.uint8((support != 0) & (difference >= cut))
+    return (ink, None) if ink.any() else (None, 'ink:contrast')

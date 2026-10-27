@@ -1962,8 +1962,8 @@ def ownership_crop_key(crop, geometry):
     return digest.digest()
 
 
-def attach_ownership(image, regions, candidates, detector, used=0, stop=None, cleaning_masks=False):
-    from ownership import FRAME_PIXELS, REGION_PIXELS, ownership_mask, touches_edge
+def attach_ownership(image, regions, candidates, detector, used=0, stop=None, cleaning_masks=False, style_support=False):
+    from ownership import FRAME_PIXELS, REGION_PIXELS, ownership_mask, ink_plane, touches_edge, hysteresis
     height, width = image.shape[:2]
     cache = getattr(detector, "ownership_cache", None)
     if cache is None:
@@ -1972,9 +1972,12 @@ def attach_ownership(image, regions, candidates, detector, used=0, stop=None, cl
         if stop is not None and stop.is_set():
             raise Cancelled()
         region.pop("ownership", None)
+        region.pop("ownershipReason", None)
+        region.pop("styleSupport", None)
         region.pop('_cleaningMask', None)
         region["maskKind"] = "rect"
         if not str(region.get("text", "")).strip():
+            region["ownershipReason"] = "empty-text"
             continue
         x, y, w, h = region["letteringBounds"]
         ex, ey, ew, eh = region.get("sourceEvidenceBounds", [region[key] for key in ("x", "y", "width", "height")])
@@ -1982,6 +1985,7 @@ def attach_ownership(image, regions, candidates, detector, used=0, stop=None, cl
         crop_left, crop_top = max(0, min(ex - pad, x)), max(0, min(ey - pad, y))
         right, bottom = min(width, max(ex + ew + pad, x + w)), min(height, max(ey + eh + pad, y + h))
         if min(w, h, right - crop_left, bottom - crop_top) < 3:
+            region["ownershipReason"] = "crop-too-small"
             continue
         scale = 1
         while True:
@@ -1996,6 +2000,7 @@ def attach_ownership(image, regions, candidates, detector, used=0, stop=None, cl
         mask_width, mask_height = (w - 1) // scale + 1, (h - 1) // scale + 1
         mask_pixels = mask_width * mask_height
         if used + mask_pixels > FRAME_PIXELS:
+            region["ownershipReason"] = "frame-budget"
             continue
         used += mask_pixels
         rotation = None
@@ -2020,24 +2025,17 @@ def attach_ownership(image, regions, candidates, detector, used=0, stop=None, cl
                         sorted((ox - left, oy - top, ow, oh) for ox, oy, ow, oh in protected))
             if cleaning_masks:
                 geometry += ('seg-cleaning',)
+            if style_support:
+                geometry += ('style-support',)
             if virtual_padding:
                 geometry += (crop.shape,)
-            key = ownership_crop_key(crop, geometry)
-            if key in cache:
-                detector.ownership_cache_hits = getattr(detector, "ownership_cache_hits", 0) + 1
-                png = cache[key][1]
-                if png is not None:
-                    region["ownership"] = {"png": png, "scale": scale}
-                    region["maskKind"] = "glyph"
-                if cleaning_masks and len(cache[key])>2 and cache[key][2] is not None:
-                    region['_cleaningMask'] = {'png': cache[key][2], 'scale': scale}
-                    region['maskKind'] = 'seg'
-                continue
             frame = getattr(detector, "frame_segmentation", None)
             if frame is None:
+                region["ownershipReason"] = "segmentation-missing"
                 continue
             probability, frame_width, frame_height = frame
             if (frame_width, frame_height) != (width, height):
+                region["ownershipReason"] = "segmentation-size"
                 continue
             scale_x, scale_y = width / probability.shape[1], height / probability.shape[0]
             transform = np.float32([[scale_x / scale, 0, ((scale_x - 1) / 2 - left) / scale],
@@ -2045,21 +2043,46 @@ def attach_ownership(image, regions, candidates, detector, used=0, stop=None, cl
             probability = cv2.warpAffine(probability, transform,
                                          ((right - left - 1) // scale + 1, (bottom - top - 1) // scale + 1),
                                          flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            key = ownership_crop_key(crop, (geometry, ownership_crop_key(probability, ())))
+            if key in cache:
+                detector.ownership_cache_hits = getattr(detector, "ownership_cache_hits", 0) + 1
+                png = cache[key][1]
+                kind = cache[key][3]
+                region["ownershipReason"] = cache[key][4]
+                if png is not None:
+                    region["ownership"] = {"png": png, "scale": scale, "kind": kind}
+                    region["maskKind"] = kind
+                if cleaning_masks and len(cache[key])>2 and cache[key][2] is not None:
+                    region['_cleaningMask'] = {'png': cache[key][2], 'scale': scale}
+                    region['maskKind'] = 'seg'
+                if style_support and len(cache[key]) > 5 and cache[key][5] is not None:
+                    region['styleSupport'] = {'png': cache[key][5], 'scale': scale}
+                continue
             if virtual_padding:
                 xs = np.clip(np.arange(left, right, scale), 0, width - 1)
                 ys = np.clip(np.arange(top, bottom, scale), 0, height - 1)
                 crop = image[ys[:, None], xs[None, :]]
             else:
                 crop = crop[::scale, ::scale]
-            protected_plane = np.zeros(probability.shape, np.uint8) if cleaning_masks else None
+            protected_plane = np.zeros(probability.shape, np.uint8)
             for ox, oy, ow, oh in protected:
                 sy=slice(max(0, (oy - top) // scale),max(0, (oy + oh - top + scale - 1) // scale))
                 sx=slice(max(0, (ox - left) // scale),max(0, (ox + ow - left + scale - 1) // scale))
                 probability[sy,sx] = 0
-                if protected_plane is not None: protected_plane[sy,sx] = 1
+                protected_plane[sy,sx] = 1
             if len(cache) >= 128 or sum(entry[0] for entry in cache.values()) + mask_pixels > FRAME_PIXELS:
                 cache.clear()
             seg_png = None
+            support_png = None
+            if style_support:
+                mx, my = (x - left) // scale, (y - top) // scale
+                support = hysteresis(probability[my:my + mask_height, mx:mx + mask_width])
+                if support is not None and support.any():
+                    support[protected_plane[my:my + mask_height, mx:mx + mask_width] != 0] = 5
+                    encoded, png = cv2.imencode('.png', support)
+                    if encoded:
+                        support_png = base64.b64encode(png).decode('ascii')
+                        region['styleSupport'] = {'png': support_png, 'scale': scale}
             if cleaning_masks:
                 from cleaning import segmentation_mask
                 mx, my = (x - left) // scale, (y - top) // scale
@@ -2072,34 +2095,52 @@ def attach_ownership(image, regions, candidates, detector, used=0, stop=None, cl
                         seg_png = base64.b64encode(png).decode('ascii')
                         region['_cleaningMask'] = {'png': seg_png, 'scale': scale}
                         region['maskKind'] = 'seg'
-            cache[key] = (mask_pixels, None, seg_png)
             layers = ownership_mask(crop, probability)
-            if layers is None:
-                continue
+            reason = 'ownership:layers' if layers is None else None
+            kind = 'glyph'
             mx, my = (x - left) // scale, (y - top) // scale
             mx1, my1 = mx + mask_width, my + mask_height
-            mask = layers[my:my1, mx:mx1].copy()
-            # Distant support in the context is harmless; support on either side of
-            # this mask's edge makes ownership of the cut uncertain.
-            x0, x1 = max(0, mx - 1), min(layers.shape[1], mx1 + 1)
-            y0, y1 = max(0, my - 1), min(layers.shape[0], my1 + 1)
-            if (mask.shape != (mask_height, mask_width) or not mask.any() or touches_edge(mask)
-                    or layers[y0:my, x0:x1].any() or layers[my1:y1, x0:x1].any()
-                    or layers[y0:y1, x0:mx].any() or layers[y0:y1, mx1:x1].any()):
-                continue
-            for ox, oy, ow, oh in protected:
-                mask[max(0, (oy-y) // scale):max(0, (oy+oh-y+scale-1) // scale),
-                     max(0, (ox-x) // scale):max(0, (ox+ow-x+scale-1) // scale)] = 5
-            encoded, png = cv2.imencode(".png", mask)
-            if encoded:
-                cache[key] = (mask_pixels, base64.b64encode(png).decode("ascii"), seg_png)
-                region["ownership"] = {"png": cache[key][1], "scale": scale}
-                region["maskKind"] = "seg" if seg_png is not None else "glyph"
+            def bounded(layers):
+                mask = layers[my:my1, mx:mx1].copy()
+                x0, x1 = max(0, mx - 1), min(layers.shape[1], mx1 + 1)
+                y0, y1 = max(0, my - 1), min(layers.shape[0], my1 + 1)
+                if (mask.shape != (mask_height, mask_width) or not mask.any() or touches_edge(mask)
+                        or layers[y0:my, x0:x1].any() or layers[my1:y1, x0:x1].any()
+                        or layers[y0:y1, x0:mx].any() or layers[y0:y1, mx1:x1].any()):
+                    return None
+                return mask
+            mask = bounded(layers) if layers is not None else None
+            if layers is not None and mask is None:
+                reason = 'ownership:clipped'
+            if mask is None:
+                layers, ink_reason = ink_plane(crop, probability, eh / scale, protected_plane)
+                kind = 'ink'
+                if layers is not None:
+                    layers[protected_plane != 0] = 0
+                    mask = bounded(layers)
+                    if mask is None:
+                        ink_reason = 'ink:clipped'
+                reason = reason + (';' + ink_reason if ink_reason else ';ink:accepted')
+            png_text = None
+            if mask is not None:
+                for ox, oy, ow, oh in protected:
+                    mask[max(0, (oy-y) // scale):max(0, (oy+oh-y+scale-1) // scale),
+                         max(0, (ox-x) // scale):max(0, (ox+ow-x+scale-1) // scale)] = 5
+                encoded, png = cv2.imencode(".png", mask)
+                if encoded:
+                    png_text = base64.b64encode(png).decode("ascii")
+                    region["ownership"] = {"png": png_text, "scale": scale, "kind": kind}
+                    region["maskKind"] = "seg" if seg_png is not None else kind
+                else:
+                    reason = 'encoding-failed'
+            region['ownershipReason'] = reason
+            cache[key] = (mask_pixels, png_text, seg_png, kind, reason, support_png)
         except Exception as error:
             cache.pop(key, None)
+            region["ownershipReason"] = "exception:" + type(error).__name__
             print(f"Ownership unavailable; keeping recognized text: {error}", file=sys.stderr, flush=True)
         finally:
-            if "ownership" in region and rotation is not None:
+            if ("ownership" in region or "styleSupport" in region) and rotation is not None:
                 region["rotationDeg"] = rotation
     return used
 
@@ -2271,7 +2312,8 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
     def attach(candidates):
         nonlocal ownership_seconds, ownership_used
         started = time.perf_counter()
-        ownership_used = attach_ownership(image, regions, candidates, detector, ownership_used, stop, cleaning_masks)
+        ownership_used = attach_ownership(image, regions, candidates, detector, ownership_used, stop, cleaning_masks,
+                                          style_support=ownership)
         if cleaning_masks:
             from cleaning import MaskCache
             if not hasattr(detector, 'cleaning_cache'):
@@ -2353,11 +2395,17 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
                     if ownership or cleaning_masks:
                         attach([region])
                     item = {"index": index, "text": text}
+                    if region.get("ownershipReason") is not None:
+                        item["ownershipReason"] = region["ownershipReason"]
                     if 'cleaningMaskRef' in region:
                         item['cleaningMaskRef'] = region['cleaningMaskRef']
+                    if 'styleSupport' in region:
+                        item['styleSupport'] = region['styleSupport']
+                        item['letteringBounds'] = region['letteringBounds']
                     if "ownership" in region:
-                        item.update(ownership=region["ownership"], letteringBounds=region["letteringBounds"],
-                                    vertical=region.get("vertical", bool(region["height"] > region["width"] * .8)))
+                        item.update(ownership=region["ownership"], letteringBounds=region["letteringBounds"])
+                    if "ownership" in region or "styleSupport" in region:
+                        item["vertical"] = region.get("vertical", bool(region["height"] > region["width"] * .8))
                         if "rotationDeg" in region:
                             item["rotationDeg"] = region["rotationDeg"]
                     recognized.append(item)

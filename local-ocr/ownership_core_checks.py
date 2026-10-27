@@ -76,6 +76,31 @@ def run():
         four_joined[28:52, x+4:x+12] = (0, 0, 0)
         four_joined[30:50, x+6:x+10] = (255, 255, 255)
     assert ownership.ownership_mask(four_joined, joined_probability) is None
+    # CIEDE2000 reference pair from the standard worked examples.
+    assert abs(float(ownership.delta_e00(np.array([[[50, 2.6772, -79.7751]]]),
+                                          np.array([50, 0, -82.7485]))[0, 0]) - 2.0425) < .0001
+    mixed = np.full((100, 240, 3), 255, np.uint8)
+    support = np.zeros((100, 240), np.float32)
+    for x, color in zip((40, 100, 160), ((0, 0, 0), (0, 0, 255), (255, 0, 0))):
+        mixed[30:70, x:x+20] = color
+        support[30:70, x:x+20] = .9
+    ink, reason = ownership.ink_plane(mixed, support, 40)
+    assert reason is None and all(ink[40, x] == 1 for x in (45, 105, 165)) and ink[10, 10] == 0
+    assert ownership.ink_plane(mixed, np.zeros_like(support), 40)[1] == 'ink:support'
+    separated = np.uint8(np.concatenate((np.full(200, 10), np.full(200, 70))))
+    overlapping = np.uint8(np.tile(np.arange(10, 71), 20))
+    threshold, _ = cv2.threshold(separated, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+    assert ownership.otsu_valley(separated, int(threshold))
+    assert not ownership.otsu_valley(overlapping, 40)
+    textured = np.full_like(mixed, 255)
+    textured[::2, ::2] = 120
+    textured[1::2, 1::2] = 120
+    for x in (40, 100, 160):
+        textured[30:70, x:x+20] = 0
+    textured_ink, textured_reason = ownership.ink_plane(textured, support, 40)
+    assert textured_reason is None and all(textured_ink[40, x] == 1 for x in (45, 105, 165))
+    noisy = np.random.default_rng(12).integers(0, 256, mixed.shape, np.uint8)
+    assert ownership.ink_plane(noisy, support, 40)[1] == 'ink:textured'
     print('PASS: eroded-core style ownership, layered, solid, joined halo, art, clipped and noisy cases')
 
 

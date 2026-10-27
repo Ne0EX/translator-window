@@ -65,6 +65,14 @@ internal static partial class Program
             && SubtitleOverlay.FinalMaskKind(region with { Cover = RegionCover.Unassessed }, measuredGlyph) == "glyph"
             && SubtitleOverlay.FinalMaskKind(region with { Cover = RegionCover.Unassessed }, null) == "rect",
             "Final rect overrides measured glyph; absent final cleaning preserves prepared glyph evidence and literal rect absence.");
+        var inkOwnership = new OwnershipMask(lettering, new byte[120], kind: "ink");
+        var inkRegion = region with { Ownership = inkOwnership, Cover = RegionCover.Unassessed };
+        Require(inkRegion.MaskKind == "ink" && SubtitleOverlay.FinalMaskKind(inkRegion, null) == "ink",
+            "An unconsumed ink plane is not reported as glyph ownership.");
+        inkOwnership.TakeLabels();
+        Require(inkRegion.MaskKind == "rect" && SubtitleOverlay.FinalMaskKind(inkRegion, new SourceStyleEvidence()) == "ink"
+            && SubtitleOverlay.FinalMaskKind(rectangle with { Ownership = inkOwnership }, new SourceStyleEvidence()) == "rect",
+            "Measured ink survives label consumption in diagnostics, while final cleaning remains authoritative.");
         Require(rectangle.ContentRevision == region.ContentRevision,
             "Cleaning arrival and fallback provenance never change translation content revision.");
         Require(InpaintedArt.Find(delivered.ArtKey, bytes, 40, 30, lettering, frame) is null,
@@ -123,9 +131,161 @@ internal static partial class Program
                 "An oversized base64 payload is rejected before its binary allocation or image decoding.");
         InpaintedArt.Clear();
         Require(InpaintedArt.CachedBytes == 0, "Clearing a session resets retained patch bytes and prepared proofs.");
+        CheckLatePatchStyle();
+        CheckAdjacentPatchProtection();
         CheckCleaningPreparationTiming();
         CheckCleaningPreparationBudget();
         Console.WriteLine("PASS: cleaning context, mask/version identity, worker preparation and value equality.");
+    }
+
+    private static void CheckLatePatchStyle()
+    {
+        const int width = 248, height = 128;
+        using var page = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+        using var clean = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+        using (var ground = Graphics.FromImage(clean)) ground.Clear(System.Drawing.Color.FromArgb(125, 15, 100));
+        using (var canvas = Graphics.FromImage(page))
+        {
+            canvas.DrawImageUnscaled(clean, 0, 0);
+            for (int glyph = 0; glyph < 4; glyph++)
+            {
+                int x = 18 + glyph * 54;
+                canvas.FillRectangle(System.Drawing.Brushes.White, x, 32, 8, 48);
+                canvas.FillRectangle(System.Drawing.Brushes.White, x + 16, 32, 8, 48);
+                canvas.FillRectangle(System.Drawing.Brushes.White, x, 52, 24, 8);
+            }
+        }
+        var pixels = new byte[width * height * 4];
+        var bits = page.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try { Marshal.Copy(bits.Scan0, pixels, 0, pixels.Length); } finally { page.UnlockBits(bits); }
+        var frame = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, pixels, width * 4);
+        frame.Freeze();
+        var bounds = new Rectangle(0, 0, width, height);
+        var region = new TextRegion("ABCD", bounds);
+        var footprint = new System.Windows.Rect(10, 25, 220, 60);
+        var evidence = new SourceStyleEvidence?[] { new(Foreground: Colors.Black, Outline: Colors.Red,
+            LetterHeight: 48, NormalizedStroke: .2, Footprint: footprint, Vertical: false, RotationDeg: 3, Contrast: 1.7),
+            new(LetterHeight: 20, NormalizedStroke: .1), new(LetterHeight: 20, NormalizedStroke: .1),
+            new(LetterHeight: 20, NormalizedStroke: .1) };
+        var others = new[] { new TextRegion("a", new Rectangle(0, 110, 10, 10)),
+            new TextRegion("b", new Rectangle(20, 110, 10, 10)), new TextRegion("c", new Rectangle(40, 110, 10, 10)) };
+        var regions = new[] { region }.Concat(others).ToArray();
+        var targets = new[] { "test", "", "", "" };
+        var profile = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto), new[] { "Leelawadee UI" }) with { AutoStyling = true };
+        var overlay = new SubtitleOverlay { Opacity = 0, ShowActivated = false };
+        try
+        {
+            var before = overlay.PrepareCaptionStylesAsync(frame, regions, targets, evidence, profile, default).GetAwaiter().GetResult();
+            Require(before.Profiles[0].Foreground == Colors.Black, "The initial match uses the available black evidence.");
+            using var stream = new MemoryStream(); clean.Save(stream, ImageFormat.Png);
+            using var payload = JsonDocument.Parse(JsonSerializer.Serialize(new { x = 0, y = 0, png = Convert.ToBase64String(stream.ToArray()) }));
+            var delivered = InpaintedArt.Accept(page, bounds, payload.RootElement);
+            Require(delivered is PatchState.Delivered, "The late clean patch is accepted.");
+            var support = new byte[width * height];
+            for (int i = 0; i < support.Length; i++) if (pixels[i * 4] == 255) support[i] = 1;
+            var patched = region with { Cover = RegionCover.Single(new CoverPart(bounds, bounds, delivered)),
+                StyleSupport = new OwnershipMask(bounds, support, vertical: true) };
+            Require(patched.ContentRevision == region.ContentRevision, "Patch delivery preserves translation content revision.");
+            var patchedRegions = new[] { patched }.Concat(others).ToArray();
+            var after = overlay.PrepareCaptionStylesAsync(frame, patchedRegions, targets, evidence, profile, default,
+                regions, before).GetAwaiter().GetResult();
+            Require(InpaintedArt.PreparedRevision(frame) == 1
+                && InpaintedArt.Find(((PatchState.Delivered)delivered).ArtKey, pixels, width, height, bounds, frame) is not null
+                && after.Evidence[0] is { PatchEvidence: true, Fill.Stops.Length: 1 }
+                && after.Profiles[0].Foreground == Colors.White,
+                "A proven late patch adds white paint and rematches the cached and retained black style.");
+            Require(before.Evidence[0] is { Role: LetteringRole.Title, Footprint: { } beforeFootprint }
+                && beforeFootprint == footprint && after.Evidence[0] is { Role: LetteringRole.Title, Footprint: { } afterFootprint,
+                    LetterHeight: 48, Vertical: false, RotationDeg: 3, Contrast: 1.7 }
+                && afterFootprint == beforeFootprint && after.Evidence[0]!.RoleCue == before.Evidence[0]!.RoleCue
+                && before.Hierarchies[0] == CaptionHierarchy.Title && after.Hierarchies[0] == before.Hierarchies[0]
+                && after.Profiles[0].DisplayFit?.Footprint == before.Profiles[0].DisplayFit?.Footprint,
+                "Patch evidence leaves role, footprint, other dimensions and hierarchy unchanged after colour changes.");
+            var altered = after.Evidence.ToArray();
+            altered[0] = altered[0]! with { Outline = null };
+            Require(CaptionStyles.Hierarchies(altered)[0] == CaptionHierarchy.Shout,
+                "The changed outline would otherwise change the existing hierarchy.");
+            CaptionStyles.ForPassages(profile, altered, new string?[4], targets, new[] { "Leelawadee UI" },
+                out var hierarchyNotes, hierarchies: before.Hierarchies);
+            Require(hierarchyNotes[0] == "hierarchy:title", "Matching retains the hierarchy decided before patch paint.");
+            var band = after.Evidence[0]! with { Role = LetteringRole.Banner, RoleCue = "display-band",
+                GlyphOwnership = false, Outlines = new[] { new Stroke(Colors.Pink, .1) },
+                Effects = new[] { new Halo(Colors.White, 4, .5, 0, 0) } };
+            var bandPaint = CaptionStyles.FromSource(profile, band).Paint;
+            Require(bandPaint is { Inner.Color: var stroke, Glow.Color: var glow } && stroke == Colors.Pink && glow == Colors.White
+                && CaptionStyles.FromSource(profile, band with { PatchEvidence = false }).Paint is null,
+                "Qualified patch layers paint on display bands; the legacy band path remains unchanged without them.");
+            var explicitStyle = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto,
+                Foreground: "#112233", Effect: CaptionEffect.None), new[] { "Leelawadee UI" }) with { AutoStyling = true };
+            Require(CaptionStyles.FromSource(explicitStyle, band).Paint is { Start: var start, Inner: null, Glow: null }
+                && start == System.Windows.Media.Color.FromRgb(0x11, 0x22, 0x33), "Explicit colour and effect override patch layers.");
+            var missing = overlay.PrepareCaptionStylesAsync(frame, regions, targets, evidence, profile, default,
+                patchedRegions, after).GetAwaiter().GetResult();
+            Require(missing.Evidence[0]?.PatchEvidence != true && missing.Profiles[0].Foreground == Colors.Black,
+                "Without a patch, neither the match cache nor retained styles may reuse patch-derived white.");
+            var changedPixels = (byte[])pixels.Clone(); changedPixels[0] ^= 1;
+            var changed = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, changedPixels, width * 4);
+            changed.Freeze();
+            var stale = overlay.PrepareCaptionStylesAsync(changed, patchedRegions, targets, evidence, profile, default,
+                patchedRegions, after).GetAwaiter().GetResult();
+            Require(InpaintedArt.PreparedRevision(changed) == 1
+                && InpaintedArt.Find(((PatchState.Delivered)delivered).ArtKey, changedPixels, width, height, bounds, changed) is null
+                && stale.Evidence[0]?.PatchEvidence != true && stale.Evidence[0]?.UnknownReasons?.Contains("patch:unavailable") == true
+                && stale.Profiles[0].Foreground == Colors.Black,
+                "A failed context proof must not use either patch pixels or the retained patch style.");
+        }
+        finally { overlay.Clear(); overlay.Close(); InpaintedArt.Clear(); }
+    }
+
+    private static void CheckAdjacentPatchProtection()
+    {
+        const int width = 248, height = 128;
+        using var page = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+        using var clean = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+        using (var ground = Graphics.FromImage(clean)) ground.Clear(System.Drawing.Color.FromArgb(125, 15, 100));
+        using (var canvas = Graphics.FromImage(page))
+        {
+            canvas.DrawImageUnscaled(clean, 0, 0);
+            for (int glyph = 0; glyph < 4; glyph++)
+            {
+                int x = 18 + glyph * 54;
+                canvas.FillRectangle(System.Drawing.Brushes.White, x, 32, 8, 48);
+                canvas.FillRectangle(System.Drawing.Brushes.White, x + 16, 32, 8, 48);
+                canvas.FillRectangle(System.Drawing.Brushes.White, x, 52, 24, 8);
+            }
+            canvas.FillRectangle(System.Drawing.Brushes.Yellow, 13, 32, 5, 48);
+        }
+        var pixels = new byte[width * height * 4];
+        var bits = page.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try { Marshal.Copy(bits.Scan0, pixels, 0, pixels.Length); } finally { page.UnlockBits(bits); }
+        var frame = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, pixels, width * 4);
+        frame.Freeze();
+        var lettering = new Rectangle(18, 25, 197, 62);
+        var support = new byte[lettering.Width * lettering.Height];
+        for (int y = 0; y < lettering.Height; y++) for (int x = 0; x < lettering.Width; x++)
+            if (pixels[((y + lettering.Y) * width + x + lettering.X) * 4] == 255) support[y * lettering.Width + x] = 1;
+        using var stream = new MemoryStream(); clean.Save(stream, ImageFormat.Png);
+        using var payload = JsonDocument.Parse(JsonSerializer.Serialize(new { x = 0, y = 0, png = Convert.ToBase64String(stream.ToArray()) }));
+        var delivered = InpaintedArt.Accept(page, lettering, payload.RootElement);
+        Require(delivered is PatchState.Delivered, "The adjacent-text test patch is accepted.");
+        var region = new TextRegion("ABCD", lettering) {
+            Cover = RegionCover.Single(new CoverPart(new Rectangle(0, 0, lettering.Width, lettering.Height),
+                new Rectangle(0, 0, lettering.Width, lettering.Height), delivered)),
+            StyleSupport = new OwnershipMask(lettering, support) };
+        var neighbor = new TextRegion("neighbor", new Rectangle(13, 32, 5, 48));
+        var profile = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto), new[] { "Leelawadee UI" }) with { AutoStyling = true };
+        var overlay = new SubtitleOverlay { Opacity = 0, ShowActivated = false };
+        try
+        {
+            var prepared = overlay.PrepareCaptionStylesAsync(frame, new[] { region, neighbor }, new[] { "test", "" },
+                new SourceStyleEvidence?[] { new(Foreground: Colors.Black, LetterHeight: 48,
+                    Footprint: new System.Windows.Rect(lettering.X, lettering.Y, lettering.Width, lettering.Height)), null },
+                profile, default).GetAwaiter().GetResult();
+            Require(prepared.Evidence[0] is { PatchEvidence: true, Foreground: var foreground, Footprint: { } footprint }
+                && foreground == Colors.White && footprint.Left == lettering.Left,
+                "A neighboring text region cannot contaminate patch colour or change the source footprint.");
+        }
+        finally { overlay.Clear(); overlay.Close(); InpaintedArt.Clear(); }
     }
 
     private static void CheckCleaningPreparationTiming()

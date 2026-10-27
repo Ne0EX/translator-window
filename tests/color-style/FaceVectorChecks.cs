@@ -20,12 +20,12 @@ internal static class FaceVectorChecks
         "๐๑๒๓๔๕๖๗๘๙ 0123456789",
         "Ryu Hidari ABCabc"
     };
-    internal static (FaceVector Vector, double MarkHeightPerEm) Measure(Typeface typeface, string[]? probes = null)
+    internal static (FaceVector Vector, double MarkHeightPerEm, double? StrokeEm) Measure(Typeface typeface, string[]? probes = null, int[]? sizes = null)
     {
-        var values = new List<FaceVector>(); double markHeight = 0, widthSum = 0; int widths = 0;
-        foreach (int size in new[] { 48, 96 }) foreach (string probe in probes ?? Probes)
+        var values = new List<FaceVector>(); var strokes = new List<double>(); double markHeight = 0, widthSum = 0; int widths = 0;
+        foreach (int size in sizes ?? new[] { 48, 96 }) foreach (string probe in probes ?? Probes)
         {
-            var crops = new List<FaceVector>();
+            var crops = new List<FaceVector>(); var cropStrokes = new List<double>();
             var text = new FormattedText(probe, CultureInfo.GetCultureInfo("th-TH"), FlowDirection.LeftToRight,
                 typeface, size, Brushes.Black, 1);
             Geometry geometry = text.BuildGeometry(new Point());
@@ -52,22 +52,26 @@ internal static class FaceVectorChecks
                 if (right <= left) throw new InvalidOperationException("A probe glyph cannot fit the bounded measurement crop.");
                 int cropWidth = right - left + 12;
                 var crop = new byte[cropWidth * height * 4]; Array.Fill(crop, (byte)255);
-                var labels = new byte[cropWidth * height];
+                var labels = new byte[cropWidth * height]; var strokeLabels = new byte[cropWidth * height];
                 for (int y = 0; y < height; y++) for (int x = left; x < right; x++)
                 {
                     int source = (y * width + x) * 4, target = (y * cropWidth + x - left + 6) * 4;
                     crop[target] = pixels[source]; crop[target + 1] = pixels[source + 1]; crop[target + 2] = pixels[source + 2];
                     if (pixels[source] < 128) labels[target / 4] = 1;
+                    if (pixels[source] < 250) strokeLabels[target / 4] = 1;
                 }
-                var vector = FaceVector.FromEvidence(SourceStyleMeasurements.Measure(crop, cropWidth, height, labels));
+                var evidence = SourceStyleMeasurements.Measure(crop, cropWidth, height, labels);
+                var vector = FaceVector.FromEvidence(evidence);
                 if (vector.Weight is not null) crops.Add(vector);
+                if (SourceStyleMeasurements.Measure(crop, cropWidth, height, strokeLabels).StrokeEm is { } stroke) cropStrokes.Add(stroke);
                 left = right;
             }
             // A wider face needs more bounded crops, but each fixed probe/size remains one equal observation.
             values.Add(MeanVectors(crops));
+            if (cropStrokes.Count > 0) strokes.Add(cropStrokes.Average());
         }
         if (!values.Any(value => value.Weight is not null)) throw new InvalidOperationException("No measured glyph groups in the six probes.");
-        return (MeanVectors(values) with { Width = Math.Clamp(widthSum / widths, 0, 1) }, markHeight);
+        return (MeanVectors(values) with { Width = Math.Clamp(widthSum / widths, 0, 1) }, markHeight, strokes.Count == 0 ? null : strokes.Average());
     }
 
     private static FaceVector MeanVectors(IReadOnlyList<FaceVector> values)
@@ -91,12 +95,52 @@ internal static class FaceVectorChecks
         {
             var face = node!.AsObject(); string family = face["family"]!.GetValue<string>(); int weight = face["weight"]!.GetValue<int>();
             var typeface = new Typeface(ThaiFonts.Family(family), FontStyles.Normal, FontWeight.FromOpenTypeWeight(weight), FontStretches.Normal);
-            if (!typeface.TryGetGlyphTypeface(out var glyph) || !ThaiFonts.IsBundleGlyph(family, glyph)) throw new Exception("Substitute: " + family);
+            string expectedPath = Path.GetFullPath(Path.Combine(ThaiFonts.BundleDirectory, face["file"]!.GetValue<string>()));
+            if (!typeface.TryGetGlyphTypeface(out var glyph) || !ThaiFonts.IsBundleGlyph(family, glyph)
+                || !Path.GetFullPath(glyph.FontUri.LocalPath).Equals(expectedPath, StringComparison.OrdinalIgnoreCase)
+                || glyph.Weight.ToOpenTypeWeight() != weight)
+                throw new InvalidOperationException($"Substitute: {family}/{weight}, expected {expectedPath}.");
             var measured = Measure(typeface);
             face["measuredVector"] = JsonSerializer.SerializeToNode(measured.Vector, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
             face["markHeightPerEm"] = measured.MarkHeightPerEm;
+            double stroke = measured.StrokeEm ?? throw new InvalidOperationException($"No accepted stroke measurements: {family}/{weight}.");
+            face["strokeEm"] = stroke;
+            if (weight <= 300) face["minimumPixelSize"] = Math.Ceiling(1 / stroke);
             Console.WriteLine($"{family} {weight}: {JsonSerializer.Serialize(measured.Vector)} mark={measured.MarkHeightPerEm:F6}");
         }
+        var japanese = new Dictionary<(string Family, int Weight), double>();
+        string[] japaneseProbe = { "\u6625\u590f\u79cb\u51ac\u5c71\u5ddd\u8349\u6728\u5929\u5730\u81ea\u7136" };
+        foreach (string family in new[] { "Yu Gothic UI", "Yu Mincho" })
+            foreach (int weight in family == "Yu Gothic UI" ? new[] { 300, 400, 700 } : new[] { 300, 400, 600 })
+            {
+                var typeface = new Typeface(new FontFamily(family), FontStyles.Normal, FontWeight.FromOpenTypeWeight(weight), FontStretches.Normal);
+                if (!typeface.TryGetGlyphTypeface(out var glyph) || !glyph.FamilyNames.Values.Contains(family) || glyph.Weight.ToOpenTypeWeight() != weight)
+                    throw new InvalidOperationException($"Japanese calibration face unavailable: {family}/{weight}.");
+                japanese[(family, weight)] = Measure(typeface, japaneseProbe, new[] { 24, 48, 96 }).StrokeEm
+                    ?? throw new InvalidOperationException($"No accepted Japanese stroke measurements: {family}/{weight}.");
+            }
+        double light = (japanese[("Yu Gothic UI", 300)] + japanese[("Yu Mincho", 300)]) / 2;
+        double regular = (japanese[("Yu Gothic UI", 400)] + japanese[("Yu Mincho", 400)]) / 2;
+        double bold = (japanese[("Yu Gothic UI", 700)] + japanese[("Yu Mincho", 600)]) / 2;
+        if (!(light < regular && regular < bold)) throw new InvalidOperationException("Japanese calibration weights are not ordered.");
+        var ratios = new List<double>();
+        foreach (var (thai, ja, weights) in new[] { ("Kanit", "Yu Gothic UI", new[] { 300, 400, 700 }), ("Trirong", "Yu Mincho", new[] { 300, 400 }) })
+            foreach (int weight in weights)
+            {
+                var face = manifest["faces"]!.AsArray().Single(node => node!["family"]!.GetValue<string>() == thai && node["weight"]!.GetValue<int>() == weight)!;
+                ratios.Add(face["strokeEm"]!.GetValue<double>() / japanese[(ja, weight)]);
+            }
+        ratios.Sort();
+        manifest["weightCalibration"] = new JsonObject {
+            ["light"] = light, ["regular"] = regular, ["bold"] = bold,
+            ["thinBelow"] = light / 1.25, ["lightRegular"] = Math.Sqrt(light * regular),
+            ["regularBold"] = Math.Sqrt(regular * bold), ["blackAbove"] = bold * 1.25,
+            ["crossScriptFactor"] = ratios[ratios.Count / 2],
+            ["japaneseProbe"] = japaneseProbe[0], ["sizes"] = new JsonArray(24, 48, 96),
+            ["japanese"] = new JsonArray(japanese.Select(pair => (JsonNode?)new JsonObject {
+                ["family"] = pair.Key.Family, ["weight"] = pair.Key.Weight, ["strokeEm"] = pair.Value }).ToArray()),
+            ["pairs"] = "Kanit/Yu Gothic UI 300,400,700; Trirong/Yu Mincho 300,400"
+        };
         manifest["measurementStatus"] = "Measured by T19 check-match: WPF 48/96px, six fixed probes";
         manifest["bodyWeight"] = Measure(new Typeface(new FontFamily("Leelawadee UI"), FontStyles.Normal, FontWeights.Normal, FontStretches.Normal)).Vector.Weight;
         manifest["vectorMeasurement"] = new JsonObject {
@@ -135,12 +179,14 @@ internal static class FaceVectorChecks
         var groups = new Dictionary<string, List<FaceVector>>();
         using var document = JsonDocument.Parse(File.ReadAllText(Path.Combine(ThaiFonts.BundleDirectory, "manifest.json")));
         var faces = document.RootElement.GetProperty("faces").EnumerateArray().ToArray();
-        Require(faces.Length == 12, "Twelve face vectors must be measured.");
+        Require(faces.Length == 21, "Twenty-one face vectors must be measured.");
         foreach (var face in faces)
         {
             string family = face.GetProperty("family").GetString()!; int weight = face.GetProperty("weight").GetInt32();
             var typeface = new Typeface(ThaiFonts.Family(family), FontStyles.Normal, FontWeight.FromOpenTypeWeight(weight), FontStretches.Normal);
             var measured = Measure(typeface);
+            Require(measured.StrokeEm is { } stroke && Math.Abs(stroke / face.GetProperty("strokeEm").GetDouble() - 1) <= .02,
+                $"{family}/{weight}: strokeEm reproduces within 2%.");
             var saved = JsonSerializer.Deserialize<FaceVector>(face.GetProperty("measuredVector").GetRawText(),
                 new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
             double?[] actual = Channels(measured.Vector), expected = Channels(saved);
@@ -155,6 +201,37 @@ internal static class FaceVectorChecks
             vectors.Add(measured.Vector);
             Console.WriteLine($"FACE {family}/{weight}: {JsonSerializer.Serialize(measured.Vector)} markHeightPerEm={measured.MarkHeightPerEm:F6}");
         }
+        var calibration = document.RootElement.GetProperty("weightCalibration");
+        var japaneseValues = new Dictionary<(string Family, int Weight), double>();
+        foreach (var sample in calibration.GetProperty("japanese").EnumerateArray())
+        {
+            string family = sample.GetProperty("family").GetString()!; int weight = sample.GetProperty("weight").GetInt32();
+            var typeface = new Typeface(new FontFamily(family), FontStyles.Normal, FontWeight.FromOpenTypeWeight(weight), FontStretches.Normal);
+            Require(typeface.TryGetGlyphTypeface(out var glyph) && glyph.FamilyNames.Values.Contains(family)
+                && glyph.Weight.ToOpenTypeWeight() == weight, $"Exact Japanese calibration face {family}/{weight} must exist.");
+            double value = Measure(typeface, new[] { calibration.GetProperty("japaneseProbe").GetString()! }, new[] { 24, 48, 96 }).StrokeEm
+                ?? throw new InvalidOperationException($"No accepted Japanese stroke measurements: {family}/{weight}.");
+            Require(Math.Abs(value / sample.GetProperty("strokeEm").GetDouble() - 1) <= .02,
+                $"{family}/{weight}: Japanese strokeEm reproduces within 2%.");
+            japaneseValues.Add((family, weight), value);
+        }
+        Require(japaneseValues.Count == 6, "Six Japanese calibration weights must reproduce.");
+        double light = (japaneseValues[("Yu Gothic UI", 300)] + japaneseValues[("Yu Mincho", 300)]) / 2;
+        double regular = (japaneseValues[("Yu Gothic UI", 400)] + japaneseValues[("Yu Mincho", 400)]) / 2;
+        double bold = (japaneseValues[("Yu Gothic UI", 700)] + japaneseValues[("Yu Mincho", 600)]) / 2;
+        foreach (var (name, value) in new[] { ("thinBelow", light / 1.25), ("lightRegular", Math.Sqrt(light * regular)),
+            ("regularBold", Math.Sqrt(regular * bold)), ("blackAbove", bold * 1.25) })
+            Require(Math.Abs(value / calibration.GetProperty(name).GetDouble() - 1) <= .02, $"{name} reproduces within 2%.");
+        var ratios = new List<double>();
+        foreach (var (thai, ja, weights) in new[] { ("Kanit", "Yu Gothic UI", new[] { 300, 400, 700 }), ("Trirong", "Yu Mincho", new[] { 300, 400 }) })
+            foreach (int weight in weights)
+            {
+                var face = faces.Single(item => item.GetProperty("family").GetString() == thai && item.GetProperty("weight").GetInt32() == weight);
+                ratios.Add(face.GetProperty("strokeEm").GetDouble() / japaneseValues[(ja, weight)]);
+            }
+        ratios.Sort();
+        Require(Math.Abs(ratios[ratios.Count / 2] / calibration.GetProperty("crossScriptFactor").GetDouble() - 1) <= .02,
+            "Equal-weight cross-script factor reproduces within 2%.");
         double Mean(string family, Func<FaceVector, double?> value) => groups[family].Average(item => value(item)!.Value);
         var priorFailures = new List<string>();
         void Prior(bool condition, string message)
@@ -168,7 +245,7 @@ internal static class FaceVectorChecks
         Prior(Mean("Mitr", value => value.Rounded) > Mean("Chakra Petch", value => value.Rounded),
             "Measured family terminal shape: Mitr is rounder than Chakra Petch.");
         Require(priorFailures.Count == 0, string.Join("\n", priorFailures));
-        Console.WriteLine("PASS check-match vectors: all 12 reproduce at 48/96px; contrast/rounded priors; all pointed/brush values reported without ranking.");
+        Console.WriteLine("PASS check-match vectors: all 21 reproduce at 48/96px; contrast/rounded priors; all pointed/brush values reported without ranking.");
     }
 
     private static double?[] Channels(FaceVector value) => new[] { value.Weight, value.Contrast, value.Rounded, value.Pointed,

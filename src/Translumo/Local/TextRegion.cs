@@ -68,6 +68,8 @@ public sealed record TextRegion(string Text, Rectangle Bounds,
     // Not part of ContentRevision: a patch arriving never retranslates.
     internal RegionCover Cover { get; init; } = RegionCover.Unassessed;
     internal OwnershipMask? Ownership { get; init; }
+    internal OwnershipMask? StyleSupport { get; init; }
+    internal string? OwnershipReason { get; init; }
     internal SourceTextDisposition Disposition { get; init; }
     internal bool KeepOriginal => Disposition == SourceTextDisposition.LatinKept;
     internal string? LatinDisposition => Disposition switch {
@@ -81,7 +83,7 @@ public sealed record TextRegion(string Text, Rectangle Bounds,
             foreach (var part in Cover.Parts)
                 if (part.Cleaning is { } final)
                 { if (final.MaskKind == "seg") return "seg"; glyph |= final.MaskKind == "glyph"; cleaned = true; }
-            return cleaned ? glyph ? "glyph" : "rect" : Ownership?.HasLabels == true ? "glyph" : "rect";
+            return cleaned ? glyph ? "glyph" : "rect" : Ownership?.HasLabels == true ? Ownership.Kind : "rect";
         }
     }
     public string ContentRevision => Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
@@ -426,7 +428,8 @@ internal static class ScrollAlignment
             Rectangle? evidenceBounds = region.SourceEvidenceBounds;
             if (evidenceBounds is { } proof) { proof.Offset(0, shift); evidenceBounds = proof; }
             keptRegions.Add(region with { Bounds = newBounds, SourceEvidenceBounds = evidenceBounds,
-                Ownership = shift == 0 ? region.Ownership : region.Ownership?.Shift(0, shift) });
+                Ownership = shift == 0 ? region.Ownership : region.Ownership?.Shift(0, shift),
+                StyleSupport = shift == 0 ? region.StyleSupport : region.StyleSupport?.Shift(0, shift) });
             keptIndices.Add(i);
         }
         var accepted = keptIndices.ToHashSet();

@@ -25,6 +25,14 @@ internal static partial class Program
             "A large crop samples at stride 2 within 65536 pixels and discards the ownership plane.");
         Require(ReferenceEquals(first, cache.Get(pixels, 600, 400, region, default)) && cache.AnalysisCount == 1,
             "Repeated readiness callbacks preserve measured evidence.");
+        var inkCache = new SourceStyleCache(); inkCache.BeginFrame(new object());
+        var inkRegion = region with { Ownership = new OwnershipMask(ownership.Bounds, (byte[])labels.Clone(), kind: "ink") };
+        var ink = inkCache.Get(pixels, 600, 400, inkRegion, default);
+        for (int i = 0; i < 20; i++)
+            Require(ReferenceEquals(ink, inkCache.Get(pixels, 600, 400, inkRegion, default)),
+                "Repeated ink callbacks reuse evidence without exhausting the frame budget.");
+        Require(inkCache.AnalysisCount == 1 && inkCache.AnalyzedPixels == 60_000,
+            "Repeated ink callbacks sample the crop only once.");
         cache.BeginFrame(new object());
         var reused = cache.Get(pixels, 600, 400, region, default);
         Require(cache.AnalysisCount == 1 && reused.Fill?.Stops[0] == System.Windows.Media.Color.FromRgb(220, 35, 45),
@@ -145,6 +153,15 @@ internal static partial class Program
         Require(proved.GlyphOwnership && proved.Fill?.Stops[0] == System.Windows.Media.Color.FromRgb(220, 35, 45)
             && cache.AnalysisCount == 2,
             "A consumed plane can reuse the exact glyph proof when the source pixels and mask hash are unchanged.");
+
+        cache = new SourceStyleCache(); cache.BeginFrame(new object());
+        var consumedInk = new TextRegion("display", bounds) { Ownership = new OwnershipMask(bounds, (byte[])raster.Labels.Clone(), kind: "ink") };
+        consumedInk.Ownership.TakeLabels();
+        cache.Get(raster.Pixels, raster.Width, raster.Height, consumedInk, default);
+        var freshInk = consumedInk with { Ownership = new OwnershipMask(bounds, (byte[])raster.Labels.Clone(), kind: "ink") };
+        cache.Get(raster.Pixels, raster.Width, raster.Height, freshInk, default);
+        Require(cache.AnalysisCount == 2 && cache.ProofCount == 2,
+            "A consumed ink fallback does not prevent fresh labels from being measured in the same frame.");
 
         cache = new SourceStyleCache(); cache.BeginFrame(new object());
         var white = Enumerable.Repeat((byte)255, 256 * 256 * 4).ToArray();

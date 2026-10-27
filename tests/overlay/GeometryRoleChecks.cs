@@ -132,6 +132,13 @@ internal static partial class Program
 
             var unknownFootprint = new SourceStyleEvidence?[] { new(LetterHeight: 40),
                 new(LetterHeight: 20), new(LetterHeight: 20), new(LetterHeight: 20) };
+            var unknownHeightRegions = (TextRegion[])regions.Clone();
+            unknownHeightRegions[0] = unknownHeightRegions[0] with { Text = "\u7b2c1\u8a71" };
+            var unknownHeight = (SourceStyleEvidence?[])unknownFootprint.Clone();
+            unknownHeight[0] = new SourceStyleEvidence();
+            var headingWithoutHeight = overlay.PrepareCaptionStylesAsync(null, unknownHeightRegions, targets, unknownHeight, profile, default).GetAwaiter().GetResult();
+            Require(headingWithoutHeight.Evidence[0]?.Role == LetteringRole.Heading && headingWithoutHeight.Profiles[0].DisplayFit is null,
+                "A chapter heading with unknown height leaves its display fit unknown without crashing.");
             var wide = overlay.PrepareCaptionStylesAsync(null, regions, targets, unknownFootprint, profile, default).GetAwaiter().GetResult();
             Require(wide.Evidence[0] is { Role: LetteringRole.Title, Footprint: null }
                 && wide.Profiles[0] is { Typeface: "Kanit", Weight: var bold, Match.Fit: "role-default" }

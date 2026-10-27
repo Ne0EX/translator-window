@@ -25,12 +25,12 @@ internal static class ThaiFontChecks
         var root = document.RootElement;
         var faces = root.GetProperty("faces").EnumerateArray().ToArray();
         var notices = root.GetProperty("notices").EnumerateArray().ToArray();
-        Require(faces.Length == 12 && notices.Length == 6, "The bundle must contain 12 static faces and six OFL notices.");
+        Require(faces.Length == 21 && notices.Length == 6, "The bundle must contain 21 static faces and six OFL notices.");
         Require(faces.Select(face => face.GetProperty("family").GetString()).Distinct().Order().SequenceEqual(
             new[] { "Chakra Petch", "Fahkwang", "Kanit", "Mitr", "Sriracha", "Trirong" }), "All six families must be bundled.");
         Require(root.GetProperty("source").GetProperty("commit").GetString() == "e7db6ca603fd4862010383ff17ffd6cc4ffac1c0",
             "The font bundle must retain its pinned source revision.");
-        Require(Directory.GetFiles(ThaiFonts.BundleDirectory, "*.ttf", SearchOption.AllDirectories).Length == 12
+        Require(Directory.GetFiles(ThaiFonts.BundleDirectory, "*.ttf", SearchOption.AllDirectories).Length == 21
             && Directory.GetFiles(ThaiFonts.BundleDirectory, "OFL.txt", SearchOption.AllDirectories).Length == 6,
             "The copied output must contain every face and notice.");
         foreach (var file in faces.Concat(notices))
@@ -48,7 +48,8 @@ internal static class ThaiFontChecks
             var weight = FontWeight.FromOpenTypeWeight(face.GetProperty("weight").GetInt32());
             var typeface = new Typeface(ThaiFonts.Family(family), FontStyles.Normal, weight, FontStretches.Normal);
             Require(typeface.TryGetGlyphTypeface(out var glyph) && ThaiFonts.IsBundleGlyph(family, glyph)
-                && Path.GetFullPath(glyph.FontUri.LocalPath).Equals(path, StringComparison.OrdinalIgnoreCase),
+                && Path.GetFullPath(glyph.FontUri.LocalPath).Equals(path, StringComparison.OrdinalIgnoreCase)
+                && glyph.Weight.ToOpenTypeWeight() == weight.ToOpenTypeWeight(),
                 $"{family} {weight} must load its exact bundle file, not an installed substitute.");
             foreach (string probe in Probes)
             {
@@ -77,7 +78,7 @@ internal static class ThaiFontChecks
             "Bundled category faces must work without installed copies.");
         Require(CaptionStyles.Resolve(new CaptionStyleOptions(Typeface: "Kanit"), Array.Empty<string>()).Typeface == "Kanit",
             "An explicit bundled family must survive settings resolution without an installed copy.");
-        Console.WriteLine("PASS check-fonts: 12 TTFs, six OFL notices; SHA-256, bundle FontUri, six probes and substitute rejection.");
+        Console.WriteLine("PASS check-fonts: 21 TTFs, six OFL notices; SHA-256, bundle FontUri, six probes and substitute rejection.");
         Console.WriteLine($"Bundled families installed in Windows: {Fonts.SystemFontFamilies.Count(family => ThaiFonts.IsBundled(family.Source))}.");
     }
 

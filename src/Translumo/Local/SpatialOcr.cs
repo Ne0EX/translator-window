@@ -378,6 +378,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                     throw new InvalidOperationException("Local manga detector: " + error.GetString());
                 var result = new List<TextRegion>();
                 int remainingMaskPixels = response.RemainingMaskPixels;
+                int remainingSupportPixels = response.RemainingSupportPixels;
                 foreach (var item in document.RootElement.GetProperty("regions").EnumerateArray())
                 {
                     token.ThrowIfCancellationRequested();
@@ -399,7 +400,10 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                         result.Add(parsed with { Cover = ParseCover(item, detected, bitmap.Size, bitmap),
                             Ownership = response.Ownership is { } masks ? masks[result.Count]
                                 : lettering is { } expected ? OwnershipMask.Parse(item, bitmap.Size, ref remainingMaskPixels,
-                                    Reading.AutoStyling, expected, parsed.Bounds, parsed.SourceEvidenceBounds) : null });
+                                    Reading.AutoStyling, expected, parsed.Bounds, parsed.SourceEvidenceBounds) : null,
+                            StyleSupport = response.StyleSupport is { } supports ? supports[result.Count]
+                                : lettering is { } expectedSupport ? OwnershipMask.Parse(item, bitmap.Size, ref remainingSupportPixels,
+                                    Reading.AutoStyling, expectedSupport, parsed.Bounds, parsed.SourceEvidenceBounds, "styleSupport") : null });
                         continue;
                     }
                     if (inpaintOnly) throw new InvalidOperationException("Inpainting omitted the requested source text.");
@@ -537,12 +541,20 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
             bool suppressProgress = false;
             Exception? callbackError = null;
             int remainingMaskPixels = OwnershipMask.MaxFramePixels;
+            int remainingSupportPixels = OwnershipMask.MaxFramePixels;
             OwnershipMask? Ownership(JsonElement item, TextRegion region)
             {
                 if (region.Cover.Parts.SingleOrDefault()?.Lettering is not { } local) return null;
                 var lettering = new Rectangle(local.X + region.Bounds.X, local.Y + region.Bounds.Y, local.Width, local.Height);
                 return OwnershipMask.Parse(item, image, ref remainingMaskPixels, retainOwnership, lettering,
                     region.Bounds, region.SourceEvidenceBounds);
+            }
+            OwnershipMask? Support(JsonElement item, TextRegion region)
+            {
+                if (region.Cover.Parts.SingleOrDefault()?.Lettering is not { } local) return null;
+                var lettering = new Rectangle(local.X + region.Bounds.X, local.Y + region.Bounds.Y, local.Width, local.Height);
+                return OwnershipMask.Parse(item, image, ref remainingSupportPixels, retainOwnership, lettering,
+                    region.Bounds, region.SourceEvidenceBounds, "styleSupport");
             }
             while (true)
             {
@@ -582,7 +594,8 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                             throw new InvalidOperationException("Local manga detector final reuse count did not match detection progress.");
                         ValidateFinalProgress(finalRegions, detected, recognized!, image);
                     }
-                    return new ComicReply(line, callbackError, detected?.Select(region => region.Ownership).ToArray(), remainingMaskPixels);
+                    return new ComicReply(line, callbackError, detected?.Select(region => region.Ownership).ToArray(),
+                        detected?.Select(region => region.StyleSupport).ToArray(), remainingMaskPixels, remainingSupportPixels);
                 }
                 if (progress is null)
                     throw new InvalidOperationException("Local manga detector returned unexpected progress.");
@@ -593,7 +606,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                         throw new InvalidOperationException("Local manga detector returned invalid detection progress.");
                     detected = header.EnumerateArray().Select(item => {
                         var region = ParseProgressRegion(item, image, true);
-                        return region with { Ownership = Ownership(item, region) };
+                        return region with { Ownership = Ownership(item, region), StyleSupport = Support(item, region) };
                     }).ToArray();
                     TextRegion.ValidatePassages(detected);
                     recognized = detected.Select(region => !string.IsNullOrWhiteSpace(region.Text)).ToArray();
@@ -624,7 +637,9 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                         cover = new RegionCover(cover.Parts.Select(part => part with { CleaningMaskRef = reference }).ToArray());
                     }
                     detected[index] = detected[index] with { Text = text, Cover = cover,
-                        Ownership = Ownership(item, detected[index]) ?? detected[index].Ownership };
+                        OwnershipReason = OwnershipReason(item) ?? detected[index].OwnershipReason,
+                        Ownership = Ownership(item, detected[index]) ?? detected[index].Ownership,
+                        StyleSupport = Support(item, detected[index]) ?? detected[index].StyleSupport };
                     recognized[index] = true;
                 }
                 if (!suppressProgress)
@@ -632,6 +647,12 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
             }
         }
         finally { request.Dispose(); }
+    }
+
+    private static string? OwnershipReason(JsonElement item)
+    {
+        if (!item.TryGetProperty("ownershipReason", out var reason) || reason.ValueKind == JsonValueKind.Null) return null;
+        return reason.ValueKind == JsonValueKind.String && reason.GetString() is { Length: <= 128 } value ? value : null;
     }
 
     private static TextRegion ParseProgressRegion(JsonElement item, Size image, bool requireVertical)
@@ -712,7 +733,8 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
         return new TextRegion(text, bounds, passage, order, count,
             Evidence<SourceCompleteness>("textCompleteness"), Evidence<SourceCompleteness>("containerCompleteness"),
             Evidence<PassageMembershipEvidence>("membershipEvidence"), Evidence<PassageMembershipConfidence>("membershipConfidence"),
-            association, evidenceBounds) { Cover = ParseCover(item, bounds, image, null), StripOnly = stripOnly };
+            association, evidenceBounds) { Cover = ParseCover(item, bounds, image, null), StripOnly = stripOnly,
+                OwnershipReason = OwnershipReason(item) };
     }
 
     // Progress (art null) only says whether a patch is needed; a final reply must end each needed patch delivered or
@@ -1202,7 +1224,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
     }
 
     private sealed record ComicReply(string FinalLine, Exception? CallbackError, OwnershipMask?[]? Ownership,
-        int RemainingMaskPixels);
+        OwnershipMask?[]? StyleSupport, int RemainingMaskPixels, int RemainingSupportPixels);
 
     private sealed class ComicProgressCallbackException(Exception innerException) : Exception(null, innerException);
 }

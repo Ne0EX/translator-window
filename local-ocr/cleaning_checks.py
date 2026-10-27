@@ -380,7 +380,7 @@ def run(report_path=None,existing_checks=True):
     checks.append('real rectangle inference and LRU preserves current references across the1,048,576-pixel cache cap')
 
     events=[];detector=SimpleNamespace(detect=lambda image,**kwargs:[dict(x=20,y=20,width=25,height=25)])
-    def ownership(image,regions,candidates,detector,used=0,stop=None,cleaning_masks=False):
+    def ownership(image,regions,candidates,detector,used=0,stop=None,cleaning_masks=False,style_support=False):
         for item in candidates:
             _,_,w,h=item['letteringBounds']; labels=np.zeros((h,w),np.uint8);labels[8:15,8:15]=1
             item['ownership']=encoded(labels);item['_cleaningMask']=encoded(labels);item['maskKind']='seg'

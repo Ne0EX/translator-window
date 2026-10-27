@@ -33,6 +33,32 @@ internal static partial class Program
         var mask = OwnershipMask.Parse(valid.RootElement, new Size(800, 800), ref budget);
         Require(mask is { Bounds: { X: 2, Y: 3, Width: 4, Height: 3 }, Vertical: false, RotationDeg: 12 }
             && budget == 1_048_564, "A valid ownership plane must retain geometry and charge exactly twelve pixels.");
+        byte[] inkLabels = { 0, 1, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        using var ink = JsonDocument.Parse(JsonSerializer.Serialize(new {
+            letteringBounds = new[] { 2, 3, 4, 3 }, ownership = new { png = Convert.ToBase64String(Png(inkLabels, 4, 3)), kind = "ink" }
+        }));
+        var inkMask = OwnershipMask.Parse(ink.RootElement, new Size(800, 800), ref budget);
+        Require(inkMask is { Kind: "ink" } && inkMask.Shift(0, 1).Kind == "ink"
+            && !inkMask.Equals(new OwnershipMask(inkMask.Bounds, inkLabels)),
+            "Ink kind survives parsing and scrolling and is part of cache identity.");
+        using var badInk = JsonDocument.Parse(valid.RootElement.GetRawText().Replace("\"ownership\":{", "\"ownership\":{\"kind\":\"ink\","));
+        Require(OwnershipMask.Parse(badInk.RootElement, new Size(800, 800), ref budget) is null,
+            "Ink planes cannot claim glyph layer labels.");
+        using var badKind = JsonDocument.Parse(ink.RootElement.GetRawText().Replace("\"ink\"", "\"other\""));
+        Require(OwnershipMask.Parse(badKind.RootElement, new Size(800, 800), ref budget) is null,
+            "Unknown mask kinds are rejected.");
+        using var support = JsonDocument.Parse(ink.RootElement.GetRawText().Replace("\"ownership\"", "\"styleSupport\""));
+        int supportBudget = OwnershipMask.MaxFramePixels;
+        var supportMask = OwnershipMask.Parse(support.RootElement, new Size(800, 800), ref supportBudget,
+            expectedBounds: new Rectangle(2, 3, 4, 3), property: "styleSupport");
+        Require(supportMask?.ReadLabels()?.SequenceEqual(inkLabels) == true && supportBudget == 1_048_564
+            && supportMask.Shift(0, 1).ReadLabels()?.SequenceEqual(inkLabels) == true,
+            "Detector support retains bounded labels across a verified shift without consuming them.");
+        using var invalidSupport = JsonDocument.Parse(valid.RootElement.GetRawText().Replace("\"ownership\"", "\"styleSupport\""));
+        Require(OwnershipMask.Parse(invalidSupport.RootElement, new Size(800, 800), ref supportBudget, property: "styleSupport") is null
+            && OwnershipMask.Parse(support.RootElement, new Size(800, 800), ref supportBudget,
+                expectedBounds: new Rectangle(20, 30, 4, 3), property: "styleSupport") is null,
+            "Detector support rejects other layer labels and unrelated geometry.");
         var region = new TextRegion("原作", new Rectangle(2, 3, 4, 3));
         Require(OwnershipMask.Parse(valid.RootElement, new Size(800, 800), ref budget, expectedBounds: new Rectangle(20, 30, 4, 3)) is null,
             "A valid PNG for unrelated pixels cannot replace the region's established lettering bounds.");

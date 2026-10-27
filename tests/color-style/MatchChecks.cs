@@ -42,6 +42,24 @@ internal static partial class Program
         var abstained = ThaiFaceMatcher.Match(selected, noise, target);
         Require(abstained is { Typeface: "Kanit", Match.AbstainReason: "insufficient-dimensions" } && abstained.Weight == FontWeights.Bold,
             "Unowned noise must abstain to Kanit Bold with its actual reason.");
+        var thinFace = ThaiFonts.Faces.Where(face => face.Family == "Kanit" && face.StrokeEm is > 0).OrderBy(face => face.Weight).First();
+        var thinEvidence = noise with { StrokeEm = thinFace.StrokeEm / ThaiFonts.CrossScriptFactor };
+        var thinDefault = ThaiFaceMatcher.Match(selected, thinEvidence, target);
+        Require(thinDefault.Weight.ToOpenTypeWeight() == thinFace.Weight && thinDefault.Match?.AbstainReason == "insufficient-dimensions",
+            "Abstention retains independently measured thin weight in the default family.");
+        Require(thinDefault.Match is { WeightGap: false } && thinDefault.Match.StrokeEm == thinFace.StrokeEm,
+            "An exact measured weight reports its chosen stroke and no gap.");
+        var gap = ThaiFaceMatcher.Match(selected, thinEvidence with { StrokeEm = thinEvidence.StrokeEm / 3 }, target);
+        Require(gap.Match is { WeightGap: true, StrokeEm: > 0 },
+            "A target more than 30 percent thinner than the nearest bundled face records its weight gap.");
+        var smallThin = selected with { Typeface = thinFace.Family, Weight = FontWeight.FromOpenTypeWeight(thinFace.Weight) };
+        Require(ThaiFaceMatcher.ReadabilityStep(smallThin, .5 / thinFace.StrokeEm!.Value)?.Weight > thinFace.Weight
+            && ThaiFaceMatcher.ReadabilityStep(smallThin, 2 / thinFace.StrokeEm.Value) is null
+            && ThaiFaceMatcher.ReadabilityStep(smallThin with { Choices = new CaptionStyleOptions(Weight: CaptionWeight.Normal) }, .5) is null,
+            "The device-pixel floor steps up only when needed and never changes explicit weight.");
+        var floorFace = ThaiFaceMatcher.ReadabilityStep(smallThin, .5 / thinFace.StrokeEm.Value)!;
+        Require(ThaiFaceMatcher.WeightGap(thinEvidence, floorFace) && !ThaiFaceMatcher.WeightGap(noise, floorFace),
+            "The floor's final face reports its own weight gap, and unknown source weight reports none.");
         Console.WriteLine($"MATCH noise: {abstained.Match}");
         foreach (var role in new[] { LetteringRole.Body, LetteringRole.Aside })
             Require(ThaiFaceMatcher.Match(selected, mincho with { Role = role }, target) is { Typeface: "Leelawadee UI", Match.AbstainReason: "role-gate" },
