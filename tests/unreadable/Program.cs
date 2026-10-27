@@ -40,6 +40,7 @@ internal static class Program
 
     private static async Task Run(string[] args)
     {
+        if (args.Contains("--chrome-only", StringComparer.Ordinal)) { CheckChromeTransport(); return; }
         bool visual = args.Contains("--visual", StringComparer.Ordinal);
         string root = Path.GetFullPath(args.FirstOrDefault(argument => argument != "--visual" && argument != "--inpaint-only") ?? ".");
         if (args.Contains("--inpaint-only", StringComparer.Ordinal))
@@ -49,6 +50,7 @@ internal static class Program
             await CheckDeferredInpainting(root, focusedOutput);
             return;
         }
+        CheckChromeTransport();
         var contentsFallback = typeof(SpatialOcr).GetMethod("ShouldTryVerticalComicColumns",
             BindingFlags.Static | BindingFlags.NonPublic)!;
         var detectorMix = new[] {
@@ -461,7 +463,8 @@ for line in sys.stdin:
                 "en-comic", "th", SubtitleStyle.Overwrite, 6, CancellationToken.None, true, null!, false,
                 0L, Array.Empty<byte>(), 0L, recognizedCallback,
                 (Func<System.Windows.Media.Imaging.BitmapSource?, bool>)(_ => true), Task.CompletedTask,
-                CaptionStyles.ResolveInstalled(new CaptionStyleOptions()), (Action<string, object?>)((_, _) => { }) })!;
+                CaptionStyles.ResolveInstalled(new CaptionStyleOptions()), (Action<string, object?>)((_, _) => { }),
+                null!, new ScrollAlignment.ChromeEvidence() })!;
             await task;
             return task.GetType().GetProperty("Result")!.GetValue(task);
         }
@@ -522,6 +525,24 @@ for line in sys.stdin:
         Console.WriteLine("PASS: mapped BGRA transport and progressive OCR preserve protocol alignment, drain canceled callback failures on the same worker, reject malformed progress, release mappings, retain unreadable source bounds, keep rejected patches region-local, and record acknowledged or failed worker shutdowns. "
             + (visual ? "The test-owned desktop overlay rendered ready captions only; no GPU used."
                 : "No desktop or GPU used."));
+    }
+
+    private static void CheckChromeTransport()
+    {
+        var encode = typeof(SpatialOcr).GetMethod("EncodeComicRequest", BindingFlags.NonPublic | BindingFlags.Static)!;
+        using var bitmap = new Bitmap(200, 100);
+        JsonDocument Request(Rectangle[]? scope)
+        {
+            using var request = (IDisposable)encode.Invoke(null, new object?[] { bitmap, "ja", Array.Empty<TextRegion>(),
+                false, false, false, false, false, false, null, false, scope, (10, 90) })!;
+            return JsonDocument.Parse((string)request.GetType().GetProperty("Payload")!.GetValue(request)!);
+        }
+        using var unknown = Request(null);
+        Require(unknown.RootElement.GetProperty("chromeBands").EnumerateArray().Select(value => value.GetInt32())
+                .SequenceEqual(new[] { 10, 90 }), "Unknown scope must carry fixed-band evidence to the worker.");
+        using var known = Request(new[] { new Rectangle(10, 20, 100, 60) });
+        Require(known.RootElement.TryGetProperty("readingScope", out _) && !known.RootElement.TryGetProperty("chromeBands", out _),
+            "Known reading scope must take precedence over fixed-band evidence.");
     }
 
     private static async Task CheckLatinRecognition(string root, string output)

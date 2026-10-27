@@ -47,6 +47,7 @@ internal static partial class Program
         CheckColoredFrame();
         CheckContourAnchor();
         CheckPendingNeighbourCover();
+        CheckOverlappingBadge();
         CheckPassageClearance();
         CheckLargeFreeLabel(automatic);
         Console.WriteLine("PASS round-2: decided-cover contrast, smooth dark band, texture rejection and closed container protection.");
@@ -195,6 +196,18 @@ internal static partial class Program
         finally { overlay.Close(); }
         Require(SubtitleLayout.Excluding(new Drawing.Rectangle(130, 100, 20, 40), new Drawing.Rectangle(64, 64, 92, 112)).Length == 0,
             "Placement obstacles still exclude the caption's own footprint, independently of cover safety.");
+    }
+
+    private static void CheckOverlappingBadge()
+    {
+        var source = new Drawing.Rectangle(1727, 1772, 575, 72);
+        var ownMask = Drawing.Rectangle.Inflate(source, 9, 9);
+        var neighbor = new Drawing.Rectangle(2221, 1838, 89, 24);
+        Require(!SubtitleLayout.Excluding(neighbor, ownMask).Any(source.IntersectsWith),
+            "The overlapping source demonstrates the clipped-obstacle collision.");
+        Require(SubtitleLayout.PlacementObstacles(neighbor, ownMask, true).Any(source.IntersectsWith)
+            && !SubtitleLayout.PlacementObstacles(neighbor, ownMask, false).Any(source.IntersectsWith),
+            "A possible badge reserves its actual source corner; a pending neighbor has no badge.");
     }
 
     private static void CheckPassageClearance()

@@ -17,6 +17,27 @@ internal static partial class Program
                 regions, new bool[1], new bool[1], 600, bodyReference: reference)[0];
         Require(Classify(116, reference: 24) is { Role: LetteringRole.Title, RoleCue: "double-body-scale" },
             "A qualified lone 116px title versus independent 24px body reference meets the existing double-scale Title cue.");
+        var speech = new[] { new TextRegion("\u307e\u305f\u541b\u3068\u3061\u3083\u3093\u3068\u8a71\u3057\u305f\u3044\u3002", new Rectangle(1557, 752, 140, 428)) };
+        SourceStyleEvidence? SpeechRole(string text) => SourceStyleCache.ForPage(
+            new SourceStyleEvidence?[] { new(LetterHeight: 44) }, new[] { speech[0] with { Text = text } },
+            new bool[1], new bool[1], 2088, bodyReference: 20)[0];
+        Require(SpeechRole(speech[0].Text)?.Role == LetteringRole.Body,
+            "A complete sentence with the control region's two-column geometry is not scale-only display lettering.");
+        Require(SourceStyleCache.ForPage(new SourceStyleEvidence?[] { new(LetterHeight: 14) }, speech,
+            new bool[1], new bool[1], 2088, bodyReference: 20)[0]?.Role == LetteringRole.Aside,
+            "A small sentence retains its scale-based Aside role.");
+        Require(SpeechRole("\u5927\u898b\u51fa\u3057")?.Role == LetteringRole.Title,
+            "A non-sentence title with the same geometry retains its scale cue.");
+        Require(SpeechRole("\u7b2c1\u8a71\u300c\u898b\u51fa\u3057\u3002\u300d")?.Role == LetteringRole.Heading,
+            "An explicit chapter heading retains its cue even when it ends with a full stop inside quotation marks.");
+        Require(SourceStyleCache.ForPage(new SourceStyleEvidence?[] { new(LetterHeight: 44) }, speech,
+            new bool[1], new[] { true }, 2088, bodyReference: 20)[0]?.Role == LetteringRole.Banner,
+            "An independently observed display band overrides the sentence scale veto.");
+        var credits = new[] { new TextRegion("\u539f\u4f5c\u3002", new Rectangle(10, 10, 40, 20)),
+            new TextRegion("\u592a\u90ce", new Rectangle(55, 10, 40, 20)) };
+        Require(SourceStyleCache.ForPage(new SourceStyleEvidence?[] { new(LetterHeight: 40), new(LetterHeight: 20) }, credits,
+            new bool[2], new bool[2], 200, bodyReference: 20)[0]?.Role == LetteringRole.Credit,
+            "An independently observed credit and nearby name override the sentence scale veto.");
         Require(Classify(116) is { Role: null }, "No supplied body reference preserves the sparse baseline role.");
         Require(Classify(35, reference: 24) is { Role: LetteringRole.Body, RoleCue: "body-scale" },
             "35px against 24px body does not reach the literal 1.5x display threshold.");

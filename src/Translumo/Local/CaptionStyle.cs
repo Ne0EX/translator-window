@@ -147,18 +147,13 @@ public static class CaptionStyles
         bool rich = evidence?.Role is LetteringRole.Title or LetteringRole.Banner or LetteringRole.Heading or LetteringRole.Credit;
         if (matched is not null && rich && hierarchy != CaptionHierarchy.Shout
             && (matched.Match?.AbstainReason is null || category == ThaiTypefaceCategory.Regular)) return matched;
-        if (category == ThaiTypefaceCategory.Regular)
-        {
-            if (matched?.Match?.AbstainReason == "explicit-family") return matched;
-            return matched is null ? style : style with { Match = matched.Match is { } fallbackMatch ? fallbackMatch with {
-                Family = style.Typeface, Weight = style.Weight.ToOpenTypeWeight(), FileSha256 = null,
-                Distance = null, Fit = "hierarchy" } : null };
-        }
+        if (category == ThaiTypefaceCategory.Regular && style.TypefaceExplicit)
+            return matched?.Match?.AbstainReason == "explicit-family" ? matched : style;
         var (family, weight, _) = ThaiTypefaces.Pick(category, installed, targetText);
         var resolved = (matched ?? style) with
         {
             Typeface = style.TypefaceExplicit ? style.Typeface : family,
-            Weight = style.WeightExplicit ? style.Weight : weight
+            Weight = style.WeightExplicit || category == ThaiTypefaceCategory.Regular ? style.Weight : weight
         };
         return resolved.Match is { } match ? resolved with { Match = match with {
             Family = resolved.Typeface, Weight = resolved.Weight.ToOpenTypeWeight(),

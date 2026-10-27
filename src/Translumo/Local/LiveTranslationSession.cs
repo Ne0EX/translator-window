@@ -77,6 +77,7 @@ public sealed class LiveTranslationSession
         bool scanChangeDeferred = false;
         Bitmap? previousFrame = null;
         Bitmap? lastScanFrame = null;
+        var chromeEvidence = new ScrollAlignment.ChromeEvidence();
         RegionFingerprint[]? stableRegions = null;
         TranslatedFrame? stableTranslation = null;
         TranslatedFrame? motionTranslation = null;
@@ -194,6 +195,7 @@ public sealed class LiveTranslationSession
                         retryLimitFrame = null;
                         _version++;
                         previousHash = null;
+                        chromeEvidence = new ScrollAlignment.ChromeEvidence();
                         previousFrame?.Dispose();
                         previousFrame = null;
                         stableRegions = null;
@@ -450,6 +452,7 @@ public sealed class LiveTranslationSession
                             }
                             if (boundsChanged)
                             {
+                                chromeEvidence = new ScrollAlignment.ChromeEvidence();
                                 stableRegions = null;
                                 stableTranslation = null;
                                 motionTranslation = null;
@@ -649,6 +652,7 @@ public sealed class LiveTranslationSession
                             pendingCancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
                             lastScanStarted = Environment.TickCount64;
                             lastScanHash = hash;
+                            var priorScan = lastScanFrame is null ? null : (Bitmap)lastScanFrame.Clone();
                             DropScanFrame();
                             // An unchanged capture is not kept as previousFrame, so the scan can take it without a copy.
                             lastScanFrame = frameChanged ? (Bitmap)bitmap.Clone() : bitmap;
@@ -661,7 +665,7 @@ public sealed class LiveTranslationSession
                                 capture.ElapsedMs, hash, lastScanStarted, frame => recognizedFrame = frame,
                                 frame => recognizedFrame is { } current && current.Version == _version
                                     && ReferenceEquals(current.Frame, frame) && !captionsSuppressedForMotion,
-                                warmup, captionProfile, TraceFlicker);
+                                warmup, captionProfile, TraceFlicker, priorScan, chromeEvidence);
                         }
                         if (frameChanged)
                         {
@@ -1093,11 +1097,13 @@ public sealed class LiveTranslationSession
         bool hideOriginals, TranslatedFrame? reusableTranslation, bool renderProvisionalMasks,
         long captureMs, byte[] frameHash, long scanStarted,
         Action<TranslatedFrame> recognized, Func<BitmapSource?, bool> provisionalCurrent, Task translatorReady,
-        CaptionStyleProfile captionProfile, Action<string, object?> traceFlicker)
+        CaptionStyleProfile captionProfile, Action<string, object?> traceFlicker, Bitmap? priorScan,
+        ScrollAlignment.ChromeEvidence chromeEvidence)
     {
+        using var previousScan = priorScan;
         _status("Recognizing text on this computer\u2026");
         var ocrTimer = Stopwatch.StartNew();
-        // Read alongside OCR, after this capture: a later scroll changes the frame and rescans with a fresh scope.
+        // Read after this capture: a later scroll changes the frame and rescans with a fresh scope.
         var scope = Scope?.ScopeAsync(bounds, token) ?? Task.FromResult<Rectangle[]?>(null);
         bool progressiveManga = hideOriginals && style == SubtitleStyle.Overwrite;
         var knownRegions = progressiveManga && reusableTranslation is not null
@@ -1278,8 +1284,14 @@ public sealed class LiveTranslationSession
                 await TranslateAvailableAsync(stableRegions, translations, false);
         }
 
+        var desktopScope = await scope;
+        var localScope = desktopScope?.Select(area => Rectangle.Intersect(bounds, area))
+            .Where(area => area.Width > 0 && area.Height > 0)
+            .Select(area => new Rectangle(area.X - bounds.X, area.Y - bounds.Y, area.Width, area.Height)).ToArray();
+        var chromeBands = localScope is null
+            ? await Task.Run(() => chromeEvidence.Resolve(bitmap, previousScan), token) : null;
         var ocrResult = await _ocr.RecognizeTextFrameAsync(bitmap, source, token, knownRegions,
-            progressiveOcr ? RecognizedProgressAsync : null);
+            progressiveOcr ? RecognizedProgressAsync : null, localScope, chromeBands);
         ocrResult = (ReadingScope.Keep(ocrResult.Regions, await scope, bounds), ocrResult.HasOcrInputProof);
         // Reads of one column merged after progress (duplicates) shorten the final list: its indices no longer match the
         // progressive ones, so the final regions are translated afresh (the translator's cache makes repeats cheap).

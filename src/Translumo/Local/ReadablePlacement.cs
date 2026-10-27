@@ -56,6 +56,20 @@ internal static class ReadablePlacement
         return false;
     }
 
+    internal static bool GrowsOffPage(bool[] offPage, Rectangle source, Rectangle caption)
+    {
+        int sourceFirst = Math.Max(0, source.Left) / 4;
+        int sourceEnd = Math.Min(offPage.Length, (Math.Max(0, source.Right) + 3) / 4);
+        bool onPage = false;
+        for (int x = sourceFirst; x < sourceEnd; x++) onPage |= !offPage[x];
+        if (!onPage) return false;
+        int captionFirst = Math.Max(0, caption.Left) / 4;
+        int captionEnd = Math.Min(offPage.Length, (Math.Max(0, caption.Right) + 3) / 4);
+        for (int x = captionFirst; x < captionEnd; x++)
+            if ((x < sourceFirst || x >= sourceEnd) && offPage[x]) return true;
+        return false;
+    }
+
     internal static Rectangle PageArea(byte[] pixels, int width, int height, Rectangle source)
     {
         // A gutter has ruled edges on both sides; a panel's white interior margin has only one.
@@ -462,6 +476,21 @@ internal static class ReadablePlacement
         var gray = new byte[width * height * 4];
         Array.Fill(gray, (byte)200);
         Require(OffPageColumns(gray, width, height)[100 / 4], "A flat gray column through the capture is viewer chrome.");
+        var edge = new bool[400];
+        for (int x = 0; x * 4 < 1333; x++) edge[x] = true;
+        var onPage = new Rectangle(1368, 199, 44, 542);
+        var centered = new Rectangle(1330, 350, 120, 240);
+        Require(GrowsOffPage(edge, onPage, centered), "On-page body captions must not expand into viewer chrome.");
+        var shifted = SubtitleLayout.Place(onPage, centered.Size, new Rectangle(1320, 0, 140, 958),
+            Array.Empty<Rectangle>(), false, 6, candidate => !GrowsOffPage(edge, onPage, candidate));
+        Require(shifted is { X: 1336 }, "The nearest clear placement remains near the source.");
+        var touching = new Rectangle(1328, 199, 16, 60);
+        Require(!GrowsOffPage(edge, touching, touching)
+            && GrowsOffPage(edge, touching, new Rectangle(1324, 199, 20, 60)),
+            "Source lettering may touch chrome without permitting extra growth into it.");
+        Require(!GrowsOffPage(edge, new Rectangle(800, 199, 80, 60), new Rectangle(794, 199, 92, 60))
+            && !GrowsOffPage(edge, onPage, new Rectangle(1360, 199, 60, 60)),
+            "Chrome-local captions and clear page fits retain their existing placement.");
         Require(Underlay(gray, width, height, new Rectangle(0, 0, 40, 40)).Unevenness < 1, "Flat gray is even.");
         var balloon = new byte[width * height * 4];
         Array.Fill(balloon, (byte)255);

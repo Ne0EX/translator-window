@@ -28,9 +28,24 @@ internal static partial class Program
         var index = SourceStyleCache.MeasureHeadingContext(white, width, height, contents, 0, measured, 20);
         Require(index.Heading && index.SampledPixels is > 100 and <= 16_384,
             "The literal 30px ?? on a framed index panel is a heading above 20px body.");
+        CheckUncertainHeadingFallback();
         var series = new[] { new TextRegion("???????", new Rectangle(610, 110, 30, 210)), contents[1] };
         var color = SourceStyleCache.MeasureHeadingContext(Canvas(176, 32, 81), width, height, series, 0, measured, 20);
         Require(color.Heading, "The literal 30px isolated series line on a colored cover has the same source-context cue.");
+        var controlPixels = new byte[2000 * 1200 * 4];
+        for (int y = 0; y < 1200; y++) for (int x = 0; x < 2000; x++)
+        {
+            byte shade = x >= 1551 && x < 1796 && y >= 325 && y < 1090 ? (byte)255 : (byte)80;
+            int at = (y * 2000 + x) * 4;
+            controlPixels[at] = controlPixels[at + 1] = controlPixels[at + 2] = shade; controlPixels[at + 3] = 255;
+        }
+        var prose = new[] { new TextRegion("\u300c\u7687\u540e\u77f3\u4e4b\u65e5\u58f2\u300d\u306b\u3064\u3044\u3066\u3002", new Rectangle(1653, 362, 56, 401)) };
+        var controlScale = new SourceStyleEvidence(LetterHeight: 29);
+        Require(!SourceStyleCache.MeasureHeadingContext(controlPixels, 2000, 1200, prose, 0, controlScale, 24).Heading,
+            "A complete sentence in a frame with the control region's geometry is not an isolated heading.");
+        var heading = new[] { prose[0] with { Text = "\u7687\u540e\u77f3\u4e4b\u65e5\u58f2" } };
+        Require(SourceStyleCache.MeasureHeadingContext(controlPixels, 2000, 1200, heading, 0, controlScale, 24).Heading,
+            "A non-sentence heading with the same frame and scale retains its contextual cue.");
         var balloon = new byte[width * height * 4];
         for (int y = 0; y < height; y++) for (int x = 0; x < width; x++)
         {

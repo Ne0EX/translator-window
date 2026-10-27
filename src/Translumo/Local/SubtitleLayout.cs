@@ -373,6 +373,11 @@ internal static class SubtitleLayout
         }.Where(part => part.Width > 0 && part.Height > 0).ToArray();
     }
 
+    internal static Rectangle[] PlacementObstacles(Rectangle obstacle, Rectangle own, bool reserveBadge)
+        => reserveBadge ? Excluding(obstacle, own).Append(new Rectangle(obstacle.Left, obstacle.Top,
+            Math.Min(obstacle.Width, 24), Math.Min(obstacle.Height, 24))).Where(part => part.Width > 0 && part.Height > 0).ToArray()
+            : Excluding(obstacle, own);
+
     internal static Rectangle? Place(Rectangle source, Size size, Rectangle screen,
         IReadOnlyList<Rectangle> blockers, bool beside, int gap, Func<Rectangle, bool>? accepts = null)
     {

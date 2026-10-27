@@ -96,7 +96,7 @@ def check_wide_detection():
         partial = dict(x=250, y=30, width=40, height=60, vertical=True)
         duplicate = dict(existing, x=82, width=198)
         with patch.object(detector, '_detect_regions', side_effect=[[existing], [partial, duplicate], []]):
-            assert detector.detect(image) == [existing, partial], 'Partial overlap is not proof that a new text block was detected already.'
+            assert detector.detect(image) == [existing, dict(partial, stripOnly=True)], 'Partial overlap is not proof that a new text block was detected already.'
         existing = dict(x=100, y=20, width=100, height=100, vertical=True)
         lettering = np.full((160, 3000, 3), 255, np.uint8)
         lettering[40:90, 165:175] = 0
@@ -109,7 +109,71 @@ def check_wide_detection():
             assert detector.detect(255-lettering) == [existing], 'Light lettering uses the same agreement test.'
         lettering[40:90, 220:230] = 0
         with patch.object(detector, '_detect_regions', side_effect=[[existing], [shifted], []]):
-            assert detector.detect(lettering) == [existing, shifted], 'A strip with new lettering must survive.'
+            assert detector.detect(lettering) == [existing, dict(shifted, stripOnly=True)], 'A strip with new lettering must survive.'
+
+        full = dict(x=120, y=110, width=40, height=20, vertical=False)
+        toolbar = dict(x=3200, y=110, width=40, height=20, vertical=False)
+        balloon = dict(x=1500, y=700, width=32, height=56, vertical=True)
+        with patch.object(detector, '_detect_regions', side_effect=[[full], [balloon], [dict(toolbar, x=toolbar['x']-1792)]]):
+            scoped = detector.detect(image, reading_scope=[(1000, 300, 1600, 1600)])
+            assert scoped == [full, dict(balloon, stripOnly=True)], scoped
+        with patch.object(detector, '_detect_regions', side_effect=[[full], [balloon], [dict(toolbar, x=toolbar['x']-1792)]]):
+            assert detector.detect(image, chrome_bands=(180, 2088)) == [full, dict(balloon, stripOnly=True)]
+        assert not worker.outside_chrome((10, 180, 30, 20), (180, 2000), 2088)
+        assert not worker.outside_chrome((10, 1980, 30, 20), (180, 2000), 2088)
+        assert worker.outside_chrome((10, 181, 30, 20), (180, 2000), 2088)
+        assert worker.inside_scope((990, 500, 30, 30), [(1000, 300, 1600, 1600)])
+        assert not worker.inside_scope((979, 500, 30, 30), [(1000, 300, 1600, 1600)])
+        known = [dict(toolbar, text='toolbar', stripOnly=True), dict(full, text='full', stripOnly=False)]
+        retained, count = worker.reconcile_known_regions([], known, 3840, 2088, [(1000, 300, 1600, 1600)])
+        assert len(retained) == count == 1 and retained[0]['text'] == 'full', retained
+        retained, count = worker.reconcile_known_regions([], known, 3840, 2088)
+        assert len(retained) == count == 2, retained
+        retained, count = worker.reconcile_known_regions([], known, 3840, 2088, chrome_bands=(180, 2088))
+        assert len(retained) == count == 1 and retained[0]['text'] == 'full', retained
+        joined = [dict(x=1500, y=500, width=30, height=40, text='inside', stripOnly=True,
+                       passageId='joined', passageOrder=0, passageCount=2),
+                  dict(x=2700, y=500, width=30, height=40, text='outside', stripOnly=True,
+                       passageId='joined', passageOrder=1, passageCount=2)]
+        retained, count = worker.reconcile_known_regions([], joined, 3840, 2088, [(1000, 300, 1600, 1600)])
+        assert len(retained) == count == 2 and all(region['stripOnly'] for region in retained), retained
+        retained, count = worker.reconcile_known_regions([], joined, 3840, 2088, [])
+        assert retained == [] and count == 0, retained
+        detected_inside = {key: value for key, value in joined[0].items() if key != 'text'}
+        retained, count = worker.reconcile_known_regions([detected_inside], joined[1:], 3840, 2088, [(1000, 300, 1600, 1600)])
+        assert len(retained) == 2 and count == 1 and retained[1]['text'] == 'outside', retained
+        chart = [dict(x=1500, y=500, width=30, height=40, stripOnly=True),
+                 dict(x=2700, y=500, width=30, height=40, stripOnly=True),
+                 dict(x=2700, y=600, width=30, height=40)]
+        assert worker.keep_strip_regions(chart + joined, [(1000, 300, 1600, 1600)]) == [chart[0], chart[2], *joined]
+        assert worker.keep_strip_regions(chart + joined, []) == [chart[2]]
+        assert worker.keep_strip_regions([joined[1]], [(1000, 300, 1600, 1600)], [joined[0]]) == [joined[1]]
+        # Grouping may create an off-scope chart child after initial strip admission.
+        grouped = [dict(region, text=region.get('text', f'chart-{i}')) for i, region in enumerate(chart + joined)]
+        fake = SimpleNamespace(detect=lambda _image, **_options: [grouped[0]])
+        with patch.object(worker, 'split_chart_regions', return_value=grouped), \
+                patch.object(worker, 'visual_regions', side_effect=lambda _image, items: items), \
+                patch.object(worker, 'annotate_source_evidence', side_effect=lambda _image, items: items), \
+                patch.object(worker, 'classify_patch_need'):
+            result = worker.process_image(image, 'ja', None, fake, lambda: None,
+                                          reading_scope=[(1000, 300, 1600, 1600)])
+            assert [r['text'] for r in result['regions']] == ['chart-0', 'chart-2', 'inside', 'outside']
+        try:
+            worker.reconcile_known_regions([], [dict(full, text='bad', stripOnly='yes')], 3840, 2088, [])
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('Malformed strip provenance must be rejected.')
+        for invalid in ([[-1, 0, 10, 10]], [[0, 0, 0, 10]], [[0, 0, 10, True]],
+                        [[0, 0, 3841, 10]], [[0, 0, 10]], 'scope', [[0, 0, 1, 1]] * 4097):
+            try:
+                worker.protected_regions(invalid, 3840, 2088)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f'Malformed scope accepted: {invalid!r}')
+        assert worker.protected_regions([], 3840, 2088) == ()
+        assert worker.protected_regions([[1, 2, 3, 4], [5, 6, 7, 8]], 3840, 2088) == ((1, 2, 3, 4), (5, 6, 7, 8))
     print('PASS: wide captures recover small text once, preserve full-context blocks and map overlapping strips without source changes.')
 
 
@@ -1355,6 +1419,10 @@ def check_inpaint_only():
         assert after['needsPatch'] and 'inpaint' in after and 'patchMissing' not in after
     assert calls == [(146, 36, 28, 68), (36, 36, 28, 68)], calls
     assert np.array_equal(image, original) and known == original_known
+    detector.strip_scope = []  # A previous text request's scope cannot remove a patch-only request.
+    cached_strip = [dict(known[0], stripOnly=True)]
+    patch_only = worker.process_image(image, 'ja', cached_strip, detector, forbidden, inpaint_only=True)
+    assert patch_only['reused'] == 1 and patch_only['regions'][0]['stripOnly'], patch_only
 
     class JsonStream(io.StringIO):
         def reconfigure(self, **kwargs):

@@ -46,6 +46,7 @@ internal sealed class SourceStyleCache
     internal static readonly System.Text.RegularExpressions.Regex ChapterHeading = new(
         @"^[\s「『【]*(第\s*[0-9０-９一二三四五六七八九十百]+\s*[話章回巻部幕]|[0-9０-９]+\s*[話章回]\s*(?=[「『\s]|$)|その[一二三四五六七八九十壱弐参]+)");
     private static readonly System.Text.RegularExpressions.Regex Credit = new(@"^\s*(原作|作画|著|漫画|イラスト|脚本)");
+    private static bool EndsSentence(string text) => text.TrimEnd().TrimEnd('」', '』', '）', ')', '"').TrimEnd().EndsWith('。');
     internal const int MaxRegionPixels = 65_536;
     internal const int MaxFramePixels = 1_048_576;
     internal const int MaxEntries = 256;
@@ -189,6 +190,8 @@ internal sealed class SourceStyleCache
             }
             if (count < 2 || support < total * .8) return candidate;
             Array.Sort(heights, 0, count);
+            // A lone tall run can join adjacent glyphs through nearby art or small gaps.
+            if (count >= 3 && count * 4 / 5 == count - 1 && heights[count - 1] >= heights[count - 2] * 1.5) return candidate;
             double glyphHeight = heights[count * 4 / 5] * ownStride;
             var completed = new System.Windows.Rect(own.Left + left * ownStride, own.Top + top * ownStride,
                 (right - left + 1) * ownStride, (bottom - top + 1) * ownStride);
@@ -320,6 +323,9 @@ internal sealed class SourceStyleCache
                     if (bounds.Width > bounds.Height * 2.5 && bounds.Height > letterHeight * 1.8
                         || bounds.Height > bounds.Width * 2.5 && bounds.Width > letterHeight * 1.8) continue;
                     bestScore = score; bestColor = color;
+                    // A single display-scale outlier could be an icon, not a glyph.
+                    if (count >= 3 && count * 4 / 5 == count - 1 && heights[count - 1] >= heights[count - 2] * 1.5)
+                    { best = SourceStyleEvidence.Unknown; continue; }
                     best = new SourceStyleEvidence(LetterHeight: letterHeight, SampleStride: stride,
                         Footprint: new System.Windows.Rect(crop.X + bounds.X * stride, crop.Y + bounds.Y * stride,
                             bounds.Width * stride, bounds.Height * stride));
@@ -338,6 +344,7 @@ internal sealed class SourceStyleCache
     {
         token.ThrowIfCancellationRequested();
         if ((uint)index >= regions.Count || knownBalloon || regions[index].KeepOriginal
+            || EndsSentence(regions[index].Text)
             || evidence is not { LetterHeight: > 0, ScaleIsEstimate: false }
             || !double.IsFinite(evidence.LetterHeight.Value) || !double.IsFinite(bodyHeight) || bodyHeight <= 0
             || evidence.LetterHeight.Value <= bodyHeight * 1.15
@@ -439,11 +446,14 @@ internal sealed class SourceStyleCache
         {
             if (evidence[i] is not { } measured) continue;
             double? scale = measured.ScaleIsEstimate ? null : measured.LetterHeight / body;
+            bool sentence = EndsSentence(regions[i].Text);
             if (scale is { } ratio)
             {
-                roles[i] = ratio >= 1.5 ? LetteringRole.Display : ratio <= .7 ? LetteringRole.Aside : LetteringRole.Body;
+                roles[i] = ratio <= .7 ? LetteringRole.Aside
+                    : ratio >= 1.5 && !sentence ? LetteringRole.Display : LetteringRole.Body;
                 cues[i] = "body-scale";
-                if (ratio >= 1.5 && (ratio >= 2 || containersKnown && !balloons.Any(value => value) && regions[i].Bounds.Top < height / 3.0))
+                if (ratio >= 1.5 && !sentence
+                    && (ratio >= 2 || containersKnown && !balloons.Any(value => value) && regions[i].Bounds.Top < height / 3.0))
                 { roles[i] = LetteringRole.Title; cues[i] = ratio >= 2 ? "double-body-scale" : "top-third-no-balloons"; }
             }
             if (ChapterHeading.IsMatch(regions[i].Text)) { roles[i] = LetteringRole.Heading; cues[i] = "chapter-heading"; }

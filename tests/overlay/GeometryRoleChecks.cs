@@ -10,6 +10,55 @@ internal static partial class Program
 {
     private static void CheckGeometryRoleIsolation()
     {
+        var control = new Rectangle(40, 40, 213, 43);
+        byte[] ControlPixels(bool icon, bool secondLarge)
+        {
+            var pixels = new byte[320 * 130 * 4];
+            Array.Fill(pixels, (byte)255);
+            void Fill(int x, int y, int width, int height, byte shade)
+            {
+                for (int row = y; row < y + height; row++) for (int column = x; column < x + width; column++)
+                { int at = (row * 320 + column) * 4; pixels[at] = pixels[at + 1] = pixels[at + 2] = shade; }
+            }
+            Fill(48, 42, 38, 38, icon ? (byte)100 : (byte)0);
+            Fill(100, 50, 20, 23, 0);
+            Fill(130, 50, 20, 22, 0);
+            if (secondLarge) Fill(170, 42, 38, 38, 0);
+            return pixels;
+        }
+        var ambiguous = SourceStyleCache.MeasureRegionGeometry(ControlPixels(true, false), 320, 130, control, control).Evidence;
+        Require(ambiguous is { LetterHeight: null, Footprint: null },
+            "A 38px icon among 22–23px lettering in the control's 213x43 geometry must abstain, not set title scale.");
+        var mixedTitle = SourceStyleCache.MeasureRegionGeometry(ControlPixels(false, true), 320, 130, control, control).Evidence;
+        Require(mixedTitle is { LetterHeight: 38, Footprint: not null },
+            "Two large and two small glyphs on one line retain their real mixed-scale title geometry.");
+        var column = new Rectangle(50, 40, 45, 179);
+        byte[] ColumnPixels(params Rectangle[] shapes)
+        {
+            var pixels = new byte[160 * 260 * 4];
+            Array.Fill(pixels, (byte)255);
+            foreach (var shape in shapes)
+                for (int y = shape.Top; y < shape.Bottom; y++) for (int x = shape.Left; x < shape.Right; x++)
+                { int at = (y * 160 + x) * 4; pixels[at] = pixels[at + 1] = pixels[at + 2] = 0; }
+            return pixels;
+        }
+        SourceStyleEvidence Column(params Rectangle[] shapes)
+            => SourceStyleCache.MeasureRegionGeometry(ColumnPixels(shapes), 160, 260, column, column).Evidence;
+        var joined = Column(new(55, 50, 35, 20), new(55, 90, 35, 20), new(55, 140, 35, 20),
+            new(55, 190, 35, 20), new(92, 50, 1, 55));
+        Require(joined.LetterHeight == 20,
+            "A solitary graphic joining row runs in the control's column geometry must not inflate glyph height.");
+        var fragments = Column(new(55, 50, 35, 12), new(55, 64, 35, 12),
+            new(55, 110, 35, 12), new(55, 124, 35, 12));
+        Require(fragments.LetterHeight == 26,
+            "Repeated disconnected radicals still complete into taller glyphs.");
+        var mixedFragments = Column(new(52, 50, 40, 9), new(52, 61, 40, 9),
+            new(52, 110, 40, 14), new(52, 126, 40, 14));
+        Require(mixedFragments.LetterHeight == 30,
+            "Two fragmented glyphs with different heights retain their completed mixed-size geometry.");
+        var elongated = Column(new(55, 50, 35, 40), new(55, 120, 35, 40));
+        Require(elongated.LetterHeight == 40,
+            "Repeated elongated glyphs retain their qualified height.");
         const int width = 480, height = 240;
         var regions = new[] {
             new TextRegion("大文字", new Rectangle(20, 20, 180, 60)),
@@ -128,6 +177,13 @@ internal static partial class Program
                 Require(title.Evidence[i] is { LetterHeight: 20, Role: LetteringRole.Body, Footprint: null }
                     && title.Hierarchies[i] == CaptionHierarchy.Body,
                     "Publishing a measured Title cannot change sibling body geometry or hierarchy.");
+            var sentenceRegions = (TextRegion[])regions.Clone();
+            sentenceRegions[0] = sentenceRegions[0] with { Text = "\u307e\u305f\u541b\u3068\u3061\u3083\u3093\u3068\u8a71\u3057\u305f\u3044\u3002" };
+            var sentenceEvidence = (SourceStyleEvidence?[])evidence.Clone();
+            sentenceEvidence[0] = new SourceStyleEvidence(LetterHeight: 40);
+            var sentence = overlay.PrepareCaptionStylesAsync(Frame(40), sentenceRegions, targets, sentenceEvidence, profile, default).GetAwaiter().GetResult();
+            Require(sentence.Evidence[0] is { Role: LetteringRole.Body } && sentence.Profiles[0].DisplayFit is null,
+                "A qualified large sentence remains Body in the final prepared output and does not enter rich display fitting.");
             var punctuation = (TextRegion[])regions.Clone();
             punctuation[0] = punctuation[0] with { Text = "!?" };
             var reaction = overlay.PrepareCaptionStylesAsync(Frame(40), punctuation, targets, evidence, profile, default).GetAwaiter().GetResult();

@@ -63,6 +63,38 @@ def same_strip_lettering(image, candidate, existing):
     return candidate_ink >= 4 and shared_ink >= .9*candidate_ink
 
 
+def inside_scope(box, scope):
+    # Match ReadingScope.Keep: a third of the text box can straddle the page edge.
+    return any(overlap(box, area) * 3 >= box[2] * box[3] for area in scope)
+
+
+def strip_origin(region):
+    return {'stripOnly': True} if region.get('stripOnly', False) else {}
+
+
+def outside_chrome(box, bands, height):
+    if bands is None:
+        return True
+    top, bottom = bands
+    return (top == 0 or box[1] > top) and (bottom == height or box[1] + box[3] < bottom)
+
+
+def keep_strip_regions(regions, scope, known=(), bands=None, height=0):
+    def clear(region):
+        return not region.get('stripOnly', False) or outside_chrome(
+            [region[key] for key in ('x', 'y', 'width', 'height')], bands, height)
+    regions = [region for region in regions if clear(region)]
+    known = [region for region in known if clear(region)]
+    if scope is None:
+        return regions
+    def inside(region):
+        return inside_scope([region[key] for key in ('x', 'y', 'width', 'height')], scope)
+    passages = {region['passageId'] for region in (*regions, *known)
+                if region.get('passageId') is not None and inside(region)}
+    return [region for region in regions if not region.get('stripOnly', False) or inside(region)
+            or region.get('passageId') in passages]
+
+
 class Detector:
     def __init__(self, model):
         self.full_model_path = str(model)
@@ -76,14 +108,16 @@ class Detector:
                                       os.environ.get("LOCAL_OCR_DETECTOR_DEVICE", "cpu"))
         self.input_name = self.session.get_inputs()[0].name
 
-    def detect(self, image, ownership=False):
+    def detect(self, image, ownership=False, reading_scope=None, chrome_bands=None):
         height, width = image.shape[:2]
         if min(height, width) < 4 or max(height, width) > 20000 or height * width > 100_000_000:
             raise ValueError("Image dimensions must be 4..20000 pixels and at most 100 megapixels.")
         self.frame_segmentation = None
         self.ownership_detection_seconds = 0
+        self.strip_scope = reading_scope
         regions = self._detect_regions(image, ownership)
         if width > 2048:
+            scope = reading_scope
             # Keep full-context paragraphs; overlapping strips recover lettering lost at desktop scale.
             count = (width + 2047) // 2048
             for index in range(count):
@@ -95,8 +129,10 @@ class Detector:
                         continue  # A clipped strip-edge box must be supplied by the overlapping strip.
                     candidate = dict(region, x=region['x'] + left)
                     box = [candidate[key] for key in ('x', 'y', 'width', 'height')]
-                    if not any(same_strip_lettering(image, box,
+                    if (scope is None and outside_chrome(box, chrome_bands, height)
+                            or scope is not None and inside_scope(box, scope)) and not any(same_strip_lettering(image, box,
                                [other[key] for key in ('x', 'y', 'width', 'height')]) for other in regions):
+                        candidate['stripOnly'] = True
                         regions.append(candidate)
         try:
             recovered = self.refine_regions(image, regions)
@@ -251,7 +287,8 @@ class Detector:
                 if not backgrounds[0] or len(set(backgrounds)) != 1:
                     continue
                 regions = [r for r in regions if r not in hits] + [dict(
-                    x=x0, y=y0, width=x1-x0, height=y1-y0, vertical=bool(h > w*.8))]
+                    x=x0, y=y0, width=x1-x0, height=y1-y0, vertical=bool(h > w*.8),
+                    **({'stripOnly': True} if all(r.get('stripOnly', False) for r in hits) else {}))]
         boxes = raw[scores > .2, :4].copy()
         boxes[:, :2] -= boxes[:, 2:] / 2
         boxes[:, [0, 2]] *= view.shape[1] / sw
@@ -846,7 +883,7 @@ def split_chart_regions(image, regions):
             if not hits or all(hit in seed_indexes for hit in hits):
                 accepted.append(_expand_chart_label(box, ink, verticals, horizontals, scale))
         recovered = [
-            {"x": bx, "y": by, "width": bw, "height": bh, "vertical": True}
+            {"x": bx, "y": by, "width": bw, "height": bh, "vertical": True, **strip_origin(region)}
             for bx, by, bw, bh, _ in sorted(accepted, key=lambda item: (item[1], item[0]))
         ]
         # Stepped narration boxes can pass as chart bars and attach only some columns; a split that leaves a column of
@@ -889,7 +926,7 @@ def decode_request_image(request):
         return cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
 
 
-def reconcile_known_regions(regions, known, width, height):
+def reconcile_known_regions(regions, known, width, height, strip_scope=None, chrome_bands=None):
     """Reuse only an unambiguous detector match inside its pixel-validated OCR footprint."""
     if known is None:
         known = []
@@ -908,11 +945,25 @@ def reconcile_known_regions(regions, known, width, height):
             raise ValueError("Known OCR region text must be a nonempty string of at most 4096 characters.")
         passage_metadata(item)
         cleaning_reference(item)
+        if type(item.get('stripOnly', False)) is not bool:
+            raise ValueError('Invalid strip detection provenance.')
         core = (x, y, box_width, box_height)
         guard = (max(0, x - 8), max(0, y - 8),
                  min(width, x + box_width + 8) - max(0, x - 8),
                  min(height, y + box_height + 8) - max(0, y - 8))
-        validated.append((core, guard, item))
+        if (strip_scope is not None or not item.get('stripOnly', False)
+                or outside_chrome(core, chrome_bands, height)):
+            validated.append((core, guard, item))
+
+    if strip_scope is not None:
+        passages = {item.get('passageId') for core, _, item in validated
+                    if item.get('passageId') is not None and inside_scope(core, strip_scope)}
+        passages.update(region['passageId'] for region in regions
+                        if region.get('passageId') is not None
+                        and inside_scope([region[key] for key in ('x', 'y', 'width', 'height')], strip_scope))
+        validated = [(core, guard, item) for core, guard, item in validated
+                     if not item.get('stripOnly', False) or inside_scope(core, strip_scope)
+                     or item.get('passageId') in passages]
 
     boxes = [(region["x"], region["y"], region["width"], region["height"]) for region in regions]
     known_hits = [[index for index, box in enumerate(boxes) if overlap(core, box) > 0]
@@ -948,7 +999,7 @@ def reconcile_known_regions(regions, known, width, height):
             output.append(region)
     output.extend({"x": item["x"], "y": item["y"], "width": item["width"],
                    "height": item["height"], "text": item["text"], **passage_metadata(item),
-                   **cleaning_reference(item)} for item in missed)
+                   **cleaning_reference(item), **strip_origin(item)} for item in missed)
     return output, len(claimed) + len(missed)
 
 
@@ -1452,7 +1503,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
                     cx, cy, cw, ch = children[0]['sourceEvidenceBounds']
                     evidence = list(map(int, [x0+cy, y1-cx-cw, ch, cw]))
                     for order, child in enumerate(reversed(children)):
-                        result.append(dict(x=x0+child['y'], y=y1-child['x']-child['width'],
+                        result.append(dict(x=x0+child['y'], y=y1-child['x']-child['width'], **strip_origin(region),
                                            width=child['height'], height=child['width'], vertical=True,
                                            passageId=f'joined:{x}:{y}', passageOrder=order, passageCount=len(children),
                                            membershipEvidence=child['membershipEvidence'], membershipConfidence=child['membershipConfidence'],
@@ -1712,7 +1763,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
                                                   if x + (start + stop) // 2 == cuts[0])
                 if cuts and not lone and len(groups) == len(cuts) + 1:
                     for order, box in enumerate(reversed(groups)):
-                        result.append(dict(zip(('x', 'y', 'width', 'height'), map(int, box)), vertical=True,
+                        result.append(dict(zip(('x', 'y', 'width', 'height'), map(int, box)), vertical=True, **strip_origin(region),
                                            passageId=f'joined:{x}:{y}', passageOrder=order, passageCount=len(groups),
                                            membershipEvidence='Unknown' if open_support and clipped_view else 'ObservedContainerConnection', membershipConfidence='Unknown' if open_support and clipped_view else 'Confirmed',
                                            containerCompleteness=('Incomplete' if clipped_view else 'Unknown') if open_support else 'Complete', sourceEvidenceBounds=list(map(int, [x0+sx, y0+sy, sw, sh]))))
@@ -1750,7 +1801,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
             # Paper that runs on into the art (a balloon touching white areas) is still a whole, visible balloon; only a
             # balloon cut by the view edge may continue out of sight and stays unresolved.
             for order, box in enumerate(lettering):
-                result.append(dict(zip(('x', 'y', 'width', 'height'), map(int, box)), vertical=True,
+                result.append(dict(zip(('x', 'y', 'width', 'height'), map(int, box)), vertical=True, **strip_origin(region),
                                    passageId=f'joined:{x}:{y}', passageOrder=order, passageCount=len(lettering),
                                    membershipEvidence='Unknown' if open_support and clipped_view else 'ObservedContainerConnection', membershipConfidence='Unknown' if open_support and clipped_view else 'Confirmed',
                                    containerCompleteness=('Incomplete' if clipped_view else 'Unknown') if open_support else 'Complete', sourceEvidenceBounds=list(map(int, [x0+sx, y0+sy, sw, sh]))))
@@ -1830,7 +1881,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
             continue
         passage = f'joined:{x}:{y}'
         for order, box in enumerate(lettering):
-            result.append(dict(zip(('x', 'y', 'width', 'height'), map(int, box)), vertical=True,
+            result.append(dict(zip(('x', 'y', 'width', 'height'), map(int, box)), vertical=True, **strip_origin(region),
                                passageId=passage, passageOrder=order, passageCount=len(boxes),
                                membershipEvidence='Unknown' if open_support and clipped_view else 'ObservedContainerConnection', membershipConfidence='Unknown' if open_support and clipped_view else 'Confirmed',
                                containerCompleteness=('Incomplete' if clipped_view else 'Unknown') if open_support else 'Complete', sourceEvidenceBounds=list(map(int, [x0+sx, y0+sy, sw, sh]))))
@@ -2206,7 +2257,7 @@ def serve(requests, emit, handle, inpainting):
 
 
 def process_image(image, language, known, detector, get_recognizer, progress=False, emit=None, finish=None, stop=None,
-                  inpaint_only=False, ownership=False, cleaning_masks=False):
+                  inpaint_only=False, ownership=False, cleaning_masks=False, reading_scope=None, chrome_bands=None):
     if type(inpaint_only) is not bool:
         raise ValueError("Inpaint-only must be a boolean.")
     if type(ownership) is not bool:
@@ -2247,13 +2298,24 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
 
     regions = []
     if not inpaint_only:
-        regions = detector.detect(image, ownership=True) if ownership or cleaning_masks else detector.detect(image)
+        options = {'reading_scope': reading_scope} if reading_scope is not None else {}
+        if reading_scope is None and chrome_bands is not None:
+            options['chrome_bands'] = chrome_bands
+        if ownership or cleaning_masks:
+            options['ownership'] = True
+        regions = detector.detect(image, **options)
         if language == "ja":
             regions = split_chart_regions(image, regions)
             regions = visual_regions(image, regions)
+        strip_scope = getattr(detector, 'strip_scope', reading_scope)
+        validated_known, _ = reconcile_known_regions([], known, image.shape[1], image.shape[0]) if known else ((), 0)
+        regions = keep_strip_regions(regions, strip_scope, validated_known,
+                                     chrome_bands if reading_scope is None else None, image.shape[0])
         regions = annotate_source_evidence(image, regions)
     height, width = image.shape[:2]
-    regions, reused = reconcile_known_regions(regions, known, width, height)
+    strip_scope = None if inpaint_only else getattr(detector, 'strip_scope', reading_scope)
+    regions, reused = reconcile_known_regions(regions, known, width, height, strip_scope,
+                                               chrome_bands if not inpaint_only and reading_scope is None else None)
     validate_passages(regions)
     classify_patch_need(image, regions)
     if ownership or cleaning_masks:
@@ -2357,6 +2419,14 @@ def main():
             progress = request_progress(request)
             inpaint, inpaint_only = request_inpainting(request)
             protection = protected_regions(request.get('protectedRegions'), image.shape[1], image.shape[0])
+            scope = request.get('readingScope')
+            if scope is not None:
+                scope = protected_regions(scope, image.shape[1], image.shape[0])
+            bands = request.get('chromeBands')
+            if bands is not None and (not isinstance(bands, list) or len(bands) != 2
+                    or any(type(value) is not int for value in bands)
+                    or not 0 <= bands[0] < bands[1] <= image.shape[0]):
+                raise ValueError('Invalid fixed chrome bands.')
             diagnostics = request.get('cleaningDiagnostics', False)
             if type(diagnostics) is not bool:
                 raise ValueError('Cleaning diagnostics must be a boolean.')
@@ -2364,7 +2434,7 @@ def main():
                 inpainting.finish(page, items, inpaint, getattr(detector, 'cleaning_cache', None), protection, diagnostics)
             reply = process_image(image, language, request.get("known"), detector, get_recognizer,
                                   progress, emit, finish, stop, inpaint_only,
-                                  request.get("ownership", False), request.get('cleaningMasks', False))
+                                  request.get("ownership", False), request.get('cleaningMasks', False), scope, bands)
             if request.get("warm") is True and language == "ja":
                 # Session start: load the recognizer and run it once so the first page skips model and kernel setup.
                 from PIL import Image

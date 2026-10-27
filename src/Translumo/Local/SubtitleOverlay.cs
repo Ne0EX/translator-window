@@ -1078,7 +1078,7 @@ public sealed class SubtitleOverlay : Window
                     var result = SourceStyleCache.MeasureHeadingContext(Pixels(), width, height, regions, i, value, bodyReference,
                         SourceStyleCache.MaxFramePixels - preparation.FootprintPixels, token, balloon);
                     preparation.FootprintPixels += result.SampledPixels;
-                    preparation.Headings[key] = heading = result.Heading && Container(regions[i].Bounds) != true;
+                    preparation.Headings[key] = heading = result.Heading && Container(regions[i].Bounds) == false;
                 }
                 if (heading) candidate[i] = value with { Role = LetteringRole.Heading, RoleCue = "isolated-framed-heading" };
             }
@@ -1664,13 +1664,15 @@ public sealed class SubtitleOverlay : Window
             PlacementTrace?.Invoke($"passage={string.Join(',', indices)} union={union} anchor={center} target={target}");
             var obstacles = sources.Where((_, index) => !indices.Contains(index)).ToArray();
             foreach (int index in indices) obstacles = obstacles.SelectMany(other => SubtitleLayout.Excluding(other, masks[index])).ToArray();
-            obstacles = obstacles.Concat(reserved).ToArray();
+            obstacles = obstacles.Concat(sources.Where((_, index) => !indices.Contains(index) && CanHaveBadge(index)).Select(BadgeBounds))
+                .Concat(reserved).ToArray();
             // Translate the accepted block group together; every painted line must retain contour clearance.
             for (int step = 16; step > 0; step--)
             {
                 int dx = (target.X - center.X) * step / 16, dy = (target.Y - center.Y) * step / 16;
                 var moved = captions.Select(caption => { var bounds = caption.Bounds; bounds.Offset(dx, dy); return caption with { Bounds = bounds }; }).ToArray();
-                if (moved.Any(caption => !captureBounds.Contains(caption.Bounds) || obstacles.Any(caption.Bounds.IntersectsWith))) continue;
+                if (moved.Where((caption, at) => !captureBounds.Contains(caption.Bounds)
+                    || !BodyStaysOnPage(indices[at], caption.Bounds) || obstacles.Any(caption.Bounds.IntersectsWith)).Any()) continue;
                 if (moved.Where((caption, at) => caption.Caption.Child is not TextBlock text
                     || !LinesFitCover(text, caption.Bounds, captureBounds, covers[at], covers.Where((_, other) => other != at).ToArray(),
                         scaleX, scaleY, caption.Caption.Padding.Top, workBudget, cancellationToken,
@@ -1835,6 +1837,13 @@ public sealed class SubtitleOverlay : Window
                 && 4L * caption.Bounds.Width * caption.Bounds.Height < (long)area.Width * area.Height;
         }
 
+        bool CanHaveBadge(int index) => style == SubtitleStyle.Overwrite && frame is not null
+            && translationReady[index] && !deferredAuto.Contains(index)
+            && (canonicalByRegion.ContainsKey(index) || !string.IsNullOrWhiteSpace(translations[index])
+                && (autoOverwrite || japaneseToThai || translations[index].Any(character => character is >= '\u0e00' and <= '\u0e7f')));
+        Drawing.Rectangle[] OtherPlacementObstacles(int index) => sources.SelectMany((other, at) => at == index
+            ? Array.Empty<Drawing.Rectangle>() : SubtitleLayout.PlacementObstacles(other, masks[index], CanHaveBadge(at))).ToArray();
+
         // Readable source keeps its translation on the page: an opaque paper-colored caption over the whole source
         // lettering, at the source's scale, before any side-text fallback. Other text and captions stay untouched.
         int stickerTier = -1;
@@ -1848,8 +1857,7 @@ public sealed class SubtitleOverlay : Window
             bool thai = value.Any(character => character is >= '฀' and <= '๿');
             var words = thai ? Words(value) : value.Split(' ').Select((word, at) => at == 0 ? word : " " + word).ToArray();
             // Captions planned for the other blocks (a passage's other lobes) are obstacles too, not only placed ones.
-            var others = sources.Where((_, other) => other != index)
-                .SelectMany(other => SubtitleLayout.Excluding(other, masks[index])).Concat(placed)
+            var others = OtherPlacementObstacles(index).Concat(placed)
                 .Concat(autoPlans.Where(plan => plan.Key != index && plan.Value is not null).Select(plan => plan.Value!.Bounds)).ToArray();
             int maximumWidth = int.MaxValue;
             if (sourceCovers[index]?.Resolved is ResolvedCover.FallbackSquare)
@@ -1993,8 +2001,7 @@ public sealed class SubtitleOverlay : Window
             // A source in a closed container: a rectangular frame is redrawn; a balloon (a container not much larger than its
             // lettering) keeps its own path; a wide open area around the lettering (a white shirt, sky) is free space.
             var seed = local;
-            var otherSources = sources.Where((_, other) => other != index)
-                .SelectMany(other => SubtitleLayout.Excluding(other, masks[index])).Select(other => {
+            var otherSources = OtherPlacementObstacles(index).Select(other => {
                 other.Offset(-captureBounds.X, -captureBounds.Y); return other; }).ToArray();
             var letteringFootprint = masks[index];
             letteringFootprint.Offset(-captureBounds.X, -captureBounds.Y);
@@ -2245,19 +2252,32 @@ public sealed class SubtitleOverlay : Window
             return false;
         }
 
+        bool DisplayConstrained(int index) => displaySizes.ContainsKey(index) || ChapterHeading.IsMatch(regions[index].Text)
+            || regionEvidence[index]?.Role is LetteringRole.Heading or LetteringRole.Credit
+            || regionStyles[index].DisplayFit?.BodyFallback == true;
+
+        bool BodyStaysOnPage(int index, Drawing.Rectangle bounds)
+        {
+            var own = sources[index];
+            if (DisplayConstrained(index) || style != SubtitleStyle.Overwrite || backgroundPixels is null
+                || bounds.Left >= own.Left && bounds.Right <= own.Right) return true;
+            var local = bounds; local.Offset(-captureBounds.X, -captureBounds.Y);
+            var source = own; source.Offset(-captureBounds.X, -captureBounds.Y);
+            offPage ??= ReadablePlacement.OffPageColumns(backgroundPixels, captureBounds.Width, captureBounds.Height);
+            return !ReadablePlacement.GrowsOffPage(offPage, source, local);
+        }
+
         bool StaysInPanel(int index, Drawing.Rectangle bounds, Drawing.Rectangle? ownedFootprint = null)
         {
-            if (!displaySizes.ContainsKey(index) && !ChapterHeading.IsMatch(regions[index].Text)
-                && regionEvidence[index]?.Role is not (LetteringRole.Heading or LetteringRole.Credit)
-                && regionStyles[index].DisplayFit?.BodyFallback != true) return true;
+            if (!DisplayConstrained(index)) return BodyStaysOnPage(index, bounds);
             if (!captureBounds.Contains(bounds)) return false;
             if (backgroundPixels is null) return true;
             var local = bounds; local.Offset(-captureBounds.X, -captureBounds.Y);
             var own = ownedFootprint ?? sources[index];
             var source = own; source.Offset(-captureBounds.X, -captureBounds.Y);
+            offPage ??= ReadablePlacement.OffPageColumns(backgroundPixels, captureBounds.Width, captureBounds.Height);
             if (!pageAreas.TryGetValue(index, out var page))
                 pageAreas[index] = page = ReadablePlacement.PageArea(backgroundPixels, captureBounds.Width, captureBounds.Height, source);
-            offPage ??= ReadablePlacement.OffPageColumns(backgroundPixels, captureBounds.Width, captureBounds.Height);
             return page.Contains(local) && !CrossesFrameLine(bounds, own, Colors.White)
                 && !RuleThroughOutside(local, source) && !ReadablePlacement.CoversOffPage(offPage, local);
         }
@@ -2503,13 +2523,13 @@ public sealed class SubtitleOverlay : Window
                     && candidate is { Background: var fill, Plan.Classification: SourceCoverClass.Plain }
                     && fill == Colors.White && candidate.Value.Bounds.IntersectsWith(area))
                 .Select(candidate => candidate!.Value.Plan!).ToArray() : Array.Empty<SourceCoverPlan>();
-            var blockers = sources.Where((_, other) => other != index)
-                .SelectMany(other => SubtitleLayout.Excluding(other, masks[index])).Concat(reserved).ToArray();
+            var blockers = OtherPlacementObstacles(index).Concat(reserved).ToArray();
             PlacementTrace?.Invoke($"region={index} fit size={size} source={source} permitted={permitted} cover={sourceCover?.Bounds}");
             if (sameCaptionFrame && captionCache.TryGetValue(index, out var cached)
                 && cached.Translation == value && cached.SourceText == regions[index].Text
                 && cached.Source == source && cached.FontSize == size && cached.Caption is not null
                 && cached.Badge is null && permitted.Contains(cached.Bounds)
+                && BodyStaysOnPage(index, cached.Bounds)
                 && !blockers.Any(other => other.IntersectsWith(cached.Bounds)))
                 return new(cached.Caption, cached.Bounds, size, cached.DisplayText);
             var appearance = CaptionAppearance(regionStyles[index], container ? sourceCover?.Background : null);
@@ -2550,7 +2570,8 @@ public sealed class SubtitleOverlay : Window
                     if (FitBubbleLines(text, fitWords, fitArea, captureBounds, plan, neighbors, blockers, scaleX, scaleY,
                             widths, workBudget, cancellationToken, out var bounds,
                             contiguousFirst: neighbors.Length == 0 && regions[index].PassageCount == 1,
-                            anchor: Anchor(index, fitArea), penaltyCache: boundaryPenalties))
+                            anchor: Anchor(index, fitArea), penaltyCache: boundaryPenalties)
+                        && BodyStaysOnPage(index, bounds))
                     {
                         if (contour is null || !NearAnchor(contour.Bounds, anchor, size, scaleY)
                             || NearAnchor(bounds, anchor, size, scaleY)
@@ -2824,7 +2845,9 @@ public sealed class SubtitleOverlay : Window
             if (cacheCaptions && captionCache.TryGetValue(i, out var previous)
                 && previous.Translation == translation && previous.SourceText == regions[i].Text
                 && previous.Source == source
-                && (previous.Caption is null || !placed.Any(other => other.IntersectsWith(previous.Bounds)))
+                && (previous.Caption is null || !placed.Concat(OtherPlacementObstacles(i)).Any(other => other.IntersectsWith(previous.Bounds)))
+                && (style != SubtitleStyle.Overwrite || previous.Caption is null || previous.Badge is not null
+                    || BodyStaysOnPage(i, previous.Bounds))
                 && neighborCovers.SequenceEqual(previous.NeighborCovers ?? Array.Empty<SourceCoverPlan>()))
             {
                 if (sameCaptionFrame && (previous.Caption is null || displayProtectionChanged && previous.Badge is not null))
@@ -2879,10 +2902,7 @@ public sealed class SubtitleOverlay : Window
                 else foreach (int stale in captionCache.Keys.Where(index => index >= i).ToArray())
                     captionCache.Remove(stale);
             }
-            var blockers = sources.Where((candidate, index) => index != i
-                    && candidate.Width > 0 && candidate.Height > 0)
-                .SelectMany(other => SubtitleLayout.Excluding(other, masks[i]))
-                .Concat(placed).ToArray();
+            var blockers = OtherPlacementObstacles(i).Concat(placed).ToArray();
             Border? caption = null;
             bool stickered = false;
             Drawing.Rectangle? position = null;
@@ -2916,7 +2936,8 @@ public sealed class SubtitleOverlay : Window
                     if (FitBubbleLines(bubbleText, words, placementArea, captureBounds, bubblePlan, neighborCovers, blockers,
                             scaleX, scaleY, lineWidths, workBudget, cancellationToken, out var bubbleBounds,
                             contiguousFirst: neighborCovers.Length == 0 && regions[i].PassageCount == 1,
-                            anchor: captionAnchor, penaltyCache: boundaryPenalties))
+                            anchor: captionAnchor, penaltyCache: boundaryPenalties)
+                        && BodyStaysOnPage(i, bubbleBounds))
                     {
                         caption = new Border { Tag = i, Background = CaptionBacking(regionStyles[i], Brushes.Transparent), Child = bubbleText };
                         position = bubbleBounds;
@@ -3516,8 +3537,7 @@ public sealed class SubtitleOverlay : Window
                 cancellationToken.ThrowIfCancellationRequested();
                 var source = sources[i];
                 var badge = Badge(numbers[leader], i);
-                var badgeBounds = new Drawing.Rectangle(source.Left, source.Top,
-                    Math.Min(source.Width, 24), Math.Min(source.Height, 24));
+                var badgeBounds = BadgeBounds(source);
                 badges.Add((badge, badgeBounds));
                 if (i == leader && captionCache.TryGetValue(i, out var cached))
                 {
@@ -3566,6 +3586,9 @@ public sealed class SubtitleOverlay : Window
     }
 
     private static readonly Lazy<string[]> InstalledFamilies = new(() => Fonts.SystemFontFamilies.Select(font => font.Source).ToArray());
+
+    private static Drawing.Rectangle BadgeBounds(Drawing.Rectangle source) => new(source.Left, source.Top,
+        Math.Min(source.Width, 24), Math.Min(source.Height, 24));
 
     private static Border Badge(int number, int sourceIndex)
     {

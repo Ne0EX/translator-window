@@ -87,6 +87,14 @@ internal static partial class Program
         var explicitWeight = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto, "Tahoma", CaptionWeight.Normal), Installed) with { AutoStyling = true };
         var kept = CaptionStyles.ForPassages(explicitWeight, evidence, new string?[8], new string?[8], Installed, out _);
         Require(kept[3].Weight == FontWeights.Normal && kept[3].Typeface == "Tahoma", "Explicit family and weight always win over hierarchy.");
+        const string bodyWithHeart = "\u0e0a\u0e2d\u0e1a\u2665";
+        var bodyFace = ThaiTypefaces.Pick(ThaiTypefaceCategory.Regular, Installed, bodyWithHeart);
+        var body = CaptionStyles.ForHierarchy(auto, CaptionHierarchy.Body, new SourceStyleEvidence(), Installed, bodyWithHeart);
+        Require(body.Typeface == bodyFace.Family && ThaiTypefaces.Covers(body.Typeface, body.Weight, bodyWithHeart),
+            "An implicit body face must cover its actual caption, including symbols.");
+        var lockedBody = CaptionStyles.ForHierarchy(explicitWeight, CaptionHierarchy.Body, new SourceStyleEvidence(), Installed, bodyWithHeart);
+        Require(lockedBody.Typeface == "Tahoma" && lockedBody.Weight == FontWeights.Normal,
+            "An explicit body face and weight remain selected.");
         var dialogue = CaptionStyles.Resolve(new CaptionStyleOptions(), Installed);
         Require(CaptionStyles.ForPassages(dialogue, evidence, new string?[8], new string?[8], Installed, out _)[3] == dialogue,
             "A fixed dialogue role ignores source hierarchy.");

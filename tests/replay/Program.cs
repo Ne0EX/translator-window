@@ -1957,7 +1957,8 @@ internal static partial class Program
     }
 
     private static void RunProcessing(string manifestPath, string root, string? diagnostics,
-        SpatialOcr? sharedOcr = null, LocalTranslator? sharedTranslator = null)
+        SpatialOcr? sharedOcr = null, LocalTranslator? sharedTranslator = null, Drawing.Bitmap? previous = null,
+        ScrollAlignment.ChromeEvidence? chromeEvidence = null)
     {
         var input = ReadProcessingInput(manifestPath);
         // The live window picks the series term sheet from its title; a recorded scene carries the title it was captured under.
@@ -1965,6 +1966,7 @@ internal static partial class Program
         string viewPath = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(manifestPath))!, input.CapturedView));
         _processingMeasurement?.Record("source-input", new { input.Id, input.Dpi, input.Zoom, input.AutoStyle, reading = _reading, input.SourceLanguage, input.TargetLanguage, image = ProcessingFileIdentity(viewPath), settingsSha256 = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(input, _jsonOptions))) });
         using var bitmap = new Drawing.Bitmap(viewPath);
+        var chromeBands = chromeEvidence?.Resolve(bitmap, previous);
         var frame = ToBitmapSource(bitmap);
         using var cancellation = new CancellationTokenSource(TimeSpan.FromMinutes(5));
         using var ownedOcr = sharedOcr is null ? CreateProcessingOcr(root) : null;
@@ -1982,7 +1984,7 @@ internal static partial class Program
                 detected ??= progress.Select(region => Box.From(region.Bounds)).ToArray();
                 _processingMeasurement?.Record("recognition-progress", new { detectedCount = progress.Count, recognizedIndices = progress.Select((region, index) => (region, index)).Where(item => !string.IsNullOrWhiteSpace(item.region.Text)).Select(item => item.index).ToArray() });
                 return System.Threading.Tasks.Task.CompletedTask;
-            }).GetAwaiter().GetResult().Regions;
+            }, chromeBands: chromeBands).GetAwaiter().GetResult().Regions;
         }
         catch (Exception error)
         {
@@ -2674,6 +2676,7 @@ internal static partial class Program
 
     private static void SavePng(BitmapSource bitmap, string path)
     {
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
         using var stream = File.Create(path);
         var encoder = new PngBitmapEncoder();
         encoder.Frames.Add(BitmapFrame.Create(bitmap));

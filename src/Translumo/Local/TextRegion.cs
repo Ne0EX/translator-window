@@ -64,6 +64,7 @@ public sealed record TextRegion(string Text, Rectangle Bounds,
 {
     // Only verified source movement may retain an already complete passage outside the view.
     internal string? VerifiedPassageContext { get; init; }
+    internal bool StripOnly { get; init; }
     // Not part of ContentRevision: a patch arriving never retranslates.
     internal RegionCover Cover { get; init; } = RegionCover.Unassessed;
     internal OwnershipMask? Ownership { get; init; }
@@ -327,6 +328,57 @@ internal static class ScrollAlignment
         while (top < height && Same(top)) top++;
         while (bottom > top && Same(bottom - 1)) bottom--;
         return (top, bottom);
+    }
+
+    internal static (int Top, int Bottom)? ScrolledFixedBands(Bitmap previous, Bitmap current)
+    {
+        if (ReferenceEquals(previous, current) || !TryEstimateVerticalShift(previous, current, out _)) return null;
+        var image = new Rectangle(0, 0, current.Width, current.Height);
+        var oldData = previous.LockBits(image, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        var newData = current.LockBits(image, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            var bands = FixedBands(oldData, newData, current.Height);
+            return bands.Top == 0 && bands.Bottom == current.Height ? null : bands;
+        }
+        finally { previous.UnlockBits(oldData); current.UnlockBits(newData); }
+    }
+
+    internal sealed class ChromeEvidence
+    {
+        private (int Top, int Bottom)? _bands;
+        private byte[]? _pixels;
+        private Size _size;
+
+        internal (int Top, int Bottom)? Resolve(Bitmap current, Bitmap? previous)
+        {
+            if (_bands is { } held && current.Size == _size
+                && BandPixels(current, held).AsSpan().SequenceEqual(_pixels)) return held;
+            _bands = previous is null ? null : ScrolledFixedBands(previous, current);
+            _pixels = _bands is { } found ? BandPixels(current, found) : null;
+            _size = current.Size;
+            return _bands;
+        }
+
+        private static byte[] BandPixels(Bitmap image, (int Top, int Bottom) bands)
+        {
+            int rowBytes = checked(image.Width * 4);
+            var result = new byte[checked(rowBytes * (bands.Top + image.Height - bands.Bottom))];
+            var data = image.LockBits(new Rectangle(0, 0, image.Width, image.Height), ImageLockMode.ReadOnly,
+                PixelFormat.Format32bppArgb);
+            try
+            {
+                int offset = 0;
+                for (int y = 0; y < image.Height; y++)
+                {
+                    if (y >= bands.Top && y < bands.Bottom) continue;
+                    Marshal.Copy(IntPtr.Add(data.Scan0, y * data.Stride), result, offset, rowBytes);
+                    offset += rowBytes;
+                }
+                return result;
+            }
+            finally { image.UnlockBits(data); }
+        }
     }
 
     internal static bool RegionsMatchAfterShift(Bitmap previous, Bitmap current,

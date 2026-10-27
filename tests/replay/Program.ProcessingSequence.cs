@@ -9,7 +9,7 @@ using Translumo.Local;
 internal static partial class Program
 {
     private sealed record ProcessingSequence(int SchemaVersion, ProcessingTrial[] Trials);
-    private sealed record ProcessingTrial(string FixturePath, string TrialClass);
+    private sealed record ProcessingTrial(string FixturePath, string TrialClass, string? CaptureIdentity = null);
 
     private static SpatialOcr CreateProcessingOcr(string root) => new(Path.Combine(root, "models", "tessdata"),
         Path.Combine(root, ".venv", "Scripts", "python.exe"), Path.Combine(root, "local-ocr", "worker.py"),
@@ -62,9 +62,24 @@ internal static partial class Program
             ocrCache = "OCR reruns each view with no known regions; no OCR-result or live-caption cache reuse.",
             translationCache = "Existing worker cache may serve previously completed matching keys; hits/eviction/restarts are not exposed."
         });
-        RunProcessingTrials(trials, root, _processingMeasurement, (trial, index, ocr, translator) =>
-            RunProcessing(trial.FixturePath, root, diagnostics is null ? null : Path.Combine(diagnostics, $"trial-{index + 1:D2}"),
-                ocr, translator));
+        System.Drawing.Bitmap? previous = null;
+        string? previousCapture = null;
+        var chromeEvidence = new ScrollAlignment.ChromeEvidence();
+        try
+        {
+            RunProcessingTrials(trials, root, _processingMeasurement, (trial, index, ocr, translator) => {
+                var input = ReadProcessingInput(trial.FixturePath);
+                bool sameCapture = !string.IsNullOrWhiteSpace(trial.CaptureIdentity)
+                    && trial.CaptureIdentity == previousCapture;
+                if (!sameCapture) chromeEvidence = new ScrollAlignment.ChromeEvidence();
+                RunProcessing(trial.FixturePath, root, diagnostics is null ? null : Path.Combine(diagnostics, $"trial-{index + 1:D2}"),
+                    ocr, translator, sameCapture ? previous : null, chromeEvidence);
+                previous?.Dispose();
+                previous = new System.Drawing.Bitmap(Path.GetFullPath(Path.Combine(Path.GetDirectoryName(trial.FixturePath)!, input.CapturedView)));
+                previousCapture = trial.CaptureIdentity;
+            });
+        }
+        finally { previous?.Dispose(); }
     }
 
     // Shared boundary also supports a bounded model-free control: constructors start no workers.
@@ -118,6 +133,10 @@ internal static partial class Program
                 null, Array.Empty<string>(), "", "", 12, "", "", null) } }); }
             catch (InvalidOperationException) { keptCoverRejected = true; }
             Require(keptCoverRejected, "A kept Latin region must reject a source cover.");
+            string coverPath = Path.Combine(folder, "new-cover-trial", "view.cover-only.png");
+            SavePng(frame, coverPath);
+            Require(File.ReadAllBytes(coverPath).Take(8).SequenceEqual(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }),
+                "Cover-only export must write a PNG to a fresh trial diagnostics directory.");
             string traceDirectory = Path.Combine(folder, "new-trial");
             WritePlacementTrace(traceDirectory, "view.placement-trace.txt", new[] { "placement" });
             Require(File.ReadAllText(Path.Combine(traceDirectory, "view.placement-trace.txt")).Trim() == "placement",

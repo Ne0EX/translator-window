@@ -36,6 +36,7 @@ internal static class Program
                 else if (args.Contains("--incomplete-passage-only")) await CheckIncompleteFinalPassages();
                 else if (args.Contains("--restored-progress-only")) await CheckRestoredProgress();
                 else if (args.Contains("--progress-evidence-only")) await CheckProgressEvidence();
+                else if (args.Contains("--reading-scope-only")) await CheckReadingScope();
                 else await Check();
             }
             catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }
@@ -874,6 +875,19 @@ internal static class Program
             using var afterScroll = ScreenCapture.Capture(scrollBounds);
             Require(ScrollAlignment.TryEstimateVerticalShift(beforeScroll, afterScroll, out int shift) && shift == 120,
                 $"Synthetic scroll fixture did not align; detected {shift} pixels.");
+            Require(ScrollAlignment.ScrolledFixedBands(beforeScroll, beforeScroll) is null,
+                "An unchanged frame must not invent fixed chrome bands.");
+            using (var beforeDrawing = Graphics.FromImage(beforeScroll)) beforeDrawing.FillRectangle(Brushes.Black, 0, 0, 640, 30);
+            using (var afterDrawing = Graphics.FromImage(afterScroll)) afterDrawing.FillRectangle(Brushes.Black, 0, 0, 640, 30);
+            var chrome = new ScrollAlignment.ChromeEvidence();
+            Require(chrome.Resolve(beforeScroll, null) is null, "A first frame cannot establish chrome.");
+            var bands = chrome.Resolve(afterScroll, beforeScroll);
+            Require(bands is { Top: >= 30 } && chrome.Resolve(afterScroll, null) == bands,
+                "A scroll-proven band must survive an unchanged rescan.");
+            using var changedChrome = (Bitmap)afterScroll.Clone();
+            changedChrome.SetPixel(0, 0, Color.Red);
+            Require(chrome.Resolve(changedChrome, null) is null,
+                "Changed chrome pixels must invalidate the band without another proven scroll.");
             ScreenCapture.ScrollOffset = 0;
         }
         LocalTranslator.Requests.Clear();
@@ -1305,7 +1319,8 @@ internal static class Program
     // Website text outside the reading scope never reaches translation or captions, on final and progressive OCR.
     static async Task CheckReadingScope()
     {
-        foreach (var (marker, source, kept) in new[] { (7, "ja", new[] { "7-0", "7-1" }), (9, "ja-comic", new[] { "9-A", "9-B" }) })
+        foreach (var (marker, source, kept, origin) in new[] { (7, "ja", new[] { "7-0", "7-1" }, new System.Drawing.Point(80, 60)),
+                     (9, "ja-comic", new[] { "9-A", "9-B" }, new System.Drawing.Point(-1920, 100)) })
         {
             var overlay = new SubtitleOverlay();
             var statuses = new List<string>();
@@ -1313,14 +1328,16 @@ internal static class Program
             LocalTranslator.Requests.Clear();
             ScreenCapture.Marker = marker;
             var running = new LiveTranslationSession(new LocalTranslator(), overlay, statuses.Add)
-                { Scope = new FixedScope(new[] { new Rectangle(80, 60, 240, 300) }) }
-                .RunAsync(() => new Rectangle(80, 60, 600, 300), source, "th", SubtitleStyle.Overwrite, 6,
+                { Scope = new FixedScope(new[] { new Rectangle(origin.X - 30, origin.Y - 40, 270, 340),
+                    new Rectangle(origin.X + 600, origin.Y + 10, 100, 50) }) }
+                .RunAsync(() => new Rectangle(origin.X, origin.Y, 600, 300), source, "th", SubtitleStyle.Overwrite, 6,
                     cancellation.Token, hideOriginals: true);
             try
             {
                 await Until(() => statuses.Any(status => status.Contains(" translated blocks")), running);
                 Require(statuses.Any(status => status.StartsWith("2 translated blocks")) && LocalTranslator.Requests.Distinct().SequenceEqual(kept)
-                    && ((Canvas)overlay.Content).Children.OfType<Border>().Count(border => border.Child is TextBlock) == 2,
+                    && ((Canvas)overlay.Content).Children.OfType<Border>().Count(border => border.Child is TextBlock) == 2
+                    && SpatialOcr.LastReadingScope is { } actual && actual.SequenceEqual(new[] { new Rectangle(0, 0, 240, 300) }),
                     $"Marker {marker}: only in-scope regions may be translated and captioned ({string.Join(", ", LocalTranslator.Requests)}).");
             }
             finally
@@ -1367,7 +1384,7 @@ internal static class Program
             var task = (Task)method.Invoke(session, new object?[] { bitmap, new Rectangle(0, 0, 600, 300), 0,
                 "ja-comic", "th", SubtitleStyle.Overwrite, 6, CancellationToken.None, true, null, true,
                 0L, new byte[32], 0L, callback, (Func<BitmapSource?, bool>)(_ => true), Task.CompletedTask,
-                profile, (Action<string, object?>)((_, _) => { }) })!;
+                profile, (Action<string, object?>)((_, _) => { }), null, new ScrollAlignment.ChromeEvidence() })!;
             await task;
             var final = task.GetType().GetProperty("Result")!.GetValue(task)!;
             var finalStyles = (PreparedCaptionStyles)frameType.GetProperty("CaptionStyles")!.GetValue(final)!;
@@ -2073,6 +2090,7 @@ namespace Translumo.Local
         public static TaskCompletionSource? SecondProgressiveChunk;
         public static TaskCompletionSource? ProgressiveFinal;
         public static Bitmap? LastBitmap;
+        public static Rectangle[]? LastReadingScope;
         public static bool DeferredPatchScenario;
         public static int InpaintCalls;
         public static bool FreshOwnership;
@@ -2083,8 +2101,10 @@ namespace Translumo.Local
             => Task.FromResult(Regions(bitmap));
         internal async Task<(IReadOnlyList<TextRegion> Regions, bool HasOcrInputProof)> RecognizeTextFrameAsync(
             Bitmap bitmap, string language, CancellationToken token, IReadOnlyList<TextRegion> knownRegions,
-            Func<IReadOnlyList<TextRegion>, Task>? progress = null)
+            Func<IReadOnlyList<TextRegion>, Task>? progress = null, Rectangle[]? readingScope = null,
+            (int Top, int Bottom)? chromeBands = null)
         {
+            LastReadingScope = readingScope;
             if (!DeferredPatchScenario)
                 return progress is null ? await RecognizeFrameAsync(bitmap, language, token, knownRegions)
                     : await RecognizeFrameProgressiveAsync(bitmap, language, token, knownRegions, progress);

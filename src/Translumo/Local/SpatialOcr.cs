@@ -91,8 +91,9 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
 
     internal Task<(IReadOnlyList<TextRegion> Regions, bool HasOcrInputProof)> RecognizeTextFrameAsync(
         Bitmap bitmap, string language, CancellationToken token, IReadOnlyList<TextRegion> knownRegions,
-        Func<IReadOnlyList<TextRegion>, Task>? progress = null)
-        => RecognizeFrameCoreAsync(bitmap, language, token, knownRegions, progress, deferInpainting: true);
+        Func<IReadOnlyList<TextRegion>, Task>? progress = null, Rectangle[]? readingScope = null,
+        (int Top, int Bottom)? chromeBands = null)
+        => RecognizeFrameCoreAsync(bitmap, language, token, knownRegions, progress, deferInpainting: true, readingScope: readingScope, chromeBands: chromeBands);
 
     internal async Task<IReadOnlyList<TextRegion>> InpaintFrameAsync(Bitmap bitmap,
         IReadOnlyList<TextRegion> regions, CancellationToken token)
@@ -173,7 +174,8 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
 
     private async Task<(IReadOnlyList<TextRegion> Regions, bool HasOcrInputProof)> RecognizeFrameCoreAsync(
         Bitmap bitmap, string language, CancellationToken token, IReadOnlyList<TextRegion> knownRegions,
-        Func<IReadOnlyList<TextRegion>, Task>? progress, bool deferInpainting = false)
+        Func<IReadOnlyList<TextRegion>, Task>? progress, bool deferInpainting = false, Rectangle[]? readingScope = null,
+        (int Top, int Bottom)? chromeBands = null)
     {
         await recognitionGate.WaitAsync(token);
         try
@@ -187,7 +189,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                 Func<IReadOnlyList<TextRegion>, Task>? classifiedProgress = progress is null ? null
                     : current => progress(TextRegion.ClassifySourceText(current, language));
                 var comic = await RecognizeComicAsync(bitmap, baseLanguage, vertical, token, knownRegions, classifiedProgress,
-                    deferInpainting: deferInpainting);
+                    deferInpainting: deferInpainting, readingScope: readingScope, chromeBands: chromeBands);
                 return (TextRegion.ClassifySourceText(WithoutContainedDuplicates(comic.Regions), language), comic.HasOcrInputProof);
             }
             if (!OcrEngine.IsLanguageSupported(ocrLanguage))
@@ -223,7 +225,8 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                     if (a == b || first.PassageId is not null || second.PassageId is not null) continue;
                     // The kept region inherits the dropped one's cover evidence, so its lettering is still covered.
                     TextRegion Kept(System.Drawing.Rectangle bounds) => first with { Bounds = bounds,
-                        Cover = RegionCover.Merge(first.Cover, first.Bounds, second.Cover, second.Bounds, bounds) };
+                        Cover = RegionCover.Merge(first.Cover, first.Bounds, second.Cover, second.Bounds, bounds),
+                        StripOnly = first.StripOnly && second.StripOnly };
                     long overlap = Area(System.Drawing.Rectangle.Intersect(first.Bounds, second.Bounds));
                     long smaller = Math.Min(Area(first.Bounds), Area(second.Bounds));
                     if (overlap == 0 || overlap < smaller / 4) continue;
@@ -282,7 +285,8 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
     private async Task<(IReadOnlyList<TextRegion> Regions, bool HasOcrInputProof)> RecognizeComicAsync(Bitmap bitmap,
         string language, bool verticalJapanese, CancellationToken token, IReadOnlyList<TextRegion> knownRegions,
         Func<IReadOnlyList<TextRegion>, Task>? progress, bool warm = false, bool deferInpainting = false,
-        bool inpaintOnly = false, IReadOnlyList<Rectangle>? protectedRegions = null)
+        bool inpaintOnly = false, IReadOnlyList<Rectangle>? protectedRegions = null, Rectangle[]? readingScope = null,
+        (int Top, int Bottom)? chromeBands = null)
     {
         ThrowIfStopping();
         if (!File.Exists(detectorPython) || !File.Exists(detectorWorker) || !File.Exists(detectorModel))
@@ -332,7 +336,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                 progress is not null, warm, Reading.Inpainting && !deferInpainting, inpaintOnly,
                 !warm && !inpaintOnly && Reading.AutoStyling,
                 !warm && !inpaintOnly && Reading.Inpainting && CleaningDiagnostics is not null, protectedRegions,
-                CleaningDiagnostics is not null && Reading.Inpainting && !deferInpainting), token);
+                CleaningDiagnostics is not null && Reading.Inpainting && !deferInpainting, readingScope, chromeBands), token);
             ComicReply? response;
             try
             {
@@ -448,7 +452,8 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
     private static ComicRequest EncodeComicRequest(Bitmap bitmap, string language,
         IReadOnlyList<TextRegion> knownRegions, bool progressive, bool warm = false, bool inpaint = false,
         bool inpaintOnly = false, bool ownership = false, bool cleaningMasks = false,
-        IReadOnlyList<Rectangle>? protectedRegions = null, bool cleaningDiagnostics = false)
+        IReadOnlyList<Rectangle>? protectedRegions = null, bool cleaningDiagnostics = false, Rectangle[]? readingScope = null,
+        (int Top, int Bottom)? chromeBands = null)
     {
         if (bitmap.Width < 4 || bitmap.Height < 4 || bitmap.Width > 20000 || bitmap.Height > 20000
             || (long)bitmap.Width * bitmap.Height > 100_000_000)
@@ -485,7 +490,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                 passageId = region.PassageId, passageOrder = region.PassageOrder, passageCount = region.PassageCount,
                 textCompleteness = region.TextCompleteness.ToString(), containerCompleteness = region.ContainerCompleteness.ToString(),
                 membershipEvidence = region.MembershipEvidence.ToString(), membershipConfidence = region.MembershipConfidence.ToString(),
-                sourceAssociationId = region.SourceAssociationId,
+                sourceAssociationId = region.SourceAssociationId, stripOnly = region.StripOnly,
                 sourceEvidenceBounds = region.SourceEvidenceBounds is { } proof
                     ? new[] { Math.Max(0, proof.X), Math.Max(0, proof.Y), Math.Min(bitmap.Width, proof.Right) - Math.Max(0, proof.X), Math.Min(bitmap.Height, proof.Bottom) - Math.Max(0, proof.Y) } : null }).ToArray();
             var mapping = new { name, width = bitmap.Width, height = bitmap.Height, stride, length,
@@ -499,6 +504,11 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
             if (ownership) body["ownership"] = true;
             if (cleaningMasks) body["cleaningMasks"] = true;
             if (cleaningDiagnostics) body["cleaningDiagnostics"] = true;
+            if (readingScope is not null)
+                body["readingScope"] = JsonSerializer.SerializeToNode(readingScope.Select(area =>
+                    new[] { area.X, area.Y, area.Width, area.Height }).ToArray());
+            if (readingScope is null && chromeBands is { } bands)
+                body["chromeBands"] = JsonSerializer.SerializeToNode(new[] { bands.Top, bands.Bottom });
             for (int index = 0; index < knownRegions.Count; index++)
                 if (knownRegions[index].Cover.Parts is { Count: 1 } parts && parts[0].CleaningMaskRef is { } maskRef)
                     body["known"]![index]!["cleaningMaskRef"] = maskRef;
@@ -692,10 +702,17 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                 throw new InvalidOperationException("Invalid source evidence bounds.");
             evidenceBounds = proof;
         }
+        bool stripOnly = false;
+        if (item.TryGetProperty("stripOnly", out var stripValue))
+        {
+            if (stripValue.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                throw new InvalidOperationException("Invalid strip detection provenance.");
+            stripOnly = stripValue.GetBoolean();
+        }
         return new TextRegion(text, bounds, passage, order, count,
             Evidence<SourceCompleteness>("textCompleteness"), Evidence<SourceCompleteness>("containerCompleteness"),
             Evidence<PassageMembershipEvidence>("membershipEvidence"), Evidence<PassageMembershipConfidence>("membershipConfidence"),
-            association, evidenceBounds) { Cover = ParseCover(item, bounds, image, null) };
+            association, evidenceBounds) { Cover = ParseCover(item, bounds, image, null), StripOnly = stripOnly };
     }
 
     // Progress (art null) only says whether a patch is needed; a final reply must end each needed patch delivered or
@@ -760,6 +777,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                 || final.TextCompleteness != detected[index].TextCompleteness || final.ContainerCompleteness != detected[index].ContainerCompleteness
                 || final.MembershipEvidence != detected[index].MembershipEvidence || final.MembershipConfidence != detected[index].MembershipConfidence
                 || final.SourceAssociationId != detected[index].SourceAssociationId || final.SourceEvidenceBounds != detected[index].SourceEvidenceBounds
+                || final.StripOnly != detected[index].StripOnly
                 || !final.Cover.Parts.Select(part => part.Lettering).SequenceEqual(detected[index].Cover.Parts.Select(part => part.Lettering))
                 || recognized[index] != finalRecognized
                 || recognized[index] && final.Text != detected[index].Text)
