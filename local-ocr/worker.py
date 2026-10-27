@@ -1296,6 +1296,75 @@ def recognition_crops(image, region):
     return [crop for crop, _ in recognition_parts(image, region)]
 
 
+def title_accent_lines(image, region, title, recognizer):
+    """Recover two horizontal lines only when independent recognition aligns with the verified title."""
+    x, y, width, height = (region[key] for key in ('x', 'y', 'width', 'height'))
+    if (region.get('vertical', False) or len(title) < 4 or len(title) > 24
+            or width < 32 or height < 32 or not .7 <= width / height <= 2
+            or 'recognitionPerspective' in region or 'recognitionAffine' in region):
+        return None
+    crop = image[y:y+height, x:x+width]
+    dark = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB)[:, :, 0] < 40
+    projection = np.convolve(dark.sum(axis=1), np.ones(5) / 5, mode='same')
+    middle = int(np.argmin(projection[height//3:2*height//3])) + height//3
+    peaks = [int(np.argmax(projection[:middle])), int(np.argmax(projection[middle:])) + middle]
+    strengths = [projection[peak] for peak in peaks]
+    if min(strengths) < width * .08 or projection[middle] > min(strengths) * .2:
+        return None
+    ranges = []
+    for peak, strength, left, right in zip(peaks, strengths, (0, middle), (middle, height)):
+        threshold = max(3, strength * .2)
+        top, bottom = peak, peak + 1
+        while top > left and projection[top-1] >= threshold: top -= 1
+        while bottom < right and projection[bottom] >= threshold: bottom += 1
+        if bottom - top < 8 or width < 2 * (bottom - top): return None
+        ranges.append((top, bottom))
+    crops = prepare_recognition_images([crop[top:bottom] for top, bottom in ranges])
+    parts = recognizer.recognize(crops)
+    if len(parts) != 2 or any(not isinstance(part, str) or not part.strip() for part in parts):
+        return None
+    scored = []
+    for cut in range(2, len(title)-1):
+        candidate = (title[:cut], title[cut:])
+        scores = [SequenceMatcher(None, part.strip(), expected, autojunk=False).ratio()
+                  for part, expected in zip(parts, candidate)]
+        scored.append((sum(scores), min(scores), cut))
+    scored.sort(reverse=True)
+    if hasattr(recognizer, 'score_candidates'):
+        cuts = list(range(2, len(title)-1))
+        row_scores = []
+        for row, (crop, part) in enumerate(zip(crops, parts)):
+            options = [title[:cut] if row == 0 else title[cut:] for cut in cuts]
+            values = []
+            for offset in range(0, len(options), 8):
+                batch = options[offset:offset+8] + [part.strip()]
+                scores = recognizer.score_candidates(crop, batch)
+                if len(scores) != len(batch) or any(
+                        not isinstance(score, (int, float, np.floating)) or not np.isfinite(score)
+                        for score in scores):
+                    return None
+                values.extend((float(score), float(scores[-1])) for score in scores[:-1])
+            row_scores.append(values)
+        ranked = sorted(((row_scores[0][i][0] + row_scores[1][i][0], cut, i)
+                         for i, cut in enumerate(cuts)), reverse=True)
+        if len(ranked) < 2 or ranked[0][0] - ranked[1][0] < .5:
+            return None
+        _, cut, index = ranked[0]
+        # A strong relative split must also resemble both independently recognized rows.
+        if any(SequenceMatcher(None, part.strip(), expected, autojunk=False).ratio() < .5
+               for part, expected in zip(parts, (title[:cut], title[cut:]))):
+            return None
+        if any(score < -1.25 or score < beam - .8
+               for score, beam in (row_scores[row][index] for row in range(2))):
+            return None
+    else:
+        if not scored or scored[0][1] < .6 or len(scored) > 1 and scored[0][0] - scored[1][0] < .1:
+            return None
+        cut = scored[0][2]
+    return [{'text': text, 'bounds': [0, top, width, bottom-top], 'vertical': False}
+            for text, (top, bottom) in zip((title[:cut], title[cut:]), ranges)]
+
+
 def column_gaps(ink, axis=0):
     """Blank runs between lettering columns (axis 0) or rows (axis 1); a line needs 3 ink pixels, not a stray dot."""
     solid = np.count_nonzero(ink, axis=axis) >= 3
@@ -2620,6 +2689,9 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
                     else:
                         region.pop('accentLines', None)
                         item.pop('accentLines', None)
+                        lines = title_accent_lines(image, region, substitution['to'], recognizer)
+                        if lines is not None:
+                            region['accentLines'] = item['accentLines'] = lines
                 if score is not None:
                     region['recognitionScore'] = item['recognitionScore'] = score
                     # shortcut: display geometry cannot prove a logo; calibrate keep decisions on labelled pages.

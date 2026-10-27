@@ -53,7 +53,8 @@ internal static class StyleScrollChecks
             };
             var prepared = new PreparedCaptionStyles(new SourceStyleEvidence?[] { body, qualifiedTitle },
                 new[] { baseProfile, titleProfile }, new[] { "body", "hierarchy:title" },
-                new[] { CaptionHierarchy.Body, CaptionHierarchy.Title }, new[] { "body target", "title target" });
+                new[] { CaptionHierarchy.Body, CaptionHierarchy.Title }, new[] { "body target", "title target" })
+                { Emphasis = new IReadOnlyList<EmphasisSpan>?[] { null, new[] { new EmphasisSpan("title", "title", 0, Colors.Pink) } } };
             var before = Frame();
             var after = Frame();
             var oldFingerprints = Fingerprints(fingerprintType, bodyBounds, oldBounds);
@@ -107,6 +108,9 @@ internal static class StyleScrollChecks
                 && fit.Footprint == new Rect(27, 72, 80, 50) && fit.Ink == new Rect(4, 8, 70, 36)
                 && titleProfile.DisplayFit!.Footprint == new Rect(22, 32, 80, 50),
                 "Verified scroll must shift only the fitted capture footprint by (5, 40), preserving local ink and the source snapshot.");
+            Require(moved.Emphasis is { Length: 1 } && moved.Emphasis[0] is { Count: 1 } spans
+                && spans[0].TargetText == "title" && spans[0].Foreground == Colors.Pink,
+                "Verified scroll must preserve the mapped accent for the retained caption.");
             double ppd = 1.5;
             int refits = 0;
             PreparedCaptionStyles Refit(double scale) => moved with {

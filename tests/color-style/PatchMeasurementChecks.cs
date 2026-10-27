@@ -21,7 +21,9 @@ internal static partial class Program
                         SetMeasuredPixel(source, y * width + x, Colors.Black);
                         if (unchanged) SetMeasuredPixel(clean, y * width + x, Colors.Black);
                     }
-            return SourceStyleMeasurements.MeasureLineWeight(source, clean, width, height, line, vertical);
+            var weight = SourceStyleMeasurements.MeasureLineWeight(source, clean, width, height, line, vertical, out var baseInk);
+            Require(unchanged ? baseInk is null : baseInk == Colors.Black, "The dark patch cluster supplies the line's base ink only when cleaning changed it.");
+            return weight;
         }
         Require(LineWeight(1) is { } thin && Math.Abs(thin - 1d / 40) < .01,
             "A one-pixel dark stroke inside the OCR line measures thin relative to its em.");
@@ -32,6 +34,19 @@ internal static partial class Program
             "Vertical lines use width for their em scale.");
         Require(LineWeight(3, unchanged: true) is null,
             "Unchanged dark artwork is not evidence removed by cleaning.");
+        {
+            const int width = 48, height = 48;
+            var source = new byte[width * height * 4]; Array.Fill(source, (byte)255);
+            var clean = (byte[])source.Clone(); var excluded = new bool[width * height];
+            for (int y = 12; y < 32; y++) for (int x = 12; x < 32; x++)
+            {
+                int i = y * width + x;
+                SetMeasuredPixel(source, i, Colors.Black); excluded[i] = true;
+            }
+            Require(SourceStyleMeasurements.MeasureLineWeight(source, clean, width, height,
+                    new System.Drawing.Rectangle(4, 4, 40, 40), false, out var ink, excluded: excluded) is null && ink is null,
+                "Excluded neighbouring artwork cannot provide line weight or base ink.");
+        }
         var ground = Color.FromRgb(125, 15, 100);
         var outline = Color.FromRgb(245, 90, 170);
         var glow = Color.FromRgb(255, 190, 220);

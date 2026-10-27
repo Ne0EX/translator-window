@@ -132,10 +132,38 @@ internal static partial class Program
         InpaintedArt.Clear();
         Require(InpaintedArt.CachedBytes == 0, "Clearing a session resets retained patch bytes and prepared proofs.");
         CheckLatePatchStyle();
+        CheckAccentRoleGuard();
         CheckAdjacentPatchProtection();
         CheckCleaningPreparationTiming();
         CheckCleaningPreparationBudget();
         Console.WriteLine("PASS: cleaning context, mask/version identity, worker preparation and value equality.");
+    }
+
+    private static void CheckAccentRoleGuard()
+    {
+        const int width = 160, height = 160;
+        var pixels = Enumerable.Repeat((byte)255, width * height * 4).ToArray();
+        foreach (int top in new[] { 10, 50 })
+            for (int y = top + 5; y < top + 13; y++) for (int x = 45; x < 49; x++)
+            { int p = (y * width + x) * 4; pixels[p] = 180; pixels[p + 1] = 105; pixels[p + 2] = 255; }
+        var frame = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, pixels, width * 4);
+        frame.Freeze();
+        var regions = new[] {
+            new TextRegion("ABCD", new Rectangle(20, 10, 80, 20)) { AccentLines = new[] { new SourceTextLine("ABCD", new Rectangle(0, 0, 80, 20), false) } },
+            new TextRegion("ABCD", new Rectangle(20, 50, 80, 20)) { AccentLines = new[] { new SourceTextLine("ABCD", new Rectangle(0, 0, 80, 20), false) } },
+            new TextRegion("body", new Rectangle(20, 90, 50, 10)), new TextRegion("body", new Rectangle(20, 120, 50, 10)) };
+        var evidence = regions.Select((region, i) => (SourceStyleEvidence?)new SourceStyleEvidence(Foreground: Colors.Black,
+            LetterHeight: i == 0 ? 24 : 10, Footprint: new System.Windows.Rect(region.Bounds.X, region.Bounds.Y, region.Bounds.Width, region.Bounds.Height))).ToArray();
+        var profile = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto), new[] { "Leelawadee UI" }) with { AutoStyling = true };
+        var overlay = new SubtitleOverlay { Opacity = 0, ShowActivated = false };
+        try
+        {
+            var result = overlay.PrepareCaptionStylesAsync(frame, regions, new[] { "title", "body", "", "" }, evidence, profile, default).GetAwaiter().GetResult();
+            Require(result.Evidence[0] is { Role: LetteringRole.Title, Accents.Length: 1 } title && title.Accents[0].SourceText == "B"
+                && result.Evidence[1] is { Role: LetteringRole.Body, Accents: null },
+                "The same line accent is extracted for a title but not body text.");
+        }
+        finally { overlay.Close(); }
     }
 
     private static void CheckLatePatchStyle()

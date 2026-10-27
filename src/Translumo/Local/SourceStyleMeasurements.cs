@@ -16,45 +16,58 @@ internal static class SourceStyleMeasurements
 
     // Position is evidence only inside an independently recognized line; this does not establish glyph ownership.
     internal static SourceAccent[] MeasureAccents(byte[] pixels, int width, int height, System.Drawing.Rectangle line,
-        string text, bool vertical, Color dominant, CancellationToken token = default)
+        string text, bool vertical, Color dominant, CancellationToken token = default,
+        System.Drawing.Rectangle? scope = null, byte[]? clean = null, bool[]? excluded = null)
     {
         var empty = Array.Empty<SourceAccent>();
+        var sample = scope ?? line;
         if (width <= 0 || height <= 0 || pixels.LongLength != (long)width * height * 4
             || line.Width <= 0 || line.Height <= 0 || !(new System.Drawing.Rectangle(0, 0, width, height)).Contains(line)
-            || (long)line.Width * line.Height > SourceStyleCache.MaxRegionPixels || string.IsNullOrWhiteSpace(text)) return empty;
+            || !sample.Contains(line) || !(new System.Drawing.Rectangle(0, 0, width, height)).Contains(sample)
+            || (long)sample.Width * sample.Height > SourceStyleCache.MaxRegionPixels || string.IsNullOrWhiteSpace(text)
+            || clean is not null && clean.LongLength != pixels.LongLength
+            || excluded is not null && excluded.LongLength != (long)width * height) return empty;
         int[] starts = System.Globalization.StringInfo.ParseCombiningCharacters(text);
         if (starts.Length < 2 || starts.Length > 128 || starts.Any(i => char.IsWhiteSpace(text[i]))) return empty;
         int count = starts.Length, extent = vertical ? line.Height : line.Width;
         if (extent < count * 3) return empty;
-        var groups = new List<(int Cell, Color Color)>[24];
-        for (int y = line.Top; y < line.Bottom; y++)
+        var hues = new byte[sample.Width * sample.Height];
+        Array.Fill(hues, byte.MaxValue);
+        for (int y = sample.Top; y < sample.Bottom; y++)
         {
             token.ThrowIfCancellationRequested();
-            for (int x = line.Left; x < line.Right; x++)
+            for (int x = sample.Left; x < sample.Right; x++)
             {
                 int index = y * width + x;
-                if (pixels[index * 4 + 3] != 255) return empty;
+                if (pixels[index * 4 + 3] != 255 || clean is not null && clean[index * 4 + 3] != 255) return empty;
+                if (excluded?[index] == true) continue;
                 Color color = At(pixels, index);
                 var lab = Lab(color);
-                if (Math.Sqrt(lab.A * lab.A + lab.B * lab.B) < 30 || DeltaE(color, dominant) < 20) continue;
+                if (Math.Sqrt(lab.A * lab.A + lab.B * lab.B) < 30 || DeltaE(color, dominant) < 20
+                    || clean is not null && DeltaE(color, At(clean, index)) < 20) continue;
                 double angle = Math.Atan2(lab.B, lab.A);
-                int hue = (int)Math.Floor((angle + Math.PI) * 24 / (2 * Math.PI)) % 24;
-                int cell = Math.Min(count - 1, (vertical ? y - line.Top : x - line.Left) * count / extent);
-                (groups[hue] ??= new()).Add((cell, color));
+                hues[(y - sample.Top) * sample.Width + x - sample.Left] = (byte)((int)Math.Floor((angle + Math.PI) * 24 / (2 * Math.PI)) % 24);
             }
         }
         var winners = new (int Count, Color Color)[count];
-        foreach (var group in groups)
+        for (byte hue = 0; hue < 24; hue++)
         {
-            if (group is null || group.Count < 12 || group.Count > line.Width * line.Height * .3) continue;
-            var byCell = group.GroupBy(sample => sample.Cell).ToArray();
-            if (byCell.Length > count * .75) continue;
-            var color = MedianColor(group.Select(sample => sample.Color));
-            foreach (var cell in byCell)
+            var mask = hues.Select(value => value == hue).ToArray();
+            foreach (var component in Components(mask, sample.Width, sample.Height, token))
             {
-                int size = cell.Count();
-                if (size < 12 || size > (double)line.Width * line.Height / count * .3 || size <= winners[cell.Key].Count) continue;
-                winners[cell.Key] = (size, color);
+                var bounds = component.Bounds;
+                int size = component.Pixels.Length;
+                if (bounds.Left <= 0 || bounds.Top <= 0 || bounds.Right >= sample.Width || bounds.Bottom >= sample.Height
+                    || size < 12 || size > (double)line.Width * line.Height / count * .3
+                    || (vertical ? bounds.Width : bounds.Height) < (vertical ? line.Width : line.Height) * .4) continue;
+                double cx = sample.Left + component.Pixels.Average(index => (double)(index % sample.Width));
+                double cy = sample.Top + component.Pixels.Average(index => (double)(index / sample.Width));
+                if (cx < line.Left || cx >= line.Right || cy < line.Top || cy >= line.Bottom) continue;
+                int cell = Math.Min(count - 1, (int)((vertical ? cy - line.Top : cx - line.Left) * count / extent));
+                if (size <= winners[cell].Count) continue;
+                var color = MedianColor(component.Pixels.Select(index => At(pixels,
+                    (sample.Top + index / sample.Width) * width + sample.Left + index % sample.Width)));
+                winners[cell] = (size, color);
             }
         }
         var results = new List<SourceAccent>();
@@ -72,8 +85,9 @@ internal static class SourceStyleMeasurements
 
     // A line box supplies the em scale; the dark cluster samples strokes without claiming the surrounding artwork.
     internal static double? MeasureLineWeight(byte[] source, byte[] clean, int width, int height,
-        System.Drawing.Rectangle line, bool vertical, CancellationToken token = default, bool[]? excluded = null)
+        System.Drawing.Rectangle line, bool vertical, out Color? baseInk, CancellationToken token = default, bool[]? excluded = null)
     {
+        baseInk = null;
         long area = (long)width * height;
         if (width < 3 || height < 3 || area > SourceStyleCache.MaxRegionPixels || source.LongLength != area * 4
             || clean.LongLength != area * 4 || excluded is not null && excluded.LongLength != area || line.Width < 3 || line.Height < 3
@@ -96,6 +110,7 @@ internal static class SourceStyleMeasurements
             .OrderByDescending(group => group.Count()).First();
         if (mode.Count() < 20) return null;
         Color ink = MedianColor(mode.Select(i => At(source, i)));
+        baseInk = ink;
         var mask = new bool[(int)area];
         foreach (int i in candidates) if (DeltaE(At(source, i), ink) <= 12) mask[i] = true;
         var distance = Distance(mask, width, height, token);

@@ -49,5 +49,21 @@ internal static partial class Program
         Require(SourceStyleMeasurements.MeasureAccents(pixels, width, height,
             new Rectangle(0, 0, 80, 20), "まだ君を", false, Colors.Black).Length == 0,
             "Scattered same-hue pixels cannot pool across character cells.");
+        Array.Fill(pixels, (byte)255);
+        Paint(0, 0, 15, 22, Colors.Gold);
+        Paint(23, 14, 3, 4, Colors.Cyan);
+        Paint(38, 12, 5, 12, Colors.HotPink);
+        var scope = new Rectangle(0, 0, 80, 80);
+        var line = new Rectangle(0, 10, 80, 20);
+        var clean = Enumerable.Repeat((byte)255, width * height * 4).ToArray();
+        var separated = SourceStyleMeasurements.MeasureAccents(pixels, width, height, line, "ABCD", false,
+            Colors.Black, scope: scope, clean: clean);
+        Require(separated.Length == 1 && separated[0].SourceText == "C"
+            && SourceStyleMeasurements.DeltaE(separated[0].Foreground, Colors.HotPink) < 1,
+            "Crop-edge art and short fragments abstain; a cluster crossing a cell boundary maps by its centre.");
+        Array.Copy(pixels, clean, pixels.Length);
+        Require(SourceStyleMeasurements.MeasureAccents(pixels, width, height, line, "ABCD", false,
+            Colors.Black, scope: scope, clean: clean).Length == 0,
+            "Unchanged saturated artwork is not lettering evidence.");
     }
 }

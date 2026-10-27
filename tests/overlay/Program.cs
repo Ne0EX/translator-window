@@ -688,6 +688,12 @@ internal static partial class Program
     {
         SetProcessDpiAwarenessContext(new nint(-4));
         ThaiFontChecks.Run();
+        if (args.Contains("--check-margin-emphasis"))
+        {
+            var marginApp = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+            try { CheckDenseMarginFallback(emphasisOnly: true); } finally { marginApp.Shutdown(); }
+            return;
+        }
         if (args.Contains("--check-u67-paint")) { CheckLayeredReadability(); CheckPreparedRoleCues(bandOnly: true); return; }
         if (args.Contains("--check-fonts")) return;
         if (args.Contains("--check-index-protection")) { CheckIndexProtection(); return; }
@@ -1328,7 +1334,7 @@ internal static partial class Program
         Console.WriteLine("Unsafe margin connector fallback passed.");
     }
 
-    private static void CheckDenseMarginFallback()
+    private static void CheckDenseMarginFallback(bool emphasisOnly = false)
     {
         const int width = 1000, height = 700;
         var pixels = new byte[width * height * 4];
@@ -1385,6 +1391,31 @@ internal static partial class Program
                 "Untranslated manga text must remain visible over the live page.");
             overlay.Render(capture, regions, translations, SubtitleStyle.Overwrite, 6, frame, japaneseToThai: true);
             Pump(Application.Current);
+            if (emphasisOnly)
+            {
+                var localVisuals = ((Canvas)overlay.Content).Children.OfType<Border>().ToArray();
+                var initialOverflowTags = localVisuals.Where(border => border.Uid == "association-badge").Select(border => (int)border.Tag).ToHashSet();
+                int localIndex = (int)localVisuals.First(border => border.Child is TextBlock && !initialOverflowTags.Contains((int)border.Tag)
+                    && (int)border.Tag != 0).Tag;
+                var profile = CaptionStyles.ResolveInstalled(new CaptionStyleOptions());
+                var evidence = new SourceStyleEvidence?[regions.Count];
+                var mapped = new System.Collections.Generic.IReadOnlyList<EmphasisSpan>?[regions.Count];
+                const string word = "\u0e2a\u0e27\u0e31\u0e2a\u0e14\u0e35";
+                mapped[localIndex] = new[] { new EmphasisSpan("original", word, 0, Colors.DeepPink) };
+                var prepared = new PreparedCaptionStyles(evidence, Enumerable.Repeat(profile, regions.Count).ToArray(),
+                    Enumerable.Repeat("body", regions.Count).ToArray(), Enumerable.Repeat(CaptionHierarchy.Body, regions.Count).ToArray(),
+                    translations.ToArray()) { Emphasis = mapped };
+                overlay.RenderPrepared(capture, regions, translations, SubtitleStyle.Overwrite, evidence, 6, frame,
+                    japaneseToThai: true, captionStyle: profile, preparedCaptions: prepared, schedulePreparation: false);
+                var mixed = ((Canvas)overlay.Content).Children.OfType<Border>().ToArray();
+                Require(mixed.Any(border => border.Uid == "association-badge"),
+                    "The accent regression must exercise the successful margin fallback path.");
+                var localText = (TextBlock)mixed.Single(border => Equals(border.Tag, localIndex) && border.Child is TextBlock).Child;
+                Require(localText.TextEffects?.Any(effect => effect.Foreground is SolidColorBrush brush && brush.Color == Colors.DeepPink) == true,
+                    "A mapped local accent must survive when another caption uses a margin.");
+                Console.WriteLine("PASS mixed local and margin mapped accent.");
+                return;
+            }
             var marginsField = typeof(SubtitleOverlay).GetField("plainMargins",
                 System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
             var cachedMargins = (Drawing.Rectangle[]?)marginsField.GetValue(overlay);

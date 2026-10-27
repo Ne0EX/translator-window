@@ -433,6 +433,57 @@ def check_page_candidate_lines():
     print('PASS: independent page-line candidates retain canonical text and source region indices.')
 
 
+def check_title_accent_lines():
+    import cv2
+    import numpy as np
+    import worker
+
+    image = np.full((120, 160, 3), 255, np.uint8)
+    for left in (15, 45, 75, 105):
+        cv2.rectangle(image, (left, 12), (left+8, 42), (0, 0, 0), -1)
+    for left in (15, 40, 65, 90, 115):
+        cv2.rectangle(image, (left, 72), (left+8, 102), (0, 0, 0), -1)
+    region = {'x': 0, 'y': 0, 'width': 160, 'height': 120, 'vertical': False}
+
+    class Recognizer:
+        def recognize(self, crops):
+            assert len(crops) == 2
+            return ['まだ君を', '見上げてる']
+
+    lines = worker.title_accent_lines(image, region, 'まだ君を見上げてる', Recognizer())
+    assert [line['text'] for line in lines] == ['まだ君を', '見上げてる'], lines
+    assert lines[0]['bounds'][1] < 12 < 42 < sum((lines[0]['bounds'][1], lines[0]['bounds'][3]))
+    assert lines[1]['bounds'][1] < 72 < 102 < sum((lines[1]['bounds'][1], lines[1]['bounds'][3]))
+    class WrongRecognizer:
+        def recognize(self, crops): return ['違う文章', '別の文章']
+    assert worker.title_accent_lines(image, region, 'まだ君を見上げてる', WrongRecognizer()) is None
+
+    class ScoredRecognizer:
+        def __init__(self, mode='good'):
+            self.row = 0
+            self.mode = mode
+        def recognize(self, crops): return ['まだ、と', '見つけてる']
+        def score_candidates(self, crop, options):
+            rows = [[-.85, -2.26, -1.16, -2.49, -2.97, -2.58, -.50],
+                    [-3.16, -2.30, -.26, -3.23, -4.02, -6.39, -.15]]
+            scores = rows[self.row][:]
+            self.row += 1
+            if self.mode == 'ambiguous' and self.row == 2: scores[0] = -.35
+            if self.mode == 'low' and self.row == 1: scores[2] = -1.30
+            if self.mode == 'invalid' and self.row == 2: scores[1] = None
+            assert len(scores) == len(options)
+            return scores
+
+    measured = worker.title_accent_lines(image, region, 'まだ君を見上げてる', ScoredRecognizer())
+    assert [line['text'] for line in measured] == ['まだ君を', '見上げてる'], measured
+    for mode in ('ambiguous', 'low', 'invalid'):
+        assert worker.title_accent_lines(image, region, 'まだ君を見上げてる', ScoredRecognizer(mode)) is None
+    assert worker.title_accent_lines(image, {**region, 'vertical': True}, 'まだ君を見上げてる', Recognizer()) is None
+    flat = np.full_like(image, 255)
+    assert worker.title_accent_lines(flat, region, 'まだ君を見上げてる', Recognizer()) is None
+    print('PASS: two-line title geometry requires separated dark strokes and independently matching row text.')
+
+
 def check_title_verification():
     import numpy as np
     import worker
@@ -2296,6 +2347,7 @@ def main():
         check_chart_split()
         check_line_parts()
         check_page_candidate_lines()
+        check_title_accent_lines()
         check_title_verification()
         check_joined_crops()
         check_long_column_glyph_gap()

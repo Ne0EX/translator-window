@@ -117,12 +117,36 @@ internal static partial class Program
         Require(copied.TextEffects.Count == 1,
             "Reusing cached text effects must replace the old fill suppression, never accumulate hidden layers.");
         CheckRichPadding();
+        CheckInlineEmphasisRaster();
         CheckBodyDigests(selected);
         var watch = Stopwatch.StartNew();
         for (int index = 0; index < 8; index++) LayerRaster(rich.Paint!);
         watch.Stop();
         Require(watch.Elapsed.TotalMilliseconds <= 250, $"Eight layered captions exceed the 250ms model-free rendering guard: {watch.Elapsed.TotalMilliseconds:F1}ms.");
         Console.WriteLine($"PASS check-layers: round-trip color/outline/glow gates; role/override/equality/padding/gradient checks; eight-caption render={watch.Elapsed.TotalMilliseconds:F1}ms.");
+    }
+
+    private static void CheckInlineEmphasisRaster()
+    {
+        const string canonical = "\u0e22\u0e31\u0e07\u0e04\u0e07\u0e21\u0e2d\u0e07\u0e02\u0e36\u0e49\u0e19\u0e44\u0e1b\u0e2b\u0e32\u0e04\u0e38\u0e13\u0e2d\u0e22\u0e39\u0e48";
+        const string target = "\u0e04\u0e38\u0e13";
+        var span = new EmphasisSpan("\u541b", target, canonical.IndexOf(target, StringComparison.Ordinal), Colors.DeepPink);
+        foreach (bool layered in new[] { false, true })
+        {
+            var text = new OutlinedTextBlock { Text = canonical.Insert(12, "\n"), FontFamily = ThaiFonts.Family("Kanit"),
+                FontWeight = FontWeights.Bold, FontSize = 32, Foreground = Brushes.Black,
+                Language = XmlLanguage.GetLanguage("th-TH"), Width = 400, Height = 100 };
+            text.TextEffects = InlineEmphasis.Effects(text.Text, canonical, new[] { span });
+            Require(text.TextEffects is { Count: 1 }, "An inserted line break retains the mapped foreground effect.");
+            if (layered)
+                text.WithPaint(new CaptionStyleProfile(CaptionRole.Auto, "Kanit", FontWeights.Bold, Colors.Black,
+                    CaptionEffect.None, Colors.White) { Paint = new CaptionPaint(Colors.Black, null, null, 0, null, null, null, null, null) });
+            var pixels = RenderLayerElement(text, 400, 100, Colors.White);
+            int pink = 0;
+            for (int at = 0; at < pixels.Length; at += 4)
+                if (pixels[at + 2] > 180 && pixels[at + 2] > pixels[at + 1] + 60 && pixels[at] > pixels[at + 1] + 30) pink++;
+            Require(pink > 20, $"The mapped Thai span must paint pink with layered={layered}; got {pink} pixels.");
+        }
     }
 
     private static void CheckRichPadding()

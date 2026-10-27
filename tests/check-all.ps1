@@ -28,6 +28,7 @@ function Step([string]$name, [scriptblock]$body) {
 Step build { & $Dotnet build src/Translumo/Translumo.csproj -c Release --nologo -p:UseSharedCompilation=false (Out app) }
 Step overlay { Run tests/overlay/OverlayCheck.csproj overlay @() }
 Step overlay-vertical { Run tests/overlay/OverlayCheck.csproj overlay @("--vertical") -NoBuild }
+Step overlay-margin-emphasis { Run tests/overlay/OverlayCheck.csproj overlay @("--check-margin-emphasis") -NoBuild }
 Step layout-hold { Run tests/layout-hold/LayoutHoldCheck.csproj layout-hold @() }
 Step replay { Run tests/replay/ReplayCheck.csproj replay @() }
 Step replay-perf { Run tests/replay/ReplayCheck.csproj replay @("--performance-self-check") -NoBuild }

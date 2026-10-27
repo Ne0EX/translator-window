@@ -29,6 +29,7 @@ internal static class Program
             try
             {
                 if (args.Contains("--style-scroll-only")) StyleScrollChecks.Run();
+                else if (args.Contains("--accent-mapping-only")) await AccentMappingChecks.Run();
                 else if (args.Contains("--preparation-targets-only")) await CheckPreparationTargets();
                 else if (args.Contains("--atomic-publication-only")) await CheckAtomicPublication();
                 else if (args.Contains("--frame-validation-only")) await CheckFrameValidation();
@@ -47,6 +48,7 @@ internal static class Program
     static async Task Check()
     {
         StyleScrollChecks.Run();
+        await AccentMappingChecks.Run();
         await CheckPreparationTargets();
         await CheckFrameValidation();
         await CheckDeferredInpainting();
@@ -1964,9 +1966,10 @@ namespace Translumo.Local
 
     public sealed class LocalTranslator
     {
+        internal Func<CanonicalSourcePassage, string>? AccentTranslation;
         public Task<CanonicalTranslation> TranslateCanonicalAsync(CanonicalSourcePassage passage, string source,
             string target, CancellationToken token) => Task.FromResult(new CanonicalTranslation(passage, source, target,
-                "test", "test", "test", "stop", passage.SourceText));
+                "test", "test", "test", "stop", AccentTranslation?.Invoke(passage) ?? passage.SourceText));
         public static TaskCompletionSource? WarmupGate;
         public static TaskCompletionSource? ProgressiveGate;
         public static TaskCompletionSource? FirstProgressDelivered;

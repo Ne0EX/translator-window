@@ -129,7 +129,10 @@ public sealed class LiveTranslationSession
                     SubtitleOverlay.CaptionTargets(frame.Regions, frame.Translations, frame.CanonicalPassages),
                     frame.PreparedStyles, captionProfile, token, frame.Regions, held),
                 () => expectedVersion == _version && !token.IsCancellationRequested, token);
-            return refreshed is null ? null : frame with { CaptionStyles = refreshed };
+            if (refreshed is null) return null;
+            if (frame.CaptionStyles?.Emphasis is { } emphasis && refreshed.Targets.SequenceEqual(frame.CaptionStyles.Targets))
+                refreshed = refreshed with { Emphasis = emphasis };
+            return frame with { CaptionStyles = refreshed };
         }
         // The pending scan borrows its frame; it stays lastScanFrame afterwards unless that was replaced meanwhile.
         Bitmap? pendingFrame = null;
@@ -1099,7 +1102,8 @@ public sealed class LiveTranslationSession
                 profiles!,
                 analysis.Indices.Select(index => prepared.Notes[index]).ToArray(),
                 analysis.Indices.Select(index => prepared.Hierarchies[index]).ToArray(),
-                analysis.Indices.Select(index => prepared.Targets[index]).ToArray()) : null,
+                analysis.Indices.Select(index => prepared.Targets[index]).ToArray())
+                { Emphasis = prepared.Emphasis is { } emphasis ? analysis.Indices.Select(index => emphasis[index]).ToArray() : null } : null,
             CanonicalPassages = RemapCanonical(source.CanonicalPassages, regions),
             UnreadableCount = regions.Count(region => string.IsNullOrWhiteSpace(region.Text)),
             RegionFingerprints = analysis.Fingerprints, OcrProofs = analysis.OcrProofs,
