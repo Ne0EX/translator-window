@@ -2048,6 +2048,16 @@ internal static partial class Program
                 throw;
             }
         }
+        if (diagnostics is not null)
+        {
+            Directory.CreateDirectory(diagnostics);
+            File.WriteAllText(Path.Combine(diagnostics, input.Id + ".style-support.json"), JsonSerializer.Serialize(
+                regions.Select((region, index) => new { index, mask = region.StyleSupport })
+                    .Where(item => item.mask is not null).Select(item => new {
+                        item.index, bounds = Box.From(item.mask!.Bounds), scale = item.mask.Scale,
+                        item.mask.Vertical, item.mask.RotationDeg, labels = item.mask.ReadLabels()
+                    }), _jsonOptions));
+        }
         var processingRegions = regions.Select((region, index) => new RegionFixture(index.ToString(), Box.From(region.Bounds),
             region.Text, translations[index], region.PassageId, region.PassageOrder, region.PassageCount,
             region.TextCompleteness, region.ContainerCompleteness, region.MembershipEvidence, region.MembershipConfidence, region.SourceAssociationId,
@@ -2303,9 +2313,15 @@ internal static partial class Program
                         $"{fixture.Id}/{id}: the live heading still fell back to a margin caption.");
                     var heading = visuals.Single(border => Equals(border.Tag, index) && border.Child is TextBlock);
                     var text = (TextBlock)heading.Child;
-                    Require(text.Foreground is LinearGradientBrush && text.Background is DrawingBrush
-                        && text.Effect is System.Windows.Media.Effects.DropShadowEffect,
-                        $"{fixture.Id}/{id}: heading needs a sampled fill, solid glyph stroke and glow.");
+                    var paint = (text as OutlinedTextBlock)?.Paint;
+                    Require(paint is not null
+                        ? paint is { End: not null, Inner: { Width: > 0, Color.A: 255 },
+                            Glow: { Radius: > 0, Opacity: > 0, Color.A: > 0 } }
+                        : text.Foreground is LinearGradientBrush && text.Background is DrawingBrush
+                            && text.Effect is System.Windows.Media.Effects.DropShadowEffect,
+                        $"{fixture.Id}/{id}: heading needs a sampled fill, solid glyph stroke and glow; "
+                        + $"paint={paint}, foreground={text.Foreground}, background={text.Background}, effect={text.Effect}, "
+                        + $"outcome={outcomes[index]}.");
                 }
                 RenderComplete(overlay, capture, regions, fixture.Regions.Select(region => region.Translation).ToArray(),
                     SubtitleStyle.Overwrite, 6, frame, japaneseToThai, captionStyle: captionStyle, canonicalPassages: canonical);
@@ -2388,7 +2404,10 @@ internal static partial class Program
                     .Where(border => border.Tag is int index && fixture.LocalHeadings.Contains(fixture.Regions[index].Id))
                     .Select(border => border.Child).OfType<TextBlock>())
                     Require(text.Foreground is SolidColorBrush color && color.Color == Color.FromRgb(0, 102, 255)
-                        && text.Effect is null && text.Background is null,
+                        && text.Effect is null && text.Background is null
+                        && ((text as OutlinedTextBlock)?.Paint is not { } paint
+                            || paint.Start == color.Color && paint.End is null && paint.Middle is null
+                                && paint.Inner is null && paint.Outer is null && paint.Glow is null && paint.Shadow is null),
                         $"{fixture.Id}: explicit color and no-effect settings must replace the automatic treatment.");
                 if (fixture.Background == "display-band")
                 {
@@ -2405,7 +2424,8 @@ internal static partial class Program
                         SubtitleStyle.Overwrite, 6, changed, japaneseToThai, captionStyle: captionStyle, canonicalPassages: canonical);
                     overlay.UpdateLayout();
                     Require(canvas.Children.OfType<Border>().Select(border => border.Child).OfType<TextBlock>()
-                        .All(text => text.Foreground is not LinearGradientBrush),
+                        .All(text => text.Foreground is not LinearGradientBrush
+                            && (text as OutlinedTextBlock)?.Paint?.End is null),
                         $"{fixture.Id}: changing source pixels must invalidate the old display treatment.");
                 }
                 overlay.Clear();
@@ -2887,7 +2907,8 @@ internal static partial class Program
                 text?.FontFamily.Source ?? "", text?.FontWeight.ToString() ?? "", text?.FontSize ?? 0,
                 text?.Foreground?.ToString() ?? "", border.Background?.ToString() ?? "", fallback,
                 _inspectPaintedBounds ? PaintedBoundsFor(border, bounds) : null, string.IsNullOrEmpty(border.Uid) ? null : border.Uid,
-                text?.Effect?.GetType().Name, text is OutlinedTextBlock { StrokeWidth: > 0 } outlined ? outlined.Stroke?.ToString() : null,
+                text?.Effect?.GetType().Name, text is OutlinedTextBlock { Paint.Inner: { Width: > 0 } inner } ? inner.Color.ToString()
+                    : text is OutlinedTextBlock { StrokeWidth: > 0 } outlined ? outlined.Stroke?.ToString() : null,
                 text is OutlinedTextBlock fitted && fitted.Tag is DisplayFit fit ? GlyphGeometryFor(fitted, border, bounds, transform, fit) : null);
         }
     }

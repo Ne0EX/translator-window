@@ -31,7 +31,7 @@ internal sealed record SourceStyleEvidence(Color? Foreground = null, Color? Outl
     string[]? UnknownReasons = null, int SampleStride = 1, string? RoleCue = null,
     bool WeightIsRelative = false, bool GlyphOwnership = false, FaceVector? FaceVector = null, bool ScaleIsEstimate = false,
     double? StrokeEm = null, WeightClass? WeightClass = null, string? WeightSource = null, bool PatchEvidence = false,
-    SourceAccent[]? Accents = null, double?[]? LineRidgeRatios = null, double[]? LineRidgeLineSizes = null)
+    SourceAccent[]? Accents = null, double?[]? LineRidgeRatios = null)
 {
     internal SourceStyleConfidence GradientConfidence => ForegroundGradient is null ? SourceStyleConfidence.Unknown : SourceStyleConfidence.Qualified;
     internal SourceStyleConfidence ForegroundConfidence => Foreground is null ? SourceStyleConfidence.Unknown : SourceStyleConfidence.Qualified;
@@ -120,12 +120,6 @@ internal sealed class SourceStyleCache
         }
         var bestOwn = Measure(ownPixels, ownWidth, ownHeight, own, ownStride, modes);
         bestOwn = (CompleteColumnFragments(bestOwn.Evidence, bestOwn.Color), bestOwn.Color);
-        // A single recovered colour must not crop a multicolour recognized line to only that colour's glyphs.
-        if (bestOwn.Color.R == -2 && bestOwn.Evidence.Footprint is { } partial && source.Width > source.Height * 2.5
-            && partial.Width < source.Width * .7 && partial.Height >= source.Height * .6)
-            bestOwn.Evidence = bestOwn.Evidence with { Footprint = new System.Windows.Rect(
-                Math.Min(partial.Left, source.Left), partial.Top,
-                Math.Max(partial.Right, source.Right) - Math.Min(partial.Left, source.Left), partial.Height) };
         if (bestOwn.Evidence.Footprint is null || bestOwn.Color.R < 0) return (bestOwn.Evidence, sampledPixels);
 
         // A repeated chromatic run can continue beyond an incomplete OCR box. The seed colour
@@ -235,6 +229,7 @@ internal sealed class SourceStyleCache
             int length = sw * sh;
             var seen = new byte[length]; var queue = new int[length];
             var components = new List<(Rectangle Bounds, int Area, double Seed)>();
+            var monochrome = new List<(Rectangle Bounds, int Area, double Seed)>();
             double fx = (source.Left - crop.Left) / (double)stride, fy = (source.Top - crop.Top) / (double)stride;
             double fw = source.Width / (double)stride, fh = source.Height / (double)stride;
             double bestScore = 0;
@@ -286,6 +281,7 @@ internal sealed class SourceStyleCache
                     components.Add((new Rectangle(left, top, w, h), tail, overlap));
                     if (components.Count > 128) break;
                 }
+                if (color.R == -3 && components.Count <= 128) monochrome.AddRange(components);
                 if (components.Count is < 2 or > 128) continue;
                 var heights = new int[components.Count];
                 foreach (var reference in components)
@@ -333,6 +329,19 @@ internal sealed class SourceStyleCache
                     best = new SourceStyleEvidence(LetterHeight: letterHeight, SampleStride: stride,
                         Footprint: new System.Windows.Rect(crop.X + bounds.X * stride, crop.Y + bounds.Y * stride,
                             bounds.Width * stride, bounds.Height * stride));
+                }
+            }
+            // Horizontal clusters must not omit aligned source ink; vertical radicals are completed downstream.
+            if (fw >= fh && bestColor.R is -1 or -2 or -3 && best.Footprint is { } footprint && best.LetterHeight is { } height)
+            {
+                foreach (var component in monochrome)
+                {
+                    var bounds = new System.Windows.Rect(crop.X + component.Bounds.X * stride,
+                        crop.Y + component.Bounds.Y * stride, component.Bounds.Width * stride, component.Bounds.Height * stride);
+                    if (component.Seed <= 0 || footprint.Contains(bounds)) continue;
+                    bool aligned = footprint.Top < bounds.Bottom && bounds.Top < footprint.Bottom
+                        && Math.Max(footprint.Left, bounds.Left) - Math.Min(footprint.Right, bounds.Right) <= height * 2;
+                    if (aligned) { best = SourceStyleEvidence.Unknown; break; }
                 }
             }
             return (best, bestColor);

@@ -181,6 +181,12 @@ internal static partial class Program
         var normalized = InlineEmphasis.MapAsync("友達", "เพื่ อนอยู่", new[] { accents[0] },
             (_, _) => System.Threading.Tasks.Task.FromResult("เพื่อน"), default).GetAwaiter().GetResult();
         Require(normalized is { Count: 1 } && normalized[0].TargetText == "เพื่ อน", "Whitespace-normalized matches retain the original canonical substring.");
+        var fragment = InlineEmphasis.MapAsync("学校", "โรงเรียน", new[] { new SourceAccent("学校", Colors.Pink) },
+            (_, _) => System.Threading.Tasks.Task.FromResult("เรียน"), default).GetAwaiter().GetResult();
+        Require(fragment is null, "A unique grapheme-aligned substring inside a Thai word stays uniform.");
+        var overLimit = InlineEmphasis.MapAsync("友達", "เพื่อน", Enumerable.Repeat(accents[0], 5).ToArray(),
+            (_, _) => throw new InvalidOperationException("Over-limit runs must not submit translator requests."), default).GetAwaiter().GetResult();
+        Require(overLimit is null, "More than four runs abstain before any translator request.");
         var repeated = InlineEmphasis.MapAsync("友達", "เพื่อนกับเพื่อน", new[] { accents[0] },
             (_, _) => System.Threading.Tasks.Task.FromResult("เพื่อน"), default).GetAwaiter().GetResult();
         Require(repeated is null, "An ambiguous target phrase stays uniform.");
@@ -201,6 +207,8 @@ internal static partial class Program
         Require(InlineEmphasis.Verify(source, canonical, new[] { span with { TargetText = "เ", SourceText = "友", TargetStart = span.TargetStart } }) is null,
             "A range ending after a leading vowel is rejected.");
         Require(InlineEmphasis.Verify(source, canonical, new[] { span, span }) is null, "Overlapping ranges are rejected.");
+        Require(InlineEmphasis.Verify(source, canonical, new[] { span with { TargetStart = int.MaxValue } }) is null,
+            "An invalid target offset abstains without overflow or substring access.");
         Require(InlineEmphasis.Verify(source, canonical, Array.Empty<EmphasisSpan>()) is null, "No mapping means no phrase emphasis.");
     }
 }

@@ -688,6 +688,12 @@ internal static partial class Program
     {
         SetProcessDpiAwarenessContext(new nint(-4));
         ThaiFontChecks.Run();
+        if (args.Contains("--check-style-geometry"))
+        {
+            try { CheckStyleGeometry(); }
+            catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }
+            return;
+        }
         if (args.Contains("--check-margin-emphasis"))
         {
             var marginApp = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
@@ -710,6 +716,7 @@ internal static partial class Program
         CheckCleaningBridge();
         if (args.Contains("--check-cleaning-bridge")) return;
         CheckGeometryRoleIsolation();
+        CheckStyleGeometry();
         if (args.Contains("--check-geometry-roles")) return;
         CheckIndexProtection();
         CheckLayers();
@@ -1887,20 +1894,59 @@ internal static partial class Program
                 && children.Any(border => border.Tag is 4 && border.Child is TextBlock text
                     && text.Text.Contains("แปลไม่สำเร็จ")),
                 "A dense vertical contents page must keep every heading covered and readable in two page columns.");
-            var prepared = regions.Select((_, index) => (SourceStyleEvidence?)new SourceStyleEvidence(
-                LetterHeight: index == 0 ? 40 : 20, Weight: index == 0 ? .2 : .1, GlyphOwnership: true)).ToArray();
-            var profile = CaptionStyles.ResolveInstalled(new CaptionStyleOptions());
-            var preparedCaptions = overlay.PrepareCaptionStylesAsync(frame, regions, translations, prepared, profile,
+            // Optional style measurements cannot invent the geometry of a blank source image.
+            var sourceRegions = (TextRegion[])regions.Clone();
+            sourceRegions[0] = sourceRegions[0] with { Bounds = new Drawing.Rectangle(840, 80, 48, 100) };
+            for (int index = 0; index < sourceRegions.Length; index++)
+            {
+                var bounds = sourceRegions[index].Bounds;
+                int glyphHeight = index == 0 ? 40 : 20;
+                for (int glyph = 0; glyph < (index == 0 ? 2 : 6); glyph++)
+                    for (int y = bounds.Top + 4 + glyph * (glyphHeight + 6);
+                        y < bounds.Top + 4 + glyph * (glyphHeight + 6) + glyphHeight; y++)
+                        for (int x = bounds.Left + 4; x < bounds.Left + 16; x++)
+                        {
+                            int at = (y * width + x) * 4;
+                            pixels[at] = pixels[at + 1] = pixels[at + 2] = 0;
+                        }
+            }
+            var sourceFrame = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, pixels, width * 4);
+            sourceFrame.Freeze();
+            var measured = sourceRegions.Select((region, index) =>
+                SourceStyleCache.MeasureRegionGeometry(pixels, width, height, region.Bounds, region.Bounds).Evidence
+                    with { Weight = index == 0 ? .2 : .1 }).ToArray();
+            Require(measured[0].LetterHeight == 40 && measured.Skip(1).All(value => value.LetterHeight == 20),
+                "The vertical-index source raster itself supplies a 40px title and eighteen 20px body columns.");
+            var page = SourceStyleCache.ForPage(measured, sourceRegions, new bool[regions.Length], new bool[regions.Length], height);
+            Require(page[0] is { Role: LetteringRole.Title, RoleCue: "double-body-scale", Weight: 2, WeightIsRelative: true }
+                && page.Skip(1).All(value => value is { Role: LetteringRole.Body, RoleCue: "body-scale", Weight: 1, WeightIsRelative: true }),
+                "Actual 40/20px source geometry qualifies Title/body roles and normalizes optional .2/.1 weights to 2/1.");
+            var prepared = sourceRegions.Select((_, index) => (SourceStyleEvidence?)new SourceStyleEvidence(
+                LetterHeight: index == 0 ? 10 : 80, Weight: index == 0 ? .2 : .1, GlyphOwnership: true)).ToArray();
+            string Geometry() => string.Join("|", ((Canvas)overlay.Content).Children.OfType<Border>()
+                .Select(border => $"{border.Tag}:{border.Uid}:{Canvas.GetLeft(border)},{Canvas.GetTop(border)},{border.Width},{border.Height}:" +
+                    (border.Child is TextBlock text ? $"{text.FontSize}:{text.Text}:{text.TextWrapping}:{text.RenderTransform.Value}" : "cover")));
+            var profile = CaptionStyles.ResolveInstalled(new CaptionStyleOptions()) with { AutoStyling = false };
+            var plain = overlay.PrepareCaptionStylesAsync(sourceFrame, sourceRegions, translations, prepared, profile,
                 default).GetAwaiter().GetResult();
-            overlay.RenderPrepared(new Drawing.Rectangle(0, 0, width, height), regions, translations,
-                SubtitleStyle.Overwrite, prepared, 6, frame, japaneseToThai: true, captionStyle: profile,
-                preparedCaptions: preparedCaptions);
+            overlay.RenderPrepared(new Drawing.Rectangle(0, 0, width, height), sourceRegions, translations,
+                SubtitleStyle.Overwrite, prepared, 6, sourceFrame, japaneseToThai: true, captionStyle: profile,
+                preparedCaptions: plain, schedulePreparation: false);
+            string plainGeometry = Geometry();
+            profile = profile with { AutoStyling = true };
+            var preparedCaptions = overlay.PrepareCaptionStylesAsync(sourceFrame, sourceRegions, translations, prepared, profile,
+                default).GetAwaiter().GetResult();
+            overlay.RenderPrepared(new Drawing.Rectangle(0, 0, width, height), sourceRegions, translations,
+                SubtitleStyle.Overwrite, prepared, 6, sourceFrame, japaneseToThai: true, captionStyle: profile,
+                preparedCaptions: preparedCaptions, schedulePreparation: false);
             Require(overlay.Outcomes.All(outcome => outcome.Cover == "specialized-index" && outcome.MaskKind == "glyph")
-                && overlay.Outcomes[0].MeasuredStyle is { Role: LetteringRole.Title, RoleCue: "double-body-scale",
-                    Weight: 2, WeightIsRelative: true }
-                && overlay.Outcomes[^1].MeasuredStyle is { Role: LetteringRole.Body, RoleCue: "body-scale",
-                    Weight: 1, WeightIsRelative: true },
-                "The specialized index records page-qualified Title/body roles and literal 2/1 relative weights from prepared evidence.");
+                && overlay.Outcomes[0].MeasuredStyle is { LetterHeight: 40, Role: LetteringRole.Title,
+                    RoleCue: "double-body-scale", Weight: .2, WeightIsRelative: false }
+                && preparedCaptions.Hierarchies.Skip(1).All(value => value == CaptionHierarchy.Body)
+                && overlay.Outcomes.Skip(1).All(outcome => outcome.MeasuredStyle is
+                    { LetterHeight: null, Role: null, Weight: .1, WeightIsRelative: false })
+                && Geometry() == plainGeometry,
+                "The specialized index publishes the real source Title, retains body placement without fabricated body measurements, and keeps style-on/off geometry identical despite adversarial optional heights.");
         }
         finally { overlay.Close(); }
         Console.WriteLine("Dense vertical index layout passed.");

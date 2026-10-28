@@ -42,41 +42,57 @@ internal static partial class Program
         var abstained = ThaiFaceMatcher.Match(selected, noise, target);
         Require(abstained is { Typeface: "Kanit", Match.AbstainReason: "insufficient-dimensions" } && abstained.Weight == FontWeights.Bold,
             "Unowned noise must abstain to Kanit Bold with its actual reason.");
-        var withRidges = noise with { LineRidgeRatios = new double?[] { .05, null } };
+        var withRidges = noise with { LineRidgeRatios = new double?[] { .12, null } };
         var ridgedMatch = ThaiFaceMatcher.Match(selected, withRidges, target);
         Require(withRidges.Role == noise.Role && withRidges.Footprint == noise.Footprint && withRidges.StrokeEm == noise.StrokeEm
             && ridgedMatch.Typeface == abstained.Typeface && ridgedMatch.Weight == abstained.Weight,
-            "Raw line ridges remain diagnostic and cannot alter the role, footprint, calibrated weight or chosen face.");
-        var lineSizes = new[] { 40d, 40d };
-        Require(ThaiFaceMatcher.LineRidgeWeight(new double?[] { 1d / 40, 1d / 40 }, lineSizes) == 300,
-            "Two stable 1px strokes at 40px select the calibrated Light class.");
-        Require(ThaiFaceMatcher.LineRidgeWeight(new double?[] { 2d / 40, 2d / 40 }, lineSizes) == 400,
-            "Two stable 2px strokes at 40px select the calibrated Regular class.");
-        Require(ThaiFaceMatcher.LineRidgeWeight(new double?[] { 2.85 / 40, 2.85 / 40 }, lineSizes) == 700,
-            "Two stable 2.85px strokes at 40px select the calibrated Bold class.");
-        Require(ThaiFaceMatcher.LineRidgeWeight(new double?[] { 1d / 40, 3d / 40 }, lineSizes) is null
-            && ThaiFaceMatcher.LineRidgeWeight(new double?[] { 2d / 40, null }, lineSizes) is null,
-            "Unstable or incomplete line measurements abstain instead of choosing a weight.");
-        var unstableLines = noise with { LineRidgeRatios = new double?[] { 1d / 40, 3d / 40 },
-            LineRidgeLineSizes = lineSizes };
-        Require(ThaiFaceMatcher.Match(selected, unstableLines, target).Weight == FontWeights.Bold,
-            "Unstable line measurements keep the title role's Bold default.");
-        var cdLines = noise with { LineRidgeRatios = new double?[] { 2d / 39, 3d / 49 },
-            LineRidgeLineSizes = new[] { 39d, 49d } };
-        var cdMatch = ThaiFaceMatcher.Match(selected, cdLines, target);
-        Require(cdMatch.Typeface == "Kanit" && cdMatch.Weight == FontWeights.Normal
-            && cdLines.Role == noise.Role && cdLines.Footprint == noise.Footprint,
-            "Stable measured CD-like lines choose Kanit Regular without changing the role or footprint.");
+            "Overlapping line-ridge classes cannot alter the role, footprint, weight or chosen face.");
+        Require(ThaiFaceMatcher.LineRidgeWeight(new double?[] { .06, .06 }) == 300
+            && ThaiFaceMatcher.LineRidgeWeight(new double?[] { .3, .3 }) == 700,
+            "Unambiguous calibrated extremes select Light and Bold.");
+        Require(ThaiFaceMatcher.LineRidgeWeight(new double?[] { .153846, .153846 }) is null
+            && ThaiFaceMatcher.LineRidgeWeight(new double?[] { .08, .2 }) is null
+            && ThaiFaceMatcher.LineRidgeWeight(new double?[] { null, null }) is null
+            && ThaiFaceMatcher.LineRidgeWeight(new double?[] { .5, .5 }) is null,
+            "Overlapping classes, inconsistent, absent and out-of-range measurements abstain.");
+        Require(ThaiFaceMatcher.LineRidgeWeight(new double?[] { .06, null }) == 300
+            && ThaiFaceMatcher.LineRidgeWeight(new double?[] { .06 }) == 300,
+            "An independently qualified line remains usable when another line is below measurement resolution.");
+        Require(ThaiFaceMatcher.LineRidgeWeight(new double?[] { 4d / 105 }) == 300
+            && ThaiFaceMatcher.LineRidgeWeight(new double?[] { 3d / 41 }) is null
+            && ThaiFaceMatcher.LineRidgeWeight(new double?[] { .25 }) is null
+            && ThaiFaceMatcher.LineRidgeWeight(new double?[] { .375 }) == 700
+            && ThaiFaceMatcher.LineRidgeWeight(new double?[] { .04, double.NaN }) is null,
+            "Calibration endpoints are inclusive; overlapping endpoints and invalid measurements abstain.");
+        var measuredLines = noise with { LineRidgeRatios = new double?[] { .3, .3 } };
+        Require(ThaiFaceMatcher.Match(selected, measuredLines, target).Weight == FontWeights.Bold,
+            "Qualified line measurements select the calibrated weight without changing role or footprint.");
         var lockedWeight = selected with { Weight = FontWeights.Bold,
             Choices = new CaptionStyleOptions(CaptionRole.Auto, Weight: CaptionWeight.Bold) };
-        Require(ThaiFaceMatcher.Match(lockedWeight, cdLines, target).Weight == FontWeights.Bold,
-            "Explicit Bold remains selected even when measured lines indicate Regular.");
+        Require(ThaiFaceMatcher.Match(lockedWeight, measuredLines, target).Weight == FontWeights.Bold,
+            "Explicit weight wins over the line estimate.");
         var thinFace = ThaiFonts.Faces.Where(face => face.Family == "Kanit" && face.StrokeEm is > 0).OrderBy(face => face.Weight).First();
         var thinEvidence = noise with { StrokeEm = thinFace.StrokeEm / ThaiFonts.CrossScriptFactor };
-        var independentlyMeasured = cdLines with { StrokeEm = thinEvidence.StrokeEm };
+        var independentlyMeasured = measuredLines with { StrokeEm = thinEvidence.StrokeEm };
         Require(ThaiFaceMatcher.Match(selected, independentlyMeasured, target).Weight.ToOpenTypeWeight() == thinFace.Weight,
             "A qualified stroke measurement takes precedence over the line-ridge estimate.");
-        var bodyLines = cdLines with { Role = LetteringRole.Body };
+        // Forcing every candidate to 700 also changes the measured family separation.
+        var unresolved = mincho with { Weight = .01, StrokeEm = null, LineRidgeRatios = new double?[] { null, null } };
+        var unresolvedMatch = ThaiFaceMatcher.Match(selected, unresolved, target);
+        Console.WriteLine($"MATCH unresolved: {unresolvedMatch.Match}");
+        Require(unresolvedMatch.Typeface == "Kanit" && unresolvedMatch.Weight == FontWeights.Bold
+            && unresolvedMatch.Match is { AbstainReason: "margin-floor", Fit: "role-default", Margin: >= 0 and < .08 },
+            "Unresolved Mincho line weight keeps the role-default weight and respects the family margin floor.");
+        var trirongBold = ThaiFonts.Faces.Single(face => face.Family == "Trirong" && face.Weight == 700);
+        var unresolvedKnownFace = unresolved with { FaceVector = trirongBold.Vector };
+        var unresolvedKnownMatch = ThaiFaceMatcher.Match(selected, unresolvedKnownFace, target);
+        Require(unresolvedKnownMatch.Typeface == "Trirong" && unresolvedKnownMatch.Weight == FontWeights.Bold
+            && unresolvedKnownMatch.Match is { Weight: 700, Distance: 0, Margin: >= .08, AbstainReason: null, Fit: "first-fit" },
+            "Known Trirong Bold descriptors keep their face and role-default weight when line weight abstains, ignoring the low legacy weight prior.");
+        Require(ThaiFaceMatcher.Match(lockedWeight, unresolvedKnownFace, target).Weight == FontWeights.Bold
+            && ThaiFaceMatcher.Match(selected, unresolvedKnownFace with { StrokeEm = thinEvidence.StrokeEm }, target).Weight != FontWeights.Bold,
+            "Explicit and independently measured weights still take precedence when line weight abstains.");
+        var bodyLines = measuredLines with { Role = LetteringRole.Body };
         var bodyWithoutLines = noise with { Role = LetteringRole.Body };
         var measuredBody = ThaiFaceMatcher.Match(selected, bodyLines, target);
         var defaultBody = ThaiFaceMatcher.Match(selected, bodyWithoutLines, target);

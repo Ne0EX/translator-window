@@ -85,6 +85,19 @@ internal static partial class Program
             frame.Freeze(); return frame;
         }
         var overlay = new SubtitleOverlay { Opacity = 0, ShowActivated = false };
+        var reference = new SubtitleOverlay { Opacity = 0, ShowActivated = false };
+        void SamePlacement(BitmapSource? frame, TextRegion[] sourceRegions, SourceStyleEvidence?[] sourceEvidence,
+            PreparedCaptionStyles actual)
+        {
+            var geometryOnly = sourceEvidence.Select(value => value is null ? null : new SourceStyleEvidence(
+                LetterHeight: value.LetterHeight, Footprint: value.Footprint, ScaleIsEstimate: value.ScaleIsEstimate)).ToArray();
+            var baseline = reference.PrepareCaptionStylesAsync(frame, sourceRegions, targets, geometryOnly,
+                profile with { AutoStyling = false }, default).GetAwaiter().GetResult();
+            Require(actual.Hierarchies.SequenceEqual(baseline.Hierarchies)
+                && actual.LayoutProfiles!.SequenceEqual(baseline.LayoutProfiles!)
+                && actual.AbstainedDisplayFits!.SequenceEqual(baseline.AbstainedDisplayFits!),
+                "Optional stroke and face evidence cannot change placement hierarchy, fixed profiles or rejected display fits.");
+        }
         try
         {
             var flatPixels = new byte[width * height * 4];
@@ -101,9 +114,9 @@ internal static partial class Program
                 new(LetterHeight: 20, NormalizedStroke: .05), new(LetterHeight: 20, NormalizedStroke: .05),
                 new(LetterHeight: 20, NormalizedStroke: .05) };
             var shout = overlay.PrepareCaptionStylesAsync(flat, heavyRegions, targets, heavyEvidence, profile, default).GetAwaiter().GetResult();
-            Require(shout.Hierarchies[0] == CaptionHierarchy.Shout && shout.Evidence[0]?.Role == LetteringRole.Display
-                && shout.Profiles[0].Typeface == "Leelawadee UI" && shout.Profiles[0].Weight == FontWeights.Bold,
-                "A flat-paper Display shout retains the literal bold hierarchy treatment through preparation.");
+            Require(shout.Hierarchies[0] == CaptionHierarchy.Body && shout.Profiles[0].DisplayFit is null,
+                "Optional heavy-stroke evidence cannot promote an ordinary 30/20px observation to a layout shout.");
+            SamePlacement(flat, heavyRegions, heavyEvidence, shout);
             foreach (var (role, expected) in new[] { (CaptionRole.Narration, FontWeights.SemiBold), (CaptionRole.Emphasis, FontWeights.Bold) })
             {
                 var preset = CaptionStyles.Resolve(new CaptionStyleOptions(role), new[] { "Leelawadee UI" }) with { AutoStyling = true };
@@ -111,21 +124,28 @@ internal static partial class Program
                 Require(body.Profiles[1].Typeface == "Leelawadee UI" && body.Profiles[1].Weight == expected,
                     $"{role} body captions retain the literal preset weight through preparation.");
             }
-            var display = overlay.PrepareCaptionStylesAsync(Frame(30), regions, targets, evidence, profile, default).GetAwaiter().GetResult();
-            Require(display.Evidence[0] is { LetterHeight: 60, ScaleIsEstimate: true, Role: null, Footprint: null }
-                && display.Hierarchies[0] == CaptionHierarchy.Title && display.Profiles[0].DisplayFit is null
-                && display.Notes[0] == "hierarchy:title",
-                "A new 30px/20px Display observation must retain the original 60px context estimate and legacy hierarchy; it cannot introduce rich display fitting.");
+            var displayFrame = Frame(30);
+            var displayPixels = new byte[width * height * 4]; displayFrame.CopyPixels(displayPixels, width * 4, 0);
+            Require(regions.Select(region => SourceStyleCache.MeasureRegionGeometry(displayPixels, width, height,
+                region.Bounds, region.Bounds).Evidence.LetterHeight).SequenceEqual(new double?[] { 30, 20, 20, 20 }),
+                "The frame establishes 30/20px glyphs independently of the supplied 60px context estimate.");
+            var display = overlay.PrepareCaptionStylesAsync(displayFrame, regions, targets, evidence, profile, default).GetAwaiter().GetResult();
+            Require(display.Evidence[0] is not null
+                && display.Evidence[0]?.Role is not (LetteringRole.Title or LetteringRole.Banner or LetteringRole.Heading or LetteringRole.Credit)
+                && display.Hierarchies[0] == CaptionHierarchy.Body && display.Profiles[0].DisplayFit is null
+                && display.Notes[0] == "body",
+                "An ordinary 30/20px observation cannot acquire rich fitting or layout scale from an optional 60px estimate.");
+            SamePlacement(displayFrame, regions, evidence, display);
             for (int i = 1; i < regions.Length; i++)
-                Require(display.Evidence[i] is { LetterHeight: 20, ScaleIsEstimate: false, Role: LetteringRole.Body, Footprint: null }
-                    && display.Hierarchies[i] == CaptionHierarchy.Body && display.Notes[i] == "body",
-                    "New geometry must leave each original 20px body evidence, hierarchy and note unchanged.");
+                Require(display.Evidence[i] is not null && display.Hierarchies[i] == CaptionHierarchy.Body
+                    && display.Profiles[i].DisplayFit is null && display.Notes[i] == "body",
+                    "Ordinary sibling captions retain body hierarchy and do not acquire display fits.");
 
             var renderRegions = Array.ConvertAll(regions, region => region with {
                 TextCompleteness = SourceCompleteness.Complete, MembershipEvidence = PassageMembershipEvidence.SourceAnnotation,
                 MembershipConfidence = PassageMembershipConfidence.Confirmed });
             overlay.RenderPrepared(new Rectangle(0, 0, width, height), renderRegions, targets, SubtitleStyle.Overwrite,
-                display.Evidence, 6, Frame(30), japaneseToThai: true, captionStyle: profile, preparedCaptions: display);
+                display.Evidence, 6, displayFrame, japaneseToThai: true, captionStyle: profile, preparedCaptions: display);
             Require(overlay.Outcomes[0].CaptionBranch != "auto:display"
                 && !(overlay.Outcomes[0].StyleEvidence?.Contains("display-scale") ?? false),
                 "An unqualified 60px context estimate must render as body, without display-scale promotion.");
@@ -162,43 +182,52 @@ internal static partial class Program
             var matchedDisplay = overlay.PrepareCaptionStylesAsync(null, regions, targets, strongDisplay, profile, default).GetAwaiter().GetResult();
             var directMatch = ThaiFaceMatcher.Match(profile, matchedDisplay.Evidence[0], targets[0]);
             Require(directMatch is { Typeface: "Kanit", Match: { AbstainReason: null, Fit: "first-fit" } }
-                && matchedDisplay.Evidence[0]?.Role == LetteringRole.Display
-                && matchedDisplay.Hierarchies[0] == CaptionHierarchy.Shout
-                && matchedDisplay.Profiles[0].Typeface == "Leelawadee UI" && matchedDisplay.Profiles[0].Weight == FontWeights.Bold,
-                "Even a successful Kanit match for a Display shout uses the literal Leelawadee UI Bold hierarchy treatment in preparation.");
+                && directMatch.Weight == FontWeights.Bold && matchedDisplay.Evidence[0]?.Role == LetteringRole.Display
+                && matchedDisplay.Hierarchies[0] == CaptionHierarchy.Title
+                && matchedDisplay.Profiles[0] is { Typeface: "Kanit", Match: { Weight: 700, AbstainReason: null, Fit: "first-fit" } }
+                && matchedDisplay.Profiles[0].Weight == FontWeights.Bold
+                && matchedDisplay.LayoutProfiles![0].Typeface == "Leelawadee UI"
+                && matchedDisplay.LayoutProfiles[0].Weight == FontWeights.Normal,
+                "Preparation retains the matched Kanit Bold appearance while Display placement keeps the regular reference face and independent Title hierarchy.");
+            SamePlacement(null, regions, strongDisplay, matchedDisplay);
             var shoutTitleRegions = (TextRegion[])regions.Clone();
             shoutTitleRegions[0] = shoutTitleRegions[0] with { Bounds = new Rectangle(21, 20, 180, 60) };
             var shoutTitleEvidence = (SourceStyleEvidence?[])strongDisplay.Clone();
             shoutTitleEvidence[0] = strongDisplay[0]! with { LetterHeight = 40, Footprint = new Rect(21, 20, 180, 60) };
             var shoutTitle = overlay.PrepareCaptionStylesAsync(null, shoutTitleRegions, targets, shoutTitleEvidence, profile, default).GetAwaiter().GetResult();
             Require(ThaiFaceMatcher.Match(profile, shoutTitle.Evidence[0], targets[0]) is { Typeface: "Kanit", Match.AbstainReason: null }
-                && shoutTitle.Evidence[0]?.Role == LetteringRole.Title && shoutTitle.Hierarchies[0] == CaptionHierarchy.Shout
-                && shoutTitle.Profiles[0].Typeface == "Leelawadee UI" && shoutTitle.Profiles[0].Weight == FontWeights.Bold,
-                "A successful rich-title match also yields the literal bold hierarchy treatment for a shout.");
+                && shoutTitle.Evidence[0]?.Role == LetteringRole.Title && shoutTitle.Hierarchies[0] == CaptionHierarchy.Title
+                && shoutTitle.Profiles[0].Typeface == "Kanit" && shoutTitle.Profiles[0].Weight == FontWeights.Bold,
+                "A rich title can retain its matched bold appearance while keeping the independent Title placement hierarchy.");
+            SamePlacement(null, shoutTitleRegions, shoutTitleEvidence, shoutTitle);
             var title = overlay.PrepareCaptionStylesAsync(Frame(40), regions, targets, evidence, profile, default).GetAwaiter().GetResult();
             Require(title.Evidence[0] is { LetterHeight: 40, ScaleIsEstimate: false, Role: LetteringRole.Title,
                 RoleCue: "double-body-scale", Footprint: { } footprint }
-                && footprint == new Rect(26, 26, 54, 40) && title.Profiles[0].DisplayFit is not null,
-                "An independently measured 40px/20px Title may publish its literal new footprint and enter rich fitting.");
+                && footprint == new Rect(26, 26, 54, 40) && title.Profiles[0].DisplayFit is null
+                && title.AbstainedDisplayFits?[0] is { Fits: false, Steps: var steps }
+                && steps.Contains("display-abstain:unfit", StringComparison.Ordinal),
+                "A measured 40/20px Title publishes its literal footprint but records rejection when the fixed paint reserve does not fit.");
+            SamePlacement(Frame(40), regions, evidence, title);
             for (int i = 1; i < regions.Length; i++)
-                Require(title.Evidence[i] is { LetterHeight: 20, Role: LetteringRole.Body, Footprint: null }
-                    && title.Hierarchies[i] == CaptionHierarchy.Body,
-                    "Publishing a measured Title cannot change sibling body geometry or hierarchy.");
+                Require(title.Evidence[i] is not null && title.Hierarchies[i] == CaptionHierarchy.Body
+                    && title.Profiles[i].DisplayFit is null && title.Evidence[i] == display.Evidence[i],
+                    "Publishing a measured Title cannot change sibling body evidence or hierarchy.");
             var sentenceRegions = (TextRegion[])regions.Clone();
             sentenceRegions[0] = sentenceRegions[0] with { Text = "\u307e\u305f\u541b\u3068\u3061\u3083\u3093\u3068\u8a71\u3057\u305f\u3044\u3002" };
             var sentenceEvidence = (SourceStyleEvidence?[])evidence.Clone();
             sentenceEvidence[0] = new SourceStyleEvidence(LetterHeight: 40);
             var sentence = overlay.PrepareCaptionStylesAsync(Frame(40), sentenceRegions, targets, sentenceEvidence, profile, default).GetAwaiter().GetResult();
-            Require(sentence.Evidence[0] is { Role: LetteringRole.Body } && sentence.Profiles[0].DisplayFit is null,
-                "A qualified large sentence remains Body in the final prepared output and does not enter rich display fitting.");
+            Require(sentence.Evidence[0]?.Role is not (LetteringRole.Title or LetteringRole.Banner or LetteringRole.Heading or LetteringRole.Credit)
+                && sentence.Hierarchies[0] == CaptionHierarchy.Body && sentence.Profiles[0].DisplayFit is null,
+                "A large sentence retains body placement and does not enter rich display fitting.");
             var punctuation = (TextRegion[])regions.Clone();
             punctuation[0] = punctuation[0] with { Text = "!?" };
             var reaction = overlay.PrepareCaptionStylesAsync(Frame(40), punctuation, targets, evidence, profile, default).GetAwaiter().GetResult();
-            Require(reaction.Evidence[0] is { LetterHeight: 60, ScaleIsEstimate: true, Role: null, Footprint: null }
-                && reaction.Profiles[0].DisplayFit is null,
-                "Punctuation-only reactions must retain legacy scale evidence instead of becoming geometry-derived titles.");
-            Console.WriteLine("PASS geometry role isolation: 30/20 Display preserves legacy evidence; 40/20 Title publishes; body evidence and hierarchy stay unchanged.");
+            Require(reaction.Evidence[0] is { Role: null, Footprint: null }
+                && reaction.Hierarchies[0] == CaptionHierarchy.Body && reaction.Profiles[0].DisplayFit is null,
+                "Punctuation-only reactions cannot gain title placement from geometry or an optional context estimate.");
+            Console.WriteLine("PASS geometry role isolation: independent source geometry, style-invariant placement, rich-title fit abstention and body controls.");
         }
-        finally { overlay.Close(); }
+        finally { overlay.Close(); reference.Close(); }
     }
 }

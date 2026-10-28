@@ -298,8 +298,10 @@ internal static class Program
             int completed = statuses.Count(s => s.Contains("translated blocks"));
             ScreenCapture.Marker = 3;
             await Until(() => statuses.Count(s => s.Contains("translated blocks")) > completed, running);
-            Require(((Canvas)overlay.Content).Children.OfType<Border>().Any(b => b.Child is TextBlock t && t.Text == "Recovered caption"),
-                "The next changed readable frame must replace the held page.");
+            Require(((Canvas)overlay.Content).Children.OfType<Border>().Any(b => b.Child is TextBlock t && CaptionText(t) == "Recovered caption"),
+                "The next changed readable frame must replace the held page; actual captions: "
+                + string.Join(" | ", ((Canvas)overlay.Content).Children.OfType<Border>()
+                    .Select(b => b.Child is TextBlock t ? System.Text.Json.JsonSerializer.Serialize(t.Text) : b.Child?.GetType().Name)));
             ScreenCapture.Marker = 4;
             try { await running.WaitAsync(TimeSpan.FromSeconds(10)); throw new Exception("Invalid model output was swallowed."); }
             catch (InvalidOperationException error) when (error is not SubtitleLayoutException && error.Message.Contains("empty translation")) { }
@@ -705,7 +707,7 @@ internal static class Program
         {
             await Until(() => SpatialOcr.FirstProgressiveChunk.Task.IsCompleted, recognitionScrollRun);
             Require(((Canvas)recognitionScrollOverlay.Content).Children.OfType<Border>()
-                    .Any(border => border.Child is TextBlock text && text.Text == "Progress 1"),
+                    .Any(border => border.Child is TextBlock text && CaptionText(text) == "Progress 1"),
                 "A recognized OCR chunk must render a caption before final OCR completes.");
             ScreenCapture.ScrollOffset = 120;
             await Until(() => recognitionScrollStatuses.Any(status => status.StartsWith("Scrolling detected", StringComparison.Ordinal)),
@@ -717,7 +719,7 @@ internal static class Program
             await recognitionScrollOverlay.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
             Require(!recognitionScrollOverlay.IsVisible
                 && !((Canvas)recognitionScrollOverlay.Content).Children.OfType<Border>()
-                    .Any(border => border.Child is TextBlock text && text.Text == "Progress 5"),
+                    .Any(border => border.Child is TextBlock text && CaptionText(text) == "Progress 5"),
                 "A later OCR chunk must not show or republish the original frame during motion.");
             SpatialOcr.ProgressiveFinal.SetResult();
             await Until(() => recognitionScrollStatuses.Any(status => status.Contains("5 translated blocks")), recognitionScrollRun);
@@ -910,7 +912,7 @@ internal static class Program
             await scrollOverlay.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
             var retained = ((Canvas)scrollOverlay.Content).Children.OfType<Border>().ToArray();
             var retainedTexts = retained.Select(border => border.Child).OfType<TextBlock>()
-                .Select(text => text.Text).OrderBy(text => text).ToArray();
+                .Select(CaptionText).OrderBy(text => text).ToArray();
             Require(scrollOverlay.IsVisible
                 && retained.Count(border => border.Child is null) == 2
                 && retained.OfType<Border>().Count(border => border.Child is TextBlock) == 2
@@ -941,11 +943,11 @@ internal static class Program
             await Until(() => LocalTranslator.RescanProgressDelivered.Task.IsCompleted, scrollRun);
             await scrollOverlay.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
             Require(!((Canvas)scrollOverlay.Content).Children.OfType<Border>()
-                    .Any(border => border.Child is TextBlock text && text.Text == "New C"),
+                    .Any(border => border.Child is TextBlock text && CaptionText(text) == "New C"),
                 "Progress from the pre-scroll frame must not redraw captions at stale coordinates.");
             LocalTranslator.RescanFinalGate.SetResult();
             await Until(() => ((Canvas)scrollOverlay.Content).Children.OfType<Border>()
-                .Any(border => border.Child is TextBlock text && text.Text == "New C"), scrollRun);
+                .Any(border => border.Child is TextBlock text && CaptionText(text) == "New C"), scrollRun);
             Console.WriteLine("PASS: scroll rescans preserve known captions and translate only newly revealed text.");
         }
         finally
@@ -1219,13 +1221,13 @@ internal static class Program
             remainingReuse.TrySetResult();
             await Until(() => LocalTranslator.RescanProgressDelivered.Task.IsCompleted, running);
             var captions = ((Canvas)overlay.Content).Children.OfType<Border>()
-                .Where(border => border.Child is TextBlock).Select(border => ((TextBlock)border.Child).Text).OrderBy(text => text).ToArray();
+                .Where(border => border.Child is TextBlock).Select(border => CaptionText((TextBlock)border.Child)).OrderBy(text => text).ToArray();
             Require(captions.SequenceEqual(redetected ? new[] { "Known A", "Known B" } : new[] { "Known A", "Known B", "New C" }),
                 "A rescan must retain every held caption until its replacement is ready, including when source recognition changes.");
             LocalTranslator.RescanFinalGate.TrySetResult();
             await Until(() => statuses.Any(status => status.Contains("3 translated blocks")), running);
             var final = ((Canvas)overlay.Content).Children.OfType<Border>()
-                .Where(border => border.Child is TextBlock).Select(border => ((TextBlock)border.Child).Text).OrderBy(text => text).ToArray();
+                .Where(border => border.Child is TextBlock).Select(border => CaptionText((TextBlock)border.Child)).OrderBy(text => text).ToArray();
             Require(final.SequenceEqual(redetected ? new[] { "Known A", "New B", "New C" } : new[] { "Known A", "Known B", "New C" }),
                 "Final rescan publication must replace any redetected passage and include the newly translated caption.");
             Console.WriteLine(redetected
@@ -1279,7 +1281,7 @@ internal static class Program
                 string[] requests = LocalTranslator.Requests.ToArray();
                 string[] captions = canvas.Children.OfType<Border>()
                     .Where(border => border.Child is TextBlock)
-                    .Select(border => ((TextBlock)border.Child).Text).ToArray();
+                    .Select(border => CaptionText((TextBlock)border.Child)).ToArray();
                 var dpi = System.Windows.Media.VisualTreeHelper.GetDpi(overlay);
                 var unresolvedSource = new System.Windows.Rect(200 / dpi.DpiScaleX, 100 / dpi.DpiScaleY,
                     150 / dpi.DpiScaleX, 60 / dpi.DpiScaleY);
@@ -1458,7 +1460,7 @@ internal static class Program
             };
             string[] Captions() => ((Canvas)overlay.Content).Children.OfType<Border>()
                 .Where(border => border.Child is TextBlock && border.Uid != "association-badge")
-                .OrderBy(border => border.Tag as int? ?? -1).Select(border => ((TextBlock)border.Child).Text).ToArray();
+                .OrderBy(border => border.Tag as int? ?? -1).Select(border => CaptionText((TextBlock)border.Child)).ToArray();
             void Observe()
             {
                 if (!overlay.Dispatcher.CheckAccess()) return;
@@ -1628,7 +1630,7 @@ internal static class Program
             ScreenCapture.Marker = 20;
             await Until(() => statuses.Count(status => status.Contains("translated blocks")) > completed, running);
             var captions = ((Canvas)overlay.Content).Children.OfType<Border>()
-                .Where(border => border.Child is TextBlock).Select(border => ((TextBlock)border.Child).Text).ToArray();
+                .Where(border => border.Child is TextBlock).Select(border => CaptionText((TextBlock)border.Child)).ToArray();
             Console.WriteLine($"OBSERVED changed source: requests=[{string.Join(",", LocalTranslator.Requests.Skip(requested))}]; captions=[{string.Join("|", captions)}].");
             Require(captions.Contains("Read 2") && !captions.Contains("Read 0")
                 && captions.Contains("Recovered caption")
@@ -1664,7 +1666,7 @@ internal static class Program
             await Until(() => statuses.Any(status => status.StartsWith("Captions restored after scrolling", StringComparison.Ordinal)), running);
             await overlay.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
             var captions = ((Canvas)overlay.Content).Children.OfType<Border>()
-                .Where(border => border.Child is TextBlock).Select(border => ((TextBlock)border.Child).Text).ToArray();
+                .Where(border => border.Child is TextBlock).Select(border => CaptionText((TextBlock)border.Child)).ToArray();
             Require(captions.Contains("Read 1") && captions.Contains("Recovered caption") && !captions.Contains("Read 0")
                 && LocalTranslator.Requests.Count == requested,
                 "Verified source scrolling may retain an already complete passage when its first sibling leaves the view, without a fresh partial translation.");
@@ -1703,7 +1705,7 @@ internal static class Program
                 ScreenCapture.ZoomScale = scale;
                 await Until(() => statuses.Count(status => status.Contains("3 translated blocks")) > completed, running);
                 var captions = ((Canvas)overlay.Content).Children.OfType<Border>()
-                    .Where(border => border.Child is TextBlock).Select(border => ((TextBlock)border.Child).Text).ToArray();
+                    .Where(border => border.Child is TextBlock).Select(border => CaptionText((TextBlock)border.Child)).ToArray();
                 Require(SpatialOcr.RecognizeCalls > scans && captions.Contains("Read 0") && captions.Contains("Read 1") && captions.Contains("Recovered caption"),
                     "Changed zoom pixels must be freshly observed before publishing the same confirmed passage.");
                 var passages = LocalTranslator.PassageBatches.Skip(batches).SelectMany(batch => batch).Where(text => text.Contains('\n')).Distinct().ToArray();
@@ -1803,10 +1805,11 @@ internal static class Program
                     ScreenCapture.BackgroundProvider = () => Interlocked.Increment(ref backgroundFrame) % 2 == 0 ? 30 : 220;
                     await Task.Delay(1400);
                     var captions = ((Canvas)overlay.Content).Children.OfType<Border>()
-                        .Select(border => (border.Child as TextBlock)?.Text).Where(text => text is not null).ToArray();
+                        .Select(border => (border.Child as TextBlock)?.Text.Replace("\r", "").Replace("\n", ""))
+                        .Where(text => text is not null).ToArray();
                     Require(stopped == 3 && scans == stopped && SpatialOcr.RecognizeCalls == 3 && overlay.IsVisible
                         && captions.SequenceEqual(independent ? new[] { "Recovered caption" } : new[] { "First translated caption" }),
-                        "Container animation during processing must still stop after three scans and retain verified captions or the last complete result.");
+                        $"Container animation during processing must still stop after three scans and retain verified captions or the last complete result; independent={independent}, stopped={stopped}, scans={scans}, OCR={SpatialOcr.RecognizeCalls}, visible={overlay.IsVisible}, captions=[{string.Join("|", captions)}].");
                     Require(statuses.Last() == (independent
                         ? "Source pixels changed during processing; retry limit reached. Verified captions remain; watching for changes."
                         : "Source pixels changed during processing; retry limit reached. Last complete result shown; current pixels are unverified. Watching for changes."),
@@ -1818,7 +1821,7 @@ internal static class Program
                     await Until(() => statuses.Any(status => status.StartsWith(independent ? "3 translated blocks" : "1 translated blocks")), running);
                     if (independent)
                         Require(((Canvas)overlay.Content).Children.OfType<Border>()
-                            .Any(border => border.Child is TextBlock { Text: "Read new" }),
+                            .Any(border => border.Child is TextBlock text && text.Text.Replace("\r", "").Replace("\n", "") == "Read new"),
                             "A changed retained passage must release the retry cap, run fresh OCR, and replace its stale caption.");
                     else Require(SpatialOcr.RecognizeCalls == 4,
                         "New text outside frozen evidence must release the cap and trigger exactly one fresh scan.");
@@ -1840,6 +1843,9 @@ internal static class Program
             }
         }
     }
+
+    // Session content assertions allow renderer-inserted wrapping without discarding word spaces.
+    private static string CaptionText(TextBlock caption) => caption.Text.Replace("\r", "").Replace("\n", "");
 
     private static byte[][] RegionFingerprints(Bitmap bitmap, IReadOnlyList<TextRegion> regions)
     {

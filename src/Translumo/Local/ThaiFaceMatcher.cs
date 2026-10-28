@@ -21,8 +21,8 @@ internal static class ThaiFaceMatcher
         if (!selected.AutoStyling) return selected;
         var role = source?.Role ?? LetteringRole.Body;
         int? lineWeight = role is LetteringRole.Display or LetteringRole.Heading or LetteringRole.Title or LetteringRole.Credit or LetteringRole.Banner
-            && source?.StrokeEm is null && source?.LineRidgeRatios is { } ratios && source.LineRidgeLineSizes is { } sizes
-            ? LineRidgeWeight(ratios, sizes) : null;
+            && source?.StrokeEm is null && source?.LineRidgeRatios is { } ratios
+            ? LineRidgeWeight(ratios) : null;
         (ThaiFace? Face, double Distance) best = default;
         (ThaiFace? Face, double Distance) runner = default;
         if (selected.TypefaceExplicit)
@@ -113,7 +113,9 @@ internal static class ThaiFaceMatcher
                     : source?.StrokeEm is double stroke && stroke > 0 && ThaiFonts.CrossScriptFactor is double factor && factor > 0
                         && offered.StrokeEm is double measured && measured > 0
                         ? Math.Abs(Math.Log(measured / (stroke * factor)))
-                        : (gate || selected.TypefaceExplicit) && source?.Weight is { } weight && offered.Vector.Weight is { } prior
+                        : source?.LineRidgeRatios is null && source?.UnknownReasons?.Contains("weight:resolution") != true
+                            && (gate || selected.TypefaceExplicit)
+                            && source?.Weight is { } weight && offered.Vector.Weight is { } prior
                             ? Math.Abs(prior - (source.WeightIsRelative ? weight * ThaiFonts.BodyWeight : weight))
                             : Math.Abs(offered.Weight - (selected.TypefaceExplicit ? selected.Weight.ToOpenTypeWeight() : 700));
                 if (error < weightError || error == weightError && StringComparer.Ordinal.Compare(offered.Id, face?.Id) < 0)
@@ -140,19 +142,21 @@ internal static class ThaiFaceMatcher
         }
     }
 
-    internal static int? LineRidgeWeight(double?[] ratios, double[] sizes)
+    internal static int? LineRidgeWeight(double?[] ratios)
     {
-        // shortcut: calibration covers 39–49 px line boxes; expand it before selecting weights outside that range.
-        if (ratios.Length < 2 || ratios.Length != sizes.Length || sizes.Any(size => !double.IsFinite(size) || size < 39 || size > 49)
-            || ratios.Any(ratio => ratio is null || !double.IsFinite(ratio.Value) || ratio <= 0)) return null;
-        var values = ratios.Select(value => value!.Value).ToArray();
+        if (ratios.Any(value => value is { } known && (!double.IsFinite(known) || known <= 0))) return null;
+        // Each qualified line already has at least three components and 30 ridge samples.
+        var values = ratios.Where(value => value.HasValue).Select(value => value!.Value).ToArray();
+        if (values.Length == 0) return null;
         double mean = values.Average();
         if ((values.Max() - values.Min()) / mean > .20) return null;
-        var classes = new[] { (Weight: 300, At39: 1.0, At49: 1.0), (Weight: 400, At39: 2.0, At49: 2.0),
-            (Weight: 700, At39: Math.Sqrt(8), At49: 3.0) };
-        return classes.OrderBy(candidate => Math.Abs(mean - sizes.Select(size =>
-            (candidate.At39 + (candidate.At49 - candidate.At39) * (size - 39) / 10) / size).Average()))
-            .First().Weight;
+        // Full observed ranges: bundled faces, 16/24/32/48/64/96 DIP at 96/144/192 DPI.
+        // Overlapping classes abstain; these are calibration bounds, not nearest-class cutoffs.
+        var classes = new[] { (Weight: 300, Low: 4d / 105, High: 2d / 13),
+            (Weight: 400, Low: 3d / 41, High: .25), (Weight: 700, Low: .1, High: .375) };
+        var matches = classes.Where(item => values.All(value => value >= item.Low && value <= item.High)).ToArray();
+        return matches.Length == 1 && values.All(value => classes.Count(item => value >= item.Low && value <= item.High) == 1)
+            ? matches[0].Weight : null;
     }
 
     internal static bool WeightGap(SourceStyleEvidence? source, ThaiFace? face)

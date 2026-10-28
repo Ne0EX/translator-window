@@ -1055,6 +1055,7 @@ public sealed class LiveTranslationSession
         var styles = new SourceStyleEvidence?[analysis.Indices.Length];
         var pageStyles = source.CaptionStyles is null ? null : new SourceStyleEvidence?[analysis.Indices.Length];
         var profiles = source.CaptionStyles is null ? null : new CaptionStyleProfile[analysis.Indices.Length];
+        var abstainedFits = source.CaptionStyles?.AbstainedDisplayFits is null ? null : new DisplayFit?[analysis.Indices.Length];
         var sourceStyles = source.PreparedStyles;
         for (int i = 0; i < analysis.Indices.Length; i++)
         {
@@ -1095,6 +1096,11 @@ public sealed class LiveTranslationSession
                         fit.Footprint.X + analysis.ShiftedBounds[i].X - source.Regions[index].Bounds.X,
                         fit.Footprint.Y + analysis.ShiftedBounds[i].Y - source.Regions[index].Bounds.Y,
                         fit.Footprint.Width, fit.Footprint.Height) } };
+                if (abstainedFits is not null && source.CaptionStyles.AbstainedDisplayFits![index] is { } abstained)
+                    abstainedFits[i] = abstained with { Footprint = new System.Windows.Rect(
+                        abstained.Footprint.X + analysis.ShiftedBounds[i].X - source.Regions[index].Bounds.X,
+                        abstained.Footprint.Y + analysis.ShiftedBounds[i].Y - source.Regions[index].Bounds.Y,
+                        abstained.Footprint.Width, abstained.Footprint.Height) };
             }
         }
         updated = source with { Regions = regions, Translations = translations, Frame = analysis.Frame, Styles = styles,
@@ -1103,7 +1109,10 @@ public sealed class LiveTranslationSession
                 analysis.Indices.Select(index => prepared.Notes[index]).ToArray(),
                 analysis.Indices.Select(index => prepared.Hierarchies[index]).ToArray(),
                 analysis.Indices.Select(index => prepared.Targets[index]).ToArray())
-                { Emphasis = prepared.Emphasis is { } emphasis ? analysis.Indices.Select(index => emphasis[index]).ToArray() : null } : null,
+                { Emphasis = prepared.Emphasis is { } emphasis ? analysis.Indices.Select(index => emphasis[index]).ToArray() : null,
+                    AbstainedDisplayFits = abstainedFits, PendingInpaint = prepared.PendingInpaint,
+                    LayoutProfiles = prepared.LayoutProfiles is { } layout ? analysis.Indices.Select((index, i) =>
+                        layout[index] with { DisplayFit = profiles![i].DisplayFit }).ToArray() : null } : null,
             CanonicalPassages = RemapCanonical(source.CanonicalPassages, regions),
             UnreadableCount = regions.Count(region => string.IsNullOrWhiteSpace(region.Text)),
             RegionFingerprints = analysis.Fingerprints, OcrProofs = analysis.OcrProofs,
@@ -1153,7 +1162,12 @@ public sealed class LiveTranslationSession
                 verifiedStyleIndices.Select(index => retainedStyles.Profiles[index]).ToArray(),
                 verifiedStyleIndices.Select(index => retainedStyles.Notes[index]).ToArray(),
                 verifiedStyleIndices.Select(index => retainedStyles.Hierarchies[index]).ToArray(),
-                verifiedStyleIndices.Select(index => retainedStyles.Targets[index]).ToArray()) : null;
+                verifiedStyleIndices.Select(index => retainedStyles.Targets[index]).ToArray()) {
+                    AbstainedDisplayFits = retainedStyles.AbstainedDisplayFits is { } abstentions
+                        ? verifiedStyleIndices.Select(index => abstentions[index]).ToArray() : null,
+                    PendingInpaint = retainedStyles.PendingInpaint,
+                    LayoutProfiles = retainedStyles.LayoutProfiles is { } layout
+                        ? verifiedStyleIndices.Select(index => layout[index]).ToArray() : null } : null;
         bool progressiveOcr = progressiveManga && renderProvisionalMasks && reusableTranslation is null
             && source.Equals("ja-comic", StringComparison.OrdinalIgnoreCase);
         BitmapSource? frame = null;

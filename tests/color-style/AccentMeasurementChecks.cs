@@ -8,62 +8,133 @@ internal static partial class Program
 {
     private static void CheckAccentMeasurements()
     {
-        const int width = 80, height = 80;
-        var pixels = new byte[width * height * 4];
-        for (int i = 0; i < width * height; i++)
-            pixels[i * 4] = pixels[i * 4 + 1] = pixels[i * 4 + 2] = pixels[i * 4 + 3] = 255;
-        void Paint(int x, int y, int w, int h, Color color)
-        {
-            for (int yy = y; yy < y + h; yy++) for (int xx = x; xx < x + w; xx++)
-            {
-                int p = (yy * width + xx) * 4;
-                pixels[p] = color.B; pixels[p + 1] = color.G; pixels[p + 2] = color.R;
-            }
-        }
-        Paint(25, 5, 4, 8, Colors.HotPink);
-        Paint(45, 5, 4, 8, Colors.Purple);
-        var horizontal = SourceStyleMeasurements.MeasureAccents(pixels, width, height,
-            new Rectangle(0, 0, 80, 20), "まだ君を", false, Colors.Black);
-        Require(horizontal.Length == 2 && horizontal[0].SourceText == "だ" && horizontal[1].SourceText == "君"
-            && SourceStyleMeasurements.DeltaE(horizontal[0].Foreground, Colors.HotPink) < 1,
-            "Horizontal accents map their position to distinct source characters.");
-        Array.Fill(pixels, (byte)255);
-        Paint(5, 25, 8, 4, Colors.HotPink);
-        var vertical = SourceStyleMeasurements.MeasureAccents(pixels, width, height,
-            new Rectangle(0, 0, 20, 80), "まだ君を", true, Colors.Black);
-        Require(vertical.Length == 1 && vertical[0].SourceText == "だ", "Vertical reading maps top to bottom.");
-        Array.Fill(pixels, (byte)255);
-        Paint(0, 0, 80, 20, Colors.HotPink);
-        Require(SourceStyleMeasurements.MeasureAccents(pixels, width, height,
-            new Rectangle(0, 0, 80, 20), "まだ君を", false, Colors.Black).Length == 0,
-            "A broad saturated background is not an accent.");
-        Array.Fill(pixels, (byte)255);
-        Paint(25, 5, 2, 2, Colors.HotPink);
-        Require(SourceStyleMeasurements.MeasureAccents(pixels, width, height,
-            new Rectangle(0, 0, 80, 20), "まだ君を", false, Colors.Black).Length == 0,
-            "A few saturated pixels are not an accent.");
-        Array.Fill(pixels, (byte)255);
-        Paint(5, 5, 2, 2, Colors.HotPink);
-        Paint(25, 5, 2, 2, Colors.HotPink);
-        Paint(45, 5, 2, 2, Colors.HotPink);
-        Require(SourceStyleMeasurements.MeasureAccents(pixels, width, height,
-            new Rectangle(0, 0, 80, 20), "まだ君を", false, Colors.Black).Length == 0,
-            "Scattered same-hue pixels cannot pool across character cells.");
-        Array.Fill(pixels, (byte)255);
-        Paint(0, 0, 15, 22, Colors.Gold);
-        Paint(23, 14, 3, 4, Colors.Cyan);
-        Paint(38, 12, 5, 12, Colors.HotPink);
-        var scope = new Rectangle(0, 0, 80, 80);
-        var line = new Rectangle(0, 10, 80, 20);
+        const int width = 160, height = 160;
         var clean = Enumerable.Repeat((byte)255, width * height * 4).ToArray();
-        var separated = SourceStyleMeasurements.MeasureAccents(pixels, width, height, line, "ABCD", false,
-            Colors.Black, scope: scope, clean: clean);
-        Require(separated.Length == 1 && separated[0].SourceText == "C"
-            && SourceStyleMeasurements.DeltaE(separated[0].Foreground, Colors.HotPink) < 1,
-            "Crop-edge art and short fragments abstain; a cluster crossing a cell boundary maps by its centre.");
-        Array.Copy(pixels, clean, pixels.Length);
-        Require(SourceStyleMeasurements.MeasureAccents(pixels, width, height, line, "ABCD", false,
-            Colors.Black, scope: scope, clean: clean).Length == 0,
-            "Unchanged saturated artwork is not lettering evidence.");
+        byte[] Glyphs(bool vertical, Color[] colors)
+        {
+            var pixels = (byte[])clean.Clone();
+            for (int glyph = 0; glyph < colors.Length; glyph++)
+                for (int y = 12; y < 30; y++) for (int x = 12 + glyph * 30; x < 24 + glyph * 30; x++)
+                {
+                    int index = (vertical ? x * width + y : y * width + x) * 4;
+                    pixels[index] = colors[glyph].B; pixels[index + 1] = colors[glyph].G; pixels[index + 2] = colors[glyph].R;
+                }
+            return pixels;
+        }
+        var fills = new[] { Colors.Black, Colors.HotPink, Colors.Black, Colors.Purple };
+        foreach (bool vertical in new[] { false, true })
+        {
+            var line = vertical ? new Rectangle(5, 5, 35, 120) : new Rectangle(5, 5, 120, 35);
+            var pixels = Glyphs(vertical, fills);
+            var measured = SourceStyleMeasurements.MeasureAccents(pixels, width, height, line, "ABCD", vertical,
+                Colors.Black, clean: clean);
+            Require(measured.Length == 2 && measured[0].SourceText == "B" && measured[1].SourceText == "D",
+                "Complete lettering cells locate accents in either reading axis.");
+            Require(SourceStyleMeasurements.MeasureAccents(pixels, width, height, line, "ABC", vertical,
+                Colors.Black, clean: clean).Length == 0, "A cell count mismatch cannot assign source characters.");
+            Require(SourceStyleMeasurements.MeasureAccents(pixels, width, height, line, "ABCD", vertical,
+                Colors.Black, clean: pixels).Length == 0, "Unchanged saturated art cannot become lettering.");
+            Require(SourceStyleMeasurements.MeasureAccents(pixels, width, height, line, "ABCD", vertical,
+                Colors.Black).Length == 0, "Raw source pixels alone prove no accent ownership.");
+            var excluded = Enumerable.Repeat(true, width * height).ToArray();
+            Require(SourceStyleMeasurements.MeasureAccents(pixels, width, height, line, "ABCD", vertical,
+                Colors.Black, clean: clean, excluded: excluded).Length == 0,
+                "Protected lettering cannot provide accent evidence.");
+            Require(SourceStyleMeasurements.MeasureAccents(pixels, width, height, line, "A B C D", vertical,
+                Colors.Black, clean: clean).Length == 2, "Spaces do not consume source glyph cells.");
+        }
+
+        foreach (bool vertical in new[] { false, true })
+        {
+            var ground = Enumerable.Repeat((byte)255, width * height * 4).ToArray();
+            const byte groundShade = 100;
+            Require(SourceStyleMeasurements.DeltaE(Colors.Black, Color.FromRgb(groundShade, groundShade, groundShade)) >= 20,
+                "The reconstructed ground must expose the synthetic black fill to the changed-lettering mask.");
+            for (int i = 0; i < width * height; i++)
+                ground[i * 4] = ground[i * 4 + 1] = ground[i * 4 + 2] = groundShade;
+            var source = (byte[])ground.Clone();
+            void Put(byte[] target, int x, int y, Color color)
+            {
+                int i = (vertical ? x * width + y : y * width + x) * 4;
+                target[i] = color.B; target[i + 1] = color.G; target[i + 2] = color.R;
+            }
+            // Reconstructed art joins the white outlines into one changed component.
+            for (int x = 10; x < 146; x++) for (int y = 20; y < 22; y++) Put(source, x, y, Colors.White);
+            for (int glyph = 0; glyph < 5; glyph++)
+            {
+                int left = 12 + glyph * 30;
+                for (int x = left - 2; x < left + 14; x++) for (int y = 10; y < 32; y++) Put(source, x, y, Colors.White);
+                for (int x = left; x < left + 12; x++) for (int y = 12; y < 30; y++)
+                {
+                    Put(source, x, y, glyph == 2 ? Colors.HotPink : Colors.Black);
+                    if (glyph == 1 && (x < left + 4 || x >= left + 7)) Put(ground, x, y, Colors.Black);
+                }
+            }
+            var line = vertical ? new Rectangle(5, 5, 35, 150) : new Rectangle(5, 5, 150, 35);
+            var observed = SourceStyleMeasurements.MeasureAccentCells(source, width, height, line, "ABCDE", vertical,
+                scope: new Rectangle(0, 0, width, height), clean: ground);
+            Require(observed is { Length: 5 } && !observed[1].Known && observed[2].Text == "C",
+                $"Outlined source components retain an observed low-core cell on either axis without inventing or shifting cells; vertical={vertical}, cells={string.Join(",", observed?.Select(cell => $"{cell.Text}:{cell.Known}:{cell.Color}") ?? Array.Empty<string>())}.");
+            var accents = SourceStyleMeasurements.ClassifyAccents(observed, out var fill, out _);
+            Require(accents.Length == 1 && accents[0].SourceText == "C" && accents[0].Foreground == Colors.HotPink && fill == Colors.Black,
+                "Changed outline/art connections do not merge a later flat source accent into its neighbours.");
+        }
+
+        SourceStyleMeasurements.AccentCell[] Cells(params Color[] colors) => colors.Select((color, index) =>
+            new SourceStyleMeasurements.AccentCell(((char)('A' + index)).ToString(), color, 0)).ToArray();
+        var uniform = SourceStyleMeasurements.ClassifyAccents(Cells(Colors.Black, Colors.Black, Colors.Black),
+            out var baseFill, out var reason);
+        Require(uniform.Length == 0 && baseFill == Colors.Black && reason == "uniform", "Uniform comes before accent classification.");
+        var forwardRamp = Enumerable.Range(0, 9).Select(i => Color.FromRgb((byte)(55 + 25 * i), 0, 0)).ToArray();
+        var rampSteps = forwardRamp.Zip(forwardRamp.Skip(1), SourceStyleMeasurements.DeltaE).Order().ToArray();
+        Require(rampSteps[^1] <= rampSteps[3] + rampSteps[4], "The gradient fixture meets T20's perceptual step limit.");
+        foreach (bool reverse in new[] { false, true })
+        {
+            var ramp = reverse ? forwardRamp.Reverse().ToArray() : forwardRamp;
+            Require(SourceStyleMeasurements.ClassifyAccents(Cells(ramp), out _, out reason).Length == 0 && reason == "gradient",
+                "Smooth ramps in either direction never become accent runs.");
+        }
+        var sparseRamp = Cells(Enumerable.Range(0, 6)
+            .Select(i => Color.FromRgb((byte)(18 * i), (byte)(18 * i), (byte)(18 * i))).ToArray());
+        sparseRamp[3] = sparseRamp[3] with { Known = false };
+        sparseRamp[4] = sparseRamp[4] with { Known = false };
+        foreach (bool reverse in new[] { false, true })
+        {
+            var ramp = reverse ? sparseRamp.Reverse().ToArray() : sparseRamp;
+            Require(SourceStyleMeasurements.ClassifyAccents(ramp, out _, out reason).Length == 0 && reason == "gradient",
+                "Unknown cells retain their positions and cannot turn a smooth ramp into an accent.");
+        }
+        var runs = SourceStyleMeasurements.ClassifyAccents(Cells(Colors.Black, Colors.Black, Colors.HotPink,
+            Colors.HotPink, Colors.Black, Colors.Black, Colors.Purple, Colors.Black), out baseFill, out reason);
+        Require(runs.Length == 2 && runs[0].SourceText == "CD" && runs[1].SourceText == "G" && baseFill == Colors.Black,
+            "Adjacent flat accent cells merge and the majority supplies the base.");
+        var many = Enumerable.Range(0, 15).Select(i => i % 3 == 1 ? Colors.HotPink : Colors.Black).ToArray();
+        Require(SourceStyleMeasurements.ClassifyAccents(Cells(many.Take(12).ToArray()), out _, out reason).Length == 4,
+            "Exactly four runs are allowed across the complete region.");
+        Require(SourceStyleMeasurements.ClassifyAccents(Cells(many), out _, out reason).Length == 0 && reason == "too-many-runs",
+            "A complete region has at most four runs even when spread across many lines.");
+        Require(SourceStyleMeasurements.ClassifyAccents(Cells(Colors.Black, Colors.HotPink, Colors.Black, Colors.Purple,
+            Colors.Black, Colors.Green, Colors.Black), out _, out reason).Length == 3,
+            "Exactly three distinct accent colours are allowed.");
+        Require(SourceStyleMeasurements.ClassifyAccents(Cells(Colors.Black, Colors.HotPink, Colors.Black, Colors.Purple,
+            Colors.Black, Colors.Green, Colors.Black, Colors.Blue, Colors.Black), out _, out reason).Length == 0 && reason == "too-many-runs",
+            "A complete region has at most three distinct accent colours.");
+        Require(SourceStyleMeasurements.ClassifyAccents(Cells(Colors.Black, Colors.HotPink, Colors.Black, Colors.HotPink),
+            out _, out reason).Length == 2, "Accents may cover exactly half of the complete region.");
+        Require(SourceStyleMeasurements.ClassifyAccents(Cells(Colors.Black, Colors.HotPink, Colors.Purple),
+            out baseFill, out reason).Length == 0 && baseFill is null,
+            "No base majority means no accent assignment or guessed base paint.");
+        var unknown = Cells(Colors.Black, Colors.HotPink, Colors.Black, Colors.Black, Colors.Purple, Colors.Black);
+        unknown[1] = unknown[1] with { Known = false };
+        var afterUnknown = SourceStyleMeasurements.ClassifyAccents(unknown, out baseFill, out reason);
+        Require(afterUnknown.Length == 1 && afterUnknown[0].SourceText == "E" && baseFill == Colors.Black,
+            "An unknown cell neither starts an accent nor shifts later source text.");
+        unknown[0] = unknown[2] = unknown[3] = unknown[5] = unknown[1];
+        Require(SourceStyleMeasurements.ClassifyAccents(unknown, out baseFill, out reason).Length == 0 && baseFill is null,
+            "The base majority counts unknown cells in the complete region denominator.");
+        var textured = Cells(Colors.Black, Colors.Black, Colors.HotPink, Colors.Black);
+        textured[2] = textured[2] with { Spread = 13 };
+        Require(SourceStyleMeasurements.ClassifyAccents(textured, out _, out reason).Length == 0 && reason == "mixed",
+            "An internally graded cell cannot become a flat accent.");
     }
 }

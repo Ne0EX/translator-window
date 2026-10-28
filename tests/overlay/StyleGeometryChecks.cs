@@ -1,0 +1,422 @@
+using System;
+using System.Linq;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using Translumo.Local;
+using Rectangle = System.Drawing.Rectangle;
+
+internal static partial class Program
+{
+    private static void CheckStyleGeometry()
+    {
+        const int width = 480, height = 240;
+        var regions = new[] {
+            new TextRegion("\u5927\u6587\u5b57", new Rectangle(20, 20, 180, 60)),
+            new TextRegion("\u672c\u6587", new Rectangle(20, 150, 80, 50)),
+            new TextRegion("\u672c\u6587", new Rectangle(160, 150, 80, 50)),
+            new TextRegion("\u672c\u6587", new Rectangle(300, 150, 80, 50))
+        }.Select(region => region with { TextCompleteness = SourceCompleteness.Complete,
+            MembershipEvidence = PassageMembershipEvidence.SourceAnnotation,
+            MembershipConfidence = PassageMembershipConfidence.Confirmed }).ToArray();
+        var targets = new[] { "TITLE", "body", "body", "body" };
+        var evidence = new SourceStyleEvidence?[] { new(LetterHeight: 60, ScaleIsEstimate: true),
+            new(LetterHeight: 20), new(LetterHeight: 20), new(LetterHeight: 20) };
+        var pixels = new byte[width * height * 4];
+        for (int at = 0; at < pixels.Length; at += 4)
+        { pixels[at] = pixels[at + 1] = pixels[at + 2] = 100; pixels[at + 3] = 255; }
+        for (int region = 0; region < regions.Length; region++)
+            for (int glyph = 0; glyph < 3; glyph++)
+                for (int y = regions[region].Bounds.Y + 6; y < regions[region].Bounds.Y + 6 + (region == 0 ? 40 : 20); y++)
+                    for (int x = regions[region].Bounds.X + 6 + glyph * 22; x < regions[region].Bounds.X + 16 + glyph * 22; x++)
+                    { int at = (y * width + x) * 4; pixels[at] = pixels[at + 1] = pixels[at + 2] = 0; }
+        var frame = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, pixels, width * 4);
+        frame.Freeze();
+
+        string Digest(bool enabled, bool measure)
+        {
+            var profile = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto), new[] { "Leelawadee UI" })
+                with { AutoStyling = enabled };
+            var overlay = new SubtitleOverlay { Opacity = 0, ShowActivated = false };
+            try
+            {
+                var input = measure ? overlay.PrepareStyleEvidenceAsync(frame, regions, enabled, default).GetAwaiter().GetResult() : evidence;
+                var prepared = overlay.PrepareCaptionStylesAsync(frame, regions, targets, input, profile, default).GetAwaiter().GetResult();
+                overlay.RenderPrepared(new Rectangle(0, 0, width, height), regions, targets, SubtitleStyle.Overwrite,
+                    prepared.Evidence, 6, frame, japaneseToThai: true, captionStyle: profile, preparedCaptions: prepared,
+                    schedulePreparation: false);
+                var visuals = ((Canvas)overlay.Content).Children.OfType<Border>().ToArray();
+                var captions = visuals
+                    .Where(border => border.Child is TextBlock && border.Uid != "association-badge")
+                    .OrderBy(border => (int)border.Tag).ToArray();
+                Require(captions.Length == regions.Length, $"Expected {regions.Length} captions with styling={enabled}, got {captions.Length}.");
+                var captionDigest = string.Join(" | ", captions.Select(border => {
+                    var text = (TextBlock)border.Child;
+                    int index = (int)border.Tag;
+                    return $"{index}:{Canvas.GetLeft(border)},{Canvas.GetTop(border)},{border.Width},{border.Height};" +
+                        $"size={text.FontSize};lines={text.Text.Replace('\n', '|')};wrap={text.TextWrapping};" +
+                        $"transform={text.RenderTransform.Value};placement={overlay.Outcomes[index].Placement};" +
+                        $"role={prepared.Evidence[index]?.Role};footprint={prepared.Evidence[index]?.Footprint}";
+                }));
+                var coverDigest = string.Join(" | ", visuals.Where(border => border.Child is null || border.Uid == "association-badge")
+                    .OrderBy(border => (int)border.Tag).ThenBy(border => border.Child is null ? 0 : 1)
+                    .Select(border => $"{border.Tag}:{(border.Child is null ? "cover" : "badge")}:" +
+                        $"{Canvas.GetLeft(border)},{Canvas.GetTop(border)},{border.Width},{border.Height}"));
+                return captionDigest + " / " + coverDigest;
+            }
+            finally { overlay.Close(); }
+        }
+        string off = Digest(false, false), on = Digest(true, false);
+        string fast = Digest(false, true), styled = Digest(true, true);
+        Require(off == on && fast == styled, $"Auto-styling must leave full-layout geometry unchanged.\n" +
+            $"Shared evidence, off: {off}\nShared evidence, on:  {on}\n" +
+            $"Measured evidence, off: {fast}\nMeasured evidence, on:  {styled}");
+        Console.WriteLine("PASS: auto-styling on/off full-layout geometry digests match.");
+        CheckPatchedBrushes();
+        CheckBaseBareOutline();
+        CheckOverflowFillFallback();
+        CheckPlacedStyleCache();
+        CheckPlacedStyleGeometry();
+        CheckUnownedPatchReadability();
+    }
+
+    private static void CheckPatchedBrushes()
+    {
+        const int width = 12, height = 8;
+        var capture = new Rectangle(100, 200, width, height);
+        var area = new Rectangle(103, 201, 6, 6);
+        var white = Enumerable.Repeat((byte)255, width * height * 4).ToArray();
+        var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+        var patched = typeof(SubtitleOverlay).GetMethod("Patched", flags)!;
+        var composite = typeof(SubtitleOverlay).GetMethod("CompositeBrush", flags)!;
+        BitmapSource Image(int w, int h, Func<int, int, Color> color)
+        {
+            var bytes = new byte[w * h * 4];
+            for (int y = 0; y < h; y++) for (int x = 0; x < w; x++)
+            {
+                var c = color(x, y); int at = (y * w + x) * 4;
+                bytes[at] = c.B; bytes[at + 1] = c.G; bytes[at + 2] = c.R; bytes[at + 3] = c.A;
+            }
+            var image = BitmapSource.Create(w, h, 96, 96, PixelFormats.Bgra32, null, bytes, w * 4);
+            image.Freeze(); return image;
+        }
+        var dark = new ImageBrush(Image(1, 1, (_, _) => Color.FromRgb(40, 40, 40))) { Stretch = Stretch.Fill };
+        var translucent = new ImageBrush(Image(1, 1, (_, _) => Color.FromArgb(128, 80, 80, 80))) { Stretch = Stretch.Fill };
+        var union = new Rectangle(102, 202, 8, 4);
+        var fills = new System.Collections.Generic.List<(Brush Brush, Rectangle Bounds)> {
+            (dark, new Rectangle(102, 202, 3, 4)), (translucent, new Rectangle(107, 202, 3, 4)) };
+        var drawing = (Brush)composite.Invoke(null, new object[] { fills, union })!;
+        Require(drawing is DrawingBrush, "The fixture exercises the actual composite patch brush.");
+        Check(drawing, union, (x, y) => y >= 202 && y < 206 ? x < 105 ? 40 : x >= 107 ? 167 : 255 : 255);
+
+        var texture = Image(10, 6, (x, y) => x >= 2 && x < 8 && y >= 1 && y < 5
+            ? Color.FromArgb(128, 80, 80, 80) : Colors.White);
+        var absolute = new ImageBrush(texture) { Stretch = Stretch.Fill, ViewboxUnits = BrushMappingMode.Absolute,
+            Viewbox = new Rect(2, 1, 6, 4) };
+        Check(absolute, new Rectangle(102, 202, 6, 4),
+            (x, y) => x < 108 && y >= 202 && y < 206 ? 167 : 255);
+        Console.WriteLine("PASS: underlay sampling includes composite and cropped image patches, transparency, clipped overlap and stopAt order.");
+
+        void Check(Brush brush, Rectangle bounds, Func<int, int, int> expected)
+        {
+            var cover = new Border { Background = brush };
+            var caption = new Border { Child = new TextBlock() };
+            var later = new Border { Background = Brushes.White };
+            var visuals = new System.Collections.Generic.List<(Border Border, Rectangle Bounds)> {
+                (cover, bounds), (caption, area), (later, capture) };
+            var pixels = (byte[])patched.Invoke(null, new object?[] { visuals, white, capture, area, caption })!;
+            for (int y = 0; y < area.Height; y++) for (int x = 0; x < area.Width; x++)
+            {
+                int value = expected(area.X + x, area.Y + y), at = (y * area.Width + x) * 4;
+                Require(Math.Abs(pixels[at] - value) <= 1 && Math.Abs(pixels[at + 1] - value) <= 1
+                    && Math.Abs(pixels[at + 2] - value) <= 1 && pixels[at + 3] == 255,
+                    $"Actual patch RGB/alpha must survive underlay sampling at {x},{y}: expected {value}, actual {pixels[at]}/{pixels[at + 1]}/{pixels[at + 2]}/{pixels[at + 3]}.");
+            }
+            var all = (byte[])patched.Invoke(null, new object?[] { visuals, white, capture, area, null })!;
+            Require(all.All(value => value == 255), "A later opaque cover is sampled only when it precedes stopAt.");
+        }
+    }
+
+    private static void CheckBaseBareOutline()
+    {
+        const double size = 32;
+        var slot = new Size(300, 100);
+        var reference = new CaptionStyleProfile(CaptionRole.Auto, "Kanit", FontWeights.Normal,
+            Colors.White, CaptionEffect.Outline, Colors.Black);
+        var text = new OutlinedTextBlock { Text = "test", FontFamily = ThaiFonts.Family("Kanit"),
+            FontWeight = FontWeights.Normal, FontSize = size, Width = 280, Height = 80,
+            Padding = new Thickness(20), TextWrapping = TextWrapping.NoWrap };
+        var border = new Border { Width = slot.Width, Height = slot.Height, Child = text };
+        var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+        typeof(SubtitleOverlay).GetMethod("BaseBare", flags)!.Invoke(null, new object[] { border, text, reference });
+        border.Measure(slot); border.Arrange(new Rect(new Point(), slot)); border.UpdateLayout();
+        Require(text.Paint is null && Math.Abs(text.StrokeWidth / size - .25) < .000001,
+            "BaseBare supplies a native outline with full width .25em before late styling.");
+        var requested = reference with { Foreground = Colors.Blue, EffectColor = Colors.Yellow };
+        object[] args = { border, text, requested, reference, slot, false };
+        var applied = (CaptionStyleProfile)typeof(SubtitleOverlay).GetMethod("ApplyPlacedStyle", flags)!.Invoke(null, args)!;
+        double radius = text.Paint?.Inner?.Width ?? text.StrokeWidth / size / 2;
+        var ink = text.Paint?.Start ?? ((SolidColorBrush)text.Foreground).Color;
+        var edge = text.Paint?.Inner?.Color ?? (text.Stroke as SolidColorBrush)?.Color;
+        Require((bool)args[5] && Math.Abs(radius - .125) < .000001 && ink == Colors.Blue && edge == Colors.Yellow,
+            $"Unmeasured late paint retains the reference .125em outline radius while applying colour: radius={radius}, ink={ink}, edge={edge}, reason={applied.Match?.AbstainReason}.");
+        Console.WriteLine("PASS: unmeasured late colour keeps the readable BaseBare outline width.");
+    }
+
+    private static void CheckOverflowFillFallback()
+    {
+        var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+        var apply = typeof(SubtitleOverlay).GetMethod("ApplyPlacedStyle", flags)!;
+        var paintBounds = typeof(SubtitleOverlay).GetMethod("PlacedPaintBounds", flags)!;
+        var slot = new Size(30, 40);
+        var original = new CaptionPaint(Colors.Black, null, null, 0,
+            new Stroke(Colors.White, .125), null, null, null, null);
+        var reference = new CaptionStyleProfile(CaptionRole.Auto, "Kanit", FontWeights.Normal,
+            Colors.Black, CaptionEffect.Outline, Colors.White, new CaptionStyleOptions(CaptionRole.Auto),
+            AutoStyling: true) { Paint = original };
+        foreach (var control in new[] { (Fill: Colors.Red, Qualified: true, Explicit: false),
+            (Fill: Colors.White, Qualified: true, Explicit: false),
+            (Fill: Colors.Red, Qualified: false, Explicit: false),
+            (Fill: Colors.Red, Qualified: true, Explicit: true) })
+        {
+            var text = new OutlinedTextBlock { Text = "glyph", FontFamily = ThaiFonts.Family("Kanit"),
+                FontWeight = FontWeights.Normal, FontSize = 32, Width = 120, Height = 40,
+                HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top,
+                Foreground = Brushes.Black, TextWrapping = TextWrapping.NoWrap }.WithPaint(reference);
+            var border = new Border { Width = slot.Width, Height = slot.Height, Child = text };
+            border.Measure(slot); border.Arrange(new Rect(new Point(), slot)); border.UpdateLayout();
+            Rect Bounds() => text.TransformToAncestor(border).TransformBounds((Rect)paintBounds.Invoke(null, new object[] { text })!);
+            var before = Bounds();
+            var arrangedSize = new Size(text.ActualWidth, text.ActualHeight);
+            var accepted = new Rect(new Point(), slot); accepted.Inflate(1, 1);
+            Require(!accepted.Contains(before), "The reference paint must already overflow this fixed slot.");
+            var requested = reference with { Foreground = control.Fill, SourceForegroundQualified = control.Qualified,
+                Choices = new CaptionStyleOptions(CaptionRole.Auto, Foreground: control.Explicit ? control.Fill.ToString() : null),
+                Paint = original with { Start = control.Fill,
+                    Inner = new Stroke(Colors.White, .5), Glow = new Halo(Colors.White, 1, 1, 0, 0) },
+                Match = new FaceMatch("Kanit", 400, null, .1, null, null, null, "synthetic",
+                    LetteringRole.Body, null, "Kanit", .1, null) };
+            object[] args = { border, text, requested, reference, slot, false };
+            var applied = (CaptionStyleProfile)apply.Invoke(null, args)!;
+            var expected = control.Fill == Colors.Red && control.Qualified && !control.Explicit ? Colors.Red : Colors.Black;
+            Require(!(bool)args[5] && applied.Match?.AbstainReason == "reference-paint-outside-slot"
+                && applied.Paint == original with { Start = expected } && text.Paint == applied.Paint
+                && applied.Foreground == expected,
+                "Overflow fallback keeps only qualified contrasting flat ink; white-on-white, unqualified and explicit controls retain the reference.");
+            Require(Bounds() == before && text.FontSize == 32 && text.Width == arrangedSize.Width && text.Height == arrangedSize.Height
+                && border.Width == slot.Width && border.Height == slot.Height && text.FontWeight == reference.Weight,
+                $"Retaining a source colour must preserve the exact reference painted extent, font and fixed slot: before={before}, after={Bounds()}, text={text.Width}x{text.Height}, font={text.FontSize}/{text.FontWeight}, border={border.Width}x{border.Height}.");
+        }
+        Console.WriteLine("PASS: existing paint overflow retains qualified contrasting source fill without expanding reference paint or claiming containment.");
+    }
+
+    private static void CheckUnownedPatchReadability()
+    {
+        const int width = 480, height = 240;
+        BitmapSource Frame(byte shade)
+        {
+            var pixels = new byte[width * height * 4];
+            for (int at = 0; at < pixels.Length; at += 4)
+            { pixels[at] = pixels[at + 1] = pixels[at + 2] = shade; pixels[at + 3] = 255; }
+            var frame = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, pixels, width * 4);
+            frame.Freeze();
+            return frame;
+        }
+        var regions = new[] { new TextRegion("source", new Rectangle(180, 80, 120, 80),
+            TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation,
+            MembershipConfidence: PassageMembershipConfidence.Confirmed) };
+        // Keep this colour-policy fixture inside its slot; overflow rollback has a separate check.
+        var targets = new[] { "test" };
+        var selected = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto), new[] { "Leelawadee UI" })
+            with { AutoStyling = true };
+        var uncertain = new SourceStyleEvidence(Foreground: Colors.Gray, PatchEvidence: true);
+        (Color Ink, Color? Edge, string Geometry) Render(SourceStyleEvidence? source, byte shade = 0, bool explicitInk = false)
+        {
+            var profile = explicitInk ? selected with { Choices = new CaptionStyleOptions(CaptionRole.Auto, Foreground: "#FF0080FF"),
+                Foreground = Color.FromRgb(0, 128, 255) } : selected;
+            var frame = Frame(shade);
+            var evidence = new[] { source };
+            var prepared = new PreparedCaptionStyles(evidence, new[] { CaptionStyles.FromSource(profile, source) },
+                new[] { "body" }, new[] { CaptionHierarchy.Body }, targets)
+                { LayoutProfiles = new[] { profile with { AutoStyling = false } } };
+            var overlay = new SubtitleOverlay { Opacity = 0, ShowActivated = false };
+            try
+            {
+                overlay.RenderPrepared(new Rectangle(0, 0, width, height), regions, targets, SubtitleStyle.Overwrite,
+                    evidence, 6, frame, japaneseToThai: true, captionStyle: profile, preparedCaptions: prepared,
+                    schedulePreparation: false);
+                overlay.UpdateLayout();
+                var border = ((Canvas)overlay.Content).Children.OfType<Border>()
+                    .Single(item => item.Child is OutlinedTextBlock && item.Uid != "association-badge");
+                var text = (OutlinedTextBlock)border.Child;
+                var painted = text.TransformToAncestor(border).TransformBounds(text.PaintedBounds);
+                Require(!painted.IsEmpty && new Rect(0, 0, border.Width, border.Height).Contains(painted),
+                    $"The colour-policy fixture must fit before testing paint selection: {painted} inside {border.Width}x{border.Height}.");
+                var ink = text.Paint?.Start ?? ((SolidColorBrush)text.Foreground).Color;
+                var edge = text.Paint?.Inner?.Color ?? (text.Stroke as SolidColorBrush)?.Color;
+                return (ink, edge, $"{Canvas.GetLeft(border)},{Canvas.GetTop(border)},{border.Width},{border.Height};" +
+                    $"{text.FontSize};{text.Text};{text.RenderTransform.Value}");
+            }
+            finally { overlay.Close(); }
+        }
+        var reference = Render(null);
+        Require(reference.Ink == Colors.White && reference.Edge == Colors.Black,
+            $"The dark-ground fixture must establish readable white/black paint before styling ({reference}).");
+        foreach (byte shade in new byte[] { 0, 90 })
+        {
+            var placed = Render(null, shade);
+            var unowned = Render(uncertain, shade);
+            Require(placed.Ink == (shade == 0 ? Colors.White : Colors.Black),
+                $"The fixture must exercise both existing placement colours (shade={shade}, placed={placed}).");
+            Require(unowned.Ink == Colors.White && unowned.Edge == Colors.Black && unowned.Geometry == placed.Geometry,
+                $"An unowned roleless patch must use neutral contrasting paint against the actual underlay without moving: " +
+                $"shade={shade}; actual={unowned}; placed={placed}.");
+        }
+        // Keep the qualified Title paint inside the body-sized test slot; oversize rejection is tested separately.
+        var title = uncertain with { Role = LetteringRole.Title, Outline = Colors.Black, OutlineRatio = .02 };
+        Require(CaptionStyles.FromSource(selected, title).Paint?.Inner is { Width: .02, Color: var titleEdge }
+            && titleEdge == Colors.Black, "The positive Title must have a measured thin outline.");
+        foreach (var qualified in new[] { uncertain with { GlyphOwnership = true }, title })
+        {
+            var result = Render(qualified);
+            Require(result.Ink == Colors.Gray && result.Geometry == reference.Geometry,
+                $"Independently owned or role-qualified source colour must still apply inside the fixed placement: " +
+                $"source={qualified}; actual={result}; reference={reference}.");
+        }
+        Require(Render(uncertain, explicitInk: true).Ink == Color.FromRgb(0, 128, 255),
+            "Uncertain patch evidence must never override explicit foreground choices.");
+        Console.WriteLine("PASS: unowned roleless patch paint follows actual-underlay contrast without moving; qualified and explicit colours still apply.");
+    }
+
+    private static void CheckPlacedStyleCache()
+    {
+        var reference = new CaptionStyleProfile(CaptionRole.Auto, "Kanit", FontWeights.Normal,
+            Colors.Black, CaptionEffect.None, Colors.White);
+        var accepted = reference with { Foreground = Colors.Blue };
+        var unfit = reference with { Paint = new CaptionPaint(Colors.Red, null, null, 0,
+            new Stroke(Colors.White, 10), null, null, null, null) };
+        var method = typeof(SubtitleOverlay).GetMethod("ApplyPlacedStyle",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+        var slot = new Size(300, 100);
+
+        (Border Border, OutlinedTextBlock Text) NewCaption()
+        {
+            var text = new OutlinedTextBlock { Text = "body", FontFamily = ThaiFonts.Family("Kanit"),
+                FontWeight = FontWeights.Normal, FontSize = 32, Foreground = Brushes.Black,
+                TextWrapping = TextWrapping.NoWrap, Width = 280, Height = 80 };
+            var border = new Border { Width = slot.Width, Height = slot.Height, Child = text };
+            border.Measure(slot); border.Arrange(new Rect(new Point(), slot)); border.UpdateLayout();
+            return (border, text);
+        }
+        CaptionStyleProfile Apply((Border Border, OutlinedTextBlock Text) caption, CaptionStyleProfile requested)
+        {
+            object[] args = { caption.Border, caption.Text, requested, reference, slot, false };
+            var applied = (CaptionStyleProfile)method.Invoke(null, args)!;
+            Require((bool)args[5], "The reference paint must fit after the rejected style is rolled back.");
+            return applied;
+        }
+
+        var cached = NewCaption();
+        Require(Apply(cached, accepted).Paint?.Start == Colors.Blue,
+            "The first cached render must apply the distinct requested paint.");
+        var reused = Apply(cached, unfit);
+        var fresh = Apply(NewCaption(), unfit);
+        Require(reused.Paint == fresh.Paint && reused.Paint?.Start == Colors.Black,
+            "Repainting a cached caption must roll back to its layout reference, not its last applied paint.");
+        Console.WriteLine("PASS: cached caption repaint retains its original layout reference.");
+    }
+    private static void CheckPlacedStyleGeometry()
+    {
+        const string value = "\u0e01\u0e48\u0e33\u0e01\u0e34\u0e49\u0e07\u0e23\u0e31\u0e01\n\u0e2a\u0e32\u0e23\u0e1a\u0e31\u0e0d";
+        const double fontSize = 32;
+        var slot = new Size(600, 240);
+        var plain = new CaptionPaint(Colors.Black, null, null, 90, null, null, null, null, null);
+        var reference = new CaptionStyleProfile(CaptionRole.Auto, "Kanit", FontWeights.Normal,
+            Colors.Black, CaptionEffect.None, Colors.White) { Paint = plain };
+        var requested = reference with { Typeface = "Mitr", Weight = FontWeights.SemiBold,
+            Paint = new CaptionPaint(Colors.Red, null, Colors.Yellow, 90,
+                new Stroke(Colors.White, .03), new Stroke(Colors.Blue, .03), null,
+                new Halo(Colors.Black, .04, .6, .08, .06), Terminal.Rounded),
+            Match = new FaceMatch("Mitr", 600, null, .1, null, null, null, "synthetic",
+                LetteringRole.Title, null, "Mitr", .1, null) };
+        foreach (var profile in new[] { reference, requested })
+            Require(new Typeface(ThaiFonts.Family(profile.Typeface), FontStyles.Normal, profile.Weight, FontStretches.Normal)
+                .TryGetGlyphTypeface(out var glyph) && ThaiFonts.IsBundleGlyph(profile.Typeface, glyph) && glyph.Weight == profile.Weight,
+                "The fixed-placement fixture requires the exact bundled faces and weights, without font substitution.");
+        var apply = typeof(SubtitleOverlay).GetMethod("ApplyPlacedStyle",
+            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)
+            ?? throw new InvalidOperationException("Missing final fixed-placement style boundary.");
+
+        foreach (bool oversized in new[] { false, true })
+        {
+            var transform = new ScaleTransform(.85, 1);
+            var origin = new Point(.5, .5);
+            var text = new OutlinedTextBlock {
+                Text = value, FontFamily = ThaiFonts.Family(reference.Typeface), FontWeight = reference.Weight,
+                FontSize = fontSize, Foreground = Brushes.Black, Width = slot.Width, Height = slot.Height,
+                TextWrapping = TextWrapping.NoWrap, TextAlignment = TextAlignment.Center,
+                LineHeight = 48, LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
+                HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top,
+                Language = System.Windows.Markup.XmlLanguage.GetLanguage("th-TH"),
+                RenderTransform = transform, RenderTransformOrigin = origin,
+                Tag = new DisplayFit(value, fontSize, .85, 0, 0, "synthetic", new Rect(new Point(), slot),
+                    new Rect(new Point(), slot), fontSize, slot.Width, slot.Height, 0, 0, 0, 0, 24, true)
+            }.WithPaint(reference);
+            text.Padding = new Thickness(40, 32, 40, 32);
+            var padding = text.Padding;
+            var border = new Border { Width = slot.Width, Height = slot.Height, Child = text };
+            border.Measure(slot); border.Arrange(new Rect(new Point(), slot)); border.UpdateLayout();
+            var before = text.TransformToAncestor(border).TransformBounds(text.BuildTextGeometry().Bounds);
+            var wanted = oversized ? requested with { Paint = requested.Paint! with {
+                Inner = new Stroke(Colors.White, 10) } } : requested;
+            object?[] arguments = { border, text, wanted, reference, slot, false };
+            var applied = (CaptionStyleProfile)apply.Invoke(null, arguments)!;
+            Require((bool)arguments[5]!, "The fixture must finish with a contained readable caption.");
+            Require(text.FontSize == fontSize && ReferenceEquals(text.RenderTransform, transform)
+                && transform.Value == new ScaleTransform(.85, 1).Value && text.RenderTransformOrigin == origin
+                && text.Padding == padding && border.Width == slot.Width && border.Height == slot.Height
+                && text.Text == value && text.TextWrapping == TextWrapping.NoWrap && text.LineHeight == 48,
+                "Final styling must preserve the accepted size, transform, padding, slot and explicit Thai lines.");
+            var ink = text.TransformToAncestor(border).TransformBounds(text.BuildTextGeometry().Bounds);
+            Require(Math.Abs((before.Left + before.Right) - (ink.Left + ink.Right)) < .002
+                && Math.Abs((before.Top + before.Bottom) - (ink.Top + ink.Bottom)) < .002,
+                "Changing face and weight must retain the placed reference ink center through GlyphOffset.");
+            if (oversized)
+                Require(applied.Typeface == reference.Typeface && applied.Weight == reference.Weight
+                    && text.FontWeight == reference.Weight && applied.Paint == plain && text.Paint == plain
+                    && applied.Match?.AbstainReason == "paint-outside-slot",
+                    "An impossible explicit outline must fall back to the reference face and paint and report it.");
+            else
+                Require(applied.Typeface == requested.Typeface && text.FontWeight == requested.Weight
+                    && text.FontFamily.Source == ThaiFonts.Family(requested.Typeface).Source
+                    && applied.Paint == requested.Paint && text.Paint == requested.Paint && text.GlyphOffset.Length > .01
+                    && applied.Match?.AbstainReason is null,
+                    "A fitting alternate bundled face, weight and paint must survive, with a real glyph-only offset.");
+
+            const int margin = 60, width = 720, height = 360;
+            var canvas = new Canvas { Width = width, Height = height };
+            Canvas.SetLeft(border, margin); Canvas.SetTop(border, margin); canvas.Children.Add(border);
+            canvas.Measure(new Size(width, height)); canvas.Arrange(new Rect(0, 0, width, height)); canvas.UpdateLayout();
+            var pixels = RasterLayer(canvas, width, height);
+            Require(VisualTreeHelper.GetClip(text) is null && VisualTreeHelper.GetClip(border) is null,
+                "Paint containment must be demonstrated without an implicit or explicit clip hiding overflow.");
+            var accepted = new Rect(new Point(), slot); accepted.Inflate(1, 1);
+            Require(accepted.Contains(ink) && !text.PaintedBounds.IsEmpty
+                && accepted.Contains(text.TransformToAncestor(border).TransformBounds(text.PaintedBounds)),
+                "The final transformed glyph and rendered paint extents must stay inside the accepted slot.");
+            int visible = 0, outside = 0;
+            for (int y = 0; y < height; y++)
+                for (int x = 0; x < width; x++)
+                    if (pixels[(y * width + x) * 4 + 3] > 0)
+                    {
+                        visible++;
+                        if (x < margin - 1 || x >= margin + slot.Width + 1
+                            || y < margin - 1 || y >= margin + slot.Height + 1) outside++;
+                    }
+            Require(visible > 100 && outside == 0,
+                $"The unclipped Thai raster must be visible and contained (oversized={oversized}, pixels={visible}, outside={outside}).");
+        }
+        Console.WriteLine("PASS: multiline Thai keeps its slot, size, transform and ink center across bundled face/paint changes; oversized paint falls back with no raster overflow.");
+    }
+}

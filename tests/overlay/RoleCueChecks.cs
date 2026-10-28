@@ -51,12 +51,17 @@ internal static partial class Program
                 pixels[at] = color.B; pixels[at + 1] = color.G; pixels[at + 2] = color.R; pixels[at + 3] = 255;
             }
         }
-        void Glyphs(byte[] pixels, TextRegion[]? sources = null)
+        void Glyphs(byte[] pixels, TextRegion[]? sources = null, int displayHeight = 30)
         {
-            foreach (var region in sources ?? regions)
+            var sourceRegions = sources ?? regions;
+            for (int index = 0; index < sourceRegions.Length; index++)
+            {
+                var bounds = sourceRegions[index].Bounds;
+                int glyphHeight = index == 0 ? displayHeight : 20;
                 for (int glyph = 0; glyph < 3; glyph++)
-                    Fill(pixels, new Rectangle(region.Bounds.Left + 4 + glyph * (region.Bounds.Width / 4),
-                        region.Bounds.Top + 6, 6, region.Bounds.Height - 12), Colors.Black);
+                    Fill(pixels, new Rectangle(bounds.Left + 4 + glyph * (bounds.Width / 4),
+                        bounds.Top + (bounds.Height - glyphHeight) / 2, 8, glyphHeight), Colors.Black);
+            }
         }
         BitmapSource Frame(byte[] pixels)
         {
@@ -67,6 +72,11 @@ internal static partial class Program
         try
         {
             var paper = Paper(); Glyphs(paper);
+            var measured = regions.Select(region => SourceStyleCache.MeasureRegionGeometry(paper, width, height,
+                region.Bounds, region.Bounds).Evidence).ToArray();
+            Require(measured.Select(value => value.LetterHeight).SequenceEqual(new double?[] { 30, 20, 20, 20 })
+                && SourceStyleCache.ForPage(measured, regions, new bool[4], new bool[4], height)[0]?.Role == LetteringRole.Display,
+                "The source pixels establish 30/20px scale and a Display candidate before any container cue.");
             var frame = Frame(paper);
             var cold = Stopwatch.StartNew();
             var prepared = overlay.PrepareCaptionStylesAsync(frame, regions, targets, evidence, profile, default).GetAwaiter().GetResult();
@@ -83,8 +93,13 @@ internal static partial class Program
             Require(again.Evidence[0] is { Role: LetteringRole.Title, RoleCue: "top-third-no-balloons" }
                 && overlay.StyleRoleContainerChecks == 4 && overlay.StyleRoleBandPixels == 4500
                 && overlay.StyleRolePerimeterPixels == 1676
-                && ReferenceEquals(again.Profiles[0], prepared.Profiles[0]) && reused.ElapsedMilliseconds < 300,
-                $"Repeated callbacks reuse scalar cues and the held profile within 300 ms; got {reused.Elapsed.TotalMilliseconds:F1} ms.");
+                && prepared.Profiles[0].Match is not null
+                && ReferenceEquals(again.Profiles[0].Match, prepared.Profiles[0].Match)
+                && again.Profiles[0] == prepared.Profiles[0]
+                && again.LayoutProfiles![0] == prepared.LayoutProfiles![0]
+                && again.AbstainedDisplayFits![0] == prepared.AbstainedDisplayFits![0]
+                && reused.ElapsedMilliseconds < 300,
+                $"Repeated callbacks reuse scalar cues and the held face match while retaining equal appearance and independent geometry within 300 ms; got {reused.Elapsed.TotalMilliseconds:F1} ms, matchSame={ReferenceEquals(again.Profiles[0].Match, prepared.Profiles[0].Match)}, appearanceSame={again.Profiles[0] == prepared.Profiles[0]}, layoutSame={again.LayoutProfiles![0] == prepared.LayoutProfiles![0]}, abstentionSame={again.AbstainedDisplayFits![0] == prepared.AbstainedDisplayFits![0]}.");
 
             var closed = Paper();
             for (int y = 175; y < 265; y++) for (int x = 35; x < 105; x++)
@@ -95,9 +110,9 @@ internal static partial class Program
             }
             Glyphs(closed);
             var balloon = overlay.PrepareCaptionStylesAsync(Frame(closed), regions, targets, evidence, profile, default).GetAwaiter().GetResult();
-            Require(balloon.Evidence[0] is { Role: LetteringRole.Display, RoleCue: "body-scale" }
+            Require(balloon.Evidence[0] is { Role: null, RoleCue: null }
                 && overlay.StyleRoleContainerChecks >= 2 && overlay.StyleRoleOpenPaperPerimeter == true,
-                "One measured closed balloon vetoes the top-third no-balloons cue.");
+                "One measured closed balloon vetoes the top-third no-balloons cue and withholds unqualified display geometry.");
 
             var narrationRegions = (TextRegion[])regions.Clone();
             narrationRegions[0] = new TextRegion("\u77ed\u3044\u6587", new Rectangle(80, 65, 78, 26));
@@ -108,7 +123,7 @@ internal static partial class Program
             Fill(narration, new Rectangle(60, 110, 120, 2), Colors.Black);
             Fill(narration, new Rectangle(60, 45, 2, 67), Colors.Black);
             Fill(narration, new Rectangle(178, 45, 2, 67), Colors.Black);
-            Glyphs(narration, narrationRegions);
+            Glyphs(narration, narrationRegions, displayHeight: 26);
             var boxed = overlay.PrepareCaptionStylesAsync(Frame(narration), narrationRegions, targets, narrationEvidence, profile, default).GetAwaiter().GetResult();
             Require(boxed.Evidence[0]?.Role != LetteringRole.Heading,
                 "A short isolated 1.3x line in a rectangular narration box is not a heading.");
@@ -124,7 +139,7 @@ internal static partial class Program
             }
             Glyphs(wide, wideRegions);
             var wideContainer = overlay.PrepareCaptionStylesAsync(Frame(wide), wideRegions, targets, evidence, profile, default).GetAwaiter().GetResult();
-            Require(wideContainer.Evidence[0] is { Role: LetteringRole.Display, RoleCue: "body-scale" }
+            Require(wideContainer.Evidence[0] is { Role: null, RoleCue: null }
                 && overlay.StyleRoleOpenPaperPerimeter == true && overlay.StyleRoleContainerChecks >= 2,
                 "A measured closed container that misses the balloon aspect gate remains unknown, never proof of no balloons.");
 
@@ -144,30 +159,39 @@ internal static partial class Program
             var clippedWatch = Stopwatch.StartNew();
             var clippedBalloon = overlay.PrepareCaptionStylesAsync(clippedFrame, clippedRegions, targets, evidence, profile, default).GetAwaiter().GetResult();
             clippedWatch.Stop();
-            Require(clippedBalloon.Evidence[0] is { Role: LetteringRole.Display, RoleCue: "body-scale" }
+            Require(clippedBalloon.Evidence[0] is { Role: null, RoleCue: null }
                 && overlay.StyleRoleOpenPaperPerimeter == false && overlay.StyleRolePerimeterPixels == 1676
                 && overlay.StyleRoleContainerChecks == 0 && clippedWatch.ElapsedMilliseconds < 3000,
                 $"A clipped balloon's contrasting perimeter vetoes absence after exactly 1676 samples and zero floods within 3000 ms; got {clippedWatch.Elapsed.TotalMilliseconds:F1} ms.");
             var clippedAgain = overlay.PrepareCaptionStylesAsync(clippedFrame, clippedRegions, targets, evidence, profile, default).GetAwaiter().GetResult();
-            Require(clippedAgain.Evidence[0] is { Role: LetteringRole.Display, RoleCue: "body-scale" }
+            Require(clippedAgain.Evidence[0] is { Role: null, RoleCue: null }
                 && overlay.StyleRoleOpenPaperPerimeter == false && overlay.StyleRolePerimeterPixels == 1676
                 && overlay.StyleRoleContainerChecks == 0,
                 "Repeated callbacks retain the cached perimeter veto without rescanning or flooding.");
             var unknownPixels = Paper(80); Glyphs(unknownPixels);
             var unknown = overlay.PrepareCaptionStylesAsync(Frame(unknownPixels), regions, targets, evidence, profile, default).GetAwaiter().GetResult();
-            Require(unknown.Evidence[0] is { Role: LetteringRole.Display, RoleCue: "body-scale" }
+            Require(unknown.Evidence[0] is { Role: null, RoleCue: null }
                 && overlay.StyleRoleOpenPaperPerimeter == false && overlay.StyleRolePerimeterPixels == 1676
                 && overlay.StyleRoleContainerChecks == 0,
                 "Unknown/dark unbounded contours do not count as observed open white paper.");
             var twice = (SourceStyleEvidence?[])evidence.Clone(); twice[0] = new SourceStyleEvidence(LetterHeight: 40);
-            var tall = overlay.PrepareCaptionStylesAsync(Frame(paper), regions, targets, twice, profile, default).GetAwaiter().GetResult();
+            var tallPixels = Paper(); Glyphs(tallPixels, displayHeight: 40);
+            Require(SourceStyleCache.MeasureRegionGeometry(tallPixels, width, height,
+                regions[0].Bounds, regions[0].Bounds).Evidence.LetterHeight == 40,
+                "The double-body fixture has complete 40px glyphs inside its expanded measurement envelope.");
+            var tall = overlay.PrepareCaptionStylesAsync(Frame(tallPixels), regions, targets, twice, profile, default).GetAwaiter().GetResult();
             Require(tall.Evidence[0] is { Role: LetteringRole.Title, RoleCue: "double-body-scale" }
                 && overlay.StyleRoleContainerChecks == 0,
                 "A 2x title already has its second cue and must do zero container work.");
             var body = new SourceStyleEvidence?[] { new(LetterHeight: 20), new(LetterHeight: 20),
                 new(LetterHeight: 20), new(LetterHeight: 20) };
-            var bodyOnly = overlay.PrepareCaptionStylesAsync(Frame(paper), regions, targets, body, profile, default).GetAwaiter().GetResult();
-            Require(bodyOnly.Evidence.All(item => item?.Role == LetteringRole.Body) && overlay.StyleRoleContainerChecks == 0
+            var bodyPixels = Paper(); Glyphs(bodyPixels, displayHeight: 20);
+            Require(regions.All(region => SourceStyleCache.MeasureRegionGeometry(bodyPixels, width, height,
+                region.Bounds, region.Bounds).Evidence.LetterHeight == 20),
+                "The body-only fixture contains four actual 20px glyph groups.");
+            var bodyOnly = overlay.PrepareCaptionStylesAsync(Frame(bodyPixels), regions, targets, body, profile, default).GetAwaiter().GetResult();
+            Require(bodyOnly.Evidence.All(item => item?.Role is null)
+                && bodyOnly.Hierarchies.All(value => value == CaptionHierarchy.Body) && overlay.StyleRoleContainerChecks == 0
                 && overlay.StyleRolePerimeterPixels == 0 && overlay.StyleRoleOpenPaperPerimeter is null,
                 "Body-only frames must do zero container work.");
 
@@ -237,7 +261,8 @@ internal static partial class Program
                 fullRegions[i] = new TextRegion("本文", new Rectangle(1 + i % 16 * 24, 1 + i / 16 * 20, 12, 12));
                 fullEvidence[i] = new SourceStyleEvidence(LetterHeight: i == 255 ? 40 : 20); fullTargets[i] = "คำ";
             }
-            var mergeFrame = Frame(Paper());
+            // This checks identity-cache pruning without a source raster overriding the supplied scale.
+            BitmapSource? mergeFrame = null;
             var full = overlay.PrepareCaptionStylesAsync(mergeFrame, fullRegions, fullTargets, fullEvidence, profile, default).GetAwaiter().GetResult();
             Require(full.Profiles[^1].Typeface == "Kanit", "The final published source starts as the literal Kanit role default.");
             var mergedRegions = new TextRegion[255];

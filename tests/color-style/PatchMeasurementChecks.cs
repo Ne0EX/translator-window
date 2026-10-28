@@ -7,27 +7,29 @@ internal static partial class Program
     private static void CheckPatchMeasurements()
     {
         double? LineWeight(int stroke, bool vertical = false, bool unchanged = false, bool art = false,
-            bool cropEdge = false, bool tallArt = false)
+            bool cropEdge = false, bool tallArt = false, Color? ink = null, Color? paper = null)
         {
             const int width = 152, height = 152;
             var source = new byte[width * height * 4]; Array.Fill(source, (byte)255);
+            if (paper is { } background) for (int i = 0; i < width * height; i++) SetMeasuredPixel(source, i, background);
             var clean = (byte[])source.Clone();
             var line = vertical ? new System.Drawing.Rectangle(20, 10, 40, 120)
                 : new System.Drawing.Rectangle(cropEdge ? 0 : 10, 20, 120, tallArt ? 80 : 40);
             for (int glyph = 0; glyph < 4; glyph++)
                 for (int along = 0; along < 20; along++)
-                    for (int across = 0; across < stroke; across++)
+                    for (int across = 0; across < 20; across++)
                     {
+                        if (along >= stroke && across >= stroke) continue;
                         int x = vertical ? line.X + 10 + across : line.X + 2 + glyph * 28 + along;
                         int y = vertical ? line.Y + 2 + glyph * 28 + along : line.Y + 10 + across;
-                        SetMeasuredPixel(source, y * width + x, Colors.Black);
-                        if (unchanged) SetMeasuredPixel(clean, y * width + x, Colors.Black);
+                        SetMeasuredPixel(source, y * width + x, ink ?? Colors.Black);
+                        if (unchanged) SetMeasuredPixel(clean, y * width + x, ink ?? Colors.Black);
                     }
             if (art && !vertical)
             {
                 for (int y = line.Top; y < line.Top + 6; y++) for (int x = line.Left + 5; x < line.Right - 5; x++)
                     SetMeasuredPixel(source, y * width + x, Colors.Black);
-                for (int y = line.Bottom - 10; y < line.Bottom - 2; y++) for (int x = line.Left + 15; x < line.Right - 15; x++)
+                for (int y = line.Bottom - 8; y < line.Bottom - 2; y++) for (int x = line.Left + 15; x < line.Right - 15; x++)
                     SetMeasuredPixel(source, y * width + x, Colors.Black);
             }
             if (cropEdge)
@@ -38,16 +40,19 @@ internal static partial class Program
                         for (int x = line.Left + 24 + glyph * 28; x < line.Left + 28 + glyph * 28; x++)
                             SetMeasuredPixel(source, y * width + x, Colors.Black);
             var weight = SourceStyleMeasurements.MeasureLineWeight(source, clean, width, height, line, vertical, out var baseInk, characterCount: 4);
-            Require(unchanged ? baseInk is null : baseInk == Colors.Black, "The dark patch cluster supplies the line's base ink only when cleaning changed it.");
+            Require(unchanged ? baseInk is null : baseInk == (ink ?? Colors.Black), "The changed lettering cluster supplies base ink independently of polarity.");
             return weight;
         }
-        Require(LineWeight(1) is { } thin && Math.Abs(thin - 1d / 40) < .01,
-            "A one-pixel dark stroke inside the OCR line measures thin relative to its em.");
-        Require(LineWeight(3) is { } regular && Math.Abs(regular - 3d / 40) < .01
+        Require(LineWeight(1) is null && LineWeight(2) is null,
+            "One- and two-pixel strokes abstain at the measurement resolution limit while retaining base ink.");
+        Require(LineWeight(3) is { } regular && Math.Abs(regular - 3d / 20) < .02
             && LineWeight(6) is { } heavy && heavy > regular * 1.7,
-            "Thicker dark strokes measure heavier without changing line size.");
-        Require(LineWeight(3, vertical: true) is { } column && Math.Abs(column - 3d / 40) < .01,
-            "Vertical lines use width for their em scale.");
+            "Thicker dark strokes measure heavier without changing glyph height.");
+        Require(LineWeight(3, vertical: true) is { } column && Math.Abs(column - 3d / 20) < .02,
+            "Vertical lines use glyph width for their height scale.");
+        foreach (var color in new[] { Colors.White, Colors.Cyan, Colors.Yellow })
+            Require(LineWeight(3, ink: color, paper: Colors.Black) is { } colored && Math.Abs(colored - 3d / 20) < .02,
+                "White and coloured lettering use the same cleaned-patch stroke measurement as dark lettering.");
         Require(LineWeight(3, unchanged: true) is null,
             "Unchanged dark artwork is not evidence removed by cleaning.");
         Require(LineWeight(3, art: true) is { } cleanWeight && LineWeight(3) is { } baseline
@@ -56,7 +61,7 @@ internal static partial class Program
         Require(LineWeight(3, cropEdge: true) is { } edgeWeight && LineWeight(3) is { } interiorWeight
             && Math.Abs(edgeWeight - interiorWeight) < .001,
             "A line at the crop edge retains interior lettering while discarding edge-connected art.");
-        Require(LineWeight(3, tallArt: true) is { } tallWeight && Math.Abs(tallWeight - 3d / 80) < .01,
+        Require(LineWeight(3, tallArt: true) is { } tallWeight && Math.Abs(tallWeight - 3d / 20) < .02,
             "Components much taller than a character cell cannot dominate the line ridge estimate.");
         {
             const int width = 48, height = 48;
@@ -137,7 +142,8 @@ internal static partial class Program
             "Layered patch difference keeps the innermost white fill.");
         Require(measured!.Outlines is { Length: > 0 } && SourceStyleMeasurements.DeltaE(measured.Outlines[0].Color, outline) <= 6,
             "Layered patch difference recovers the surrounding pink outline.");
-        Require(measured.Effects is { Length: > 0 }, "Layered patch difference recovers the soft outer glow.");
+        Require(measured.Effects is not { Length: > 0 },
+            "A faint halo without three visible decay bands cannot establish a glow.");
         var yellowLayers = Fixture(true, Colors.Yellow);
         var yellow = SourceStyleMeasurements.MeasurePatch(yellowLayers.Raster.Pixels, yellowLayers.Clean,
             yellowLayers.Raster.Width, yellowLayers.Raster.Height);
@@ -180,8 +186,8 @@ internal static partial class Program
             && SourceStyleMeasurements.DeltaE(supported.Fill.Stops[0], Colors.White) <= 6
             && supported.Outlines is { Length: > 0 }
             && SourceStyleMeasurements.DeltaE(supported.Outlines[0].Color, outline) <= 6
-            && supported.Effects is { Length: > 0 },
-            "Dilated detector support keeps lettering, its outline and nearby glow.");
+            && supported.Effects is not { Length: > 0 },
+            "Detector support keeps fill and outline without supplying missing visible halo decay.");
         var art = (byte[])layers.Raster.Pixels.Clone();
         for (int y = 101; y < 120; y++) for (int x = 50; x < 195; x++)
             SetMeasuredPixel(art, y * layers.Raster.Width + x, Colors.Yellow);

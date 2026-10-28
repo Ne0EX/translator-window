@@ -71,6 +71,10 @@ internal static partial class Program
             Array.Empty<string>(), Array.Empty<CaptionHierarchy>(), Array.Empty<string>());
         Require(SubtitleOverlay.DisplayFitsCurrent(held, 1.5) && !SubtitleOverlay.DisplayFitsCurrent(held, 1),
             "A retained fit is valid only at the same host DPI.");
+        var rejected = held with { Profiles = new[] { style },
+            AbstainedDisplayFits = new DisplayFit?[] { fit with { Fits = false, PixelsPerDip = 1.5 } } };
+        Require(SubtitleOverlay.DisplayFitsCurrent(rejected, 1.5) && !SubtitleOverlay.DisplayFitsCurrent(rejected, 1),
+            "An abstained display fit must be retried after the host DPI changes.");
         var dpiTiming = System.Diagnostics.Stopwatch.StartNew();
         for (int i = 0; i < 10000; i++)
             Require(SubtitleOverlay.DisplayFitsCurrent(held, 1.5), "Retained DPI must stay current.");

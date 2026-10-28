@@ -23,23 +23,73 @@ internal static partial class Program
         var explicitInk = copied with { Choices = new CaptionStyleOptions(CaptionRole.Auto, Foreground: "#FFFCFDEE", Effect: CaptionEffect.None) };
         Require(CaptionStyles.OnCover(explicitInk, Colors.White) == explicitInk,
             "A cover contrast correction must retain explicit Custom properties.");
+        var noEffect = CaptionStyles.FromSource(automatic with { Effect = CaptionEffect.None,
+            Choices = new CaptionStyleOptions(CaptionRole.Auto, Effect: CaptionEffect.None) },
+            new SourceStyleEvidence(Colors.Black, Colors.White));
+        var plainReadable = CaptionStyles.OnCover(noEffect, Color.FromRgb(100, 100, 100));
+        Require(plainReadable.Foreground == Colors.White && plainReadable.Effect == CaptionEffect.None
+            && plainReadable.Paint is null,
+            "Ordinary automatic no-effect ink retains background contrast after the late style pass.");
+        Require(CaptionStyles.OnCover(noEffect with {
+                Choices = new CaptionStyleOptions(CaptionRole.Auto, Foreground: "#000000", Effect: CaptionEffect.None)
+            }, Color.FromRgb(100, 100, 100)).Foreground == Colors.Black,
+            "An explicit no-effect foreground remains unchanged.");
+        var measured = noEffect with { Paint = new CaptionPaint(Colors.Black, null, null, 0,
+            new Stroke(Colors.White, .07), null, null, null, null) };
+        Require(CaptionStyles.OnCover(measured, Color.FromRgb(100, 100, 100)) == measured,
+            "Layered ink retains its measured contrasting ring independently of the legacy effect enum.");
         var outlinedPatch = copied with { Paint = new CaptionPaint(cream, null, null, 0,
             new Stroke(Colors.Black, .07), null, null, null, null) };
-        Require(CaptionStyles.OnCover(outlinedPatch, Colors.White, patchEvidence: true) == outlinedPatch,
-            "A qualified patch fill remains visible against its contrasting outline and cover.");
+        Require(CaptionStyles.OnCover(outlinedPatch, Colors.White, patchEvidence: true) == outlinedPatch
+            && CaptionStyles.OnCover(outlinedPatch, Colors.White) == outlinedPatch,
+            "A qualified fill remains visible against its contrasting outline and cover, independently of evidence origin.");
         var yellow = Color.FromRgb(255, 255, 134);
         var pink = Color.FromRgb(250, 81, 110);
         var banner = outlinedPatch with { Foreground = yellow, Paint = outlinedPatch.Paint! with {
             Start = yellow, Inner = new Stroke(pink, .07) } };
         var guarded = CaptionStyles.OnCover(banner, Color.FromRgb(190, 190, 190), patchEvidence: true);
         Require(guarded.Foreground == yellow && guarded.Paint is { Start: var coreColor, Inner.Color: var ring, Outer.Color: var guard }
-            && coreColor == yellow && ring == pink && guard == Colors.White,
+            && coreColor == yellow && ring == pink && guard == Colors.White
+            && guarded.Paint.Outer!.Width == banner.Paint!.Inner!.Width,
             "A patch's yellow core and pink ring survive on similar ground with a contrasting outer guard.");
-        Require(CaptionStyles.OnCover(outlinedPatch, Colors.White).Foreground == Colors.Black
-            && CaptionStyles.OnCover(outlinedPatch with { Paint = outlinedPatch.Paint! with { Inner = null } }, Colors.White, true).Foreground == Colors.Black
+        Require(CaptionStyles.OnCover(guarded, Color.FromRgb(190, 190, 190)) == guarded,
+            "A repeated contrast pass preserves an existing qualified outer guard and its source fill.");
+        var distinctCore = banner with { Foreground = Color.FromRgb(240, 240, 240), Paint = banner.Paint! with {
+            Start = Color.FromRgb(240, 240, 240), Inner = new Stroke(Color.FromRgb(120, 120, 120), .07) } };
+        var coreGuard = CaptionStyles.OnCover(distinctCore, Color.FromRgb(170, 170, 170));
+        Require(coreGuard == distinctCore,
+            "A contrasting core stays readable when only its ring blends into uniform ground.");
+        var unevenCore = distinctCore with { Foreground = Color.FromRgb(230, 230, 230), Paint = distinctCore.Paint! with {
+            Start = Color.FromRgb(230, 230, 230) } };
+        var unevenGround = Color.FromRgb(160, 160, 160);
+        var unevenGuard = CaptionStyles.OnCover(unevenCore, unevenGround, backgroundUnevenness: 20);
+        Require(CaptionStyles.OnCover(unevenCore, unevenGround) == unevenCore
+            && unevenGuard.Foreground == unevenCore.Foreground && unevenGuard.Paint!.Inner == unevenCore.Paint!.Inner
+            && unevenGuard.Paint.Outer is { Color: var unevenGuardColor, Width: .07 } && unevenGuardColor == Colors.White
+            && CaptionStyles.OnCover(unevenGuard, unevenGround, backgroundUnevenness: 20) == unevenGuard
+            && CaptionStyles.OnCover(unevenCore with { Choices = new CaptionStyleOptions(Effect: CaptionEffect.Outline) },
+                unevenGround, backgroundUnevenness: 20).Paint == unevenCore.Paint,
+            "Ground variation can obscure a ring despite mean contrast, without replacing known or explicit layers.");
+        foreach (var ink in new[] { Colors.Black, Colors.White })
+        {
+            var edgeColor = ink == Colors.Black ? Colors.White : Colors.Black;
+            var neutral = banner with { Foreground = ink, Paint = banner.Paint! with { Start = ink, Inner = new Stroke(edgeColor, .07) } };
+            Require(CaptionStyles.OnCover(neutral, Colors.Gray, backgroundUnevenness: 100) == neutral,
+                "Black and white cannot both lose contrast against the same ground, so their pair needs no extra ring.");
+        }
+        var crossing = CaptionStyles.FromSource(automatic, new SourceStyleEvidence(Outline: Colors.Gray,
+            ForegroundGradient: (Colors.Black, Colors.White), Role: LetteringRole.Title));
+        var crossingFix = CaptionStyles.OnCover(crossing, Colors.Gray);
+        Require(crossingFix.Foreground != crossing.Foreground && crossingFix.Paint?.End is null,
+            "A gradient crossing its own ring colour cannot use endpoint contrast to bypass the readable fill fallback.");
+        Require(CaptionStyles.OnCover(outlinedPatch with { Paint = outlinedPatch.Paint! with { Inner = null } }, Colors.White, true).Foreground == Colors.Black
             && CaptionStyles.OnCover(outlinedPatch with { Paint = outlinedPatch.Paint! with { Inner = new Stroke(Colors.White, .07) } }, Colors.White, true).Foreground == Colors.Black
-            && CaptionStyles.OnCover(outlinedPatch with { Paint = outlinedPatch.Paint! with { Inner = new Stroke(Colors.Black, .01) } }, Colors.White, true).Foreground == Colors.Black,
-            "Unqualified, missing, low-contrast or too-thin outlines keep the contrast fallback.");
+            && CaptionStyles.OnCover(outlinedPatch with { Paint = outlinedPatch.Paint! with { Inner = new Stroke(Colors.Black, 0) } }, Colors.White, true).Foreground == Colors.Black
+            && CaptionStyles.OnCover(outlinedPatch with { Paint = outlinedPatch.Paint! with { Inner = new Stroke(Color.FromArgb(128, 0, 0, 0), .07) } }, Colors.White, true).Foreground == Colors.Black,
+            "Missing, low-contrast, zero-width or translucent outlines keep the contrast fallback.");
+        var fineRing = outlinedPatch with { Paint = outlinedPatch.Paint! with { Inner = new Stroke(Colors.Black, .01) } };
+        Require(CaptionStyles.OnCover(fineRing, Colors.White) == fineRing,
+            "A proven opaque outline is independent of an exemplar-derived width window.");
         Require(CaptionStyles.OnCover(automatic with { AutoStyling = false }, Colors.Black).Foreground == Colors.Black,
             "Base polarity remains the separately tested near-black-ground floor.");
 

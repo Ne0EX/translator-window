@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Linq;
 using System.Threading;
 using System.Windows;
@@ -330,8 +330,20 @@ internal sealed class OutlinedTextBlock : TextBlock
     private bool layersDirty, drawingLayers;
     private TextEffect? fillSuppression;
     internal Rect PaintedBounds { get; private set; }
+    private Vector glyphOffset;
+    internal Vector GlyphOffset
+    {
+        get => glyphOffset;
+        set
+        {
+            if (glyphOffset == value) return;
+            glyphOffset = value;
+            DrawStroke();
+        }
+    }
     internal bool HasPaint => paint is not null;
     internal CaptionPaint? Paint => paint;
+    internal (FontFamily Font, FontWeight Weight, Rect Ink, CaptionPaint Paint)? LayoutReference { get; set; }
     internal PenLineJoin LayerJoin => paint?.Terminals is Terminal.Pointed or Terminal.Square ? PenLineJoin.Miter : PenLineJoin.Round;
 
     public OutlinedTextBlock() => SizeChanged += (_, _) => DrawStroke();
@@ -357,6 +369,26 @@ internal sealed class OutlinedTextBlock : TextBlock
         ScheduleLayers();
         InvalidateVisual();
         return this;
+    }
+
+    internal void ClearPaint()
+    {
+        if (paint is null) return;
+        paint = null;
+        if (layers is not null) { RemoveVisualChild(layers); layers = null; }
+        if (fillSuppression is not null && TextEffects is not null)
+        {
+            var effects = new TextEffectCollection();
+            foreach (var effect in TextEffects)
+                if (!ReferenceEquals(effect, fillSuppression)) effects.Add(effect);
+            TextEffects = effects;
+        }
+        fillSuppression = null;
+        layersDirty = false;
+        PaintedBounds = Rect.Empty;
+        LayoutUpdated -= UpdateLayers;
+        DrawStroke();
+        InvalidateVisual();
     }
 
     internal void ApplyReadability()
@@ -523,8 +555,8 @@ internal sealed class OutlinedTextBlock : TextBlock
         {
             var formatted = Format(value);
             var origin = new Point(Padding.Left + formatted.Shift, Padding.Top);
-            return selectionStart.HasValue ? formatted.Text.BuildHighlightGeometry(origin, startSelection, endSelection - startSelection)
-                : formatted.Text.BuildGeometry(origin);
+            return Offset(selectionStart.HasValue ? formatted.Text.BuildHighlightGeometry(origin, startSelection, endSelection - startSelection)
+                : formatted.Text.BuildGeometry(origin));
         }
         var lines = value.Split('\n');
         double lineHeight = LineHeight > 0 ? LineHeight : Format(value).Text.Height / lines.Length;
@@ -542,7 +574,17 @@ internal sealed class OutlinedTextBlock : TextBlock
                 && effect.PositionCount == lines[line].Length)?.Transform;
             group.Children.Add(geometry);
         }
-        return group;
+        return Offset(group);
+
+        Geometry Offset(Geometry geometry)
+        {
+            if (glyphOffset == default || geometry.IsEmpty()) return geometry;
+            var transform = new TransformGroup();
+            if (geometry.Transform is { } existing && !existing.Value.IsIdentity) transform.Children.Add(existing);
+            transform.Children.Add(new TranslateTransform(glyphOffset.X, glyphOffset.Y));
+            geometry.Transform = transform;
+            return geometry;
+        }
     }
 
     private void DrawStroke()

@@ -132,6 +132,7 @@ internal static partial class Program
         InpaintedArt.Clear();
         Require(InpaintedArt.CachedBytes == 0, "Clearing a session resets retained patch bytes and prepared proofs.");
         CheckLatePatchStyle();
+        CheckDeliveredBandPaint();
         CheckAccentRoleGuard();
         CheckAdjacentPatchProtection();
         CheckCleaningPreparationTiming();
@@ -141,29 +142,75 @@ internal static partial class Program
 
     private static void CheckAccentRoleGuard()
     {
-        const int width = 160, height = 160;
-        var pixels = Enumerable.Repeat((byte)255, width * height * 4).ToArray();
-        foreach (int top in new[] { 10, 50 })
-            for (int y = top + 5; y < top + 13; y++) for (int x = 45; x < 49; x++)
-            { int p = (y * width + x) * 4; pixels[p] = 180; pixels[p + 1] = 105; pixels[p + 2] = 255; }
+        const int width = 240, height = 240;
+        var cleanPixels = Enumerable.Repeat((byte)255, width * height * 4).ToArray();
+        var pixels = (byte[])cleanPixels.Clone();
+        var regions = new[] {
+            new TextRegion("ABCD", new Rectangle(20, 20, 180, 60)),
+            new TextRegion("ABCD", new Rectangle(20, 110, 160, 32)),
+            new TextRegion("body", new Rectangle(20, 155, 160, 32)),
+            new TextRegion("body", new Rectangle(20, 200, 160, 32)) };
+        for (int row = 0; row < regions.Length; row++)
+        {
+            var bounds = regions[row].Bounds;
+            int glyphHeight = row == 0 ? 48 : 20;
+            for (int glyph = 0; glyph < 4; glyph++)
+                for (int y = 0; y < glyphHeight; y++) for (int x = 0; x < 20; x++)
+                {
+                    if (x >= 6 && x < 14 && (y < glyphHeight / 2 - 3 || y >= glyphHeight / 2 + 3)) continue;
+                    var color = row < 2 && glyph == 1 ? Colors.HotPink : Colors.Black;
+                    int at = ((bounds.Y + 6 + y) * width + bounds.X + 6 + glyph * 40 + x) * 4;
+                    pixels[at] = color.B; pixels[at + 1] = color.G; pixels[at + 2] = color.R;
+                }
+        }
+        var geometry = regions.Select(region => (SourceStyleEvidence?)SourceStyleCache.MeasureRegionGeometry(
+            pixels, width, height, region.Bounds, region.Bounds).Evidence).ToArray();
+        Require(geometry[0]?.LetterHeight == 48 && geometry.Skip(1).All(value => value?.LetterHeight == 20),
+            "The title and body controls have literal source glyph heights of 48px and 20px.");
+        var roles = SourceStyleCache.ForPage(geometry, regions, new bool[4], new bool[4], height);
+        Require(roles[0]?.Role == LetteringRole.Title && roles[1]?.Role == LetteringRole.Body,
+            "Independent source geometry qualifies a title and a body control before optional accent paint.");
+        for (int row = 0; row < 2; row++)
+        {
+            var accents = SourceStyleMeasurements.MeasureAccents(pixels, width, height, regions[row].Bounds,
+                "ABCD", false, Colors.Black, clean: cleanPixels);
+            Require(accents.Length == 1 && accents[0].SourceText == "B" && accents[0].Foreground == Colors.HotPink,
+                "Both source rows contain the same qualified, changed B accent before the role guard.");
+        }
+        using var page = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+        var bits = page.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+        try { Marshal.Copy(pixels, 0, bits.Scan0, pixels.Length); } finally { page.UnlockBits(bits); }
+        using var clean = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+        using (var canvas = Graphics.FromImage(clean)) canvas.Clear(System.Drawing.Color.White);
+        using var stream = new MemoryStream(); clean.Save(stream, ImageFormat.Png);
+        using var payload = JsonDocument.Parse(JsonSerializer.Serialize(new { x = 0, y = 0, png = Convert.ToBase64String(stream.ToArray()) }));
+        for (int row = 0; row < 2; row++)
+        {
+            var bounds = regions[row].Bounds;
+            var delivered = InpaintedArt.Accept(page, bounds, payload.RootElement);
+            Require(delivered is PatchState.Delivered, "Each accent control has a validated clean patch.");
+            var support = new byte[bounds.Width * bounds.Height];
+            for (int y = 0; y < bounds.Height; y++) for (int x = 0; x < bounds.Width; x++)
+                if (pixels[((bounds.Y + y) * width + bounds.X + x) * 4 + 1] < 255) support[y * bounds.Width + x] = 1;
+            var local = new Rectangle(0, 0, bounds.Width, bounds.Height);
+            regions[row] = regions[row] with { Cover = RegionCover.Single(new CoverPart(local, local, delivered)),
+                StyleSupport = new OwnershipMask(bounds, support, vertical: false),
+                AccentLines = new[] { new SourceTextLine("ABCD", local, false) } };
+        }
         var frame = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, pixels, width * 4);
         frame.Freeze();
-        var regions = new[] {
-            new TextRegion("ABCD", new Rectangle(20, 10, 80, 20)) { AccentLines = new[] { new SourceTextLine("ABCD", new Rectangle(0, 0, 80, 20), false) } },
-            new TextRegion("ABCD", new Rectangle(20, 50, 80, 20)) { AccentLines = new[] { new SourceTextLine("ABCD", new Rectangle(0, 0, 80, 20), false) } },
-            new TextRegion("body", new Rectangle(20, 90, 50, 10)), new TextRegion("body", new Rectangle(20, 120, 50, 10)) };
-        var evidence = regions.Select((region, i) => (SourceStyleEvidence?)new SourceStyleEvidence(Foreground: Colors.Black,
-            LetterHeight: i == 0 ? 24 : 10, Footprint: new System.Windows.Rect(region.Bounds.X, region.Bounds.Y, region.Bounds.Width, region.Bounds.Height))).ToArray();
         var profile = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto), new[] { "Leelawadee UI" }) with { AutoStyling = true };
         var overlay = new SubtitleOverlay { Opacity = 0, ShowActivated = false };
         try
         {
-            var result = overlay.PrepareCaptionStylesAsync(frame, regions, new[] { "title", "body", "", "" }, evidence, profile, default).GetAwaiter().GetResult();
+            var result = overlay.PrepareCaptionStylesAsync(frame, regions, new[] { "title", "body", "", "" },
+                new SourceStyleEvidence?[4], profile, default).GetAwaiter().GetResult();
             Require(result.Evidence[0] is { Role: LetteringRole.Title, Accents.Length: 1 } title && title.Accents[0].SourceText == "B"
-                && result.Evidence[1] is { Role: LetteringRole.Body, Accents: null },
-                "The same line accent is extracted for a title but not body text.");
+                && title.Accents[0].Foreground == Colors.HotPink
+                && result.Evidence[1]?.Accents is null && result.Hierarchies[1] == CaptionHierarchy.Body,
+                "Qualified patch lettering supplies a title accent, while the same measurable accent stays off body text.");
         }
-        finally { overlay.Close(); }
+        finally { overlay.Clear(); overlay.Close(); InpaintedArt.Clear(); }
     }
 
     private static void CheckLatePatchStyle()
@@ -191,6 +238,10 @@ internal static partial class Program
         var bounds = new Rectangle(0, 0, width, height);
         var region = new TextRegion("ABCD", bounds);
         var footprint = new System.Windows.Rect(10, 25, 220, 60);
+        var measuredGeometry = SourceStyleCache.MeasureRegionGeometry(pixels, width, height, bounds, bounds).Evidence;
+        Require(measuredGeometry is { LetterHeight: 48, Footprint: { } sourceFootprint }
+            && sourceFootprint == new System.Windows.Rect(18, 32, 186, 48) && sourceFootprint != footprint,
+            "Source pixels independently establish the late-patch geometry, rather than supplied style dimensions.");
         var evidence = new SourceStyleEvidence?[] { new(Foreground: Colors.Black, Outline: Colors.Red,
             LetterHeight: 48, NormalizedStroke: .2, Footprint: footprint, Vertical: false, RotationDeg: 3, Contrast: 1.7),
             new(LetterHeight: 20, NormalizedStroke: .1), new(LetterHeight: 20, NormalizedStroke: .1),
@@ -223,19 +274,20 @@ internal static partial class Program
                 && after.Profiles[0].Foreground == Colors.White,
                 "A proven late patch adds white paint and rematches the cached and retained black style.");
             Require(before.Evidence[0] is { Role: LetteringRole.Title, Footprint: { } beforeFootprint }
-                && beforeFootprint == footprint && after.Evidence[0] is { Role: LetteringRole.Title, Footprint: { } afterFootprint,
+                && beforeFootprint == measuredGeometry.Footprint && after.Evidence[0] is { Role: LetteringRole.Title, Footprint: { } afterFootprint,
                     LetterHeight: 48, Vertical: false, RotationDeg: 3, Contrast: 1.7 }
                 && afterFootprint == beforeFootprint && after.Evidence[0]!.RoleCue == before.Evidence[0]!.RoleCue
-                && before.Hierarchies[0] == CaptionHierarchy.Title && after.Hierarchies[0] == before.Hierarchies[0]
+                && before.Hierarchies[0] == CaptionHierarchy.Body && after.Hierarchies[0] == before.Hierarchies[0]
                 && after.Profiles[0].DisplayFit?.Footprint == before.Profiles[0].DisplayFit?.Footprint,
                 "Patch evidence leaves role, footprint, other dimensions and hierarchy unchanged after colour changes.");
-            var altered = after.Evidence.ToArray();
-            altered[0] = altered[0]! with { Outline = null };
+            // Optional style dimensions must not replace the independently fixed layout hierarchy.
+            var altered = evidence.ToArray();
+            altered[0] = after.Evidence[0]! with { Outline = null };
             Require(CaptionStyles.Hierarchies(altered)[0] == CaptionHierarchy.Shout,
-                "The changed outline would otherwise change the existing hierarchy.");
+                "Optional scale and stroke hints would suggest Shout if layout hierarchy were recomputed from style evidence.");
             CaptionStyles.ForPassages(profile, altered, new string?[4], targets, new[] { "Leelawadee UI" },
                 out var hierarchyNotes, hierarchies: before.Hierarchies);
-            Require(hierarchyNotes[0] == "hierarchy:title", "Matching retains the hierarchy decided before patch paint.");
+            Require(hierarchyNotes[0] == "body", "Matching retains the hierarchy decided before patch paint.");
             var band = after.Evidence[0]! with { Role = LetteringRole.Banner, RoleCue = "display-band",
                 GlyphOwnership = false, Outlines = new[] { new Stroke(Colors.Pink, .1) },
                 Effects = new[] { new Halo(Colors.White, 4, .5, 0, 0) } };

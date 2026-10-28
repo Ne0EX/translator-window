@@ -344,9 +344,9 @@
         "Heading",
         "Credit"
       ],
-      "minimumPixelSize": 22,
+      "minimumPixelSize": 21,
       "markHeightPerEm": 1.2269999980926514,
-      "strokeEm": 0.04561376546112093
+      "strokeEm": 0.04919524379615758
     },
     {
       "family": "Mitr",
@@ -663,12 +663,12 @@
     "irregularity": "clamp(stroke-width CV \u002B grouped glyph-height CV \u002B grouped baseline CV, 0, 1)"
   },
   "weightCalibration": {
-    "light": 0.04066371477740417,
-    "regular": 0.05356349417036939,
+    "light": 0.034851754013111275,
+    "regular": 0.05368931307882561,
     "bold": 0.08777362747428522,
-    "thinBelow": 0.03253097182192334,
-    "lightRegular": 0.04667001874249733,
-    "regularBold": 0.06856720924415001,
+    "thinBelow": 0.02788140321048902,
+    "lightRegular": 0.04325698478345605,
+    "regularBold": 0.06864769308236882,
     "blackAbove": 0.10971703434285651,
     "crossScriptFactor": 2.957009395793175,
     "japaneseProbe": "\u6625\u590F\u79CB\u51AC\u5C71\u5DDD\u8349\u6728\u5929\u5730\u81EA\u7136",
@@ -681,12 +681,12 @@
       {
         "family": "Yu Gothic UI",
         "weight": 300,
-        "strokeEm": 0.039730988110190026
+        "strokeEm": 0.03159247459882355
       },
       {
         "family": "Yu Gothic UI",
         "weight": 400,
-        "strokeEm": 0.06070988767870555
+        "strokeEm": 0.06083772757667481
       },
       {
         "family": "Yu Gothic UI",
@@ -696,12 +696,12 @@
       {
         "family": "Yu Mincho",
         "weight": 300,
-        "strokeEm": 0.04159644144461832
+        "strokeEm": 0.03811103342739901
       },
       {
         "family": "Yu Mincho",
         "weight": 400,
-        "strokeEm": 0.04641710066203323
+        "strokeEm": 0.0465408985809764
       },
       {
         "family": "Yu Mincho",

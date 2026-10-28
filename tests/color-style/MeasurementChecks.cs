@@ -109,6 +109,22 @@ internal static partial class Program
             if (missingBand.Labels[y * missingBand.Width + x] == 2 && (x - 18 + 54) % 54 >= 20)
                 missingBand.Labels[y * missingBand.Width + x] = 0;
         Require(Read(missingBand).Outlines is null, "An outline missing on more than 30% of each glyph perimeter remains Unknown.");
+        foreach (int missing in new[] { 1, 2 })
+        {
+            var partialRing = MeasurementRaster(outline: 3);
+            for (int i = 0; i < partialRing.Labels.Length; i++)
+                if (partialRing.Labels[i] == 2 && i % partialRing.Width < 18 + missing * 54 - 10) partialRing.Labels[i] = 0;
+            Require((Read(partialRing).Outlines is { Length: 1 }) == (missing == 1),
+                "A consistent ring must surround a strict majority of at least three glyph components.");
+        }
+        var mixedRing = MeasurementRaster(outline: 3);
+        PaintOwned(mixedRing, 2, (x, _) => x < 120 ? Colors.Blue : Colors.Red);
+        Require(Read(mixedRing).Outlines is null, "A multi-coloured ring cannot establish one outline colour.");
+        var invisibleRing = MeasurementRaster(outline: 3);
+        var sameGround = (byte[])invisibleRing.Pixels.Clone();
+        Require(SourceStyleMeasurements.Measure(invisibleRing.Pixels, invisibleRing.Width, invisibleRing.Height,
+                invisibleRing.Labels, clean: sameGround).Outlines is null,
+            "A ring identical to the cleaned artwork is not source outline evidence.");
         var glow = Read(MeasurementRaster(effect: "glow"));
         Require(glow.Effects is { Length: 1 } && glow.Effects[0].Dx == 0 && glow.Effects[0].Dy == 0,
             "A symmetric monotone halo is detected as glow.");
@@ -140,6 +156,12 @@ internal static partial class Program
         var tooFew = MeasurementRaster(glyphCount: 2);
         Require(Read(tooFew).Fill is null && Read(tooFew).Weight is null,
             "Two components cannot qualify three-glyph measurements.");
+        foreach (int width in new[] { 1, 2 })
+        {
+            var thin = Read(MeasurementRaster(stroke: width));
+            Require(thin.StrokeEm is null && thin.UnknownReasons!.Contains("weight:resolution"),
+                $"A {width}-pixel measured stroke abstains at the resolution limit.");
+        }
         var small = MeasurementRaster(stroke: 2);
         for (int glyph = 0; glyph < 4; glyph++) for (int y = 50; y < 62; y++) for (int x = 24 + glyph * 54; x < 36 + glyph * 54; x++)
         { int i = y * small.Width + x; small.Labels[i] = 1; SetMeasuredPixel(small.Pixels, i, Color.FromRgb(220, 35, 45)); }

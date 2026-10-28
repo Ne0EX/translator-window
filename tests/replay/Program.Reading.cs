@@ -152,7 +152,8 @@ internal static partial class Program
             .SequenceEqual(new double?[] { 18, 18, 18, 60 }), "The panel fixture needs three body controls and independently measured display glyphs.");
         var result = Replay(fixture, frame, reading: new ReadingSessionOptions(false, true));
         var caption = result.Items.Single(item => item.Kind == "caption" && item.RegionId == "display");
-        Require(result.Outcomes[3].CaptionBranch == "auto:display"
+        double bodySize = result.Items.Where(item => item.Kind == "caption" && item.RegionId != "display").Max(item => item.FontSize);
+        Require(result.Outcomes[3].MeasuredStyle?.Role == LetteringRole.Title && caption.FontSize >= bodySize * 1.5
             && caption.Bounds.X >= 603 && caption.Bounds.X + caption.Bounds.Width <= 760,
             $"Display lettering must shrink or reflow inside panel rules, got {caption.Bounds} at {caption.FontSize}: {result.Outcomes[3]}.");
         if (diagnostics is not null) WriteDiagnostics(diagnostics, fixture, frame, result, "reading-combinations");
@@ -186,8 +187,12 @@ internal static partial class Program
         Require(result.Outcomes.Single() is { CoverKind: "fallback-square", StyleEvidence: { } evidence }
             && evidence.Contains("cover-contrast") && caption.Foreground == "#FF000000" && caption.Outline != "#FF000000",
             $"Copied pale lettering on a white fallback must retain a dark fill and light outline, got {caption} / {result.Outcomes.Single()}.");
+        var baseResult = Replay(fixture, frame, observedRegions: new[] { region }, reading: new ReadingSessionOptions(false, false));
+        Require(baseResult.Outcomes.Single().CoverKind == "fallback-square"
+            && !(baseResult.Outcomes.Single().StyleEvidence?.Contains("cover-contrast") ?? false),
+            "Base lettering on the same fallback must not claim an automatic source-colour correction.");
         if (diagnostics is not null) WriteDiagnostics(diagnostics, fixture, frame, result, "reading-combinations");
-        Console.WriteLine("PASS reading-copied-cover: source glyph colour is contrasted against the drawn fallback.");
+        Console.WriteLine("PASS reading-copied-cover: source glyph colour is contrasted against the drawn fallback; base mode reports no automatic correction.");
     }
 
     private static void VerifyBaseContrast(string? diagnostics)

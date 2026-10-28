@@ -438,50 +438,83 @@ def check_title_accent_lines():
     import numpy as np
     import worker
 
+    title = 'まだ君を見上げてる'
     image = np.full((120, 160, 3), 255, np.uint8)
-    for left in (15, 45, 75, 105):
-        cv2.rectangle(image, (left, 12), (left+8, 42), (0, 0, 0), -1)
-    for left in (15, 40, 65, 90, 115):
-        cv2.rectangle(image, (left, 72), (left+8, 102), (0, 0, 0), -1)
-    region = {'x': 0, 'y': 0, 'width': 160, 'height': 120, 'vertical': False}
+    for top in (12, 72):
+        for left in (15, 45, 75, 105):
+            cv2.rectangle(image, (left, top), (left+8, top+30), (0, 0, 0), -1)
+    region = dict(x=0, y=0, width=160, height=120, vertical=False)
 
     class Recognizer:
+        def __init__(self, reads, mode='good'):
+            self.reads, self.mode, self.row = reads, mode, 0
         def recognize(self, crops):
-            assert len(crops) == 2
-            return ['まだ君を', '見上げてる']
+            assert len(crops) == len(self.reads)
+            return self.reads
+        def score_candidates(self, crop, options):
+            expected = ['まだ君を', '見上げてる'][self.row]
+            self.row += 1
+            if self.mode == 'invalid': return [None] * len(options)
+            if self.mode == 'ambiguous': return [-1.] * len(options)
+            return [-1. if option == expected else -2. for option in options]
 
-    lines = worker.title_accent_lines(image, region, 'まだ君を見上げてる', Recognizer())
+    lines = worker.title_accent_lines(image, region, title, Recognizer(['まだ君を', '見上げてる']))
     assert [line['text'] for line in lines] == ['まだ君を', '見上げてる'], lines
     assert lines[0]['bounds'][1] < 12 < 42 < sum((lines[0]['bounds'][1], lines[0]['bounds'][3]))
     assert lines[1]['bounds'][1] < 72 < 102 < sum((lines[1]['bounds'][1], lines[1]['bounds'][3]))
-    class WrongRecognizer:
-        def recognize(self, crops): return ['違う文章', '別の文章']
-    assert worker.title_accent_lines(image, region, 'まだ君を見上げてる', WrongRecognizer()) is None
-
-    class ScoredRecognizer:
-        def __init__(self, mode='good'):
-            self.row = 0
-            self.mode = mode
-        def recognize(self, crops): return ['まだ、と', '見つけてる']
-        def score_candidates(self, crop, options):
-            rows = [[-.85, -2.26, -1.16, -2.49, -2.97, -2.58, -.50],
-                    [-3.16, -2.30, -.26, -3.23, -4.02, -6.39, -.15]]
-            scores = rows[self.row][:]
-            self.row += 1
-            if self.mode == 'ambiguous' and self.row == 2: scores[0] = -.35
-            if self.mode == 'low' and self.row == 1: scores[2] = -1.30
-            if self.mode == 'invalid' and self.row == 2: scores[1] = None
-            assert len(scores) == len(options)
-            return scores
-
-    measured = worker.title_accent_lines(image, region, 'まだ君を見上げてる', ScoredRecognizer())
+    noisy = ['まだ、と', '見つけてる']
+    measured = worker.title_accent_lines(image, region, title, Recognizer(noisy))
     assert [line['text'] for line in measured] == ['まだ君を', '見上げてる'], measured
-    for mode in ('ambiguous', 'low', 'invalid'):
-        assert worker.title_accent_lines(image, region, 'まだ君を見上げてる', ScoredRecognizer(mode)) is None
-    assert worker.title_accent_lines(image, {**region, 'vertical': True}, 'まだ君を見上げてる', Recognizer()) is None
-    flat = np.full_like(image, 255)
-    assert worker.title_accent_lines(flat, region, 'まだ君を見上げてる', Recognizer()) is None
-    print('PASS: two-line title geometry requires separated dark strokes and independently matching row text.')
+    for mode in ('ambiguous', 'invalid'):
+        assert worker.title_accent_lines(image, region, title, Recognizer(noisy, mode)) is None
+    for reads in (['違う文章', '別の文章'], ['見上げてる', 'まだ君を']):
+        assert worker.title_accent_lines(image, region, title, Recognizer(reads)) is None
+    assert worker.title_accent_lines(np.full_like(image, 255), region, title, Recognizer([])) is None
+    assert worker.title_order_margin('abcd', 'aaaa') <= 0
+    assert worker.title_order_margin('abc', 'abcdef') == 0
+
+    # Synthetic rows cover both axes, either polarity and more than the former two-line special case.
+    alphabet = 'あいうえおかきくけこさしすせそた'
+    for count in (1, 2, 3, 4):
+        reads = [alphabet[n*len(alphabet)//count:(n+1)*len(alphabet)//count] for n in range(count)]
+        page = np.full((count*60, 160, 3), 255, np.uint8)
+        for row in range(count):
+            for left in (15, 45, 75, 105):
+                cv2.rectangle(page, (left, row*60+12), (left+8, row*60+42), (0, 0, 0), -1)
+        for vertical in (False, True):
+            source = cv2.rotate(page, cv2.ROTATE_90_CLOCKWISE) if vertical else page
+            # Right-to-left columns preserve the original top-to-bottom row order.
+            for source in (source, 255-source):
+                h, w = source.shape[:2]
+                r = dict(x=0, y=0, width=w, height=h, vertical=vertical)
+                found = worker.title_accent_lines(source, r, ''.join(reads), Recognizer(reads))
+                assert found is not None and [line['text'] for line in found] == reads, (count, vertical, found)
+                assert all(line['vertical'] == vertical for line in found)
+                starts = [line['bounds'][0 if vertical else 1] for line in found]
+                assert starts == sorted(starts, reverse=vertical), starts
+    # Thin bridges and heavy horizontal strokes form one glyph, not independent title rows.
+    for count in (1, 2, 3, 4):
+        page = np.full((count*70, 180, 3), 255, np.uint8)
+        for row in range(count):
+            top = row*70+10
+            for left in (15, 50, 85, 120):
+                page[top:top+41, left+4:left+6] = 0
+                for dy in (0, 12, 24, 36):
+                    page[top+dy:top+dy+5, left:left+24] = 0
+            # A tiny subtitle between large lines must not become another title line.
+            if row < count-1:
+                for left in range(20, 150, 5):
+                    page[top+50:top+53, left:left+2] = 0
+        for vertical in (False, True):
+            source = cv2.rotate(page, cv2.ROTATE_90_CLOCKWISE) if vertical else page
+            for source in (source, 255-source):
+                h, w = source.shape[:2]
+                r = dict(x=0, y=0, width=w, height=h, vertical=vertical)
+                parts = worker.title_line_parts(source, r)
+                assert len(parts) == count, (count, vertical, [box for _, box in parts])
+                for _, box in parts:
+                    assert box[2 if vertical else 3] >= 41, box
+    print('PASS: title lines support both axes/polarities; tied boundaries require finite, unique model evidence.')
 
 
 def check_title_verification():
@@ -496,105 +529,93 @@ def check_title_verification():
                dict(x=180, y=10, width=40, height=20),
                dict(x=240, y=10, width=40, height=20)]
     known = [{**regions[2], 'text': '既知の文字'}]
+    line_parts = [(image[:20, :80], [0, 0, 80, 20]), (image[:20, :80], [0, 40, 80, 20])]
 
     class Recognizer:
-        def recognize(self, crops):
-            return [beam, title, '本文です'][:len(crops)]
+        def __init__(self, reads=None): self.reads = reads or ['まだ君を', '見上げてる']
+        def recognize(self, crops): return self.reads
+        def score_candidates(self, crop, texts): return [-1.2 if text == title else -0.84 for text in texts]
 
-        def score_candidates(self, crop, texts):
-            return [-1.2 if text == title else -0.84 for text in texts]
-
-    class Detector:
-        def detect(self, *_args, **_kwargs):
-            return [region.copy() for region in regions]
-
-    recognizer = Recognizer()
-    page = {0: ['同じ領域よ'], 1: ['2026年04月12日', title], 2: ['別の題名よ']}
-    events = []
-    original_parts = worker.recognition_parts
-    def parts(image, region):
-        if region['x'] == 10:
-            return [(image[10:30, 10:90], (10, 10, 80, 20))]
-        return original_parts(image, region)
-    with patch.object(worker, 'split_chart_regions', side_effect=lambda _image, items: items), \
-            patch.object(worker, 'visual_regions', side_effect=lambda _image, items: items), \
-            patch.object(worker, 'recognition_parts', side_effect=parts), \
-            patch.object(worker, 'page_candidate_texts', return_value=page):
-        final = worker.process_image(image, 'ja', known, Detector(), lambda: recognizer, True,
-                                     lambda event: events.append(json.loads(json.dumps(event))))
-    chunks = [item for event in events[1:] for item in event['recognized']]
-    assert chunks[-1]['text'] == final['regions'][0]['text'] == title, chunks
-    assert chunks[-1]['titleSubstitution'] == final['regions'][0]['titleSubstitution'] == {
-        'from': beam, 'to': title, 'score': -1.2, 'beamScore': -0.84, 'source': 'page:1'}
-    assert chunks[-1]['recognitionScore'] == -0.84
-    assert chunks[-1]['accentLines'] == final['regions'][0]['accentLines'] == [
-        {'text': title, 'bounds': [0, 0, 80, 20], 'vertical': False}]
-    assert final['regions'][2]['text'] == '既知の文字' and final['reused'] == 1
-    assert 'titleSubstitution' not in final['regions'][2]
+    # A one-line logo needs consistent split reads on either writing axis.
+    for vertical in (False, True):
+        region = dict(regions[0], vertical=vertical)
+        assert not worker.unstable_recovered_title(image, region, title, Recognizer([title[:5], title[4:]]))
+        assert worker.unstable_recovered_title(image, region, title, Recognizer(['wrong', 'reads']))
+        assert worker.unstable_recovered_title(image, region, title, Recognizer([title]))
 
     source = [dict(regions[0], text=beam), regions[1], regions[2]]
     crop = [object()]
-    limits = worker.TITLE_SCORE_LIMITS
-    assert worker.verify_page_title(image, 0, source, {1: [title]}, crop, recognizer, limits)[0] is None
-    assert worker.verify_page_title(image, 0, source, {1: [title, '別の題名よ']}, crop, recognizer, limits)[0]['to'] == title
-    assert worker.verify_page_title(image, 0, source, {1: ['別の題名よ']}, crop, recognizer, limits, [title])[0]['source'] == 'context'
-    assert worker.verify_page_title(image, 0, source, {1: [title]}, crop * 2, recognizer, limits) == (None, None)
-    assert worker.verify_page_title(image, 0, source, {1: [title, 'まだ君を見下ろしてる']}, crop, recognizer, limits)[0] is None
-    class MissingRivalScore(Recognizer):
-        def score_candidates(self, crop, texts):
-            return [None if text == 'まだ君を見下ろしてる' else -1.2 if text == title else -0.84 for text in texts]
-    assert worker.verify_page_title(image, 0, source, {1: [title, 'まだ君を見下ろしてる']},
-                                    crop, MissingRivalScore(), limits)[0] is None
-    page_headings = ['青い空の海', '夏の日の花', '恋愛の物語', '赤い夕焼け', '星空の恋',
-                     '白い雪景色', '遠い国の声', '春の山道', '夢見る少女']
-    assert worker.verify_page_title(image, 0, source, {1: page_headings}, crop, recognizer,
-                                    limits, [title])[0]['source'] == 'context'
-    assert worker.verify_page_title(image, 0, source, {1: ['2026年04月12日', 'COMIC DAYS']}, crop, recognizer, limits)[0] is None
-    assert worker.verify_page_title(image, 0, source, {1: [title, '四月十二日']}, crop, recognizer, limits)[0] is None
-    assert worker.verify_page_title(image, 0, [dict(source[0], text='古事記事書子'), *source[1:]],
-                                    {1: [title]}, crop, recognizer, limits)[0] is None
-    class Confident(Recognizer):
-        def score_candidates(self, crop, texts):
-            return [-0.1] * len(texts)
-    s1 = [dict(source[0], text='恋愛ボンゴツなお嬢様が'), *source[1:]]
-    assert worker.verify_page_title(image, 0, s1, {1: ['お嬢の様子がおかしい']}, crop, Confident(), limits)[0] is None
-    low = [dict(source[0], text='古事記事書子'), *source[1:]]
-    assert worker.verify_page_title(image, 0, low, {1: [title, '別の題名よ']}, crop, recognizer, limits)[0] is None
-    original = {**regions[0], 'text': title, 'titleSubstitution': chunks[-1]['titleSubstitution'],
-                'recognitionScore': -0.84, 'accentLines': chunks[-1]['accentLines']}
+    with patch.object(worker, 'title_line_parts', return_value=line_parts):
+        verified, score = worker.verify_page_title(image, 0, source, {1: [title]}, crop, Recognizer())
+        assert verified['from'] == beam and verified['to'] == title
+        assert score == -.84 and verified['source'] == 'page:1'
+        assert worker.verify_page_title(image, 0, source, {}, crop, Recognizer(), [title])[0]['source'] == 'context'
+        for bad in ('あ', 'あい', 'あいう', '!?'):
+            assert worker.verify_page_title(image, 0, [dict(source[0], text=bad), *source[1:]],
+                                            {1: [title]}, crop, Recognizer()) == (None, None)
+        assert worker.verify_page_title(image, 0, source, {1: [title]}, crop*2, Recognizer()) == (None, None)
+        assert worker.verify_page_title(image, 0, source, {0: [title]}, crop, Recognizer()) == (None, None)
+        assert worker.verify_page_title(image, 0, source, {1: ['2026年04月12日', 'COMIC DAYS']}, crop, Recognizer()) == (None, None)
+        for reads in (['違う文章', '別の文章'], ['見上げてる', 'まだ君を']):
+            assert worker.verify_page_title(image, 0, source, {1: [title]}, crop, Recognizer(reads)) == (None, None)
+        with patch.object(worker, 'title_order_margin', return_value=1):
+            assert worker.verify_page_title(image, 0, source, {1: [title, '別の題名よ']}, crop, Recognizer()) == (None, None)
+        with patch.object(Recognizer, 'score_candidates', return_value=[float('nan'), -.84]):
+            assert worker.verify_page_title(image, 0, source, {1: [title]}, crop, Recognizer()) == (None, None)
+
+        class BatchRecognizer(Recognizer):
+            def recognize(self, crops):
+                return [beam, title, '本文です'] if len(crops) == 3 else super().recognize(crops)
+        class Detector:
+            def detect(self, *_args, **_kwargs): return [r.copy() for r in regions]
+        events = []
+        original_parts = worker.recognition_parts
+        def parts(page, region):
+            return [(page[10:30, 10:90], (10, 10, 80, 20))] if region['x'] == 10 else original_parts(page, region)
+        with patch.object(worker, 'split_chart_regions', side_effect=lambda _image, items: items), \
+                patch.object(worker, 'visual_regions', side_effect=lambda _image, items: items), \
+                patch.object(worker, 'recognition_parts', side_effect=parts), \
+                patch.object(worker, 'page_candidate_texts', return_value={1: [title]}):
+            final = worker.process_image(image, 'ja', known, Detector(), BatchRecognizer, True,
+                                         lambda event: events.append(json.loads(json.dumps(event))))
+    chunks = [item for event in events[1:] for item in event['recognized']]
+    assert chunks[-1]['text'] == final['regions'][0]['text'] == title, chunks
+    assert chunks[-1]['titleSubstitution'] == verified
+    assert chunks[-1]['accentLines'] == [{'text': title, 'bounds': [0, 0, 80, 20], 'vertical': False}]
+    assert final['regions'][2]['text'] == '既知の文字' and final['reused'] == 1
+    original = {**regions[0], 'text': title, 'titleSubstitution': verified,
+                'recognitionScore': -.84, 'accentLines': chunks[-1]['accentLines']}
     reused, count = worker.reconcile_known_regions([regions[0]], [original], 400, 300)
-    assert count == 1 and reused[0]['titleSubstitution'] == original['titleSubstitution'] and reused[0]['recognitionScore'] == -0.84
-    assert reused[0]['accentLines'] == original['accentLines']
+    assert count == 0 and 'text' not in reused[0]  # A prior heuristic substitution must be independently re-read.
+    plain = {key: value for key, value in original.items() if key != 'titleSubstitution'}
+    reused, count = worker.reconcile_known_regions([regions[0]], [plain], 400, 300)
+    assert count == 1 and reused[0]['accentLines'] == original['accentLines']
+    reused, count = worker.reconcile_known_regions([regions[0]], [{**plain, 'titleUnreadable': True}], 400, 300)
+    assert count == 0 and 'titleUnreadable' not in reused[0]
     for bad in [[{'text': title, 'bounds': [79, 0, 2, 20], 'vertical': False}],
                 [{'text': '別', 'bounds': [0, 0, 80, 20], 'vertical': False}]]:
         try:
             worker.accent_lines({**original, 'accentLines': bad})
             assert False, 'invalid accent evidence was accepted'
-        except ValueError:
-            pass
-    # Large body text on paper and punctuated speech over art must not be held as unreadable logos.
-    for text, art, score, expect_keep in [(beam, False, -0.84, False), ('怖いよ！', True, -0.84, False),
-                                          (beam, True, -0.84, True), ('古事記事書子', True, -0.55, False)]:
+        except ValueError: pass
+        try:
+            worker.reconcile_known_regions([regions[0]], [{**original, 'accentLines': bad}], 400, 300)
+            assert False, 'discarded title cache still requires metadata validation'
+        except ValueError: pass
+    # Failed title verification, including short SFX, remains ordinary recognized text.
+    for text in (beam, 'ドン', '怖いよ！'):
         class DisplayRecognizer(Recognizer):
-            def recognize(self, crops):
-                return [text, '本文です', '別の本文'][:len(crops)]
-            def score_candidates(self, crop, texts):
-                return [score] * len(texts)
-        def patch_need(_image, items):
-            for item in items:
-                item['needsPatch'] = art
-                item['letteringBounds'] = [item[k] for k in ('x', 'y', 'width', 'height')]
-        small_regions = [regions[0], dict(x=120, y=10, width=10, height=10),
-                         dict(x=180, y=10, width=10, height=10)]
+            def recognize(self, crops): return [text, '本文です', '別の本文'][:len(crops)]
+        small = [regions[0], dict(x=120, y=10, width=10, height=10), dict(x=180, y=10, width=10, height=10)]
         with patch.object(worker, 'split_chart_regions', side_effect=lambda _image, items: items), \
                 patch.object(worker, 'visual_regions', side_effect=lambda _image, items: items), \
-                patch.object(worker, 'classify_patch_need', side_effect=patch_need), \
                 patch.object(worker, 'page_candidate_texts', return_value={}):
             result = worker.process_image(image, 'ja', None,
-                type('Detector', (), {'detect': lambda self, *_args, **_kwargs: [r.copy() for r in small_regions]})(),
+                type('Detector', (), {'detect': lambda self, *_args, **_kwargs: [r.copy() for r in small]})(),
                 DisplayRecognizer)
-        assert result['regions'][0].get('titleUnreadable', False) == expect_keep, result
-    print('PASS: nearby heading verification is bounded, similarity-led and conservative, including reuse.')
+        assert result['regions'][0]['text'] == text and not result['regions'][0].get('titleUnreadable', False), result
+    print('PASS: independent title reads/order margin, short-beam floor, bounded candidates, progress/reuse and no SFX keep.')
+
 
 def check_joined_crops():
     import numpy as np

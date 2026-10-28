@@ -5,8 +5,6 @@ GPL-3.0; see LICENSE.comic-text-detector and README.md.
 """
 import argparse
 import base64
-from collections import Counter
-from difflib import SequenceMatcher
 from functools import partial
 import gc
 import hashlib
@@ -15,10 +13,12 @@ import mmap
 import os
 from pathlib import Path
 import queue
+import random
 import re
 import sys
 import threading
 import time
+import unicodedata
 
 import cv2
 import numpy as np
@@ -951,6 +951,9 @@ def reconcile_known_regions(regions, known, width, height, strip_scope=None, chr
         accent_lines(item)
         if type(item.get('stripOnly', False)) is not bool:
             raise ValueError('Invalid strip detection provenance.')
+        # Re-read cached decisions made by the old score/overlap title heuristic.
+        if item.get('titleUnreadable') or item.get('titleSubstitution') is not None:
+            continue
         core = (x, y, box_width, box_height)
         guard = (max(0, x - 8), max(0, y - 8),
                  min(width, x + box_width + 8) - max(0, x - 8),
@@ -1296,73 +1299,166 @@ def recognition_crops(image, region):
     return [crop for crop, _ in recognition_parts(image, region)]
 
 
-def title_accent_lines(image, region, title, recognizer):
-    """Recover two horizontal lines only when independent recognition aligns with the verified title."""
+def title_letters(text):
+    return ''.join(ch for ch in unicodedata.normalize('NFKC', text) if ch.isalnum())
+
+
+def title_edit_distance(left, right):
+    row = list(range(len(right) + 1))
+    for i, a in enumerate(left, 1):
+        next_row = [i]
+        for j, b in enumerate(right, 1):
+            next_row.append(min(next_row[-1] + 1, row[j] + 1, row[j-1] + (a != b)))
+        row = next_row
+    return row[-1]
+
+
+def title_order_margin(read, candidate):
+    """Ordered character support must beat all 31 deterministic shuffled controls."""
+    read, candidate = title_letters(read), title_letters(candidate)
+    def aligned(text):
+        row = [0] * (len(text) + 1)
+        for a in read:
+            next_row = [0]
+            for j, b in enumerate(text, 1):
+                next_row.append(row[j-1] + 1 if a == b else max(next_row[-1], row[j]))
+            row = next_row
+        return row[-1]
+    if min(len(read), len(candidate)) < 4:
+        return 0
+    ordered = aligned(candidate)
+    rng = random.Random(0)
+    controls = []
+    for _ in range(31):
+        shuffled = list(candidate)
+        rng.shuffle(shuffled)
+        controls.append(aligned(''.join(shuffled)))
+    # One character is the smallest possible margin; 31 controls bound empirical null rank to 1/32.
+    return ordered - max(controls)
+
+
+def title_line_parts(image, region):
+    """Find separated lettering rows/columns with data-derived luminance and projection thresholds."""
     x, y, width, height = (region[key] for key in ('x', 'y', 'width', 'height'))
-    if (region.get('vertical', False) or len(title) < 4 or len(title) > 24
-            or width < 32 or height < 32 or not .7 <= width / height <= 2
-            or 'recognitionPerspective' in region or 'recognitionAffine' in region):
-        return None
+    if 'recognitionPerspective' in region or 'recognitionAffine' in region:
+        return []
     crop = image[y:y+height, x:x+width]
-    dark = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB)[:, :, 0] < 40
-    projection = np.convolve(dark.sum(axis=1), np.ones(5) / 5, mode='same')
-    middle = int(np.argmin(projection[height//3:2*height//3])) + height//3
-    peaks = [int(np.argmax(projection[:middle])), int(np.argmax(projection[middle:])) + middle]
-    strengths = [projection[peak] for peak in peaks]
-    if min(strengths) < width * .08 or projection[middle] > min(strengths) * .2:
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    if not gray.size or np.ptp(gray) == 0:
+        return []
+    threshold, _ = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    border = np.r_[gray[0], gray[-1], gray[:, 0], gray[:, -1]]
+    ink = gray <= threshold if np.median(border) > threshold else gray > threshold
+    vertical = region.get('vertical', False)
+    _, _, components, _ = cv2.connectedComponentsWithStats(np.uint8(ink), 8)
+    components = components[1:]
+    if not len(components):
+        return []
+    extent = components[:, 2 if vertical else 3]
+    order = np.argsort(extent)
+    typical = extent[order[np.searchsorted(np.cumsum(components[order, 4]), components[:, 4].sum() / 2)]]
+    # Whole-component envelopes preserve thin glyph bridges; smaller caption lettering is a separate scale.
+    projection = np.zeros(width if vertical else height, dtype=np.float64)
+    for left, top, w, h, area in components:
+        start, length = (left, w) if vertical else (top, h)
+        if length >= typical / 2:
+            projection[start:start+length] += area
+    if not projection.max():
+        return []
+    projection8 = np.uint8(np.rint(projection * 255 / projection.max()))
+    _, active = cv2.threshold(projection8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    edges = np.flatnonzero(np.diff(np.r_[0, active.ravel() > 0, 0]))
+    merged = list(zip(edges[::2], edges[1::2]))
+    if not 1 <= len(merged) <= 16:
+        return []
+    if vertical:
+        merged.reverse()
+    parts = []
+    for start, stop in merged:
+        start, stop = max(0, int(start)-1), min(len(projection), int(stop)+1)
+        box = [start, 0, stop-start, height] if vertical else [0, start, width, stop-start]
+        left, top, w, h = box
+        parts.append((crop[top:top+h, left:left+w], box))
+    return parts
+
+
+def title_accent_lines(image, region, title, recognizer):
+    """Align any number of independently read rows/columns to the verified title."""
+    if not 4 <= len(title) <= 24:
         return None
-    ranges = []
-    for peak, strength, left, right in zip(peaks, strengths, (0, middle), (middle, height)):
-        threshold = max(3, strength * .2)
-        top, bottom = peak, peak + 1
-        while top > left and projection[top-1] >= threshold: top -= 1
-        while bottom < right and projection[bottom] >= threshold: bottom += 1
-        if bottom - top < 8 or width < 2 * (bottom - top): return None
-        ranges.append((top, bottom))
-    crops = prepare_recognition_images([crop[top:bottom] for top, bottom in ranges])
-    parts = recognizer.recognize(crops)
-    if len(parts) != 2 or any(not isinstance(part, str) or not part.strip() for part in parts):
+    parts = title_line_parts(image, region)
+    if not parts or len(parts) > len(title):
         return None
-    scored = []
-    for cut in range(2, len(title)-1):
-        candidate = (title[:cut], title[cut:])
-        scores = [SequenceMatcher(None, part.strip(), expected, autojunk=False).ratio()
-                  for part, expected in zip(parts, candidate)]
-        scored.append((sum(scores), min(scores), cut))
-    scored.sort(reverse=True)
-    if hasattr(recognizer, 'score_candidates'):
-        cuts = list(range(2, len(title)-1))
-        row_scores = []
-        for row, (crop, part) in enumerate(zip(crops, parts)):
-            options = [title[:cut] if row == 0 else title[cut:] for cut in cuts]
-            values = []
-            for offset in range(0, len(options), 8):
-                batch = options[offset:offset+8] + [part.strip()]
-                scores = recognizer.score_candidates(crop, batch)
-                if len(scores) != len(batch) or any(
-                        not isinstance(score, (int, float, np.floating)) or not np.isfinite(score)
-                        for score in scores):
-                    return None
-                values.extend((float(score), float(scores[-1])) for score in scores[:-1])
-            row_scores.append(values)
-        ranked = sorted(((row_scores[0][i][0] + row_scores[1][i][0], cut, i)
-                         for i, cut in enumerate(cuts)), reverse=True)
-        if len(ranked) < 2 or ranked[0][0] - ranked[1][0] < .5:
+    crops = prepare_recognition_images([crop for crop, _ in parts])
+    reads = recognizer.recognize(crops)
+    if (not isinstance(reads, (list, tuple)) or len(reads) != len(parts)
+            or any(not isinstance(read, str) or not read.strip() for read in reads)
+            or title_order_margin(''.join(reads), title) <= 0):
+        return None
+    # Retain a third path to detect ambiguity beyond a single uncertain boundary.
+    paths = {0: [(0, [])]}
+    for row, read in enumerate(reads):
+        next_paths = {}
+        for start, choices in paths.items():
+            for stop in range(start+1, len(title)-(len(reads)-row-1)+1):
+                cost = title_edit_distance(title_letters(read), title_letters(title[start:stop]))
+                entries = next_paths.setdefault(stop, [])
+                entries.extend((score+cost, cuts+[stop]) for score, cuts in choices)
+                entries.sort(key=lambda entry: entry[0])
+                del entries[3:]
+        paths = next_paths
+    ranked = paths.get(len(title), [])
+    if not ranked:
+        return None
+    if len(ranked) > 1 and ranked[0][0] == ranked[1][0]:
+        if not hasattr(recognizer, 'score_candidates') or len(ranked) > 2 and ranked[0][0] == ranked[2][0]:
             return None
-        _, cut, index = ranked[0]
-        # A strong relative split must also resemble both independently recognized rows.
-        if any(SequenceMatcher(None, part.strip(), expected, autojunk=False).ratio() < .5
-               for part, expected in zip(parts, (title[:cut], title[cut:]))):
+        # Only a two-way boundary ambiguity is scored; independent read/order evidence is already required.
+        alternatives = [[0] + entry[1] for entry in ranked[:2]]
+        totals = [0., 0.]
+        for row, crop in enumerate(crops):
+            options = [title[cuts[row]:cuts[row+1]] for cuts in alternatives]
+            values = recognizer.score_candidates(crop, options)
+            if (not isinstance(values, (list, tuple, np.ndarray)) or len(values) != 2
+                    or any(not isinstance(value, (int, float, np.floating)) or not np.isfinite(value)
+                           for value in values)):
+                return None
+            totals = [total + float(value) for total, value in zip(totals, values)]
+        if totals[0] == totals[1]:
             return None
-        if any(score < -1.25 or score < beam - .8
-               for score, beam in (row_scores[row][index] for row in range(2))):
-            return None
-    else:
-        if not scored or scored[0][1] < .6 or len(scored) > 1 and scored[0][0] - scored[1][0] < .1:
-            return None
-        cut = scored[0][2]
-    return [{'text': text, 'bounds': [0, top, width, bottom-top], 'vertical': False}
-            for text, (top, bottom) in zip((title[:cut], title[cut:]), ranges)]
+        if totals[1] > totals[0]:
+            ranked[0] = ranked[1]
+    cuts = [0] + ranked[0][1]
+    return [{'text': title[start:stop], 'bounds': box, 'vertical': region.get('vertical', False)}
+            for start, stop, (_, box) in zip(cuts, cuts[1:], parts)]
+
+
+def unstable_recovered_title(image, region, beam, recognizer):
+    """Confirm a single line against overlapping reads, tolerating one seam edit."""
+    x, y, width, height = (region[key] for key in ('x', 'y', 'width', 'height'))
+    vertical = region.get('vertical', False)
+    length = height if vertical else width
+    if length < 2:
+        return True
+    midpoint, margin = length // 2, max(1, length // 10)
+    crop = image[y:y+height, x:x+width]
+    parts = ([crop[:midpoint+margin, :], crop[midpoint-margin:, :]] if vertical else
+             [crop[:, :midpoint+margin], crop[:, midpoint-margin:]])
+    try:
+        texts = recognizer.recognize(prepare_recognition_images(parts))
+    except Exception as error:
+        print(f'Split title recognition unavailable: {error}', file=sys.stderr, flush=True)
+        return True
+    if (not isinstance(texts, (list, tuple)) or len(texts) != 2
+            or any(not isinstance(text, str) or not text.strip() for text in texts)):
+        return True
+    original, first, second = title_letters(beam), title_letters(texts[0]), title_letters(texts[1])
+    if not original or not first or not second:
+        return True
+    # Existing split-read contract: one seam edit and no more than one edit per eight characters.
+    return not any(title_edit_distance(first + second[n:], original) / max(len(first + second[n:]), len(original)) <= 1 / 8
+                   for n in range(min(len(first), len(second)) + 1)
+                   if n == 0 or title_edit_distance(first[-n:], second[:n]) <= 1)
 
 
 def column_gaps(ink, axis=0):
@@ -2082,21 +2178,17 @@ def page_candidate_texts(image, regions, recognizer):
     return candidates
 
 
-# shortcut: low-confidence cutoff is provisional; calibrate on independently labelled display crops.
-TITLE_SCORE_LIMITS = (0.35, 0.15, -0.7)
-
-
-def verify_page_title(image, index, regions, candidates, crops, recognizer, limits, title_candidates=()):
-    """Rank nearby heading text by beam similarity, with crop score only breaking ties."""
+def verify_page_title(image, index, regions, candidates, crops, recognizer, title_candidates=()):
+    """A page/context read and an independent logo read must agree beyond shuffled order."""
     region = regions[index]
     beam = region.get('text', '')
-    if len(crops) != 1 or not 2 <= len(beam) <= 24:
+    if len(crops) != 1 or not 4 <= len(title_letters(beam)) <= 24:
         return None, None
     options, sources = [], {}
     def add(text, source):
         japanese = sum('\u3040' <= ch <= '\u30ff' or '\u3400' <= ch <= '\u9fff'
                        or '\uff66' <= ch <= '\uff9d' for ch in text)
-        if (2 <= len(text) <= 24 and japanese > len(text) / 2
+        if (4 <= len(text) <= 24 and japanese > len(text) / 2
                 and sum(ch.isdigit() for ch in text) < len(text) / 4
                 and re.fullmatch(r'[\d０-９一二三四五六七八九十年月日月火水木金土曜週時分・/\-\s]+', text) is None
                 and text != beam and text not in options):
@@ -2107,7 +2199,6 @@ def verify_page_title(image, index, regions, candidates, crops, recognizer, limi
         dx = max(region['x'] - other['x'] - other['width'], other['x'] - region['x'] - region['width'], 0)
         dy = max(region['y'] - other['y'] - other['height'], other['y'] - region['y'] - region['height'], 0)
         return dx * dx + dy * dy, source
-
     for source in sorted(candidates, key=distance):
         if source == index or distance(source)[0] > (2 * max(region['width'], region['height'])) ** 2:
             continue
@@ -2115,31 +2206,28 @@ def verify_page_title(image, index, regions, candidates, crops, recognizer, limi
             add(text, f'page:{source}')
     for text in title_candidates:
         add(text, 'context')
-    def similarity(text):
-        overlap = sum((Counter(beam) & Counter(text)).values()) / min(len(beam), len(text))
-        return overlap, SequenceMatcher(None, beam, text, autojunk=False).ratio()
-
-    # The model scores at most eight candidates; retain the strongest across all sources.
-    options = sorted(options, key=similarity, reverse=True)[:8]
-    scores = recognizer.score_candidates(crops[0], options + [beam])
-    def valid(score):
-        return isinstance(score, (int, float, np.floating)) and np.isfinite(score)
-
-    if len(scores) != len(options) + 1 or not valid(scores[-1]):
+    if not options:
         return None, None
-    beam_score = float(scores[-1])
-    if beam_score > limits[2]:
-        return None, beam_score
-    ranking = sorted(((similarity(text), float(score) if valid(score) else float('-inf'), text)
-                      for score, text in zip(scores[:-1], options)), reverse=True)
-    if len(ranking) < 2:
-        return None, beam_score
-    (overlap, edit), score, text = ranking[0]
-    runner = ranking[1][0][0]
-    minimum, margin, _ = limits
-    if (not valid(score) or not .6 * len(beam) <= len(text) <= 1.4 * len(beam) or overlap < minimum
-            or overlap - runner < margin):
-        return None, beam_score
+    parts = title_line_parts(image, region)
+    if not parts:
+        return None, None
+    reads = recognizer.recognize(prepare_recognition_images([crop for crop, _ in parts]))
+    if (not isinstance(reads, (list, tuple)) or len(reads) != len(parts)
+            or any(not isinstance(read, str) or not read.strip() for read in reads)):
+        return None, None
+    read = ''.join(reads)
+    ranking = sorted(((title_order_margin(read, text), text) for text in options), reverse=True)
+    margin, text = ranking[0]
+    if margin <= 0 or len(ranking) > 1 and margin == ranking[1][0]:
+        return None, None
+    # A single unsplit logo needs the later split-read consistency check; page text is the other read.
+    if len(parts) == 1 and unstable_recovered_title(image, region, read, recognizer):
+        return None, None
+    scores = recognizer.score_candidates(crops[0], [text, beam])
+    if (not isinstance(scores, (list, tuple, np.ndarray)) or len(scores) != 2
+            or any(not isinstance(score, (int, float, np.floating)) or not np.isfinite(score) for score in scores)):
+        return None, None
+    score, beam_score = map(float, scores)
     return {'from': beam, 'to': text, 'score': score, 'beamScore': beam_score,
             'source': sources[text]}, beam_score
 
@@ -2611,8 +2699,7 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
         recognizer = get_recognizer()
         line_parts = [recognition_parts(image, region) for _, region in pending]
         crops = [prepare_recognition_images([crop for crop, _ in group]) for group in line_parts]
-        verify_titles = (TITLE_SCORE_LIMITS is not None and hasattr(recognizer, 'score_candidates')
-                         and len(regions) <= 128)
+        verify_titles = hasattr(recognizer, 'score_candidates') and len(regions) <= 128
         heights = [min(region['width'], region['height']) for region in regions]
         median_height = float(np.median(heights)) if heights else 0
         held = []
@@ -2679,7 +2766,7 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
                 if stop is not None and stop.is_set():
                     raise Cancelled()
                 substitution, score = verify_page_title(image, index, regions, candidates, group, recognizer,
-                                                        TITLE_SCORE_LIMITS, title_candidates)
+                                                        title_candidates)
                 if substitution is not None:
                     region['text'] = item['text'] = substitution['to']
                     region['titleSubstitution'] = item['titleSubstitution'] = substitution
@@ -2694,11 +2781,6 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
                             region['accentLines'] = item['accentLines'] = lines
                 if score is not None:
                     region['recognitionScore'] = item['recognitionScore'] = score
-                    # shortcut: display geometry cannot prove a logo; calibrate keep decisions on labelled pages.
-                    display = (region.get('needsPatch') and min(region['width'], region['height']) >= 3 * median_height
-                               and len(item['text']) <= 12 and not re.search(r'[。！？!?、,]', item['text']))
-                    if substitution is None and score < TITLE_SCORE_LIMITS[2] and display:
-                        region['titleUnreadable'] = item['titleUnreadable'] = True
             if progress:
                 for offset in range(0, len(held), 8):
                     emit({'recognized': [item for _, _, _, item in held[offset:offset + 8]]})

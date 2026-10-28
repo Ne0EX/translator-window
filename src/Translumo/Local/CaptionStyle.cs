@@ -144,7 +144,7 @@ public static class CaptionStyles
         if (!style.AutoStyling) return style;
         var matched = matchFaces ? ThaiFaceMatcher.Match(style, evidence, targetText, scale, fallbackBounds) : null;
         var category = evidence?.FontCategory ?? (hierarchy == CaptionHierarchy.Shout ? ThaiTypefaceCategory.Heavy : ThaiTypefaceCategory.Regular);
-        bool rich = evidence?.Role is LetteringRole.Title or LetteringRole.Banner or LetteringRole.Heading or LetteringRole.Credit;
+        bool rich = evidence?.Role is LetteringRole.Display or LetteringRole.Title or LetteringRole.Banner or LetteringRole.Heading or LetteringRole.Credit;
         if (matched is not null && rich && evidence?.StrokeEm is not null) return matched;
         if (matched is not null && rich && hierarchy != CaptionHierarchy.Shout
             && (matched.Match?.AbstainReason is null || category == ThaiTypefaceCategory.Regular)) return matched;
@@ -212,9 +212,11 @@ public static class CaptionStyles
         return selected;
     }
 
-    internal static CaptionStyleProfile OnCover(CaptionStyleProfile selected, Color background, bool patchEvidence = false)
+    internal static CaptionStyleProfile OnCover(CaptionStyleProfile selected, Color background, bool patchEvidence = false, double backgroundUnevenness = 0)
     {
         if (!selected.AutoStyling || !selected.SourceForegroundQualified || selected.ForegroundExplicit) return selected;
+        if (selected.Effect == CaptionEffect.None && selected.Paint is null)
+            return OnBackground(selected, background);
         static double Luma(Color c) => .299 * c.R + .587 * c.G + .114 * c.B;
         bool vanishes = Math.Abs(Luma(selected.Foreground) - Luma(background)) < 60
             || selected.Gradient is { } gradient && (Math.Abs(Luma(gradient.Top) - Luma(background)) < 60
@@ -222,21 +224,35 @@ public static class CaptionStyles
             || selected.Paint is { } rich && (Math.Abs(Luma(rich.Start) - Luma(background)) < 60
                 || rich.Middle is { } middle && Math.Abs(Luma(middle) - Luma(background)) < 60
                 || rich.End is { } end && Math.Abs(Luma(end) - Luma(background)) < 60);
+        if (selected.Paint is { Inner: { Width: > 0, Color.A: 255 } edge } patchPaint
+            && Math.Abs(Luma(edge.Color) - Luma(patchPaint.Start)) >= 60
+            && (patchPaint.Middle is null || Math.Abs(Luma(edge.Color) - Luma(patchPaint.Middle.Value)) >= 60)
+            && (patchPaint.End is null || Math.Abs(Luma(edge.Color) - Luma(patchPaint.End.Value)) >= 60)
+            && (patchPaint.Middle is null || (Luma(patchPaint.Start) < Luma(edge.Color)) == (Luma(patchPaint.Middle.Value) < Luma(edge.Color)))
+            && (patchPaint.End is null || (Luma(patchPaint.Start) < Luma(edge.Color)) == (Luma(patchPaint.End.Value) < Luma(edge.Color))))
+        {
+            // Add a guard only where the same local ground can obscure both the core and its ring.
+            bool FadeTogether(Color fill)
+            {
+                double low = Math.Max(Luma(fill), Luma(edge.Color)) - 60;
+                double high = Math.Min(Luma(fill), Luma(edge.Color)) + 60;
+                double spread = Math.Max(0, backgroundUnevenness);
+                return low < high && low < Luma(background) + spread && high > Luma(background) - spread;
+            }
+            if (!FadeTogether(patchPaint.Start) && !(patchPaint.Middle is { } center && FadeTogether(center))
+                && !(patchPaint.End is { } endColor && FadeTogether(endColor))) return selected;
+            if (patchPaint.Outer is { Width: > 0, Color.A: 255 } outside
+                && Math.Abs(Luma(outside.Color) - Luma(edge.Color)) >= 60
+                && Math.Abs(Luma(outside.Color) - Luma(background)) >= 60) return selected;
+            if (!selected.EffectExplicit && patchPaint.Outer is null)
+            {
+                var guard = Luma(edge.Color) <= 195 && Luma(background) <= 195 ? Colors.White : Colors.Black;
+                if (Math.Abs(Luma(guard) - Luma(edge.Color)) >= 60 && Math.Abs(Luma(guard) - Luma(background)) >= 60)
+                    return selected with { Paint = patchPaint with { Outer = new Stroke(guard, edge.Width) } };
+            }
+        }
         if (vanishes)
         {
-            if (patchEvidence && selected.Paint is { Inner: { } edge } patchPaint && edge.Width >= .04 && edge.Color.A >= 224
-                && Math.Abs(Luma(edge.Color) - Luma(patchPaint.Start)) >= 60
-                && (patchPaint.Middle is null || Math.Abs(Luma(edge.Color) - Luma(patchPaint.Middle.Value)) >= 60)
-                && (patchPaint.End is null || Math.Abs(Luma(edge.Color) - Luma(patchPaint.End.Value)) >= 60))
-            {
-                if (Math.Abs(Luma(edge.Color) - Luma(background)) >= 60) return selected;
-                if (!selected.EffectExplicit && patchPaint.Outer is null)
-                {
-                    var guard = Luma(edge.Color) <= 195 && Luma(background) <= 195 ? Colors.White : Colors.Black;
-                    if (Math.Abs(Luma(guard) - Luma(edge.Color)) >= 60 && Math.Abs(Luma(guard) - Luma(background)) >= 60)
-                        return selected with { Paint = patchPaint with { Outer = new Stroke(guard, .07) } };
-                }
-            }
             var ink = Contrast(background);
             return selected with { Foreground = ink, Gradient = null,
                 Paint = selected.Paint is { } paint ? paint with { Start = ink, Middle = null, End = null } : null,
@@ -270,4 +286,6 @@ internal sealed record PreparedCaptionStyles(SourceStyleEvidence?[] Evidence, Ca
 {
     internal bool PendingInpaint { get; init; }
     internal IReadOnlyList<EmphasisSpan>?[]? Emphasis { get; init; }
+    internal CaptionStyleProfile[]? LayoutProfiles { get; init; }
+    internal DisplayFit?[]? AbstainedDisplayFits { get; init; }
 }

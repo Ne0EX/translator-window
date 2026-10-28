@@ -32,15 +32,19 @@ internal static partial class Program
             int at = (y * width + x) * 4;
             pixels[at] = pixels[at + 1] = pixels[at + 2] = shade; pixels[at + 3] = 255;
         }
-        foreach (var region in regions) for (int glyph = 0; glyph < 3; glyph++)
+        for (int region = 0; region < regions.Length; region++) for (int glyph = 0; glyph < 2; glyph++)
         {
-            var bounds = region.Bounds; int top = bounds.Top + glyph * (bounds.Height / 3) + 3;
-            for (int y = top; y < Math.Min(top + 14, bounds.Bottom); y++)
+            var bounds = regions[region].Bounds;
+            int top = bounds.Top + glyph * (bounds.Height / 2) + 3;
+            for (int y = top; y < top + (region == 0 ? 30 : 20); y++)
                 for (int x = bounds.Left + 5; x < bounds.Right - 5; x++)
                 { int at = (y * width + x) * 4; pixels[at] = pixels[at + 1] = pixels[at + 2] = 0; }
         }
-        Require(SourceStyleCache.MeasureHeadingContext(pixels, width, height, regions, 0, evidence[0]!, 20).Heading,
-            "The framed cue is present before container qualification.");
+        var measured = regions.Select(region => SourceStyleCache.MeasureRegionGeometry(pixels, width, height,
+            region.Bounds, region.Bounds).Evidence).ToArray();
+        Require(measured.Select(value => value.LetterHeight).SequenceEqual(new double?[] { 30, 20, 20, 20 })
+            && SourceStyleCache.MeasureHeadingContext(pixels, width, height, regions, 0, measured[0], 20).Heading,
+            "The actual glyphs establish 30/20px geometry and a framed cue before container qualification.");
         var frame = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, pixels, width * 4);
         frame.Freeze();
         var overlay = new SubtitleOverlay { Opacity = 0, ShowActivated = false };
@@ -48,10 +52,14 @@ internal static partial class Program
         try
         {
             var actual = overlay.PrepareCaptionStylesAsync(frame, regions, targets, evidence, profile, default).GetAwaiter().GetResult();
-            var baseline = reference.PrepareCaptionStylesAsync(null, regions, targets, evidence, profile, default).GetAwaiter().GetResult();
-            Require(overlay.StyleRoleContainerChecks > 0 && actual.Evidence[0]?.Role == LetteringRole.Display
-                && actual.Hierarchies[0] == baseline.Hierarchies[0] && actual.Profiles[0] == baseline.Profiles[0],
-                "An unqualified container keeps the pre-context role treatment and profile.");
+            var baseline = reference.PrepareCaptionStylesAsync(frame, regions, targets,
+                new SourceStyleEvidence?[regions.Length], profile with { AutoStyling = false }, default).GetAwaiter().GetResult();
+            Require(overlay.StyleRoleContainerChecks > 0 && reference.StyleRoleContainerChecks > 0
+                && actual.Evidence[0]?.Role is not (LetteringRole.Heading or LetteringRole.Title or LetteringRole.Banner or LetteringRole.Credit)
+                && actual.Profiles[0].DisplayFit is null && baseline.Profiles[0].DisplayFit is null
+                && actual.Hierarchies.SequenceEqual(baseline.Hierarchies)
+                && actual.LayoutProfiles!.SequenceEqual(baseline.LayoutProfiles!),
+                "An unqualified container abstains from rich roles and keeps the same placement profiles with styling on or off.");
             (double Size, double X, double Y, double Width, double Height) Render(SubtitleOverlay layer, PreparedCaptionStyles prepared)
             {
                 layer.RenderPrepared(new Rectangle(0, 0, width, height), regions, targets, SubtitleStyle.Overwrite,
@@ -62,7 +70,7 @@ internal static partial class Program
                 return (((TextBlock)caption.Child).FontSize, Canvas.GetLeft(caption), Canvas.GetTop(caption), caption.Width, caption.Height);
             }
             Require(Render(overlay, actual) == Render(reference, baseline),
-                "An uncertain framed cue preserves the pre-context caption font size and bounds.");
+                "An uncertain framed cue preserves caption font size and bounds when optional style evidence is absent.");
             var chapter = (TextRegion[])regions.Clone();
             chapter[0] = chapter[0] with { Text = "\u7b2c1\u8a71" };
             var confirmed = overlay.PrepareCaptionStylesAsync(frame, chapter, targets, evidence, profile, default).GetAwaiter().GetResult();

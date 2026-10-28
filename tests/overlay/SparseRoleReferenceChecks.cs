@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Linq;
 using System.Reflection;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -76,12 +77,16 @@ internal static partial class Program
                         x < regions[region].Bounds.Left + 10 + glyph * (region == 0 ? 80 : 35) + (region == 0 ? 20 : 8); x++)
                     { int at = (y * width + x) * 4; pixels[at] = pixels[at + 1] = pixels[at + 2] = 0; }
         }
+        Require(regions.Select(region => SourceStyleCache.MeasureRegionGeometry(pixels, width, height,
+            region.Bounds, region.Bounds).Evidence.LetterHeight).SequenceEqual(heights.Select(value => (double?)value)),
+            "The source pixels independently establish 60/18/20/22px glyphs before page-role preparation.");
         var frame = BitmapSource.Create(width, height, 144, 144, PixelFormats.Bgra32, null, pixels, width * 4);
         frame.Freeze();
         var targets = new[] { "คำใหญ่", "คำ", "คำ", "คำ" };
         var profile = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto), new[] { "Leelawadee UI" })
             with { AutoStyling = true };
         var overlay = new SubtitleOverlay { Opacity = 0, ShowActivated = false };
+        var reference = new SubtitleOverlay { Opacity = 0, ShowActivated = false };
         int BodyPixels()
         {
             var preparation = typeof(SubtitleOverlay).GetField("stylePreparation", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(overlay)!;
@@ -95,10 +100,10 @@ internal static partial class Program
             Require(prepared.Profiles[0].DisplayFit is { BodySize: 19.5 },
                 "18/20/22px plain-white body glyphs at 144 DPI calibrate 13 DIP = 19.5 capture pixels; the 60px display is excluded.");
             for (int i = 1; i < regions.Length; i++)
-                Require(prepared.Evidence[i]?.LetterHeight == heights[i]
-                    && prepared.Evidence[i] is { Role: LetteringRole.Body, Footprint: null, ScaleIsEstimate: false }
-                    && prepared.Hierarchies[i] == CaptionHierarchy.Body,
-                    "Independent body-floor calibration preserves each original body evidence and hierarchy.");
+                Require(prepared.Evidence[i] is not null
+                    && prepared.Evidence[i]?.Role is not (LetteringRole.Title or LetteringRole.Banner or LetteringRole.Heading or LetteringRole.Credit)
+                    && prepared.Hierarchies[i] == CaptionHierarchy.Body && prepared.Profiles[i].DisplayFit is null,
+                    "Independent body-floor calibration leaves ordinary body captions outside rich display fitting.");
             int pixelsCold = BodyPixels();
             Require(pixelsCold is > 0 and <= SourceStyleCache.MaxFramePixels
                 && overlay.StyleMatchingThreadId != Environment.CurrentManagedThreadId && cold.ElapsedMilliseconds < 3000,
@@ -109,8 +114,14 @@ internal static partial class Program
             Require(BodyPixels() == pixelsCold && again.Profiles[0].DisplayFit is { BodySize: 19.5 }
                 && reused.ElapsedMilliseconds < 300,
                 $"A repeated callback reuses body measurements without added pixels within 300ms; got {reused.Elapsed.TotalMilliseconds:F1}ms.");
+            var unstyled = reference.PrepareCaptionStylesAsync(frame, regions, targets,
+                new SourceStyleEvidence?[regions.Length], profile with { AutoStyling = false }, default).GetAwaiter().GetResult();
+            Require(unstyled.Profiles[0].DisplayFit is { BodySize: 19.5 }
+                && prepared.Hierarchies.SequenceEqual(unstyled.Hierarchies)
+                && prepared.LayoutProfiles!.SequenceEqual(unstyled.LayoutProfiles!),
+                "The independently calibrated body reference and placement profiles are identical with source styling on or off.");
             Console.WriteLine($"body-reference: literalCapturePx=19.5 sampledPixels={pixelsCold} coldMs={cold.Elapsed.TotalMilliseconds:F1} reusedMs={reused.Elapsed.TotalMilliseconds:F1}");
         }
-        finally { overlay.Close(); }
+        finally { overlay.Close(); reference.Close(); }
     }
 }

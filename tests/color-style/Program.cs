@@ -31,6 +31,7 @@ internal static partial class Program
             if (args.Contains("--check-region-geometry")) { CheckRegionGeometry(); return; }
             if (args.Length == 2 && args[0] == "--probe-source-box") { SourceBoxProbe.Run(args[1]); return; }
             if (args.Length == 2 && args[0] == "--write-face-vectors") { FaceVectorChecks.Write(args[1]); return; }
+            if (args.Contains("--calibrate-line-weight")) { LineWeightCalibration.Run(); return; }
             ThaiFontChecks.Run();
             if (args.Contains("--check-fonts")) return;
             CheckDisplayFit();
@@ -41,6 +42,8 @@ internal static partial class Program
             CheckAccentMeasurements();
             CheckMeasurementTerminalsAndEffects();
             CheckJapaneseMeasurementMatrix();
+            JapaneseLineChecks.Run();
+            LineWeightGeometryChecks.Run();
             CheckMeasureCacheAndRoles();
             if (args.Contains("--check-measure")) { CheckSourceStyleEvidence(); return; }
             if (args.Length == 2 && args[0] == "--saved-covers") { CheckSavedCovers(args[1]); return; }
