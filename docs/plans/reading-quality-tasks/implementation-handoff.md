@@ -4,7 +4,75 @@ Updated 2026-10-26, Asia/Bangkok. The current checkpoint below takes precedence 
 
 QA practice is now indexed in [Reading QA practice](../../agents/reading-qa/README.md): workflow, replay/CLI commands, live recording, evidence, specialist grading and delegation. Use that guide for procedure and this handoff for current status and user decisions.
 
-## Current checkpoint (2026-10-26): T18 implemented on `implement/t18`
+## Current checkpoint (2026-10-29): T19/T20 auto-styling on `implement/t20-surgical`
+
+Start from branch `implement/t20-surgical` at `82d1cb7` (worktree `.cache/implement-spec/t20-surgical`). It contains
+T18, the reliability, reveal and layout work, T19, and the generalized T20 auto-styling. Nothing is merged into
+`implement/reading-product` or pushed. The merge is the user's decision.
+
+### What the user accepted and asked for
+- **Look.** The user accepted the pass-23 look: S1 banners with yellow fill and pink outline, the Tameshiyo title white
+  on magenta, and the Comic Days logo in thin Regular with คุณ in pink. `82d1cb7` reproduces it with general rules.
+- **Auto-styling** is an isolated stage: clean, then lettering = source minus cleaned, then weight and colours, then
+  paint. It sets only face, weight and paint, never layout; layout is identical with styling on and off. Specs:
+  `docs/plans/reading-quality-tasks/T19.md`, `T20.md`.
+- **Model quality is a trade-off.** Never put Claude-made Thai in place of model output. Vocabulary is allowed only for
+  general Thai usage. The series sheets were removed.
+- **Blind test.** The user runs a 10-manga blind test before launch, so avoid exemplar-fitted thresholds. Prefer
+  abstaining to the default.
+- **Generative styling** (titles that mix art and lettering, such as Wistoria) is a separate scope that uses an image
+  model. The PoC worked. It needs the user's decision on API, cost and privacy. Until then the Wistoria title stays
+  Japanese.
+- **Verification.** Use the `verify-tsuzuki` skill (`.agents/skills/verify-tsuzuki/`, linked into `.claude/skills`)
+  before calling work done.
+
+### State at 82d1cb7
+- check-all 21/21. Exemplars match the accepted look. 13 saved views pass, with no regression on matching inputs.
+- Speed on saved-page replays, time to all captions: Tameshiyo 8.3 / 18.0 -> 7.3 / 11.0 s; Comic Days 27.9 / 18.6 ->
+  14.0 / 11.3 s. The first caption is unchanged (live median 6.7 s).
+- **Fixed since the last live run:**
+  - captions drawn at (0,0) over the browser tabs;
+  - a final-render budget failure that blanked a page (Tameshiyo page 8);
+  - the 18.6 s wait after a page turn;
+  - the late-turn restore flash;
+  - the cleaning ghost in paper covers;
+  - a caption growing onto artwork.
+- **Test videos.** `tests/composite-video.py` now matches the app's own composites. Earlier videos showed false grey
+  borders and a "watermark" ghost.
+
+### Next (in order)
+1. **Live re-record on `82d1cb7`** (the user approved this loop; a new live session still needs their OK). Record all
+   three manga in Best quality, in halves, with `tests/record-progressive.ps1`:
+   - Tameshiyo: flow `goto:https://nc.tameshiyo.me/9784094066371,wait:8,flow:14:left`, then `wait:3,flow:13:left,wait:3`.
+   - Comic Days: `.../episode/12207421983488249751` with 13 + 13 screens.
+   - Sen Manga: `flow:17:7` twice, starting from the senmanga URL in older checkpoints.
+   Build the videos with `tests/composite-video.py <run> <crop>`. Crops: ty `598,188,2646,1900`, cd
+   `1064,188,1692,1204`, sen `1330,188,1158,1900`. Send them to the user, then record Fast.
+2. **Open defects:**
+   - OCR captions browser tabs, bookmarks and site headers (for example "90 ประสบการณ์พรีเมียม").
+   - One doubled word (เอาล่ะ) on a Sen page.
+   - The Sen1 transliteration たんだ -> ทันดะ and two empty translations.
+   - Weight coverage is low (measured on 1 of 17 display regions; precision is fine).
+   - The footprint counter (pre-existing).
+3. **More speed (profile: scratchpad `perf-1029.md`; the trace now has stage timestamps):**
+   - start inpainting at OCR completion (waits on GPU headroom);
+   - verify held titles early;
+   - start OCR during the restore check;
+   - a smaller first OCR chunk.
+
+### How the work was run (for the next orchestrator)
+- **Codex worker.** `gpt-6-astra` at ultra effort; the user judged Terra too weak for this work. Run it in ~9-minute
+  foreground slices with `tests/codex-slice.sh` (set `CODEX_NOTES`), because the memory guard stops idle background
+  jobs. Restarting Claude Code with `CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP=1` removes that limit.
+- **Host limits.** RAM is about 3 GB free, and the GPU is 6 GB. Run one heavy job at a time, saved sets in 8 + 5 chunks,
+  and dotnet with `-p:UseSharedCompilation=false`. A leftover "dotnet.exe - Application Error" dialog on the desktop
+  corrupts live captures; close it before recording.
+- **Evidence.** Live and replay evidence is in `.cache/implement-spec/qa/` (`live-t20-*`, `live-t21-*`, `t20-videos/`).
+  The session scratchpad notes (decisions.tsv, resume notes, audits) are temporary and may be gone.
+- **Superseded branches:** `implement/t19-style` (gates disabled at `4019e42`) and `implement/t20g-rebuild-wip`.
+  `implement/t18` is older.
+
+## Previous checkpoint (2026-10-26): T18 implemented on `implement/t18`
 
 T18 is implemented on branch `implement/t18` (worktree `.cache/implement-spec/t18`, HEAD `0e66b86`), not yet merged
 into `implement/reading-product`. `tests/check-all.ps1` passes 16/16 (new step `unreadable`). Decision trail:
