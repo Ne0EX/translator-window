@@ -5,6 +5,7 @@ GPL-3.0; see LICENSE.comic-text-detector and README.md.
 """
 import argparse
 import base64
+from copy import deepcopy
 from functools import partial
 import gc
 import hashlib
@@ -928,7 +929,7 @@ def decode_request_image(request):
         return cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
 
 
-def reconcile_known_regions(regions, known, width, height, strip_scope=None, chrome_bands=None):
+def reconcile_known_regions(regions, known, width, height, strip_scope=None, chrome_bands=None, verified_titles=()):
     """Reuse only an unambiguous detector match inside its pixel-validated OCR footprint."""
     if known is None:
         known = []
@@ -952,7 +953,7 @@ def reconcile_known_regions(regions, known, width, height, strip_scope=None, chr
         if type(item.get('stripOnly', False)) is not bool:
             raise ValueError('Invalid strip detection provenance.')
         # Re-read cached decisions made by the old score/overlap title heuristic.
-        if item.get('titleUnreadable') or item.get('titleSubstitution') is not None:
+        if item.get('titleUnreadable') or item.get('titleSubstitution') is not None and id(item) not in verified_titles:
             continue
         core = (x, y, box_width, box_height)
         guard = (max(0, x - 8), max(0, y - 8),
@@ -1313,28 +1314,45 @@ def title_edit_distance(left, right):
     return row[-1]
 
 
+def title_aligned_length(read, candidate):
+    row = [0] * (len(candidate) + 1)
+    for a in read:
+        next_row = [0]
+        for j, b in enumerate(candidate, 1):
+            next_row.append(row[j-1] + 1 if a == b else max(next_row[-1], row[j]))
+        row = next_row
+    return row[-1]
+
+
 def title_order_margin(read, candidate):
     """Ordered character support must beat all 31 deterministic shuffled controls."""
     read, candidate = title_letters(read), title_letters(candidate)
-    def aligned(text):
-        row = [0] * (len(text) + 1)
-        for a in read:
-            next_row = [0]
-            for j, b in enumerate(text, 1):
-                next_row.append(row[j-1] + 1 if a == b else max(next_row[-1], row[j]))
-            row = next_row
-        return row[-1]
     if min(len(read), len(candidate)) < 4:
         return 0
-    ordered = aligned(candidate)
+    ordered = title_aligned_length(read, candidate)
     rng = random.Random(0)
     controls = []
     for _ in range(31):
         shuffled = list(candidate)
         rng.shuffle(shuffled)
-        controls.append(aligned(''.join(shuffled)))
+        controls.append(title_aligned_length(read, ''.join(shuffled)))
     # One character is the smallest possible margin; 31 controls bound empirical null rank to 1/32.
     return ordered - max(controls)
+
+
+def title_read_distance(read, candidate):
+    read, candidate = title_letters(read), title_letters(candidate)
+    return title_edit_distance(read, candidate) / max(1, len(read), len(candidate))
+
+
+def title_read_support(read, candidate):
+    read, candidate = title_letters(read), title_letters(candidate)
+    # Near-equal lengths use the existing split-read allowance: one character in eight.
+    # A strict majority of both strings must align in order; edits also count unaligned positions.
+    return (min(len(read), len(candidate)) >= 4
+            and abs(len(read)-len(candidate)) / max(len(read), len(candidate)) <= 1/8
+            and title_aligned_length(read, candidate) > max(len(read), len(candidate)) / 2
+            and title_order_margin(read, candidate) > 0)
 
 
 def title_line_parts(image, region):
@@ -1433,13 +1451,13 @@ def title_accent_lines(image, region, title, recognizer):
             for start, stop, (_, box) in zip(cuts, cuts[1:], parts)]
 
 
-def unstable_recovered_title(image, region, beam, recognizer):
-    """Confirm a single line against overlapping reads, tolerating one seam edit."""
+def split_title_reads(image, region, recognizer):
+    """Read two spatially different crops; enumerate only compatible overlap seams."""
     x, y, width, height = (region[key] for key in ('x', 'y', 'width', 'height'))
     vertical = region.get('vertical', False)
     length = height if vertical else width
     if length < 2:
-        return True
+        return []
     midpoint, margin = length // 2, max(1, length // 10)
     crop = image[y:y+height, x:x+width]
     parts = ([crop[:midpoint+margin, :], crop[midpoint-margin:, :]] if vertical else
@@ -1448,17 +1466,22 @@ def unstable_recovered_title(image, region, beam, recognizer):
         texts = recognizer.recognize(prepare_recognition_images(parts))
     except Exception as error:
         print(f'Split title recognition unavailable: {error}', file=sys.stderr, flush=True)
-        return True
+        return []
     if (not isinstance(texts, (list, tuple)) or len(texts) != 2
             or any(not isinstance(text, str) or not text.strip() for text in texts)):
-        return True
-    original, first, second = title_letters(beam), title_letters(texts[0]), title_letters(texts[1])
-    if not original or not first or not second:
-        return True
+        return []
+    first, second = title_letters(texts[0]), title_letters(texts[1])
+    if not first or not second:
+        return []
+    return [first + second[n:] for n in range(min(len(first), len(second)) + 1)
+            if n == 0 or title_edit_distance(first[-n:], second[:n]) <= 1]
+
+
+def unstable_recovered_title(image, region, beam, recognizer):
+    """Confirm a single line against overlapping reads, tolerating one seam edit."""
     # Existing split-read contract: one seam edit and no more than one edit per eight characters.
-    return not any(title_edit_distance(first + second[n:], original) / max(len(first + second[n:]), len(original)) <= 1 / 8
-                   for n in range(min(len(first), len(second)) + 1)
-                   if n == 0 or title_edit_distance(first[-n:], second[:n]) <= 1)
+    return not any(title_read_distance(read, beam) <= 1/8
+                   for read in split_title_reads(image, region, recognizer))
 
 
 def column_gaps(ink, axis=0):
@@ -2211,18 +2234,25 @@ def verify_page_title(image, index, regions, candidates, crops, recognizer, titl
     parts = title_line_parts(image, region)
     if not parts:
         return None, None
-    reads = recognizer.recognize(prepare_recognition_images([crop for crop, _ in parts]))
-    if (not isinstance(reads, (list, tuple)) or len(reads) != len(parts)
-            or any(not isinstance(read, str) or not read.strip() for read in reads)):
+    if len(parts) > 1:
+        reads = recognizer.recognize(prepare_recognition_images([crop for crop, _ in parts]))
+        if (not isinstance(reads, (list, tuple)) or len(reads) != len(parts)
+                or any(not isinstance(read, str) or not read.strip() for read in reads)):
+            return None, None
+        independent = [''.join(reads)]
+    else:
+        independent = split_title_reads(image, region, recognizer)
+    # Agreement across genuinely different crops protects a confident beam, regardless of its model score.
+    if not independent or any(title_read_distance(read, beam) <= 1/8 for read in independent):
         return None, None
-    read = ''.join(reads)
-    ranking = sorted(((title_order_margin(read, text), text) for text in options), reverse=True)
-    margin, text = ranking[0]
-    if margin <= 0 or len(ranking) > 1 and margin == ranking[1][0]:
+    ranking = sorted((min(title_read_distance(read, text) for read in independent
+                          if title_read_support(read, text)
+                          and title_read_distance(read, text) < title_read_distance(read, beam)), text)
+                     for text in options if any(title_read_support(read, text)
+                         and title_read_distance(read, text) < title_read_distance(read, beam) for read in independent))
+    if not ranking or len(ranking) > 1 and ranking[0][0] == ranking[1][0]:
         return None, None
-    # A single unsplit logo needs the later split-read consistency check; page text is the other read.
-    if len(parts) == 1 and unstable_recovered_title(image, region, read, recognizer):
-        return None, None
+    _, text = ranking[0]
     scores = recognizer.score_candidates(crops[0], [text, beam])
     if (not isinstance(scores, (list, tuple, np.ndarray)) or len(scores) != 2
             or any(not isinstance(score, (int, float, np.floating)) or not np.isfinite(score) for score in scores)):
@@ -2629,6 +2659,12 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
             or any(not isinstance(text, str) or not 2 <= len(text) <= 24 for text in title_candidates)):
         raise ValueError('Invalid title candidates.')
     detector.ownership_cache_hits = 0
+    if not hasattr(detector, 'verified_title_cache'):
+        detector.verified_title_cache = {}
+    title_cache = detector.verified_title_cache
+    # The whole-frame digest also invalidates page candidate evidence when neighbouring text changes.
+    title_context = (hashlib.sha256(str(image.shape).encode() + image.tobytes()).digest(),
+                     tuple(sorted(set(title_candidates))))
     ownership_seconds = 0
     ownership_used = 0
 
@@ -2679,8 +2715,17 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
         regions = annotate_source_evidence(image, regions)
     height, width = image.shape[:2]
     strip_scope = None if inpaint_only else getattr(detector, 'strip_scope', reading_scope)
+    verified_titles = set()
+    if language == 'ja' and not inpaint_only:
+        cached = [deepcopy(value) for key, value in title_cache.items() if key[:2] == title_context]
+        if cached:
+            boxes = {tuple(item[key] for key in ('x', 'y', 'width', 'height')) for item in cached}
+            known = [item for item in known or ()
+                     if tuple(item[key] for key in ('x', 'y', 'width', 'height')) not in boxes] + cached
+            verified_titles = {id(item) for item in cached}
     regions, reused = reconcile_known_regions(regions, known, width, height, strip_scope,
-                                               chrome_bands if not inpaint_only and reading_scope is None else None)
+                                               chrome_bands if not inpaint_only and reading_scope is None else None,
+                                               verified_titles)
     validate_passages(regions)
     classify_patch_need(image, regions)
     if ownership or cleaning_masks:
@@ -2781,6 +2826,18 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
                             region['accentLines'] = item['accentLines'] = lines
                 if score is not None:
                     region['recognitionScore'] = item['recognitionScore'] = score
+                if substitution is not None:
+                    x, y, w, h = (region[key] for key in ('x', 'y', 'width', 'height'))
+                    crop_hash = hashlib.sha256(image[y:y+h, x:x+w].tobytes()).digest()
+                    candidate_set = tuple(sorted({text for values in candidates.values() for text in values}
+                                                 | set(title_candidates)))
+                    key = (*title_context, (x, y, w, h), crop_hash, candidate_set)
+                    # Same bounded lifetime as the existing ownership cache; retain no source pixels.
+                    if len(title_cache) >= 128:
+                        title_cache.pop(next(iter(title_cache)))
+                    title_cache[key] = deepcopy({key: value for key, value in region.items()
+                        if key in ('x', 'y', 'width', 'height', 'text', 'titleSubstitution', 'recognitionScore',
+                                   'accentLines', 'stripOnly')})
             if progress:
                 for offset in range(0, len(held), 8):
                     emit({'recognized': [item for _, _, _, item in held[offset:offset + 8]]})

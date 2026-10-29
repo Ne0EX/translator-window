@@ -98,8 +98,9 @@ internal static partial class Program
         var dialogue = CaptionStyles.Resolve(new CaptionStyleOptions(), Installed);
         Require(CaptionStyles.ForPassages(dialogue, evidence, new string?[8], new string?[8], Installed, out _)[3] == dialogue,
             "A fixed dialogue role ignores source hierarchy.");
-        var categorized = CaptionStyles.ForHierarchy(auto, CaptionHierarchy.Body, new SourceStyleEvidence(FontCategory: ThaiTypefaceCategory.Handwritten), Installed);
-        Require(categorized.Typeface == "Sriracha", "A measured category resolves its bundled face without an installed copy.");
+        var categorized = CaptionStyles.ForHierarchy(auto, CaptionHierarchy.Body,
+            new SourceStyleEvidence(Role: LetteringRole.Title, FontCategory: ThaiTypefaceCategory.Handwritten), Installed);
+        Require(categorized.Typeface == "Sriracha", "A measured title category resolves its bundled face without an installed copy.");
 
         var uniform = CaptionStyles.ForPassages(auto, evidence, new string?[] { "p", "p", "p", null, null, null, null, null }, new string?[8], Installed, out var uniformNotes);
         Require(uniformNotes[0] == "body" && uniform[0].Weight == FontWeights.Normal, "A passage whose blocks share one treatment keeps it.");

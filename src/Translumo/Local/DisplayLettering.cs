@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Linq;
+using System.Collections.Generic;
 using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
@@ -48,18 +49,42 @@ internal sealed record DisplayLettering(SourceCoverPlan Cover, Color Ink, Color 
             Rectangle.Inflate(source, Math.Max(6, (int)Math.Ceiling(source.Height * .15)),
                 Math.Max(6, (int)Math.Ceiling(source.Height * .15))));
 
+    // Channel-order invariance admits the same saturated-band / bright-core pattern at every primary hue.
+    private static bool BandPixel(int r, int g, int b)
+    {
+        int high = Math.Max(r, Math.Max(g, b)), low = Math.Min(r, Math.Min(g, b));
+        int middle = r + g + b - high - low;
+        return high > 180 && low < 130 && middle < 180 && high - low > 90 && high - middle > 55;
+    }
+
+    private static bool InkPixel(int r, int g, int b)
+    {
+        int high = Math.Max(r, Math.Max(g, b)), low = Math.Min(r, Math.Min(g, b));
+        return high > 210 && r + g + b - high - low > 175 && low < 140;
+    }
+
+    private static byte CorePixel(int r, int g, int b)
+    {
+        int high = Math.Max(r, Math.Max(g, b)), low = Math.Min(r, Math.Min(g, b));
+        return high > 215 && r + g + b - high - low > 200 && (low < 185 || low > 228)
+            ? low < 185 ? (byte)2 : (byte)1 : (byte)0;
+    }
+
     internal static BandColors? MeasureBand(byte[] pixels, int width, int height,
         Rectangle source, CancellationToken token, bool measureGeometry = false)
     {
-        // ponytail: yellow/white lettering on red bands only. Other textures need separately qualified masks and fill sampling.
+        // shortcut: bright chromatic/white cores on saturated primary bands; other textures need owned patch evidence.
         if (!CanMeasureBand(source) || !new Rectangle(0, 0, width, height).Contains(source)
             || pixels.LongLength < (long)width * height * 4) return null;
         int count = source.Width * source.Height;
         var columns = new int[source.Width];
+        var bandColors = new List<Color>();
         var inkRows = new long[3, 2];
         var inkSamples = new int[2];
+        var whiteRows = new long[3, 2];
+        var whiteSamples = new int[2];
         int bandCount = 0, inkCount = 0;
-        long rb = 0, gb = 0, bb = 0, ri = 0, gi = 0, bi = 0;
+        long ri = 0, gi = 0, bi = 0;
         for (int y = 0; y < source.Height; y++)
         {
             token.ThrowIfCancellationRequested();
@@ -67,27 +92,61 @@ internal sealed record DisplayLettering(SourceCoverPlan Cover, Color Ink, Color 
             {
                 int offset = ((source.Y + y) * width + source.X + x) * 4;
                 int b = pixels[offset], g = pixels[offset + 1], r = pixels[offset + 2];
-                if (r > 180 && g < 130 && b < 180 && r > g + 90 && r > b + 55)
+                if (BandPixel(r, g, b))
                 {
                     columns[x]++; bandCount++;
-                    rb += r; gb += g; bb += b;
+                    if (Interior(x, y)) bandColors.Add(Color.FromRgb((byte)r, (byte)g, (byte)b));
                 }
-                if (r > 210 && g > 175 && b < 140)
+                if (InkPixel(r, g, b))
                 {
                     inkCount++; ri += r; gi += g; bi += b;
                     int half = y < source.Height / 2 ? 0 : 1;
                     inkSamples[half]++; inkRows[0, half] += r; inkRows[1, half] += g; inkRows[2, half] += b;
                 }
+                else if (CorePixel(r, g, b) == 1)
+                {
+                    int half = y < source.Height / 2 ? 0 : 1;
+                    whiteSamples[half]++; whiteRows[0, half] += r; whiteRows[1, half] += g; whiteRows[2, half] += b;
+                }
             }
         }
         int coveredColumns = 0;
         foreach (int n in columns) if (n >= source.Height * 0.08) coveredColumns++;
-        if (bandCount < count * 0.18 || coveredColumns < source.Width * 0.7 || inkCount < count * 0.025)
+        if (bandCount < count * 0.18 || coveredColumns < source.Width * 0.7)
             return null;
-        var outline = Color.FromRgb((byte)(rb / bandCount), (byte)(gb / bandCount), (byte)(bb / bandCount));
+        // As in owned-ring sampling, exclude one native pixel of boundary blends before testing paint purity.
+        if (bandColors.Count == 0) return null;
+        // T20's flat-colour rule: 90% of the ring samples must be within DeltaE00 10 of their median.
+        var outline = SourceStyleMeasurements.MedianColor(bandColors);
+        if (bandColors.GroupBy(color => color).Where(group => SourceStyleMeasurements.DeltaE(group.Key, outline) <= 10)
+            .Sum(group => group.Count()) < bandColors.Count * .9) return null;
+        bool whiteOnly = inkCount < count * 0.025;
+        if (whiteOnly)
+        {
+            inkCount = whiteSamples.Sum();
+            if (inkCount < count * 0.025) return null;
+            inkSamples = whiteSamples; inkRows = whiteRows;
+            ri = whiteRows[0, 0] + whiteRows[0, 1];
+            gi = whiteRows[1, 0] + whiteRows[1, 1];
+            bi = whiteRows[2, 0] + whiteRows[2, 1];
+        }
         var ink = Color.FromRgb((byte)(ri / inkCount), (byte)(gi / inkCount), (byte)(bi / inkCount));
-        var geometry = measureGeometry ? MeasureBandGeometry(pixels, width, height, source, token) : default;
+        var geometry = measureGeometry || whiteOnly ? MeasureBandGeometry(pixels, width, height, source, token) : default;
+        // White paper also passes the colour test; require repeated enclosed glyphs before trusting white-only ink.
+        if (whiteOnly && geometry.LetterHeight is null) return null;
+        if (!measureGeometry) geometry = default;
         return new BandColors(SampleInk(0), SampleInk(1), outline, geometry.Footprint, geometry.LetterHeight);
+
+        bool Interior(int x, int y)
+        {
+            if (x == 0 || y == 0 || x == source.Width - 1 || y == source.Height - 1) return false;
+            for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++)
+            {
+                int offset = ((source.Y + y + dy) * width + source.X + x + dx) * 4;
+                if (!BandPixel(pixels[offset + 2], pixels[offset + 1], pixels[offset])) return false;
+            }
+            return true;
+        }
 
         Color SampleInk(int half) => inkSamples[half] == 0 ? ink : Color.FromRgb(
             (byte)(inkRows[0, half] / inkSamples[half]), (byte)(inkRows[1, half] / inkSamples[half]),
@@ -109,8 +168,7 @@ internal sealed record DisplayLettering(SourceCoverPlan Cover, Color Ink, Color 
             {
                 int offset = ((area.Y + y) * width + area.X + x) * 4;
                 int b = pixels[offset], g = pixels[offset + 1], r = pixels[offset + 2];
-                if (r > 215 && g > 200 && (b < 185 || Math.Min(r, Math.Min(g, b)) > 228))
-                    core[y * area.Width + x] = b < 185 ? (byte)2 : (byte)1;
+                core[y * area.Width + x] = CorePixel(r, g, b);
             }
         }
         var glyphs = new System.Collections.Generic.List<(int Height, int Area)>();
@@ -134,7 +192,7 @@ internal sealed record DisplayLettering(SourceCoverPlan Cover, Color Ink, Color 
                     int nx = x + dx, ny = y + dy;
                     if (nx < 0 || ny < 0 || nx >= area.Width || ny >= area.Height) continue;
                     int offset = ((area.Y + ny) * width + area.X + nx) * 4;
-                    if (pixels[offset + 2] > pixels[offset + 1] + 40) adjacent++;
+                    if (BandPixel(pixels[offset + 2], pixels[offset + 1], pixels[offset])) adjacent++;
                     int next = ny * area.Width + nx;
                     if (core[next] is 0 or >= 4) continue;
                     core[next] |= 4; queue[tail++] = next;
@@ -183,7 +241,7 @@ internal sealed record DisplayLettering(SourceCoverPlan Cover, Color Ink, Color 
             int i = y * area.Width + x, offset = ((area.Y + y) * width + area.X + x) * 4;
             pixels.AsSpan(offset, 4).CopyTo(original.AsSpan(i * 4, 4));
             int b = pixels[offset], g = pixels[offset + 1], r = pixels[offset + 2];
-            core[i] = r > 215 && g > 200 && (b < 185 || Math.Min(r, Math.Min(g, b)) > 228);
+            core[i] = CorePixel(r, g, b) != 0;
         }
         var seen = new bool[length];
         var mask = new bool[length];
@@ -200,14 +258,14 @@ internal sealed record DisplayLettering(SourceCoverPlan Cover, Color Ink, Color 
                 if ((head & 1023) == 0) token.ThrowIfCancellationRequested();
                 int i = queue[head++], x = i % area.Width, y = i / area.Width;
                 edge |= x == 0 || y == 0 || x == area.Width - 1 || y == area.Height - 1;
-                if (original[i * 4] < 185) yellow++;
+                if (CorePixel(original[i * 4 + 2], original[i * 4 + 1], original[i * 4]) == 2) yellow++;
                 for (int dy = -1; dy <= 1; dy++)
                 for (int dx = -1; dx <= 1; dx++)
                 {
                     int nx = x + dx, ny = y + dy;
                     if (nx < 0 || ny < 0 || nx >= area.Width || ny >= area.Height) continue;
                     int n = ny * area.Width + nx;
-                    if (original[n * 4 + 2] > original[n * 4 + 1] + 40) adjacent++;
+                    if (BandPixel(original[n * 4 + 2], original[n * 4 + 1], original[n * 4])) adjacent++;
                     if (!core[n] || seen[n]) continue;
                     seen[n] = true; queue[tail++] = n;
                 }
@@ -231,7 +289,8 @@ internal sealed record DisplayLettering(SourceCoverPlan Cover, Color Ink, Color 
         {
             int x = i % area.Width + area.X, y = i / area.Width + area.Y;
             int b = original[i * 4], g = original[i * 4 + 1], r = original[i * 4 + 2];
-            if (r > 180 && r > g + 45 && r > b + 30) mask[i] = true;
+            int high = Math.Max(r, Math.Max(g, b)), low = Math.Min(r, Math.Min(g, b));
+            if (high > 180 && high - low > 45 && high - (r + g + b - high - low) > 30) mask[i] = true;
             if (source.Contains(x, y) && Math.Abs(y - (source.Top + source.Height * .55)) < source.Height * .3)
                 mask[i] = true;
         }
@@ -344,6 +403,12 @@ internal sealed class OutlinedTextBlock : TextBlock
     internal bool HasPaint => paint is not null;
     internal CaptionPaint? Paint => paint;
     internal (FontFamily Font, FontWeight Weight, Rect Ink, CaptionPaint Paint)? LayoutReference { get; set; }
+    internal (object Key, CaptionStyleProfile Profile, bool Contained)? PlacedStyle { get; set; }
+    private object? formattedKey;
+    private readonly Dictionary<string, (FormattedText Text, double Shift)> formattedLayouts = new();
+    private (int Start, int Count, Matrix Transform)[] geometryEffects = Array.Empty<(int, int, Matrix)>();
+    private Geometry? cachedGeometry, shiftedGeometry;
+    private Vector shiftedOffset;
     internal PenLineJoin LayerJoin => paint?.Terminals is Terminal.Pointed or Terminal.Square ? PenLineJoin.Miter : PenLineJoin.Round;
 
     public OutlinedTextBlock() => SizeChanged += (_, _) => DrawStroke();
@@ -530,11 +595,20 @@ internal sealed class OutlinedTextBlock : TextBlock
     // Each line as laid out, including the per-line offsets and line height a balloon fit sets.
     internal Geometry BuildTextGeometry(int? selectionStart = null, int selectionLength = 0)
     {
+        double pixelsPerDip = VisualTreeHelper.GetDpi(this).PixelsPerDip;
+        object key = (Text, FontFamily, FontStyle, FontWeight, FontStretch, FontSize, Language,
+            FlowDirection, LineHeight, ActualWidth, Padding, TextWrapping, TextAlignment, pixelsPerDip);
+        if (!Equals(formattedKey, key))
+        {
+            formattedKey = key;
+            formattedLayouts.Clear();
+            cachedGeometry = null;
+        }
         (FormattedText Text, double Shift) Format(string value)
         {
-            double pixelsPerDip = VisualTreeHelper.GetDpi(this).PixelsPerDip;
+            if (formattedLayouts.TryGetValue(value, out var cached)) return cached;
             var formatted = new FormattedText(value, Language.GetEquivalentCulture(), FlowDirection,
-                new Typeface(FontFamily, FontStyle, FontWeight, FontStretch), FontSize, Foreground, pixelsPerDip);
+                new Typeface(FontFamily, FontStyle, FontWeight, FontStretch), FontSize, Brushes.Black, pixelsPerDip);
             if (LineHeight > 0) formatted.LineHeight = LineHeight;
             double slot = Math.Max(1, ActualWidth - Padding.Left - Padding.Right);
             double width = TextWrapping == TextWrapping.NoWrap
@@ -544,19 +618,25 @@ internal sealed class OutlinedTextBlock : TextBlock
             double excess = width - slot;
             double shift = TextAlignment == TextAlignment.Center ? -excess / 2
                 : TextAlignment == TextAlignment.Right ? -excess : 0;
-            return (formatted, shift);
+            return formattedLayouts[value] = (formatted, shift);
         }
         string value = Text.Replace("\r", "");
         int startSelection = selectionStart.HasValue
             ? Text[..selectionStart.Value].Count(character => character != '\r') : 0;
         int endSelection = selectionStart.HasValue
             ? Text[..(selectionStart.Value + selectionLength)].Count(character => character != '\r') : 0;
+        var transforms = TextEffects?.Where(effect => effect.Transform is not null)
+            .Select(effect => (effect.PositionStart, effect.PositionCount, effect.Transform.Value)).ToArray()
+            ?? Array.Empty<(int, int, Matrix)>();
+        if (!selectionStart.HasValue && cachedGeometry is not null && geometryEffects.SequenceEqual(transforms))
+            return Offset(cachedGeometry);
         if (TextEffects is not { Count: > 0 } effects || effects.All(effect => effect.Transform is null))
         {
             var formatted = Format(value);
             var origin = new Point(Padding.Left + formatted.Shift, Padding.Top);
-            return Offset(selectionStart.HasValue ? formatted.Text.BuildHighlightGeometry(origin, startSelection, endSelection - startSelection)
-                : formatted.Text.BuildGeometry(origin));
+            if (selectionStart.HasValue)
+                return Offset(formatted.Text.BuildHighlightGeometry(origin, startSelection, endSelection - startSelection));
+            return Remember(formatted.Text.BuildGeometry(origin));
         }
         var lines = value.Split('\n');
         double lineHeight = LineHeight > 0 ? LineHeight : Format(value).Text.Height / lines.Length;
@@ -571,19 +651,31 @@ internal sealed class OutlinedTextBlock : TextBlock
                 : formatted.Text.BuildGeometry(origin);
             if (geometry == Geometry.Empty) continue;
             geometry.Transform = effects.FirstOrDefault(effect => effect.PositionStart == start
-                && effect.PositionCount == lines[line].Length)?.Transform;
+                && effect.PositionCount == lines[line].Length)?.Transform?.CloneCurrentValue();
             group.Children.Add(geometry);
         }
-        return Offset(group);
+        return selectionStart.HasValue ? Offset(group) : Remember(group);
+
+        Geometry Remember(Geometry geometry)
+        {
+            geometry.Freeze();
+            cachedGeometry = geometry;
+            geometryEffects = transforms;
+            shiftedGeometry = null;
+            return Offset(geometry);
+        }
 
         Geometry Offset(Geometry geometry)
         {
             if (glyphOffset == default || geometry.IsEmpty()) return geometry;
-            var transform = new TransformGroup();
-            if (geometry.Transform is { } existing && !existing.Value.IsIdentity) transform.Children.Add(existing);
-            transform.Children.Add(new TranslateTransform(glyphOffset.X, glyphOffset.Y));
-            geometry.Transform = transform;
-            return geometry;
+            if (!selectionStart.HasValue && shiftedGeometry is not null && shiftedOffset == glyphOffset)
+                return shiftedGeometry;
+            // Keep cached paths immutable; centering reuses the same unshifted glyphs.
+            var shifted = new GeometryGroup { Transform = new TranslateTransform(glyphOffset.X, glyphOffset.Y) };
+            shifted.Children.Add(geometry);
+            shifted.Freeze();
+            if (!selectionStart.HasValue) { shiftedGeometry = shifted; shiftedOffset = glyphOffset; }
+            return shifted;
         }
     }
 

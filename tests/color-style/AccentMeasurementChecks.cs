@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Linq;
 using System.Windows.Media;
 using Translumo.Local;
@@ -45,6 +46,40 @@ internal static partial class Program
         }
 
         foreach (bool vertical in new[] { false, true })
+        foreach (string mark in new[] { "\u30e3", "\u30fc", "\u3002" })
+        {
+            var pixels = Glyphs(vertical, new[] { Colors.Black, Colors.Black, Colors.HotPink, Colors.Black });
+            void Put(int x, int y, byte shade)
+            {
+                int i = (vertical ? x * width + y : y * width + x) * 4;
+                pixels[i] = pixels[i + 1] = pixels[i + 2] = shade;
+            }
+            for (int y = 12; y < 30; y++) for (int x = 42; x < 54; x++) Put(x, y, 255);
+            int markWidth = mark == "\u3002" ? 4 : 9, markHeight = mark == "\u30fc" ? 3 : 7;
+            for (int y = 20; y < 20 + markHeight; y++)
+                for (int x = 43; x < 43 + markWidth; x++) Put(x, y, 0);
+            // Two detached voiced-sound dots belong to the preceding full-size glyph.
+            for (int y = 8; y < 10; y++) for (int x = 20; x < 22; x++) Put(x, y, 0);
+            for (int y = 8; y < 10; y++) for (int x = 24; x < 26; x++) Put(x, y, 0);
+            var line = vertical ? new Rectangle(5, 5, 35, 120) : new Rectangle(5, 5, 120, 35);
+            var cells = SourceStyleMeasurements.MeasureAccentCells(pixels, width, height, line,
+                "A" + mark + "BC", vertical, clean: clean);
+            Require(cells is { Length: 4 } && cells[1].Text == mark && cells[2].Text == "B",
+                "Small kana, vowel marks and punctuation retain their own source cell; detached marks join their glyph.");
+            var accents = SourceStyleMeasurements.ClassifyAccents(cells, out _, out _);
+            Require(accents.Length == 1 && accents[0].SourceText == "B",
+                "A below-support small cell cannot drop or shift a later proven accent.");
+        }
+        var accentWatch = Stopwatch.StartNew();
+        var timedPixels = Glyphs(false, fills);
+        for (int i = 0; i < 25; i++)
+            SourceStyleMeasurements.MeasureAccentCells(timedPixels, width, height, new Rectangle(5, 5, 120, 35),
+                "ABCD", false, clean: clean);
+        accentWatch.Stop();
+        Require(accentWatch.ElapsedMilliseconds < 1000,
+            $"25 bounded accent measurements exceeded 1000ms: {accentWatch.Elapsed.TotalMilliseconds:F1}ms.");
+
+        foreach (bool vertical in new[] { false, true })
         {
             var ground = Enumerable.Repeat((byte)255, width * height * 4).ToArray();
             const byte groundShade = 100;
@@ -80,8 +115,45 @@ internal static partial class Program
                 "Changed outline/art connections do not merge a later flat source accent into its neighbours.");
         }
 
+        // Changed outlines can dominate a cell even when the component count is already correct.
+        foreach (bool vertical in new[] { false, true })
+        {
+            var ground = Enumerable.Repeat((byte)255, width * height * 4).ToArray();
+            for (int i = 0; i < width * height; i++)
+                ground[i * 4] = ground[i * 4 + 1] = ground[i * 4 + 2] = 100;
+            var source = (byte[])ground.Clone();
+            void Put(int x, int y, Color color)
+            {
+                int i = (vertical ? x * width + y : y * width + x) * 4;
+                source[i] = color.B; source[i + 1] = color.G; source[i + 2] = color.R;
+            }
+            for (int glyph = 0; glyph < 5; glyph++)
+            {
+                int left = 12 + glyph * 30;
+                for (int x = left - 5; x < left + 17; x++)
+                    for (int y = 7; y < 35; y++) Put(x, y, Colors.White);
+                for (int x = left; x < left + 12; x++)
+                    for (int y = 12; y < 30; y++) Put(x, y, glyph == 2 ? Colors.HotPink : Colors.Black);
+            }
+            var line = vertical ? new Rectangle(5, 5, 35, 150) : new Rectangle(5, 5, 150, 35);
+            var cells = SourceStyleMeasurements.MeasureAccentCells(source, width, height, line, "ABCDE", vertical,
+                scope: new Rectangle(0, 0, width, height), clean: ground);
+            var accents = SourceStyleMeasurements.ClassifyAccents(cells, out var fill, out _);
+            Require(cells is { Length: 5 } && accents.Length == 1 && accents[0].SourceText == "C"
+                && accents[0].Foreground == Colors.HotPink && fill == Colors.Black,
+                "A matching changed-component count cannot let a thick outline replace the glyph fill or hide its accent.");
+        }
+
         SourceStyleMeasurements.AccentCell[] Cells(params Color[] colors) => colors.Select((color, index) =>
             new SourceStyleMeasurements.AccentCell(((char)('A' + index)).ToString(), color, 0)).ToArray();
+        foreach (int count in new[] { 2, 3, 4 })
+        {
+            var shortTitle = Enumerable.Repeat(Colors.Black, count).ToArray();
+            shortTitle[1] = Colors.HotPink;
+            var shortRuns = SourceStyleMeasurements.ClassifyAccents(Cells(shortTitle), out _, out var shortReason);
+            Require(shortRuns.Length == 1 && shortRuns[0].SourceText == "B" && shortReason == "accents",
+                "A short title with one flat accent does not prove a gradient.");
+        }
         var uniform = SourceStyleMeasurements.ClassifyAccents(Cells(Colors.Black, Colors.Black, Colors.Black),
             out var baseFill, out var reason);
         Require(uniform.Length == 0 && baseFill == Colors.Black && reason == "uniform", "Uniform comes before accent classification.");

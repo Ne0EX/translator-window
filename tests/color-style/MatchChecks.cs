@@ -42,31 +42,31 @@ internal static partial class Program
         var abstained = ThaiFaceMatcher.Match(selected, noise, target);
         Require(abstained is { Typeface: "Kanit", Match.AbstainReason: "insufficient-dimensions" } && abstained.Weight == FontWeights.Bold,
             "Unowned noise must abstain to Kanit Bold with its actual reason.");
-        var withRidges = noise with { LineRidgeRatios = new double?[] { .12, null } };
+        const double inkHeightPerEm = .917724609375;
+        double?[] Ratios(params double[] em) => em.Select(value => (double?)(value / inkHeightPerEm)).ToArray();
+        var withRidges = noise with { LineRidgeRatios = Ratios(.043) };
         var ridgedMatch = ThaiFaceMatcher.Match(selected, withRidges, target);
         Require(withRidges.Role == noise.Role && withRidges.Footprint == noise.Footprint && withRidges.StrokeEm == noise.StrokeEm
             && ridgedMatch.Typeface == abstained.Typeface && ridgedMatch.Weight == abstained.Weight,
-            "Overlapping line-ridge classes cannot alter the role, footprint, weight or chosen face.");
-        Require(ThaiFaceMatcher.LineRidgeWeight(new double?[] { .06, .06 }) == 300
-            && ThaiFaceMatcher.LineRidgeWeight(new double?[] { .3, .3 }) == 700,
-            "Unambiguous calibrated extremes select Light and Bold.");
-        Require(ThaiFaceMatcher.LineRidgeWeight(new double?[] { .153846, .153846 }) is null
-            && ThaiFaceMatcher.LineRidgeWeight(new double?[] { .08, .2 }) is null
+            "Ambiguous line-ridge evidence cannot alter the role, footprint, weight or chosen face.");
+        Require(ThaiFaceMatcher.LineRidgeWeight(Ratios(.034722222222222224)) == 300
+            && ThaiFaceMatcher.LineRidgeWeight(Ratios(.0546875)) == 400
+            && ThaiFaceMatcher.LineRidgeWeight(Ratios(.09126483072035382)) == 700,
+            "Measured Japanese class centers select Light, Regular and Bold.");
+        Require(ThaiFaceMatcher.LineRidgeWeight(Ratios((.034722222222222224 + .0546875) / 2)) is null
+            && ThaiFaceMatcher.LineRidgeWeight(Ratios((.0546875 + .09126483072035382) / 2)) is null
+            && ThaiFaceMatcher.LineRidgeWeight(Ratios(.0546875, .09126483072035382)) is null
             && ThaiFaceMatcher.LineRidgeWeight(new double?[] { null, null }) is null
-            && ThaiFaceMatcher.LineRidgeWeight(new double?[] { .5, .5 }) is null,
-            "Overlapping classes, inconsistent, absent and out-of-range measurements abstain.");
-        Require(ThaiFaceMatcher.LineRidgeWeight(new double?[] { .06, null }) == 300
-            && ThaiFaceMatcher.LineRidgeWeight(new double?[] { .06 }) == 300,
+            && ThaiFaceMatcher.LineRidgeWeight(Ratios(.5)) is null
+            && ThaiFaceMatcher.LineRidgeWeight(new double?[] { .06, double.NaN }) is null,
+            "Class ties, inconsistent, absent, unsupported and invalid measurements abstain.");
+        Require(ThaiFaceMatcher.LineRidgeWeight(new double?[] { .0546875 / inkHeightPerEm, null }) == 400,
             "An independently qualified line remains usable when another line is below measurement resolution.");
-        Require(ThaiFaceMatcher.LineRidgeWeight(new double?[] { 4d / 105 }) == 300
-            && ThaiFaceMatcher.LineRidgeWeight(new double?[] { 3d / 41 }) is null
-            && ThaiFaceMatcher.LineRidgeWeight(new double?[] { .25 }) is null
-            && ThaiFaceMatcher.LineRidgeWeight(new double?[] { .375 }) == 700
-            && ThaiFaceMatcher.LineRidgeWeight(new double?[] { .04, double.NaN }) is null,
-            "Calibration endpoints are inclusive; overlapping endpoints and invalid measurements abstain.");
-        var measuredLines = noise with { LineRidgeRatios = new double?[] { .3, .3 } };
-        Require(ThaiFaceMatcher.Match(selected, measuredLines, target).Weight == FontWeights.Bold,
-            "Qualified line measurements select the calibrated weight without changing role or footprint.");
+        var measuredLines = noise with { LineRidgeRatios = Ratios(.0546875, .0546875) };
+        var regularMatch = ThaiFaceMatcher.Match(selected, measuredLines, target);
+        Require(regularMatch.Weight == FontWeights.Normal && regularMatch.Typeface == "Kanit"
+            && measuredLines.Role == noise.Role && measuredLines.Footprint == noise.Footprint,
+            "Regular source line measurements select bundled Regular without changing role or footprint.");
         var lockedWeight = selected with { Weight = FontWeights.Bold,
             Choices = new CaptionStyleOptions(CaptionRole.Auto, Weight: CaptionWeight.Bold) };
         Require(ThaiFaceMatcher.Match(lockedWeight, measuredLines, target).Weight == FontWeights.Bold,

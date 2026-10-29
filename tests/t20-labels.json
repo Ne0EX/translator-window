@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "dataset": "weight-eval-v1",
   "frozen": true,
-  "method": "Independent visual annotation of SOURCE-only frozen T19 crops, before viewing candidate or baseline renders, predictions, diagnostics, or gate outcomes. Only target id, role, footprint, source/scene paths and source checksum were reused from the frozen inventory. Classes describe apparent solid-letter stroke mass: thin=hairline; light=slight; regular=ordinary; bold=conspicuously thick; black=very heavy. Outline, glow and ornament were not counted as solid lettering. Mixed treatments or unresolved adjacent classes are unknown. These are qualitative visual judgments, not physical font-weight identities. The source contact sheet contains cropped source-review panels with target ids and new labels; no translated render is included. Reviewed source crop paths: D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\sen-v29-target-review.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\sen-v30-target-review.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\s1-target-review.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\cd-v00-target-review.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\cd-v01-target-review.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\ty-v00-target-review.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\ty-v01-target-review.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\ty-v03-target-review.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\wistoria-target-review.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\cd-v00-cover.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\cd-v01-title.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\ty-v00-title.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\ty-v01-title.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\ty-v03-headings.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\wistoria-credits.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\sen-v29-content.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\sen-v30-content.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\s1-content.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\wistoria-title.png T20 additional authorized scope: cd-v02/thumbnail-japanese-logo is the Japanese manga-title logo in the lower recommendation thumbnail. T19 excluded this area as website metadata; this new T20 target is not a change to the T19 inventory. Independently located from SOURCE full view only; approximate manual source-lettering bounds x=1366,y=1747,width=170,height=116,angleDeg=0 (about +/-3 capture pixels), retaining intervening small Latin lettering within the rectangular footprint. Source identity copied from T19 cd-v02 metadata and its SHA256 verified. Newly inspected SOURCE full view: D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\live24-cd\\v02\\view.png. Newly generated and inspected SOURCE crops: C:\\Users\\magic\\AppData\\Local\\Temp\\claude\\D--Codingspace-translater-window\\ca549fa4-5735-435a-b827-04741068cc02\\scratchpad\\t18\\t20s\\weight-labels-cd-v02-thumbnail-source.png; C:\\Users\\magic\\AppData\\Local\\Temp\\claude\\D--Codingspace-translater-window\\ca549fa4-5735-435a-b827-04741068cc02\\scratchpad\\t18\\t20s\\weight-labels-cd-v02-logo-source.png. Existing 33 targets and their labels were preserved unchanged. User-authorized source-only spot-check revision: cd-v01/title and cd-v02/thumbnail-japanese-logo are light; reason: orchestrator source-only review. All other 32 target labels and all source geometry remain unchanged.",
+  "method": "Independent visual annotation of SOURCE-only frozen T19 crops, before viewing candidate or baseline renders, predictions, diagnostics, or gate outcomes. Only target id, role, footprint, source/scene paths and source checksum were reused from the frozen inventory. Classes describe apparent solid-letter stroke mass: thin=hairline; light=slight; regular=ordinary; bold=conspicuously thick; black=very heavy. Outline, glow and ornament were not counted as solid lettering. Mixed treatments or unresolved adjacent classes are unknown. These are qualitative visual judgments, not physical font-weight identities. The source contact sheet contains cropped source-review panels with target ids and new labels; no translated render is included. Reviewed source crop paths: D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\sen-v29-target-review.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\sen-v30-target-review.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\s1-target-review.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\cd-v00-target-review.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\cd-v01-target-review.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\ty-v00-target-review.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\ty-v01-target-review.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\ty-v03-target-review.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\wistoria-target-review.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\cd-v00-cover.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\cd-v01-title.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\ty-v00-title.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\ty-v01-title.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\ty-v03-headings.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\wistoria-credits.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\sen-v29-content.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\sen-v30-content.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\s1-content.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\wistoria-title.png T20 additional authorized scope: cd-v02/thumbnail-japanese-logo is the Japanese manga-title logo in the lower recommendation thumbnail. T19 excluded this area as website metadata; this new T20 target is not a change to the T19 inventory. Independently located from SOURCE full view only; approximate manual source-lettering bounds x=1366,y=1747,width=170,height=116,angleDeg=0 (about +/-3 capture pixels), retaining intervening small Latin lettering within the rectangular footprint. Source identity copied from T19 cd-v02 metadata and its SHA256 verified. Newly inspected SOURCE full view: D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\live24-cd\\v02\\view.png. Newly generated and inspected SOURCE crops: C:\\Users\\magic\\AppData\\Local\\Temp\\claude\\D--Codingspace-translater-window\\ca549fa4-5735-435a-b827-04741068cc02\\scratchpad\\t18\\t20s\\weight-labels-cd-v02-thumbnail-source.png; C:\\Users\\magic\\AppData\\Local\\Temp\\claude\\D--Codingspace-translater-window\\ca549fa4-5735-435a-b827-04741068cc02\\scratchpad\\t18\\t20s\\weight-labels-cd-v02-logo-source.png. Existing 33 targets and their labels were preserved unchanged. User-authorized source-only spot-check revision: cd-v01/title and cd-v02/thumbnail-japanese-logo are light; reason: the user described the source logo as a thin big font, corroborated by the orchestrator source-only review. All other 32 target labels and all source geometry remain unchanged. Added only cd-v00 and cd-v01 thumbnail-japanese-logo targets using the already annotated, pixel-identical cd-v02 source crop. Source full view and source-only crop were inspected; raw RGB crop SHA256 is 9945f0263d50cd6d695357f61e7c617cb95bda50f9b45021a65f11bf842113f7. All existing targets, labels and geometry remain unchanged.",
   "reviewer": "source-only agent",
   "views": [
     {
@@ -255,6 +255,19 @@
           "weightClass": "black",
           "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\cd-v00-target-review.png",
           "reason": "The yellow block lettering has extremely thick strokes and strongly compressed internal spaces."
+        },
+        {
+          "id": "thumbnail-japanese-logo",
+          "footprint": {
+            "x": 1366,
+            "y": 1747,
+            "width": 170,
+            "height": 116,
+            "angleDeg": 0
+          },
+          "weightClass": "light",
+          "cropPath": "C:\\Users\\magic\\AppData\\Local\\Temp\\claude\\D--Codingspace-translater-window\\ca549fa4-5735-435a-b827-04741068cc02\\scratchpad\\t18\\t20s\\astra2-placement14\\cd-v00-source-logo.png",
+          "reason": "Reuses the existing source-only light annotation of cd-v02/thumbnail-japanese-logo: the 170x116 source pixels at x=1366,y=1747 are byte-identical across cd-v00, cd-v01 and cd-v02 (SHA256 of raw RGB pixels: 9945f0263d50cd6d695357f61e7c617cb95bda50f9b45021a65f11bf842113f7). No label was inferred from the rendered weight."
         }
       ]
     },
@@ -275,7 +288,7 @@
           },
           "weightClass": "light",
           "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\cd-v01-target-review.png",
-          "reason": "orchestrator source-only review"
+          "reason": "User description of the source logo: thin big font; corroborated by orchestrator source-only review. Label value is unchanged."
         },
         {
           "id": "chapter-heading",
@@ -302,6 +315,19 @@
           "weightClass": "black",
           "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\cd-v01-target-review.png",
           "reason": "The credit uses extremely heavy block strokes with small counters; the small reading aid is subordinate."
+        },
+        {
+          "id": "thumbnail-japanese-logo",
+          "footprint": {
+            "x": 1366,
+            "y": 1747,
+            "width": 170,
+            "height": 116,
+            "angleDeg": 0
+          },
+          "weightClass": "light",
+          "cropPath": "C:\\Users\\magic\\AppData\\Local\\Temp\\claude\\D--Codingspace-translater-window\\ca549fa4-5735-435a-b827-04741068cc02\\scratchpad\\t18\\t20s\\astra2-placement14\\cd-v01-source-logo.png",
+          "reason": "Reuses the existing source-only light annotation of cd-v02/thumbnail-japanese-logo: the 170x116 source pixels at x=1366,y=1747 are byte-identical across cd-v00, cd-v01 and cd-v02 (SHA256 of raw RGB pixels: 9945f0263d50cd6d695357f61e7c617cb95bda50f9b45021a65f11bf842113f7). No label was inferred from the rendered weight."
         }
       ]
     },
@@ -523,7 +549,7 @@
           },
           "weightClass": "light",
           "cropPath": "C:\\Users\\magic\\AppData\\Local\\Temp\\claude\\D--Codingspace-translater-window\\ca549fa4-5735-435a-b827-04741068cc02\\scratchpad\\t18\\t20s\\weight-labels-cd-v02-logo-source.png",
-          "reason": "orchestrator source-only review"
+          "reason": "User description of the source logo: thin big font; corroborated by orchestrator source-only review. Label value is unchanged."
         }
       ]
     }

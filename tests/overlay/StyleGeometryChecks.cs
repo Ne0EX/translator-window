@@ -55,7 +55,7 @@ internal static partial class Program
                     var text = (TextBlock)border.Child;
                     int index = (int)border.Tag;
                     return $"{index}:{Canvas.GetLeft(border)},{Canvas.GetTop(border)},{border.Width},{border.Height};" +
-                        $"size={text.FontSize};lines={text.Text.Replace('\n', '|')};wrap={text.TextWrapping};" +
+                        $"size={text.FontSize};layout={CharacterLayout(text)};" +
                         $"transform={text.RenderTransform.Value};placement={overlay.Outcomes[index].Placement};" +
                         $"role={prepared.Evidence[index]?.Role};footprint={prepared.Evidence[index]?.Footprint}";
                 }));
@@ -73,12 +73,225 @@ internal static partial class Program
             $"Shared evidence, off: {off}\nShared evidence, on:  {on}\n" +
             $"Measured evidence, off: {fast}\nMeasured evidence, on:  {styled}");
         Console.WriteLine("PASS: auto-styling on/off full-layout geometry digests match.");
+        CheckProvisionalStyleGeometry();
         CheckPatchedBrushes();
         CheckBaseBareOutline();
         CheckOverflowFillFallback();
         CheckPlacedStyleCache();
         CheckPlacedStyleGeometry();
         CheckUnownedPatchReadability();
+        CheckPaintBudgetAndRing();
+    }
+
+    private static string CharacterLayout(TextBlock text)
+    {
+        var positions = new System.Collections.Generic.List<string>();
+        var cursor = text.ContentStart;
+        while (cursor is not null && cursor.CompareTo(text.ContentEnd) < 0)
+        {
+            if (cursor.GetPointerContext(System.Windows.Documents.LogicalDirection.Forward)
+                == System.Windows.Documents.TextPointerContext.Text)
+            {
+                string run = cursor.GetTextInRun(System.Windows.Documents.LogicalDirection.Forward);
+                for (int i = 0; i < run.Length; i++)
+                    if (run[i] is not ('\r' or '\n'))
+                    {
+                        var at = cursor.GetPositionAtOffset(i)!;
+                        var box = at.GetCharacterRect(System.Windows.Documents.LogicalDirection.Forward);
+                        // Face changes may alter glyph advances; line assignment and vertical placement belong to layout.
+                        positions.Add($"{run[i]}:{box.Y:F3}");
+                    }
+                cursor = cursor.GetPositionAtOffset(run.Length);
+            }
+            else cursor = cursor.GetNextContextPosition(System.Windows.Documents.LogicalDirection.Forward);
+        }
+        return string.Join(";", positions);
+    }
+
+    private static void CheckProvisionalStyleGeometry()
+    {
+        const int width = 480, height = 320;
+        const string thai = "\u0e01\u0e32\u0e23\u0e2d\u0e48\u0e32\u0e19\u0e2b\u0e19\u0e31\u0e07\u0e2a\u0e37\u0e2d \u0e17\u0e33\u0e43\u0e2b\u0e49\u0e40\u0e23\u0e32 \u0e21\u0e35\u0e04\u0e27\u0e32\u0e21\u0e2a\u0e38\u0e02";
+        var targets = new[] { thai + " " + thai, thai, thai, thai };
+        var regions = new[] { new Rectangle(20, 20, 190, 90), new Rectangle(265, 20, 170, 90),
+            new Rectangle(20, 180, 190, 100), new Rectangle(265, 180, 170, 100) }
+            .Select(bounds => new TextRegion("\u672c\u6587", bounds, TextCompleteness: SourceCompleteness.Complete,
+                MembershipEvidence: PassageMembershipEvidence.SourceAnnotation,
+                MembershipConfidence: PassageMembershipConfidence.Confirmed)).ToArray();
+        var evidence = regions.Select((region, i) => (SourceStyleEvidence?)new SourceStyleEvidence(
+            LetterHeight: i == 0 ? 60 : 20, Role: i == 0 ? LetteringRole.Title : LetteringRole.Body,
+            Footprint: new Rect(region.Bounds.X, region.Bounds.Y, region.Bounds.Width, region.Bounds.Height),
+            Foreground: Colors.Magenta, FontCategory: ThaiTypefaceCategory.Rounded, Weight: .3,
+            Fill: new Paint(new[] { Colors.Yellow, Colors.Red }, 90), Outline: Colors.Blue, OutlineRatio: .2,
+            Accents: new[] { new SourceAccent("\u672c", Colors.Pink) }, PatchEvidence: true)).ToArray();
+        var bytes = new byte[width * height * 4];
+        for (int at = 0; at < bytes.Length; at += 4)
+        { bytes[at] = bytes[at + 1] = bytes[at + 2] = 100; bytes[at + 3] = 255; }
+        // Source ink lets the cover and scale checks qualify this as text rather than an empty art rectangle.
+        for (int region = 0; region < regions.Length; region++)
+            for (int glyph = 0; glyph < 3; glyph++)
+                for (int y = regions[region].Bounds.Y + 6; y < regions[region].Bounds.Y + 6 + (region == 0 ? 40 : 20); y++)
+                    for (int x = regions[region].Bounds.X + 6 + glyph * 22; x < regions[region].Bounds.X + 16 + glyph * 22; x++)
+                    { int at = (y * width + x) * 4; bytes[at] = bytes[at + 1] = bytes[at + 2] = 0; }
+
+        string Digest(bool enabled, bool patches)
+        {
+            var selected = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto), new[] { "Leelawadee UI" })
+                with { AutoStyling = enabled };
+            var overlay = new SubtitleOverlay { Opacity = 0, ShowActivated = false };
+            try
+            {
+                var results = new System.Collections.Generic.List<string>();
+                // Reuse the overlay so identical source pixels at a new DPI exercise cached geometry invalidation.
+                foreach (double dpi in new[] { 96d, 144d })
+                {
+                    var frame = BitmapSource.Create(width, height, dpi, dpi, PixelFormats.Bgra32, null, bytes, width * 4);
+                    frame.Freeze();
+                    // The first partial result and subsequent arrivals exercise RenderPrepared's provisional path.
+                    foreach (int count in new[] { 1, regions.Length })
+                    {
+                        var translations = targets.Select((target, i) => i < count ? target : "").ToArray();
+                        var current = patches ? regions.Select(region => region with {
+                            Cover = RegionCover.Single(new CoverPart(new Rectangle(0, 0, region.Bounds.Width, region.Bounds.Height),
+                                new Rectangle(0, 0, region.Bounds.Width, region.Bounds.Height),
+                                new PatchState.Missing(PatchFailure.Disabled))) }).ToArray() : regions;
+                        overlay.RenderPrepared(new Rectangle(0, 0, width, height), current, translations,
+                            SubtitleStyle.Overwrite, evidence, 6, frame, japaneseToThai: true,
+                            allowMissingTranslations: true, captionStyle: selected, schedulePreparation: false);
+                        overlay.UpdateLayout();
+                        var visuals = ((Canvas)overlay.Content).Children.OfType<Border>().ToArray();
+                        var captions = visuals.Where(border => border.Child is TextBlock && border.Uid != "association-badge").ToArray();
+                        Require(captions.Length == count, $"Provisional render lost a translated caption: {captions.Length}/{count}; {string.Join(" | ", overlay.Outcomes.Select(item => item.ToString()))}.");
+                        results.Add(string.Join("|", visuals.Select(border => {
+                            var text = border.Child as TextBlock;
+                            return $"{border.Tag}:{border.Uid}:{Canvas.GetLeft(border)},{Canvas.GetTop(border)},{border.Width},{border.Height};" +
+                                $"{(text is null ? "" : CharacterLayout(text))};{text?.FontSize};{text?.RenderTransform.Value}";
+                        })));
+                    }
+                }
+                return string.Join(" / ", results);
+            }
+            finally { overlay.Close(); }
+        }
+        foreach (bool patches in new[] { false, true })
+        {
+            string off = Digest(false, patches), on = Digest(true, patches);
+            Require(off == on,
+                $"Provisional/progressive Thai geometry and covers must ignore styling across DPI changes, patches={patches}.\nOff: {off}\nOn: {on}");
+        }
+        Console.WriteLine("PASS: provisional/progressive Thai wraps and cover geometry ignore face, paint and accent evidence at 96/144 DPI.");
+    }
+
+
+    private static void CheckPaintBudgetAndRing()
+    {
+        var selected = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto), new[] { "Leelawadee UI" })
+            with { AutoStyling = true, Foreground = Colors.White, SourceForegroundQualified = true };
+        var paint = new CaptionPaint(Colors.White, null, null, 0,
+            new Stroke(Colors.Black, .07), null, null, null, null);
+        Require(CaptionStyles.OnCover(selected with { Paint = paint }, Colors.White).Foreground == Colors.White,
+            "An opaque body-scale ring may carry low-contrast fill.");
+        foreach (var ring in new[] { new Stroke(Colors.Black, .001), new Stroke(Color.FromArgb(128, 0, 0, 0), .07) })
+            Require(CaptionStyles.OnCover(selected with { Paint = paint with { Inner = ring } }, Colors.White).Foreground == Colors.Black,
+                "Hairline or translucent rings cannot carry white fill on white ground.");
+        foreach (var role in new[] { LetteringRole.Display, LetteringRole.Credit, LetteringRole.Body })
+        {
+            var resolved = CaptionStyles.ForHierarchy(selected, CaptionHierarchy.Title,
+                new SourceStyleEvidence(Role: role, FontCategory: ThaiTypefaceCategory.Rounded),
+                new[] { "Leelawadee UI", "Mitr" }, "ทดสอบ", matchFaces: true);
+            Require(resolved.Typeface == selected.Typeface, "Only Title/Banner/Heading may select decorative matched faces.");
+        }
+        var reference = selected with { Typeface = "Kanit", Weight = FontWeights.Normal,
+            Foreground = Colors.Black, SourceForegroundQualified = false, Paint = null };
+        var requested = reference with { Typeface = "Mitr", Paint = paint with { Start = Colors.Blue, Inner = null } };
+        var apply = typeof(SubtitleOverlay).GetMethod("ApplyPlacedStyle",
+            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+        var slot = new Size(480, 400);
+        var captions = Enumerable.Range(0, 25).Select(_ => {
+            var text = new OutlinedTextBlock { Text = string.Join("\n", Enumerable.Repeat(new string('\u0e01', 20), 4)),
+                FontFamily = ThaiFonts.Family("Kanit"), FontWeight = FontWeights.Normal, FontSize = 24,
+                Foreground = Brushes.Black, LineHeight = 30, TextWrapping = TextWrapping.NoWrap,
+                Width = slot.Width, Height = slot.Height, Padding = new Thickness(8),
+                TextEffects = new TextEffectCollection(Enumerable.Range(0, 4).Select(line => new TextEffect {
+                    PositionStart = line * 21, PositionCount = 20, Transform = new TranslateTransform(line % 2 == 0 ? 3 : -3, 0) })) };
+            var border = new Border { Width = slot.Width, Height = slot.Height, Child = text };
+            border.Measure(slot); border.Arrange(new Rect(new Point(), slot)); border.UpdateLayout();
+            return (border, text);
+        }).ToArray();
+        void Render()
+        {
+            foreach (var (border, text) in captions)
+            {
+                object[] args = { border, text, requested, reference, slot, false };
+                apply.Invoke(null, args);
+                Require((bool)args[5], "The timing caption must fit its slot.");
+            }
+        }
+        Render();
+        Require(captions.All(caption => caption.text.FontFamily.Source == ThaiFonts.Family("Mitr").Source
+            && caption.text.GlyphOffset != default), "Timing must exercise a changed face with nonzero centering.");
+        var elapsed = new double[20];
+        for (int frame = 0; frame < elapsed.Length; frame++)
+        {
+            var watch = System.Diagnostics.Stopwatch.StartNew(); Render();
+            elapsed[frame] = watch.Elapsed.TotalMilliseconds;
+        }
+        Array.Sort(elapsed);
+        // T20's per-frame rescore allowance is 30 ms; this exercises 25 cached 80-character captions.
+        Require(elapsed[18] <= 30, $"25 x 80 styled-caption redraw p95 must be <=30 ms, observed {elapsed[18]:F2} ms.");
+        foreach (var (_, text) in captions)
+        {
+            var first = text.BuildTextGeometry();
+            Require(ReferenceEquals(first, text.BuildTextGeometry()), "An unchanged caption must reuse its geometry.");
+            var offset = text.GlyphOffset;
+            text.GlyphOffset = default;
+            var unshifted = text.BuildTextGeometry();
+            text.GlyphOffset = offset;
+            Require(ReferenceEquals(first, text.BuildTextGeometry()), "Centering must reuse the shifted paths after measuring unshifted ink.");
+            text.TextEffects[0].Transform = new TranslateTransform(6, 0);
+            Require(!ReferenceEquals(first, text.BuildTextGeometry()), "Changed line transforms must invalidate cached geometry.");
+            first = text.BuildTextGeometry();
+            text.FontSize += 1;
+            Require(!ReferenceEquals(first, text.BuildTextGeometry()), "Changed font metrics must invalidate cached geometry.");
+        }
+        {
+            var (border, text) = captions[0];
+            // The preceding path-cache checks mutate metrics; restore this caption's accepted footprint.
+            text.FontSize = 24;
+            text.TextEffects[0].Transform = new TranslateTransform(3, 0);
+            CaptionStyleProfile Apply(CaptionStyleProfile profile, Size selectedSlot)
+            {
+                object[] args = { border, text, profile, reference, selectedSlot, false };
+                var result = (CaptionStyleProfile)apply.Invoke(null, args)!;
+                Require((bool)args[5], "Changed cache inputs must still fit the timing caption.");
+                return result;
+            }
+            var previous = Apply(requested, slot);
+            Require(ReferenceEquals(previous, Apply(requested, slot)), "An unchanged placement must reuse its applied profile.");
+            var accent = new TextEffect { PositionStart = 0, PositionCount = 1, Foreground = Brushes.HotPink };
+            text.TextEffects.Add(accent);
+            Require(ReferenceEquals(previous, Apply(requested, slot)) && text.TextEffects.Contains(accent),
+                "Changed accents must redraw without losing the cached placement or their colours.");
+            text.Text = text.Text[..^1];
+            var changed = Apply(requested, slot);
+            Require(!ReferenceEquals(previous, changed), "Changed text must invalidate completed placement.");
+            previous = changed;
+            text.FontSize -= 1;
+            changed = Apply(requested, slot);
+            Require(!ReferenceEquals(previous, changed), "Changed font metrics must invalidate completed placement.");
+            previous = changed;
+            text.TextEffects[0].Transform = new TranslateTransform(2, 0);
+            changed = Apply(requested, slot);
+            Require(!ReferenceEquals(previous, changed), "Changed line transforms must invalidate completed placement.");
+            previous = changed;
+            changed = Apply(requested, new Size(slot.Width + 1, slot.Height));
+            Require(!ReferenceEquals(previous, changed), "A changed slot must invalidate completed placement.");
+            var recoloured = requested with { Paint = requested.Paint! with { Start = Colors.Green } };
+            changed = Apply(recoloured, slot);
+            Require(!ReferenceEquals(previous, changed) && text.Paint?.Start == Colors.Green,
+                "Changed paint must replace the cached treatment.");
+        }
+        Console.WriteLine($"PASS: opaque ring floor; decorative role restriction; 25 x 80 caption p95={elapsed[18]:F2}ms.");
     }
 
     private static void CheckPatchedBrushes()

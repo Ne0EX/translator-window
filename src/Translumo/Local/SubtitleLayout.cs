@@ -421,6 +421,23 @@ internal static class SubtitleLayout
 
     internal static void SelfCheck()
     {
+        // A narrow series beside a large title keeps its font size by shifting within its own evidence.
+        foreach (bool transpose in new[] { false, true })
+        {
+            Rectangle Orient(Rectangle box) => transpose ? new Rectangle(box.Y, box.X, box.Height, box.Width) : box;
+            var series = Orient(new Rectangle(180, 100, 40, 200));
+            var title = Orient(new Rectangle(80, 80, 90, 240));
+            var evidence = Orient(new Rectangle(170, 80, 120, 240));
+            var slot = transpose ? new Size(200, 100) : new Size(100, 200);
+            var shifted = Place(series, slot, evidence, new[] { title }, false, 6,
+                candidate => candidate.Contains(series));
+            Require(shifted is { } fitted && fitted.Size == slot && fitted.Contains(series)
+                && !fitted.IntersectsWith(title) && evidence.Contains(fitted),
+                "An adjacent enlarged title allows a same-size local sticker fit in either orientation.");
+            Require(Place(series, slot, evidence, new[] { evidence }, false, 6,
+                candidate => candidate.Contains(series)) is null,
+                "A fully blocked local sticker never overlaps another caption to preserve its size.");
+        }
         var ownFootprint = new Rectangle(-80, -30, 40, 50);
         foreach (var obstacle in new[] {
             new Rectangle(-100, -50, 80, 90), new Rectangle(-70, -20, 10, 10),

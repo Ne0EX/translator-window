@@ -150,13 +150,25 @@ internal static class ThaiFaceMatcher
         if (values.Length == 0) return null;
         double mean = values.Average();
         if ((values.Max() - values.Min()) / mean > .20) return null;
-        // Full observed ranges: bundled faces, 16/24/32/48/64/96 DIP at 96/144/192 DPI.
-        // Overlapping classes abstain; these are calibration bounds, not nearest-class cutoffs.
-        var classes = new[] { (Weight: 300, Low: 4d / 105, High: 2d / 13),
-            (Weight: 400, Low: 3d / 41, High: .25), (Weight: 700, Low: .1, High: .375) };
-        var matches = classes.Where(item => values.All(value => value >= item.Low && value <= item.High)).ToArray();
-        return matches.Length == 1 && values.All(value => classes.Count(item => value >= item.Low && value <= item.High) == 1)
-            ? matches[0].Weight : null;
+        // Rendered Japanese ink height / em converts the production stroke / ink-height input.
+        // Centers/support use only >2px strokes from the 16..96 DIP, 96/144/192 DPI grid.
+        const double inkHeightPerEm = 0.917724609375;
+        const double margin = 0.0036657225347251424; // Half the smallest gap between observed class supports.
+        var classes = new[] { (Weight: 300, Center: 0.034722222222222224, Low: 0.034722222222222224, High: 0.034722222222222224),
+            (Weight: 400, Center: 0.0546875, Low: 0.04861111111111111, High: 0.055168554930549715),
+            (Weight: 700, Center: 0.09126483072035382, Low: 0.0625, High: 0.09722222222222222) };
+        int? selected = null;
+        foreach (double ratio in values)
+        {
+            double em = ratio * inkHeightPerEm;
+            var nearest = classes.OrderBy(item => Math.Abs(item.Center - em)).ToArray();
+            var best = nearest[0];
+            if (em < best.Low - margin || em > best.High + margin
+                || Math.Abs(nearest[1].Center - em) - Math.Abs(best.Center - em) < margin
+                || selected is not null && selected != best.Weight) return null;
+            selected = best.Weight;
+        }
+        return selected;
     }
 
     internal static bool WeightGap(SourceStyleEvidence? source, ThaiFace? face)

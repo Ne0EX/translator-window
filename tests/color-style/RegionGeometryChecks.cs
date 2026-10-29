@@ -42,6 +42,36 @@ internal static partial class Program
         Require(measured.Evidence == SourceStyleCache.MeasureRegionGeometry((byte[])pixels.Clone(), width, height, source, source).Evidence,
             "Region geometry compares by scalar value across identical buffers.");
 
+        var prefixed = (byte[])pixels.Clone();
+        Fill(prefixed, new Rectangle(30, 65, 10, 12), Colors.Black);
+        var prefixSource = new Rectangle(25, 45, 150, 50);
+        var prefixGeometry = SourceStyleCache.MeasureRegionGeometry(prefixed, width, height, prefixSource, prefixSource).Evidence;
+        Require(prefixGeometry.LetterHeight == 40 && prefixGeometry.Footprint == new Rect(50, 50, 120, 40),
+            "A smaller aligned chapter prefix does not void the title scale or enter its footprint.");
+        var adorned = (byte[])pixels.Clone();
+        Fill(adorned, new Rectangle(185, 25, 20, 80), Colors.Black);
+        var ornamentSource = new Rectangle(45, 20, 170, 90);
+        var ornamentGeometry = SourceStyleCache.MeasureRegionGeometry(adorned, width, height, ornamentSource, ornamentSource).Evidence;
+        Require(ornamentGeometry.LetterHeight == 40 && ornamentGeometry.Footprint == new Rect(50, 50, 120, 40),
+            "A larger aligned ornament does not void the repeated title scale or enter its footprint.");
+
+        var nearScaleOrnament = (byte[])pixels.Clone();
+        Fill(nearScaleOrnament, new Rectangle(185, 35, 20, 65), Colors.Black);
+        var nearScaleGeometry = SourceStyleCache.MeasureRegionGeometry(nearScaleOrnament, width, height,
+            ornamentSource, ornamentSource).Evidence;
+        Require(nearScaleGeometry.LetterHeight == 40 && nearScaleGeometry.Footprint == new Rect(50, 50, 120, 40),
+            "One aligned ornament inside the 1.8-height grouping window cannot erase the repeated title scale.");
+
+        var longerAdorned = Frame();
+        foreach (int x in new[] { 30, 65, 100, 135, 170 })
+            Fill(longerAdorned, new Rectangle(x, 60, 20, 40), Colors.Black);
+        Fill(longerAdorned, new Rectangle(205, 45, 20, 65), Colors.Black);
+        var longerSource = new Rectangle(25, 40, 205, 75);
+        var longerGeometry = SourceStyleCache.MeasureRegionGeometry(longerAdorned, width, height,
+            longerSource, longerSource).Evidence;
+        Require(longerGeometry.LetterHeight == 40 && longerGeometry.Footprint == new Rect(30, 60, 160, 40),
+            "An aligned ornament outside the letter-height percentile still stays outside a five-glyph footprint.");
+
         var diagonal = Frame();
         var separated = Frame();
         foreach (int x in new[] { 50, 100, 150 })
@@ -154,8 +184,19 @@ internal static partial class Program
         Fill(multicolor, new Rectangle(100, 50, 20, 40), Colors.White);
         Fill(multicolor, new Rectangle(150, 50, 20, 40), Colors.White);
         var multicolorLine = SourceStyleCache.MeasureRegionGeometry(multicolor, width, height, source, source).Evidence;
-        Require(multicolorLine.Footprint == new Rect(45, 50, 130, 40),
-            "Two recovered white glyphs cannot trim a recognized mixed black/white line to its white suffix.");
+        Require(multicolorLine.LetterHeight == 40 && multicolorLine.Footprint == new Rect(50, 50, 120, 40),
+            "Mixed black/white lettering recovers all three literal40px glyphs, excluding the5px OCR padding.");
+        var inverseMulticolor = (byte[])multicolor.Clone();
+        Fill(inverseMulticolor, new Rectangle(50, 50, 20, 40), Colors.White);
+        Fill(inverseMulticolor, new Rectangle(100, 50, 20, 40), Colors.Black);
+        Fill(inverseMulticolor, new Rectangle(150, 50, 20, 40), Colors.Black);
+        var inverseLine = SourceStyleCache.MeasureRegionGeometry(inverseMulticolor, width, height, source, source).Evidence;
+        Require(inverseLine.LetterHeight == 40 && inverseLine.Footprint == new Rect(50, 50, 120, 40),
+            "Mixed-polarity completion also retains a lone white glyph alongside repeated black glyphs.");
+        Fill(multicolor, new Rectangle(185, 35, 20, 65), Colors.Black);
+        var mixedOrnament = SourceStyleCache.MeasureRegionGeometry(multicolor, width, height, ornamentSource, ornamentSource).Evidence;
+        Require(mixedOrnament.LetterHeight == 40 && mixedOrnament.Footprint == new Rect(50, 50, 120, 40),
+            "A larger ornament stays outside the complete mixed-polarity lettering footprint.");
         var greyInk = Frame(); Fill(greyInk, new Rectangle(0, 0, width, height), Colors.White);
         for (int x = 50; x <= 150; x += 50)
             Fill(greyInk, new Rectangle(x, 50, 20, 40), Color.FromRgb(96, 96, 96));

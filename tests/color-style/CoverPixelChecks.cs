@@ -56,6 +56,56 @@ internal static partial class Program
             "A passage's union rectangle must not claim unknown ink in the gap between its actual source regions.");
         Require(source.AsSpan().SequenceEqual(original), "Container qualification must not mutate the captured source.");
         CheckSupportedContainerStems();
+        CheckUnclaimedFringeCompleteness();
+    }
+
+    private static void CheckUnclaimedFringeCompleteness()
+    {
+        foreach (int scale in new[] { 1, 2 })
+        foreach (bool transpose in new[] { false, true })
+        {
+            int width = 128 * scale, height = width;
+            var pixels = new byte[width * height * 4];
+            for (int at = 3; at < pixels.Length; at += 4) pixels[at] = 255;
+            Rectangle Area(int x, int y, int w, int h) => transpose
+                ? new Rectangle(y * scale, x * scale, h * scale, w * scale)
+                : new Rectangle(x * scale, y * scale, w * scale, h * scale);
+            void Fill(Rectangle area, byte shade)
+            {
+                for (int y = area.Top; y < area.Bottom; y++) for (int x = area.Left; x < area.Right; x++)
+                { int at = (y * width + x) * 4; pixels[at] = pixels[at + 1] = pixels[at + 2] = shade; }
+            }
+            Fill(Area(12, 12, 104, 104), 255);
+            foreach (int x in new[] { 36, 44, 52 }) Fill(Area(x, 40, 3, 16), 0);
+            Fill(Area(77, 60, 6, 3), 0);
+            var text = Area(32, 32, 48, 48);
+            // Keep the mark narrow at both scales; compact solid islands are a separate artwork rejection case.
+            var unclaimed = Area(82, 42, 2, 4);
+            Fill(unclaimed, 0);
+            var plan = SourceCover.TryCreateBubble(pixels, width, height, text,
+                new Rectangle(0, 0, width, height), null, new[] { text }, _ => true, default);
+            Require(plan is not null && plan.ContainsLettering(pixels, width, text, _ => { }, default, contour: true),
+                "Preserved punctuation beside fully covered lettering cannot invalidate that lettering's qualified container.");
+            Require(!plan!.CoversRow(unclaimed.Left, unclaimed.Top, unclaimed.Width),
+                "Unclaimed fringe ink remains excluded from caption placement even when the owner's lettering is complete.");
+            var result = plan.Apply(pixels, width, height, width * 4);
+            for (int y = unclaimed.Top; y < unclaimed.Bottom; y++) for (int x = unclaimed.Left; x < unclaimed.Right; x++)
+            {
+                int at = (y * width + x) * 4;
+                Require(result.AsSpan(at, 4).SequenceEqual(pixels.AsSpan(at, 4)),
+                    "Completeness must not authorize erasing unclaimed neighboring ink.");
+            }
+            var incomplete = plan.Excluding(new[] { (Area: Area(44, 40, 3, 16), Cover: (SourceCoverPlan?)null) },
+                _ => { }, default);
+            Require(incomplete is not null && !incomplete.ContainsLettering(pixels, width, text, _ => { }, default, contour: true),
+                "Missing a known glyph still makes the owner's container incomplete.");
+            var overhang = Area(80, 60, 3, 3);
+            Require(!text.IntersectsWith(overhang) && plan.CoversRow(overhang.Left, overhang.Top, overhang.Width),
+                "The connected glyph's overhang must start covered and lie wholly outside its detected text region.");
+            var clipped = plan.Excluding(new[] { (Area: overhang, Cover: (SourceCoverPlan?)null) }, _ => { }, default);
+            Require(clipped is not null && !clipped.ContainsLettering(pixels, width, text, _ => { }, default, contour: true),
+                "Missing only an external overhang still makes a glyph connected to owned lettering incomplete.");
+        }
     }
 
     private static void CheckSupportedContainerStems()

@@ -142,9 +142,10 @@ public static class CaptionStyles
         IEnumerable<string> installed, string? targetText = null, bool matchFaces = false, double scale = 1, Rect? fallbackBounds = null)
     {
         if (!style.AutoStyling) return style;
-        var matched = matchFaces ? ThaiFaceMatcher.Match(style, evidence, targetText, scale, fallbackBounds) : null;
-        var category = evidence?.FontCategory ?? (hierarchy == CaptionHierarchy.Shout ? ThaiTypefaceCategory.Heavy : ThaiTypefaceCategory.Regular);
-        bool rich = evidence?.Role is LetteringRole.Display or LetteringRole.Title or LetteringRole.Banner or LetteringRole.Heading or LetteringRole.Credit;
+        bool rich = evidence?.Role is LetteringRole.Title or LetteringRole.Banner or LetteringRole.Heading;
+        var matched = matchFaces && rich ? ThaiFaceMatcher.Match(style, evidence, targetText, scale, fallbackBounds) : null;
+        var category = (rich ? evidence?.FontCategory : null)
+            ?? (hierarchy == CaptionHierarchy.Shout ? ThaiTypefaceCategory.Heavy : ThaiTypefaceCategory.Regular);
         if (matched is not null && rich && evidence?.StrokeEm is not null) return matched;
         if (matched is not null && rich && hierarchy != CaptionHierarchy.Shout
             && (matched.Match?.AbstainReason is null || category == ThaiTypefaceCategory.Regular)) return matched;
@@ -224,7 +225,8 @@ public static class CaptionStyles
             || selected.Paint is { } rich && (Math.Abs(Luma(rich.Start) - Luma(background)) < 60
                 || rich.Middle is { } middle && Math.Abs(Luma(middle) - Luma(background)) < 60
                 || rich.End is { } end && Math.Abs(Luma(end) - Luma(background)) < 60);
-        if (selected.Paint is { Inner: { Width: > 0, Color.A: 255 } edge } patchPaint
+        // A ring must span at least one DIP at the 24-DIP body reference and be fully opaque to carry the fill.
+        if (selected.Paint is { Inner: { Width: >= 1d / 24, Color.A: 255 } edge } patchPaint
             && Math.Abs(Luma(edge.Color) - Luma(patchPaint.Start)) >= 60
             && (patchPaint.Middle is null || Math.Abs(Luma(edge.Color) - Luma(patchPaint.Middle.Value)) >= 60)
             && (patchPaint.End is null || Math.Abs(Luma(edge.Color) - Luma(patchPaint.End.Value)) >= 60)

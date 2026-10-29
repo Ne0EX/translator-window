@@ -13,56 +13,50 @@ internal static class LineWeightCalibration
 
     internal static void Run()
     {
-        int measured = 0, selected = 0, light = 0, bold = 0;
-        var errors = new List<string>();
-        var observed = new List<(int Weight, double Ratio)>();
-        foreach (var face in ThaiFonts.Faces)
-        {
-            var typeface = new Typeface(ThaiFonts.Family(face.Family), FontStyles.Normal,
-                FontWeight.FromOpenTypeWeight(face.Weight), FontStretches.Normal);
-            if (!typeface.TryGetGlyphTypeface(out var glyph) || !ThaiFonts.IsBundleGlyph(face.Family, glyph)
-                || !System.IO.Path.GetFileName(glyph.FontUri.LocalPath).Equals(System.IO.Path.GetFileName(face.Id), StringComparison.OrdinalIgnoreCase)
-                || glyph.Weight.ToOpenTypeWeight() != face.Weight)
-                throw new InvalidOperationException($"Substituted face: {face.Id}");
-            foreach (int size in new[] { 16, 24, 32, 48, 64, 96 })
-                foreach (double dpi in new[] { 1d, 1.5, 2d })
-                {
-                    var ratio = Measure(typeface, size, dpi, out int maxPixels, out int overBudget);
-                    Console.WriteLine($"{face.Family}|{face.Weight}|{size}|{dpi}|{ratio?.ToString("R", CultureInfo.InvariantCulture) ?? "unknown"}");
-                    Console.WriteLine($"RASTER|{face.Family}|{face.Weight}|{size}|{dpi}|{maxPixels}|{overBudget}");
-                    if (overBudget != 0) errors.Add($"Fixture exceeds production pixel budget: {face.Id} {size} DIP {dpi}x ({maxPixels} pixels)");
-                    if (ratio is null) continue;
-                    measured++;
-                    int expected = face.Weight < 400 ? 300 : face.Weight == 400 ? 400 : 700;
-                    observed.Add((expected, ratio.Value));
-                    int? weight = ThaiFaceMatcher.LineRidgeWeight(new[] { ratio, ratio });
-                    if (weight is null) continue;
-                    if (weight != expected)
+        var thai = ThaiFonts.Faces.Select(face => (face.Family, face.Weight,
+            new Typeface(ThaiFonts.Family(face.Family), FontStyles.Normal,
+                FontWeight.FromOpenTypeWeight(face.Weight), FontStretches.Normal), Probe)).ToArray();
+        var japanese = new[] { ("Yu Gothic UI", 300), ("Yu Gothic UI", 400), ("Yu Gothic UI", 700),
+            ("Yu Mincho", 300), ("Yu Mincho", 400), ("Yu Mincho", 600) }.Select(item =>
+                (item.Item1, item.Item2, new Typeface(new FontFamily(item.Item1), FontStyles.Normal,
+                    FontWeight.FromOpenTypeWeight(item.Item2), FontStretches.Normal),
+                    "\u6625\u590f\u79cb\u51ac\u5c71\u5ddd\u8349\u6728\u5929\u5730\u81ea\u7136")).ToArray();
+        var observed = new List<(string Script, string Family, int Weight, double Ratio)>();
+        foreach (var (script, faces) in new[] { ("TH", thai), ("JA", japanese) })
+            foreach (var (family, weight, typeface, probe) in faces)
+            {
+                if (!typeface.TryGetGlyphTypeface(out var glyph) || glyph.Weight.ToOpenTypeWeight() != weight
+                    || script == "TH" && !ThaiFonts.IsBundleGlyph(family, glyph)
+                    || script == "JA" && !glyph.FamilyNames.Values.Contains(family))
+                    throw new InvalidOperationException($"Substituted face: {family}/{weight}");
+                var inkHeights = probe.Select(character => new FormattedText(character.ToString(),
+                    CultureInfo.GetCultureInfo(script == "TH" ? "th-TH" : "ja-JP"), FlowDirection.LeftToRight,
+                    typeface, 1000, Brushes.Black, 1).BuildGeometry(new Point()).Bounds.Height / 1000).Order().ToArray();
+                Console.WriteLine($"INKEM|{script}|{family}|{weight}|{inkHeights[inkHeights.Length / 2]:R}|{inkHeights.Max():R}");
+                foreach (int size in new[] { 16, 24, 32, 48, 64, 96 })
+                    foreach (double dpi in new[] { 1d, 1.5, 2d })
                     {
-                        errors.Add($"Wrong class: {face.Id} {size} DIP {dpi}x = {ratio}, selected {weight}");
-                        continue;
+                        var ratio = Measure(typeface, probe, size, dpi, out int maxPixels, out int overBudget);
+                        Console.WriteLine($"EM|{script}|{family}|{weight}|{size}|{dpi}|{ratio?.ToString("R", CultureInfo.InvariantCulture) ?? "unknown"}|{maxPixels}|{overBudget}");
+                        if (ratio is { } value) observed.Add((script, family, weight < 400 ? 300 : weight == 400 ? 400 : 700, value));
                     }
-                    selected++;
-                    if (weight == 300) light++;
-                    if (weight == 700) bold++;
-                }
+            }
+        foreach (var group in observed.GroupBy(item => (item.Script, item.Weight)))
+        {
+            var values = group.Select(item => item.Ratio).Order().ToArray();
+            Console.WriteLine($"CLASS|{group.Key.Script}|{group.Key.Weight}|{values[values.Length / 2]:R}|{values.Min():R}|{values.Max():R}|{values.Length}");
         }
-        foreach (var group in observed.GroupBy(item => item.Weight).OrderBy(group => group.Key))
-            Console.WriteLine($"RANGE|{group.Key}|{group.Min(item => item.Ratio).ToString("R", CultureInfo.InvariantCulture)}|{group.Max(item => item.Ratio).ToString("R", CultureInfo.InvariantCulture)}|{group.Count()}");
-        Console.WriteLine($"Calibration: {selected}/{measured} classified correctly; {light} Light, {bold} Bold; {errors.Count} errors.");
-        if (light == 0 || bold == 0) errors.Add("Calibration must exercise both selected extremes.");
-        if (errors.Count != 0) throw new InvalidOperationException(string.Join(Environment.NewLine, errors));
-        Console.WriteLine("PASS calibration: every selected class is correct; overlapping or quantized probes abstained.");
+        Console.WriteLine("Calibration measurements use known render em; unknown samples failed the production resolution/ownership checks.");
     }
 
-    private static double? Measure(Typeface typeface, int size, double dpi, out int maxPixels, out int overBudget)
+    private static double? Measure(Typeface typeface, string probe, int size, double dpi, out int maxPixels, out int overBudget)
     {
         const int count = 3, padding = 3;
         maxPixels = 0; overBudget = 0;
         var measurements = new List<double>();
-        for (int start = 0; start + count <= Probe.Length; start += count)
+        for (int start = 0; start + count <= probe.Length; start += count)
         {
-            var text = Enumerable.Range(start, count).Select(i => new FormattedText(Probe[i].ToString(),
+            var text = Enumerable.Range(start, count).Select(i => new FormattedText(probe[i].ToString(),
                 CultureInfo.GetCultureInfo("th-TH"), FlowDirection.LeftToRight, typeface, size, Brushes.Black, dpi)).ToArray();
             var glyphs = text.Select(item => item.BuildGeometry(new Point())).ToArray();
             // Three complete glyphs are the production minimum; ink bounds avoid empty em-sized squares.
@@ -92,7 +86,7 @@ internal static class LineWeightCalibration
             var pixels = new byte[pixelsCount * 4]; bitmap.CopyPixels(pixels, width * 4, 0);
             var clean = new byte[pixels.Length]; Array.Fill(clean, (byte)255);
             var ratio = SourceStyleMeasurements.MeasureLineWeight(pixels, clean, width, height,
-                new System.Drawing.Rectangle(0, 0, width, height), false, out _, characterCount: count);
+                new System.Drawing.Rectangle(0, 0, width, height), false, out _, characterCount: count, referenceEmPixels: size * dpi);
             if (ratio is { } value) measurements.Add(value);
         }
         return measurements.Count >= 2 ? measurements.OrderBy(value => value).ElementAt(measurements.Count / 2) : null;

@@ -558,8 +558,25 @@ def check_title_verification():
         assert worker.verify_page_title(image, 0, source, {1: ['2026年04月12日', 'COMIC DAYS']}, crop, Recognizer()) == (None, None)
         for reads in (['違う文章', '別の文章'], ['見上げてる', 'まだ君を']):
             assert worker.verify_page_title(image, 0, source, {1: [title]}, crop, Recognizer(reads)) == (None, None)
-        with patch.object(worker, 'title_order_margin', return_value=1):
-            assert worker.verify_page_title(image, 0, source, {1: [title, '別の題名よ']}, crop, Recognizer()) == (None, None)
+        # A chapter suffix is a different string, even when every logo character aligns.
+        assert worker.verify_page_title(image, 0, source, {1: [title + '第3話']}, crop, Recognizer()) == (None, None)
+        # A correct beam cannot be displaced by a nearby, almost identical misread heading.
+        confident = [dict(source[0], text=title), *source[1:]]
+        assert worker.verify_page_title(image, 0, confident, {1: ['まだ君を見下げてる']}, crop,
+                                        Recognizer()) == (None, None)
+        assert worker.verify_page_title(image, 0, source, {1: ['まだ君を見下げてる'], 2: [title]}, crop,
+                                        Recognizer())[0]['to'] == title
+        assert not worker.title_read_support('あいうえ', 'あいかき')
+        assert not worker.title_read_support(title, title + '第3話')
+        # Four OCR substitutions may leave an ordered majority of each nine-letter read.
+        aligned, corrected = '春夏秋山川森月星空', '春夏秋海島湖月星虹'
+        assert worker.title_aligned_length(aligned, corrected) == 5
+        assert worker.title_read_support(aligned, corrected)
+        assert worker.verify_page_title(image, 0, source, {1: [corrected]}, crop,
+                                        Recognizer([aligned[:4], aligned[4:]]))[0]['to'] == corrected
+        assert not worker.title_read_support('春夏火山川森月星空', corrected)
+        assert not worker.title_read_support(aligned, corrected + '第3話')
+
         with patch.object(Recognizer, 'score_candidates', return_value=[float('nan'), -.84]):
             assert worker.verify_page_title(image, 0, source, {1: [title]}, crop, Recognizer()) == (None, None)
 
@@ -576,8 +593,22 @@ def check_title_verification():
                 patch.object(worker, 'visual_regions', side_effect=lambda _image, items: items), \
                 patch.object(worker, 'recognition_parts', side_effect=parts), \
                 patch.object(worker, 'page_candidate_texts', return_value={1: [title]}):
-            final = worker.process_image(image, 'ja', known, Detector(), BatchRecognizer, True,
+            detector = Detector()
+            final = worker.process_image(image, 'ja', known, detector, BatchRecognizer, True,
                                          lambda event: events.append(json.loads(json.dumps(event))))
+            def forbidden(): raise AssertionError('Verified title was re-OCRed')
+            repeated = worker.process_image(image, 'ja', final['regions'], detector, forbidden)
+            assert repeated['reused'] == len(regions) and repeated['regions'][0]['text'] == title
+            # Both crop pixels and candidate context must invalidate trusted substitutions.
+            for changed_image, context in ((image, ['別の題名よ']), (image.copy(), [])):
+                if changed_image is not image:
+                    changed_image[12, 12] = 0
+                try:
+                    worker.process_image(changed_image, 'ja', final['regions'], detector, forbidden,
+                                         title_candidates=context)
+                    assert False, 'Changed title evidence reused a verified substitution'
+                except AssertionError as error:
+                    assert str(error) == 'Verified title was re-OCRed', error
     chunks = [item for event in events[1:] for item in event['recognized']]
     assert chunks[-1]['text'] == final['regions'][0]['text'] == title, chunks
     assert chunks[-1]['titleSubstitution'] == verified

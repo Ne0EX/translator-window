@@ -27,8 +27,8 @@ internal static partial class Program
             return pixels;
         }
         var ambiguous = SourceStyleCache.MeasureRegionGeometry(ControlPixels(true, false), 320, 130, control, control).Evidence;
-        Require(ambiguous is { LetterHeight: null, Footprint: null },
-            "A 38px icon among 22–23px lettering in the control's 213x43 geometry must abstain, not set title scale.");
+        Require(ambiguous is { LetterHeight: 23, Footprint: { } smallFootprint } && smallFootprint == new Rect(100, 50, 50, 23),
+            "A 38px icon among 22–23px lettering in the control's 213x43 geometry must retain the repeated lettering scale and exclude the icon.");
         var mixedTitle = SourceStyleCache.MeasureRegionGeometry(ControlPixels(false, true), 320, 130, control, control).Evidence;
         Require(mixedTitle is { LetterHeight: 38, Footprint: not null },
             "Two large and two small glyphs on one line retain their real mixed-scale title geometry.");
@@ -184,11 +184,11 @@ internal static partial class Program
             Require(directMatch is { Typeface: "Kanit", Match: { AbstainReason: null, Fit: "first-fit" } }
                 && directMatch.Weight == FontWeights.Bold && matchedDisplay.Evidence[0]?.Role == LetteringRole.Display
                 && matchedDisplay.Hierarchies[0] == CaptionHierarchy.Title
-                && matchedDisplay.Profiles[0] is { Typeface: "Kanit", Match: { Weight: 700, AbstainReason: null, Fit: "first-fit" } }
-                && matchedDisplay.Profiles[0].Weight == FontWeights.Bold
+                && matchedDisplay.Profiles[0] is { Typeface: "Leelawadee UI", Match: null }
+                && matchedDisplay.Profiles[0].Weight == FontWeights.Normal
                 && matchedDisplay.LayoutProfiles![0].Typeface == "Leelawadee UI"
                 && matchedDisplay.LayoutProfiles[0].Weight == FontWeights.Normal,
-                "Preparation retains the matched Kanit Bold appearance while Display placement keeps the regular reference face and independent Title hierarchy.");
+                "Display excludes decorative matching while retaining its regular reference face and independent Title placement hierarchy.");
             SamePlacement(null, regions, strongDisplay, matchedDisplay);
             var shoutTitleRegions = (TextRegion[])regions.Clone();
             shoutTitleRegions[0] = shoutTitleRegions[0] with { Bounds = new Rectangle(21, 20, 180, 60) };

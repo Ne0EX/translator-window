@@ -88,8 +88,8 @@ internal static partial class Program
             && CaptionStyles.OnCover(outlinedPatch with { Paint = outlinedPatch.Paint! with { Inner = new Stroke(Color.FromArgb(128, 0, 0, 0), .07) } }, Colors.White, true).Foreground == Colors.Black,
             "Missing, low-contrast, zero-width or translucent outlines keep the contrast fallback.");
         var fineRing = outlinedPatch with { Paint = outlinedPatch.Paint! with { Inner = new Stroke(Colors.Black, .01) } };
-        Require(CaptionStyles.OnCover(fineRing, Colors.White) == fineRing,
-            "A proven opaque outline is independent of an exemplar-derived width window.");
+        Require(CaptionStyles.OnCover(fineRing, Colors.White).Foreground == Colors.Black,
+            "An opaque hairline below the one-DIP body-scale floor cannot carry low-contrast fill.");
         Require(CaptionStyles.OnCover(automatic with { AutoStyling = false }, Colors.Black).Foreground == Colors.Black,
             "Base polarity remains the separately tested near-black-ground floor.");
 

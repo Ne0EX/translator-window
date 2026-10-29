@@ -3,7 +3,7 @@
 Usage: placement-metrics.py <replay out dir> [...]   (each holds trial-*/view-*.json, *.captured-view.png, *.rendered.png)
 Per Thai caption it flags:
   small     below 80% of the view's median caption size (the page-size floor)
-  off-page  over a column that is one flat non-paper color through 90% of the capture (viewer chrome, not the page)
+  off-page  grows from on-page source lettering into a flat non-paper column (viewer chrome)
   ruled     a straight dark rule of 60% of the caption's width or height running through its text area
   margin    moved to the side margin (readable-margin fallback)
 and sums 'art', the detailed source pixels hidden under opaque captions outside their own lettering, and
@@ -24,6 +24,27 @@ def luma(path):
     return np.asarray(Image.open(path).convert('L'), dtype=np.int16)
 
 
+def grows_off_page(off_page, source, caption):
+    """Match ReadablePlacement.GrowsOffPage; existing chrome-local lettering is allowed."""
+    sx, _, sw, _ = source
+    cx, _, cw, _ = caption
+    source_first, source_end = max(0, sx) // 4, min(len(off_page), (max(0, sx + sw) + 3) // 4)
+    if all(off_page[source_first:source_end]):
+        return False
+    caption_first, caption_end = max(0, cx) // 4, min(len(off_page), (max(0, cx + cw) + 3) // 4)
+    return any(off_page[x] and (x < source_first or x >= source_end)
+               for x in range(caption_first, caption_end))
+
+
+def check_off_page():
+    edge = [True] * 10 + [False] * 20
+    assert not grows_off_page(edge, (8, 0, 12, 10), (4, 0, 20, 10)), 'Chrome-local captions may stay local'
+    assert not grows_off_page(edge, (36, 0, 12, 10), (36, 0, 12, 10)), 'Existing chrome overlap is not growth'
+    assert grows_off_page(edge, (36, 0, 12, 10), (32, 0, 16, 10)), 'Additional chrome overlap is rejected'
+    assert grows_off_page(edge, (40, 0, 12, 10), (36, 0, 16, 10)), 'On-page lettering must not grow into chrome'
+    assert not grows_off_page(edge, (40, 0, 12, 10), (44, 0, 16, 10)), 'On-page growth stays allowed'
+
+
 def summarize(folder):
     totals = dict(captions=0, small=0, off_page=0, ruled=0, margin=0, art=0, fallback_square=0)
     treatments, flagged = {}, []
@@ -35,8 +56,8 @@ def summarize(folder):
         source, rendered = luma(stem + '.captured-view.png'), luma(stem + '.rendered.png')
         height, width = source.shape
         # Same rule as ReadablePlacement.OffPageColumns: 90% of the column within 6 of its median, below paper white.
-        columns = source[::8]
-        median = np.median(columns, axis=0)
+        columns = source[::8, ::4]
+        median = np.sort(columns, axis=0)[columns.shape[0] // 2]
         off_page = ((np.abs(columns - median) <= 6).mean(axis=0) >= 0.9) & (median < 236)
         regions = {region['id']: region['bounds'] for region in data['regions']}
         # Exports before coverKind existed count none.
@@ -55,7 +76,7 @@ def summarize(folder):
             issues = []
             if caption['fontSize'] < median * 0.8 - 0.5:
                 issues.append('small')
-            if x1 > x0 and off_page[x0:x1].any() and caption.get('fallbackReason') != 'readable-margin':
+            if x1 > x0 and grows_off_page(off_page, regions[caption['regionId']], caption['bounds']) and caption.get('fallbackReason') != 'readable-margin':
                 issues.append('off_page')
             inset = 8 if kind in ('caption-box', 'caption-rotated', 'caption-stack') else 5
             # A rule is thin: darker than the pixels 3 px to both sides across it. Dark fills are not rules.
@@ -89,6 +110,10 @@ def summarize(folder):
 
 if __name__ == '__main__':
     sys.stdout.reconfigure(encoding='utf-8')
+    if sys.argv[1:] == ['--self-check']:
+        check_off_page()
+        print('off-page placement self-check PASS')
+        sys.exit(0)
     for folder in sys.argv[1:]:
         totals, treatments, flagged = summarize(folder)
         print(folder, json.dumps(totals), json.dumps(treatments))

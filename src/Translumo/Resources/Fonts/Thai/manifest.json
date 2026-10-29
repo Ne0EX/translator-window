@@ -662,6 +662,51 @@
     "brush": "interior width residual after a shared direction-contrast model with per-chain baselines, combined with fixed-scale edge roughness; excludes 2-width true terminals; both components must be observed",
     "irregularity": "clamp(stroke-width CV \u002B grouped glyph-height CV \u002B grouped baseline CV, 0, 1)"
   },
+  "lineWeightCalibration": {
+    "method": "Production stroke/ink-height multiplied by Japanese max-glyph ink-height/em; nearest Japanese class median with support and distance margin; bundled Thai output uses that weight label",
+    "reproduce": "tests/color-style --calibrate-line-weight",
+    "sizesDip": [
+      16,
+      24,
+      32,
+      48,
+      64,
+      96
+    ],
+    "dpi": [
+      96,
+      144,
+      192
+    ],
+    "acceptance": "Production ownership, budget and strokeWidth > 2 checks; known render em; at least two accepted three-glyph crops per face/size/DPI",
+    "japaneseInkHeightPerEm": 0.917724609375,
+    "nearestMargin": 0.0036657225347251424,
+    "marginBasis": "Half the smallest gap between observed class support ranges; also bounds extrapolation beyond each support",
+    "japaneseClasses": [
+      {
+        "weight": 300,
+        "center": 0.034722222222222224,
+        "minimum": 0.034722222222222224,
+        "maximum": 0.034722222222222224,
+        "acceptedSamples": 1
+      },
+      {
+        "weight": 400,
+        "center": 0.0546875,
+        "minimum": 0.04861111111111111,
+        "maximum": 0.055168554930549715,
+        "acceptedSamples": 3
+      },
+      {
+        "weight": 700,
+        "center": 0.09126483072035382,
+        "minimum": 0.0625,
+        "maximum": 0.09722222222222222,
+        "acceptedSamples": 16
+      }
+    ],
+    "crossScriptNote": "Thai Regular medians differ by family (Kanit 0.0883883, Trirong 0.0480); pooled Thai ranges cannot identify Japanese labels. Japanese source classes map to the bundled Light/Regular/Bold labels."
+  },
   "weightCalibration": {
     "light": 0.034851754013111275,
     "regular": 0.05368931307882561,

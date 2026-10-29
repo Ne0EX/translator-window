@@ -9,6 +9,9 @@ namespace Translumo.Local;
 
 internal static class SourceStyleMeasurements
 {
+    // T19/T20 colour tolerances: DeltaE00 10 is one flat colour, 12 is its
+    // permitted core spread, 18 separates accents, and 20 proves changed ink.
+    // The smaller DeltaE00 3 ring/ground test rejects merely reconstructed art.
     private sealed record Glyph(int Id, int[] Pixels, Rect Bounds);
     private readonly record struct Sample(int Index, int Glyph, double X, double Y, Color Color);
     private sealed record Gradient(Paint Paint, double Error, double R2);
@@ -47,7 +50,10 @@ internal static class SourceStyleMeasurements
             {
                 int index = y * width + x;
                 if (pixels[index * 4 + 3] != 255 || clean[index * 4 + 3] != 255) return null;
-                if (excluded?[index] != true && DeltaE(At(pixels, index), At(clean, index)) >= 20)
+                int at = index * 4;
+                if (excluded?[index] != true
+                    && (pixels[at] != clean[at] || pixels[at + 1] != clean[at + 1] || pixels[at + 2] != clean[at + 2])
+                    && DeltaE(At(pixels, index), At(clean, index)) >= 20)
                     ink[(y - sample.Top) * sample.Width + x - sample.Left] = true;
             }
         }
@@ -58,15 +64,17 @@ internal static class SourceStyleMeasurements
             && line.Contains(sample.Left + (int)(g.Bounds.Left + g.Bounds.Width / 2),
                 sample.Top + (int)(g.Bounds.Top + g.Bounds.Height / 2))).ToArray();
 
-        double medianHeight = components.Length == 0 ? 0 : Median(components.Select(Across));
+        // A character cell can contain small kana, a long-vowel mark, or detached dots.
+        // Keep every owned component; nearby pieces share the same character cell.
         var cells = new List<List<Glyph>>();
-        foreach (var component in components.Where(g => Across(g) >= .5 * medianHeight).OrderBy(Along))
+        foreach (var component in components.OrderBy(Along))
         {
+            // T20 section 2 groups component centres within 0.6 em along the reading axis.
             if (cells.Count == 0 || Along(component) - cells[^1].Average(Along) > .6 * em)
                 cells.Add(new List<Glyph>());
             cells[^1].Add(component);
         }
-        // An opaque changed outline can connect letters through reconstructed art.
+        // Matching component counts do not prove fill ownership when outlines include reconstructed art.
         {
             int SourceIndex(int i) => (sample.Top + i / sample.Width) * width + sample.Left + i % sample.Width;
             var colors = Enumerable.Range(0, ink.Length).Select(i => At(pixels, SourceIndex(i))).ToArray();
@@ -75,6 +83,7 @@ internal static class SourceStyleMeasurements
             var modes = Enumerable.Range(0, ink.Length).Where(i => ink[i]
                 && line.Contains(sample.Left + i % sample.Width, sample.Top + i / sample.Width))
                 .GroupBy(i => (colors[i].R >> 4, colors[i].G >> 4, colors[i].B >> 4))
+                // T20 section 2 requires 48 core pixels before a colour is reliable.
                 .Where(group => group.Count() >= 48).OrderByDescending(group => group.Count());
             foreach (var mode in modes)
             {
@@ -123,6 +132,8 @@ internal static class SourceStyleMeasurements
                         foreach (var ringMode in ringModes)
                         {
                             Color outer = MedianColor(ringMode.Select(i => colors[i]));
+                            // A supermajority of contour normals must see the same ring, allowing
+                            // counters, sharp corners and occlusion on the remaining boundary.
                             if (normals.Count(ray => ray.Any(i => DeltaE(colors[i], outer) <= 10)) < normals.Count * .7) continue;
                             var same = ring.Where(i => DeltaE(colors[i], outer) <= 10).ToArray();
                             if (same.Count(i => DeltaE(colors[i], At(clean, SourceIndex(i))) >= 3) < same.Length * .9) continue;
@@ -178,7 +189,9 @@ internal static class SourceStyleMeasurements
         // Missing colours retain their positions, so a gap cannot turn a smooth ramp into an accent.
         var samples = cells.Select((c, i) => new Sample(i, i, i, 0, c.Color)).Where(c => cells[c.Index].Known).ToArray();
         var steps = samples.Zip(samples.Skip(1), (a, b) => DeltaE(a.Color, b.Color) / (b.X - a.X)).ToArray();
-        if (samples.Length >= 2 && steps.Max() <= 2 * Median(steps))
+        // Two or three colours can fit a line without proving a progression.
+        // Four samples provide two residual degrees of freedom for the fitted ramp.
+        if (samples.Length >= 4 && steps.Max() <= 2 * Median(steps))
         {
             var gradient = BestGradient(samples, samples.Select(c => new Point(c.X, c.Y)).ToArray());
             if (gradient is { R2: >= .8 }) { reason = "gradient"; return empty; }
@@ -218,7 +231,7 @@ internal static class SourceStyleMeasurements
     // Group disconnected components by character cell before measuring lettering height.
     internal static double? MeasureLineWeight(byte[] source, byte[] clean, int width, int height,
         System.Drawing.Rectangle line, bool vertical, out Color? baseInk, CancellationToken token = default, bool[]? excluded = null,
-        int characterCount = 0)
+        int characterCount = 0, double? referenceEmPixels = null)
     {
         baseInk = null;
         long area = (long)width * height;
@@ -328,8 +341,11 @@ internal static class SourceStyleMeasurements
         // Mixed full-height ideographs and shorter kana share the same font scale.
         double letterHeight = heights[^1];
         if (letterHeight < 8 || letterHeight > Median(heights.Select(value => (double)value)) * 2) return null;
-        double ratio = strokeWidth / letterHeight;
-        // Independently measured horizontal and vertical strokes must agree on the class.
+        if (referenceEmPixels is { } em && (!double.IsFinite(em) || em <= 0)) return null;
+        double ratio = strokeWidth / (referenceEmPixels ?? letterHeight);
+        // Calibration supplies the actual rendered em and cannot depend on the classifier being calibrated.
+        if (referenceEmPixels.HasValue) return ratio;
+        // Qualified horizontal and vertical strokes must agree; <=2px strokes remain quantized.
         var selected = ThaiFaceMatcher.LineRidgeWeight(new[] { (double?)ratio });
         if (selected is not null)
         {
@@ -344,7 +360,7 @@ internal static class SourceStyleMeasurements
                 if (dy > dx) upright.Add(RidgeWidth(i, distance, width));
             }
             foreach (var population in new[] { horizontal, upright })
-                if (population.Count >= 30 && ThaiFaceMatcher.LineRidgeWeight(new[] { (double?)(Median(population) / letterHeight) }) != selected)
+                if (population.Count >= 30 && Median(population) > 2 && ThaiFaceMatcher.LineRidgeWeight(new[] { (double?)(Median(population) / letterHeight) }) != selected)
                     return null;
         }
         return ratio;
@@ -1507,7 +1523,7 @@ internal static class SourceStyleMeasurements
 
     private static Color At(byte[] pixels, int i) => Color.FromRgb(pixels[i * 4 + 2], pixels[i * 4 + 1], pixels[i * 4]);
     private static Color Rgb(double r, double g, double b) => Color.FromRgb((byte)Math.Clamp(Math.Round(r), 0, 255), (byte)Math.Clamp(Math.Round(g), 0, 255), (byte)Math.Clamp(Math.Round(b), 0, 255));
-    private static Color MedianColor(IEnumerable<Color> values) { var colors = values.ToArray(); return Rgb(Median(colors.Select(c => (double)c.R)), Median(colors.Select(c => (double)c.G)), Median(colors.Select(c => (double)c.B))); }
+    internal static Color MedianColor(IEnumerable<Color> values) { var colors = values.ToArray(); return Rgb(Median(colors.Select(c => (double)c.R)), Median(colors.Select(c => (double)c.G)), Median(colors.Select(c => (double)c.B))); }
     private static double Median(IEnumerable<double> values) { double[] sorted = values.Order().ToArray(); return sorted.Length == 0 ? 0 : Quantile(sorted, .5); }
     private static double Quantile(double[] sorted, double fraction) { double at = (sorted.Length - 1) * fraction; int low = (int)at; return sorted[low] + (sorted[Math.Min(sorted.Length - 1, low + 1)] - sorted[low]) * (at - low); }
     private static double StandardDeviation(IEnumerable<double> values) { var numbers = values.ToArray(); double mean = numbers.Average(); return Math.Sqrt(numbers.Average(value => Square(value - mean))); }

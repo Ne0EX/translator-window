@@ -86,7 +86,7 @@ public sealed class SourceCoverPlan
             if (seed % area.Width == 0) { token.ThrowIfCancellationRequested(); sampleRow(area.Width); }
             if (seen[seed] || !Ink(seed)) continue;
             int head = 0, tail = 0;
-            bool edge = false, covered = true, interior = false;
+            bool edge = false, covered = true, interior = false, owned = false;
             Add(seed);
             while (head < tail)
             {
@@ -94,6 +94,7 @@ public sealed class SourceCoverPlan
                 int index = queue[head++], x = index % area.Width, y = index / area.Width;
                 edge |= x == 0 || y == 0 || x + 1 == area.Width || y + 1 == area.Height;
                 covered &= Covers(x + area.Left, y + area.Top);
+                owned |= text.Contains(x + area.Left, y + area.Top);
                 if (contour && !interior) interior = InsideContour(x + area.Left, y + area.Top);
                 for (int dy = -1; dy <= 1; dy++)
                 for (int dx = -1; dx <= 1; dx++)
@@ -101,7 +102,8 @@ public sealed class SourceCoverPlan
                         Add(index + dy * area.Width + dx);
             }
             // An outline crossing the detected rectangle belongs to the container, not the lettering.
-            if (edge || tail < 4) continue;
+            // Preserved ink outside the detected lettering stays excluded from layout, but does not make its owner incomplete.
+            if (edge || tail < 4 || !owned) continue;
             if (!covered && (!contour || interior)) return false;
             lettering += tail;
 

@@ -48,6 +48,8 @@ if (-not $SkipPython) {
         if ($LASTEXITCODE -ne 0) { return }
         & $Python -B tests/style-metrics.py --self-check
         if ($LASTEXITCODE -ne 0) { return }
+        & $Python -B tests/placement-metrics.py --self-check
+        if ($LASTEXITCODE -ne 0) { return }
         & $Python -B tests/style-sheets.py --self-check
     }
 }

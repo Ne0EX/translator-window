@@ -84,7 +84,71 @@ internal static partial class Program
         Console.WriteLine($"PASS retained DPI: 256 captions {dpiTiming.Elapsed.TotalMilliseconds / 10000:F4} ms/frame.");
         CheckNoWrapGeometry();
         CheckHeadingPanel();
+        CheckAdjacentTitleSticker();
         Console.WriteLine("PASS display rendering: 700px text / 600px slot / 0.85 compression preserve native and rich raster pixels; body, failed-fit and explicit clips remain active.");
+    }
+
+    private static void CheckAdjacentTitleSticker()
+    {
+        const int width = 720, height = 560;
+        var pixels = new byte[width * height * 4];
+        // A varied page ground must not be mistaken for a full-height flat column of viewer chrome.
+        for (int y = 0; y < height; y++) for (int x = 0; x < width; x++)
+        {
+            int at = (y * width + x) * 4, shade = y * 50 / height;
+            pixels[at] = pixels[at + 1] = pixels[at + 2] = (byte)(120 + shade);
+            pixels[at + 3] = 255;
+        }
+        var series = new Drawing.Rectangle(447, 101, 57, 387);
+        for (int glyph = 0; glyph < 10; glyph++)
+            for (int y = series.Top + 4 + glyph * 35; y < series.Top + 24 + glyph * 35; y++)
+                for (int x = series.Left + 18; x < series.Left + 38; x++)
+                { int at = (y * width + x) * 4; pixels[at] = pixels[at + 1] = pixels[at + 2] = 255; }
+        var frame = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, pixels, width * 4);
+        frame.Freeze();
+        var profile = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto), new[] { "Leelawadee UI" });
+        var evidence = new SourceStyleEvidence?[] { new(LetterHeight: 60, Role: LetteringRole.Title), new(LetterHeight: 20) };
+        var targets = new[] { "ชื่อเรื่อง", "มังงะวรรณคดีคลาสสิก" };
+        (double Size, Rect Bounds, string[] Trace) Render(int titleLeft)
+        {
+            var title = new Drawing.Rectangle(titleLeft, 100, 232, 400);
+            var regions = new[] { new TextRegion("\u898b\u51fa\u3057", title), new TextRegion("\u30de\u30f3\u30ac\u53e4\u5178\u6587\u5b66", series,
+                SourceEvidenceBounds: new Drawing.Rectangle(333, 0, 285, 560)) }
+                .Select(region => region with { TextCompleteness = SourceCompleteness.Complete,
+                    MembershipEvidence = PassageMembershipEvidence.SourceAnnotation,
+                    MembershipConfidence = PassageMembershipConfidence.Confirmed }).ToArray();
+            var fit = new DisplayFit(targets[0], 60, 1, 0, 0, "title", new Rect(title.X, title.Y, title.Width, title.Height),
+                new Rect(0, 0, title.Width, title.Height), 60, title.Width, title.Height, 0, 0, 0, 0, 20, true) {
+                PaintedExtent = new Rect(-title.Width / 2.0, -title.Height / 2.0, title.Width, title.Height) };
+            var prepared = new PreparedCaptionStyles(evidence, new[] { profile with { DisplayFit = fit }, profile },
+                new[] { "title", "body" }, new[] { CaptionHierarchy.Title, CaptionHierarchy.Body }, targets);
+            var trace = new System.Collections.Generic.List<string>();
+            var overlay = new SubtitleOverlay { Opacity = 0, ShowActivated = false, PlacementTrace = trace.Add };
+            try
+            {
+                overlay.RenderPrepared(new Drawing.Rectangle(0, 0, width, height), regions, targets, SubtitleStyle.Overwrite,
+                    evidence, 6, frame, japaneseToThai: true, captionStyle: profile, preparedCaptions: prepared,
+                    schedulePreparation: false);
+                var captions = ((Canvas)overlay.Content).Children.OfType<Border>()
+                    .Where(border => border.Child is TextBlock && border.Uid != "association-badge").ToArray();
+                Require(captions.Any(border => Equals(border.Tag, 1)),
+                    $"The series fixture must reach a caption (title x={titleLeft}): {overlay.Outcomes[1]}\n" + string.Join("\n", trace));
+                var caption = captions.Single(border => Equals(border.Tag, 1));
+                var titleCaption = captions.Single(border => Equals(border.Tag, 0));
+                var bounds = new Rect(Canvas.GetLeft(caption), Canvas.GetTop(caption), caption.Width, caption.Height);
+                var titleBounds = new Rect(Canvas.GetLeft(titleCaption), Canvas.GetTop(titleCaption), titleCaption.Width, titleCaption.Height);
+                Require(overlay.Outcomes[1].Placement == "local" && !bounds.IntersectsWith(titleBounds),
+                    "A narrow series remains local without overlapping the enlarged neighboring title.");
+                return (((TextBlock)caption.Child).FontSize, bounds, trace.ToArray());
+            }
+            finally { overlay.Close(); }
+        }
+        var clear = Render(30);
+        var adjacent = Render(200);
+        Require(adjacent.Size >= clear.Size && adjacent.Trace.Any(line => line.Contains("region=1 sticker selected")),
+            "A centered sticker collision must use a nearby local fit at the same font size, rather than a margin or smaller type.");
+        Require(adjacent.Bounds.Left > clear.Bounds.Left,
+            "The adjacent title must exercise the sticker's local horizontal collision adjustment.");
     }
 
     private static void CheckHeadingPanel()

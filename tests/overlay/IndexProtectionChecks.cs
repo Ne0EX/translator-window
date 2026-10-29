@@ -64,6 +64,41 @@ internal static partial class Program
             Require(timing.ElapsedMilliseconds < 1000,
                 $"1000 index qualifications on one prebuilt frame must finish within1000ms; got {timing.Elapsed.TotalMilliseconds:F1}ms.");
             Console.WriteLine($"index-protection: regions=19 shortHeight=128 printedNumberTop=284 calls=1000 elapsedMs={timing.Elapsed.TotalMilliseconds:F1}");
+
+            Array.Fill(pixels, (byte)255);
+            Ink(800, 264, 4, 4);
+            Ink(808, 268, 4, 20);
+            Require(!Render() && visuals.Count == 0,
+                "Detached number ink immediately below the OCR bottom must reject reflow even without a blank scanline.");
+            Array.Fill(pixels, (byte)255);
+            Require(Render() && visuals.Count(visual => visual.Border.Child is TextBlock) == regions.Length,
+                "A short entry with a blank tail must keep the readable index reflow instead of inventing an obstacle at its OCR bottom.");
+            visuals.Clear();
+            Ink(808, 284, 1, 1);
+            Ink(812, 320, 1, 2);
+            Ink(816, 360, 1, 3);
+            Require(Render() && visuals.Count(visual => visual.Border.Child is TextBlock) == regions.Length,
+                "Isolated one-to-three-pixel components remain source pixels but are not lettering obstacles.");
+            visuals.Clear();
+            Array.Fill(pixels, (byte)255);
+            Ink(808, 284, 1, 4);
+            Require(!Render() && visuals.Count == 0,
+                "A single-pixel-wide four-pixel stroke is lettering and must reject reflow above an early number.");
+            Array.Fill(pixels, (byte)255);
+            // A connected horizontal run carries the clipped glyph to its far edge before the next row.
+            Ink(808, 264, 4, 4);
+            Ink(800, 268, 24, 1);
+            Ink(820, 269, 4, 2);
+            Ink(808, 484, 4, 20);
+            Ink(820, 484, 16, 4); Ink(832, 488, 4, 6);
+            Ink(820, 494, 16, 4); Ink(820, 498, 4, 2); Ink(820, 500, 16, 4);
+            Require(Render() && visuals.Where(visual => visual.Border.Child is TextBlock)
+                    .All(visual => visual.Bounds.Bottom <= 484)
+                && visuals.Single(visual => visual.Border.Uid == "index-panel").Border.Background
+                    == System.Windows.Media.Brushes.Transparent,
+                "The index may use blank space after a short entry, but all captions must stop above detached number ink and the panel stays transparent.");
+            Require(pixels[(484 * width + 808) * 4] == 0 && pixels[(503 * width + 835) * 4] == 0,
+                "Accepted index reflow must retain the unrecognized printed number pixels.");
         }
         finally { overlay.Close(); }
     }

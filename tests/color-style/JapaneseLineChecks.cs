@@ -10,7 +10,7 @@ internal static class JapaneseLineChecks
 {
     internal static void Run()
     {
-        int measured = 0, selected = 0, scaled = 0;
+        int measured = 0, selected = 0, scaled = 0, regular = 0;
         foreach (var (family, weight) in new[] { ("Yu Gothic UI", 300), ("Yu Gothic UI", 400),
                      ("Yu Gothic UI", 700), ("Yu Mincho", 300), ("Yu Mincho", 400), ("Yu Mincho", 600) })
         {
@@ -24,11 +24,11 @@ internal static class JapaneseLineChecks
                 foreach (string text in new[] { "\u65e5\u672c\u8a9e", "\u65e5\u672c\u8a9e\u6587\u5b57\u6f22\u5b57", "\u65e5\u672c\u8a9e\u3001\u6587\u5b57\u3002" })
                 {
                     double? previous = null;
-                    foreach (int size in new[] { 32, 64, 96 })
+                    foreach (int size in new[] { 32, 64, 96, 128, 144 })
                     {
                         var sample = Render(face, text, size, vertical);
                         double? Read(int padding, int count) => SourceStyleMeasurements.MeasureLineWeight(sample.Pixels, sample.Clean,
-                            sample.Width, sample.Height, System.Drawing.Rectangle.Inflate(sample.Line, padding, padding),
+                            sample.Width, sample.Height, System.Drawing.Rectangle.Intersect(new System.Drawing.Rectangle(0, 0, sample.Width, sample.Height), System.Drawing.Rectangle.Inflate(sample.Line, padding, padding)),
                             vertical, out _, characterCount: count);
                         var tight = Read(0, text.Length);
                         var padded = Read(size / 4, text.Length);
@@ -42,6 +42,7 @@ internal static class JapaneseLineChecks
                             int? actual = ThaiFaceMatcher.LineRidgeWeight(new[] { ratio, ratio });
                             if (actual is null) continue;
                             selected++;
+                            if (actual == 400) regular++;
                             if (actual != expected)
                                 throw new InvalidOperationException($"Wrong Japanese class: {family}/{weight}, {size}px, vertical={vertical}, text={text}, ratio={ratio}, selected={actual}");
                         }
@@ -59,7 +60,8 @@ internal static class JapaneseLineChecks
                 }
         }
         if (measured == 0 || scaled == 0) throw new InvalidOperationException("Japanese line probes must measure real glyphs at more than one size.");
-        Console.WriteLine($"PASS Japanese line weight: {measured} measurements, {scaled} scale comparisons, {selected} correct classifications; others abstained.");
+        if (regular == 0) throw new InvalidOperationException("Rendered Japanese Regular must produce Regular, not only abstentions.");
+        Console.WriteLine($"PASS Japanese line weight: {measured} measurements, {scaled} scale comparisons, {selected} correct classifications including {regular} Regular; others abstained.");
     }
 
     private static (byte[] Pixels, byte[] Clean, int Width, int Height, System.Drawing.Rectangle Line) Render(
@@ -85,6 +87,13 @@ internal static class JapaneseLineChecks
         int margin = size / 4 + Math.Max(2, size / 16) + 4;
         int width = (int)Math.Ceiling(bounds.Width) + 2 * margin;
         int height = (int)Math.Ceiling(bounds.Height) + 2 * margin;
+        // Keep high-resolution three-glyph probes inside the production allocation cap.
+        if ((long)width * height > SourceStyleCache.MaxRegionPixels)
+        {
+            margin = 4;
+            width = (int)Math.Ceiling(bounds.Width) + 2 * margin;
+            height = (int)Math.Ceiling(bounds.Height) + 2 * margin;
+        }
         geometry.Transform = new TranslateTransform(margin - bounds.Left, margin - bounds.Top);
         var visual = new DrawingVisual();
         using (var drawing = visual.RenderOpen())
@@ -96,7 +105,7 @@ internal static class JapaneseLineChecks
         bitmap.Render(visual);
         var pixels = new byte[width * height * 4]; bitmap.CopyPixels(pixels, width * 4, 0);
         var clean = new byte[pixels.Length]; Array.Fill(clean, (byte)255);
-        int inset = Math.Max(2, size / 16);
+        int inset = Math.Min(margin / 2, Math.Max(2, size / 16));
         var line = new System.Drawing.Rectangle(margin - inset, margin - inset,
             (int)Math.Ceiling(bounds.Width) + inset * 2, (int)Math.Ceiling(bounds.Height) + inset * 2);
         return (pixels, clean, width, height, line);

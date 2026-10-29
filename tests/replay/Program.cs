@@ -275,6 +275,14 @@ internal static partial class Program
                 "Final publication must preserve accepted index caption geometry, font, and text when all translations were already ready.");
             Require(progress.RenderHash == final.RenderHash,
                 "Final publication must preserve index pixels when all translations were already ready.");
+            var indexCaptions = final.Items.Where(item => item.Kind == "caption").ToArray();
+            Require(indexCaptions.Any(item => !item.Bounds.Drawing.IntersectsWith(
+                    fixture.Regions.Single(region => region.Id == item.RegionId).Bounds.Drawing)),
+                "The index fixture must exercise a local caption displaced outside its original source column.");
+            Require(final.Outcomes.All(outcome => outcome.Placement == "local")
+                && indexCaptions.All(item => item.FallbackReason is null)
+                && final.Items.All(item => item.Kind != "association-badge"),
+                "Locally reflowed index captions must not be exported as readable-margin fallbacks.");
             var fresh = Replay(fixture, frame);
             Require(final.Outcomes.All(outcome => outcome.Cover == "specialized-index")
                 && final.RenderHash == fresh.RenderHash,
@@ -2900,8 +2908,9 @@ internal static partial class Program
             string kind = text is null ? "cover"
                 : border.Uid == "association-badge" ? "association-badge" : "caption";
             var bounds = new Box(x, y, width, height);
-            string? fallback = kind == "caption" && index >= 0
-                && !bounds.Drawing.IntersectsWith(fixture.Regions[index].Bounds.Drawing) ? "readable-margin" : null;
+            string? fallback = kind == "caption" && border.Parent is Panel parent
+                && parent.Children.OfType<Border>().Any(other => other.Uid == "association-badge" && Equals(other.Tag, border.Tag))
+                ? "readable-margin" : null;
             return new SceneItem(kind, regionId, bounds, text?.Text,
                 text?.Text.Replace("\r", "").Split('\n') ?? Array.Empty<string>(),
                 text?.FontFamily.Source ?? "", text?.FontWeight.ToString() ?? "", text?.FontSize ?? 0,

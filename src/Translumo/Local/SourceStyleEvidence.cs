@@ -235,9 +235,10 @@ internal sealed class SourceStyleCache
             double bestScore = 0;
             SourceStyleEvidence best = SourceStyleEvidence.Unknown;
             (int R, int G, int B) bestColor = default;
-            foreach (var color in colors)
+            foreach (var color in colors.Append((R: -4, G: 0, B: 0)))
             {
                 components.Clear();
+                if (color.R == -4 && fw < fh) continue;
                 bool Ink(int i)
                 {
                     int at = i * 4, b = copy[at], g = copy[at + 1], r = copy[at + 2];
@@ -246,42 +247,49 @@ internal sealed class SourceStyleCache
                         : color.R == -3 ? Math.Max(r, Math.Max(g, b)) < 128
                         : Math.Abs(r - color.R) <= 24 && Math.Abs(g - color.G) <= 24 && Math.Abs(b - color.B) <= 24;
                 }
-                for (int i = 0; i < length; i++)
+                // Reuse isolated components; combining black/white pixel masks would join the paper.
+                if (color.R == -4) components.AddRange(monochrome);
+                else
                 {
-                    if ((i & 4095) == 0) token.ThrowIfCancellationRequested();
-                    seen[i] = Ink(i) ? (byte)0 : (byte)1;
-                }
-                for (int seed = 0; seed < length; seed++)
-                {
-                    if ((seed & 4095) == 0) token.ThrowIfCancellationRequested();
-                    if (seen[seed] != 0) continue;
-                    int head = 0, tail = 1, left = sw, top = sh, right = 0, bottom = 0;
-                    queue[0] = seed; seen[seed] = 1;
-                    while (head < tail)
+                    for (int i = 0; i < length; i++)
                     {
-                        if ((head & 4095) == 0) token.ThrowIfCancellationRequested();
-                        int i = queue[head++], x = i % sw, y = i / sw;
-                        left = Math.Min(left, x); right = Math.Max(right, x); top = Math.Min(top, y); bottom = Math.Max(bottom, y);
-                        for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++)
-                        {
-                            int nx = x + dx, ny = y + dy;
-                            if ((uint)nx >= sw || (uint)ny >= sh) continue;
-                            int n = ny * sw + nx;
-                            if (seen[n] == 0) { seen[n] = 1; queue[tail++] = n; }
-                        }
+                        if ((i & 4095) == 0) token.ThrowIfCancellationRequested();
+                        seen[i] = Ink(i) ? (byte)0 : (byte)1;
                     }
-                    int w = right - left + 1, h = bottom - top + 1;
-                    if (left == 0 || top == 0 || right == sw - 1 || bottom == sh - 1 || tail < 9
-                        || Math.Min(w, h) < 3 || w > h * 6 || h > w * 6
-                        || w > Math.Max(fw, fh) * .9 || h > Math.Max(fw, fh) * .9) continue;
-                    if (fh > fw * 1.5 && Math.Abs(left + w / 2.0 - fx - fw / 2) > fw * .8
-                        || fw > fh * 1.5 && Math.Abs(top + h / 2.0 - fy - fh / 2) > fh * .8) continue;
-                    double overlap = Math.Max(0, Math.Min(right + 1, fx + fw) - Math.Max(left, fx))
-                        * Math.Max(0, Math.Min(bottom + 1, fy + fh) - Math.Max(top, fy));
-                    components.Add((new Rectangle(left, top, w, h), tail, overlap));
-                    if (components.Count > 128) break;
+                    for (int seed = 0; seed < length; seed++)
+                    {
+                        if ((seed & 4095) == 0) token.ThrowIfCancellationRequested();
+                        if (seen[seed] != 0) continue;
+                        int head = 0, tail = 1, left = sw, top = sh, right = 0, bottom = 0;
+                        queue[0] = seed; seen[seed] = 1;
+                        while (head < tail)
+                        {
+                            if ((head & 4095) == 0) token.ThrowIfCancellationRequested();
+                            int i = queue[head++], x = i % sw, y = i / sw;
+                            left = Math.Min(left, x); right = Math.Max(right, x); top = Math.Min(top, y); bottom = Math.Max(bottom, y);
+                            for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++)
+                            {
+                                int nx = x + dx, ny = y + dy;
+                                if ((uint)nx >= sw || (uint)ny >= sh) continue;
+                                int n = ny * sw + nx;
+                                if (seen[n] == 0) { seen[n] = 1; queue[tail++] = n; }
+                            }
+                        }
+                        int w = right - left + 1, h = bottom - top + 1;
+                        if (left == 0 || top == 0 || right == sw - 1 || bottom == sh - 1 || tail < 9
+                            || Math.Min(w, h) < 3 || w > h * 6 || h > w * 6
+                            || w > Math.Max(fw, fh) * .9 || h > Math.Max(fw, fh) * .9) continue;
+                        if (fh > fw * 1.5 && Math.Abs(left + w / 2.0 - fx - fw / 2) > fw * .8
+                            || fw > fh * 1.5 && Math.Abs(top + h / 2.0 - fy - fh / 2) > fh * .8) continue;
+                        double overlap = Math.Max(0, Math.Min(right + 1, fx + fw) - Math.Max(left, fx))
+                            * Math.Max(0, Math.Min(bottom + 1, fy + fh) - Math.Max(top, fy));
+                        components.Add((new Rectangle(left, top, w, h), tail, overlap));
+                        if (components.Count > 128) break;
+                    }
                 }
-                if (color.R == -3 && components.Count <= 128) monochrome.AddRange(components);
+                if (color.R is -1 or -2 or -3 && components.Count <= 128)
+                    foreach (var component in components)
+                        if (!monochrome.Any(other => other.Bounds.IntersectsWith(component.Bounds))) monochrome.Add(component);
                 if (components.Count is < 2 or > 128) continue;
                 var heights = new int[components.Count];
                 foreach (var reference in components)
@@ -322,26 +330,29 @@ internal sealed class SourceStyleCache
                     double letterHeight = heights[count * 4 / 5] * stride;
                     if (bounds.Width > bounds.Height * 2.5 && bounds.Height > letterHeight * 1.8
                         || bounds.Height > bounds.Width * 2.5 && bounds.Width > letterHeight * 1.8) continue;
+                    // A single display-scale icon cannot enter a repeated-letter cluster's footprint.
+                    if (count >= 3 && heights[count - 1] >= heights[count - 2] * 1.5)
+                        continue;
                     bestScore = score; bestColor = color;
-                    // A single display-scale outlier could be an icon, not a glyph.
-                    if (count >= 3 && count * 4 / 5 == count - 1 && heights[count - 1] >= heights[count - 2] * 1.5)
-                    { best = SourceStyleEvidence.Unknown; continue; }
                     best = new SourceStyleEvidence(LetterHeight: letterHeight, SampleStride: stride,
                         Footprint: new System.Windows.Rect(crop.X + bounds.X * stride, crop.Y + bounds.Y * stride,
                             bounds.Width * stride, bounds.Height * stride));
                 }
             }
-            // Horizontal clusters must not omit aligned source ink; vertical radicals are completed downstream.
+            // Multiple omitted aligned pieces suggest fragmented glyphs; a lone ornament does not void repeated lettering.
             if (fw >= fh && bestColor.R is -1 or -2 or -3 && best.Footprint is { } footprint && best.LetterHeight is { } height)
             {
+                int omitted = 0;
                 foreach (var component in monochrome)
                 {
                     var bounds = new System.Windows.Rect(crop.X + component.Bounds.X * stride,
                         crop.Y + component.Bounds.Y * stride, component.Bounds.Width * stride, component.Bounds.Height * stride);
-                    if (component.Seed <= 0 || footprint.Contains(bounds)) continue;
+                    // Smaller prefixes and larger ornaments do not belong to this scale cluster.
+                    if (component.Seed <= 0 || footprint.Contains(bounds)
+                        || bounds.Height < height / 1.8 || bounds.Height > height * 1.8) continue;
                     bool aligned = footprint.Top < bounds.Bottom && bounds.Top < footprint.Bottom
                         && Math.Max(footprint.Left, bounds.Left) - Math.Min(footprint.Right, bounds.Right) <= height * 2;
-                    if (aligned) { best = SourceStyleEvidence.Unknown; break; }
+                    if (aligned && ++omitted >= 2) { best = SourceStyleEvidence.Unknown; break; }
                 }
             }
             return (best, bestColor);
