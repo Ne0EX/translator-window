@@ -38,6 +38,10 @@ internal static class Program
                 else if (args.Contains("--restored-progress-only")) await CheckRestoredProgress();
                 else if (args.Contains("--progress-evidence-only")) await CheckProgressEvidence();
                 else if (args.Contains("--reading-scope-only")) await CheckReadingScope();
+                else if (args.Contains("--model-warmup-only")) await ModelWarmupChecks.Run();
+                else if (args.Contains("--delayed-navigation-only")) await CheckDelayedNavigation();
+                else if (args.Contains("--final-layout-rollback-only")) await CheckFinalLayoutRollback();
+                else if (args.Contains("--cleared-layout-rollback-only")) await CheckClearedLayoutRollback();
                 else await Check();
             }
             catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }
@@ -47,6 +51,7 @@ internal static class Program
     }
     static async Task Check()
     {
+        await ModelWarmupChecks.Run();
         StyleScrollChecks.Run();
         await AccentMappingChecks.Run();
         await CheckPreparationTargets();
@@ -324,9 +329,12 @@ internal static class Program
             fallbackCancellation.Token, hideOriginals: true);
         try
         {
-            await Until(() => fallbackStatuses.Any(s => s.Contains("not enough space")), fallbackRun);
+            await Until(() => fallbackStatuses.Any(s => s.Contains("1 unplaced", StringComparison.Ordinal)), fallbackRun);
             Require(!fallbackOverlay.IsVisible && ((Canvas)fallbackOverlay.Content).Children.Count == 0,
                 "A textured page without a qualified 12-DIP fit must leave source visible.");
+            Require(fallbackOverlay.Outcomes.Single().Placement == "layout-failed"
+                && fallbackOverlay.Outcomes.Single().CoverReason == "readable-placement",
+                "The unfit textured caption must retain its readable-placement failure evidence.");
             Console.WriteLine("PASS: textured overwrite does not bypass the readable floor.");
         }
         finally
@@ -1011,6 +1019,169 @@ internal static class Program
         await CheckRestoredProgress();
         await CheckIncompleteFinalPassages();
         await CheckProgressEvidence();
+        await CheckDelayedNavigation();
+        await CheckFinalLayoutRollback();
+        await CheckClearedLayoutRollback();
+    }
+
+    static async Task CheckDelayedNavigation()
+    {
+        var overlay = new SubtitleOverlay();
+        var statuses = new List<string>();
+        using var cancellation = new CancellationTokenSource();
+        using var navigation = new NavigationInputObserver();
+        ScreenCapture.Marker = 8;
+        ScreenCapture.ScrollReplacementPage = false;
+        SpatialOcr.RecognizeCalls = 0;
+        var running = new LiveTranslationSession(new LocalTranslator(), overlay, statuses.Add, null, navigation)
+            .RunAsync(() => new Rectangle(80, 60, 640, 480), "ja", "th", SubtitleStyle.Overwrite, 6,
+                cancellation.Token, hideOriginals: true);
+        try
+        {
+            await Until(() => statuses.Any(status => status.Contains("2 translated blocks")), running);
+            int initialCalls = SpatialOcr.RecognizeCalls;
+            int phase = statuses.Count;
+            navigation.SignalForTest();
+            navigation.ReleaseForTest();
+            // Browser chrome responds immediately even when the manga pixels do not.
+            ScreenCapture.CaptureObserver = bitmap => {
+                using var drawing = Graphics.FromImage(bitmap);
+                drawing.FillRectangle(Brushes.Black, 10, 5, 120, 20);
+            };
+            // live-t20-best-ty2: input 01:16:39.245; old page restored at 40.726; new pixels only at 42.304.
+            await Task.Delay(3059);
+            Require(!overlay.IsVisible && SpatialOcr.RecognizeCalls == initialCalls
+                && !statuses.Skip(phase).Any(status => status.StartsWith("Captions restored", StringComparison.Ordinal)),
+                "Delayed page turns must not restore or start inference on the unchanged old page.");
+            ScreenCapture.ScrollReplacementPage = true;
+            await Until(() => SpatialOcr.RecognizeCalls > initialCalls && overlay.IsVisible, running);
+            Require(!statuses.Skip(phase).Any(status => status.StartsWith("Captions restored", StringComparison.Ordinal)),
+                "The changed page must use fresh recognition rather than old-page restoration.");
+            int noOpPhase = statuses.Count;
+            navigation.SignalForTest();
+            navigation.ReleaseForTest();
+            await Until(() => overlay.IsVisible && statuses.Skip(noOpPhase).Any(status =>
+                status.StartsWith("Captions restored", StringComparison.Ordinal)), running);
+            Console.WriteLine("PASS: the recorded 3.059 s delayed page turn starts no stale scan or restore; a no-op input has a bounded recovery.");
+        }
+        finally
+        {
+            cancellation.Cancel();
+            try { await running; } catch (OperationCanceledException) { }
+            overlay.Close();
+            ScreenCapture.CaptureObserver = null;
+            ScreenCapture.ScrollReplacementPage = false;
+            ScreenCapture.Marker = 1;
+        }
+    }
+
+    static async Task CheckFinalLayoutRollback()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "translumo-final-layout-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        File.WriteAllText(Path.Combine(directory, "progress-request"), "");
+        var overlay = new SubtitleOverlay();
+        var statuses = new List<string>();
+        using var cancellation = new CancellationTokenSource();
+        using var navigation = new NavigationInputObserver();
+        LocalTranslator.RejectFinalCaption = true;
+        LocalTranslator.ProgressiveGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        LocalTranslator.FirstProgressDelivered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ScreenCapture.Marker = 7;
+        SpatialOcr.RecognizeCalls = 0;
+        var session = new LiveTranslationSession(new LocalTranslator(), overlay, statuses.Add, null, navigation, directory);
+        var running = session.RunAsync(() => new Rectangle(80, 60, 600, 300), "ja", "th",
+            SubtitleStyle.Overwrite, 6, cancellation.Token, hideOriginals: true);
+        try
+        {
+            await Until(() => LocalTranslator.FirstProgressDelivered.Task.IsCompleted && overlay.IsVisible, running);
+            LocalTranslator.ProgressiveGate.TrySetResult();
+            await Until(() => statuses.Any(status => status.Contains("Verified captions remain", StringComparison.Ordinal)
+                || status.Contains("1 unplaced", StringComparison.Ordinal)), running);
+            Require(statuses.Any(status => status.Contains("text-layout-work", StringComparison.Ordinal)),
+                "The regression must exercise the final whole-render work limit, not only oversized-passage withholding.");
+            bool HasAcceptedCaption() => overlay.IsVisible && ((Canvas)overlay.Content).Children.OfType<Border>()
+                .Any(border => border.Child is TextBlock text && text.Text == "Read 0");
+            Require(HasAcceptedCaption(), "A final layout rejection must keep accepted captions instead of clearing the page.");
+            int calls = SpatialOcr.RecognizeCalls;
+            await Task.Delay(1200);
+            Require(SpatialOcr.RecognizeCalls == calls && overlay.IsVisible,
+                "A verified partial layout must commit its source hashes instead of triggering mismatch rescans.");
+            int phase = statuses.Count;
+            navigation.SignalForTest();
+            navigation.ReleaseForTest();
+            await Until(() => statuses.Skip(phase).Any(status => status.StartsWith("Captions restored", StringComparison.Ordinal)), running);
+            Require(HasAcceptedCaption(), "Restoring a committed partial layer must not retry its rejected caption and clear the accepted captions.");
+            await (Task)typeof(LiveTranslationSession).GetField("_progressWrites", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(session)!;
+            Require(File.ReadAllLines(Path.Combine(directory, "progress-layers.jsonl")).Any(line =>
+                JsonSerializer.Deserialize<JsonElement>(line).GetProperty("phase").GetString() == "verified-partial"),
+                "The retained final layer must export verified-partial evidence.");
+            Console.WriteLine("PASS: final layout rejection retains accepted captions, commits source identity and exports verified-partial without a rescan.");
+        }
+        finally
+        {
+            LocalTranslator.ProgressiveGate.TrySetResult();
+            cancellation.Cancel();
+            try { await running; } catch (OperationCanceledException) { }
+            overlay.Close();
+            LocalTranslator.RejectFinalCaption = false;
+            LocalTranslator.ProgressiveGate = LocalTranslator.FirstProgressDelivered = null;
+            ScreenCapture.Marker = 1;
+            foreach (string file in Directory.GetFiles(directory)) File.Delete(file);
+            Directory.Delete(directory);
+        }
+    }
+
+    static async Task CheckClearedLayoutRollback()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "translumo-cleared-layout-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        File.WriteAllText(Path.Combine(directory, "progress-request"), "");
+        var overlay = new SubtitleOverlay();
+        var statuses = new List<string>();
+        using var cancellation = new CancellationTokenSource();
+        bool available = true;
+        ScreenCapture.Marker = 7;
+        var session = new LiveTranslationSession(new LocalTranslator(), overlay, statuses.Add, null, null, directory);
+        var running = session.RunAsync(() => available ? new Rectangle(80, 60, 600, 300) : null, "ja", "th",
+            SubtitleStyle.Overwrite, 6, cancellation.Token, hideOriginals: true);
+        try
+        {
+            await Until(() => statuses.Any(status => status.StartsWith("5 translated blocks", StringComparison.Ordinal)), running);
+            Require(overlay.IsVisible && ((Canvas)overlay.Content).Children.Count > 0,
+                "The cleared-layer regression must first publish an accepted caption layer.");
+            available = false;
+            await Until(() => statuses.Any(status => status.StartsWith("Waiting for the selected window", StringComparison.Ordinal)), running);
+            Require(((Canvas)overlay.Content).Children.Count == 0,
+                "Losing the capture target must clear the previously accepted canvas.");
+            int phase = statuses.Count;
+            LocalTranslator.DeliverPassage = (passage, publish) => publish(passage.Translation.Source.SourceText == "7-0"
+                ? passage with { Translation = passage.Translation with { Text = new string('W', 1001) } } : passage);
+            available = true;
+            await Until(() => statuses.Skip(phase).Any(status => status.Contains("watching for changes", StringComparison.Ordinal)), running);
+            Require(statuses.Skip(phase).Any(status => status.Contains("text-layout-work", StringComparison.Ordinal)
+                    && status.Contains("No captions fit", StringComparison.Ordinal))
+                && !statuses.Skip(phase).Any(status => status.Contains("Verified captions remain", StringComparison.Ordinal))
+                && ((Canvas)overlay.Content).Children.Count == 0,
+                "A final render failure after target loss must not claim that the erased layer was retained.");
+            var rejected = Directory.GetFiles(directory, "flicker-trace-*.jsonl")
+                .SelectMany(File.ReadAllLines).Select(line => JsonSerializer.Deserialize<JsonElement>(line))
+                .Last(item => item.GetProperty("reason").GetString() == "clear-final-layout-failed");
+            Require(rejected.GetProperty("translatedCount").GetInt32() == 0
+                && rejected.GetProperty("visualCount").GetInt32() == 0,
+                "A cleared caption canvas must not retain translated-caption metadata after final rollback.");
+            Console.WriteLine("PASS: target loss invalidates the accepted layer before a final render failure on identical source pixels.");
+        }
+        finally
+        {
+            cancellation.Cancel();
+            try { await running; } catch (OperationCanceledException) { }
+            overlay.Close();
+            LocalTranslator.DeliverPassage = null;
+            ScreenCapture.Marker = 1;
+            foreach (string file in Directory.GetFiles(directory)) File.Delete(file);
+            Directory.Delete(directory);
+        }
     }
 
     static async Task CheckProgressEvidence()
@@ -1399,7 +1570,7 @@ internal static class Program
             var task = (Task)method.Invoke(session, new object?[] { bitmap, new Rectangle(0, 0, 600, 300), 0,
                 "ja-comic", "th", SubtitleStyle.Overwrite, 6, CancellationToken.None, true, null, true,
                 0L, new byte[32], 0L, callback, (Func<BitmapSource?, bool>)(_ => true), Task.CompletedTask,
-                profile, (Action<string, object?>)((_, _) => { }), null, new ScrollAlignment.ChromeEvidence() })!;
+                profile, (Action<string, object?>)((_, _) => { }), null, new ScrollAlignment.ChromeEvidence(), null })!;
             await task;
             var final = task.GetType().GetProperty("Result")!.GetValue(task)!;
             var finalStyles = (PreparedCaptionStyles)frameType.GetProperty("CaptionStyles")!.GetValue(final)!;
@@ -1942,6 +2113,9 @@ namespace Translumo.Local
 {
     internal sealed class NavigationInputObserver : IDisposable
     {
+        internal NavigationInputObserver() { }
+        internal NavigationInputObserver(System.Windows.Interop.HwndSource source, Func<Rectangle?> getBounds,
+            nint targetWindow, nint controlsWindow, nint overlayWindow) { }
         private bool _active;
         private bool _disposed;
         private long _generation;
@@ -1972,6 +2146,10 @@ namespace Translumo.Local
 
     public sealed class LocalTranslator
     {
+        public LocalTranslator() { }
+        public LocalTranslator(string pythonPath, string workerPath, string modelPath) { }
+        internal bool Disposed;
+        public void Dispose() => Disposed = true;
         internal Func<CanonicalSourcePassage, string>? AccentTranslation;
         public Task<CanonicalTranslation> TranslateCanonicalAsync(CanonicalSourcePassage passage, string source,
             string target, CancellationToken token) => Task.FromResult(new CanonicalTranslation(passage, source, target,
@@ -1979,6 +2157,7 @@ namespace Translumo.Local
         public static TaskCompletionSource? WarmupGate;
         public static TaskCompletionSource? ProgressiveGate;
         public static TaskCompletionSource? FirstProgressDelivered;
+        public static bool RejectFinalCaption;
         public static TaskCompletionSource? FailedProgressDelivered;
         public static TaskCompletionSource? ResumeAfterFailedProgress;
         public static TaskCompletionSource? RescanGate;
@@ -2024,7 +2203,8 @@ namespace Translumo.Local
             ContextBatches.Add(contexts?.ToArray() ?? Array.Empty<string>());
             var translations = texts.Select(text => text.Contains('\n') ? string.Join(" ", text.Split('\n').Select(Fake))
                 : Fake(text)).ToArray();
-            static string Fake(string text) => text.StartsWith("7-", StringComparison.Ordinal) ? $"Read {text[2..]}"
+            static string Fake(string text) => RejectFinalCaption && text == "7-4" ? new string('W', 1000)
+                : text.StartsWith("7-", StringComparison.Ordinal) ? $"Read {text[2..]}"
                 : text switch {
                     "1" => "First translated caption", "2" => new string('W', 5000),
                     "3" => "Recovered caption", "5" => "Colored caption",
@@ -2102,6 +2282,11 @@ namespace Translumo.Local
         long? ReservedBytesBefore = null, long? ReservedBytesAfter = null, string? Failure = null, TimeSpan Elapsed = default);
     public sealed class SpatialOcr : IDisposable, IAsyncDisposable
     {
+        public SpatialOcr(string? dataPath = null, string? pythonPath = null, string? workerPath = null,
+            string? modelPath = null, ReadingSessionOptions? reading = null) => Reading = reading ?? ReadingSessionOptions.Fast;
+        internal Func<IReadOnlyList<string>>? TitleCandidates { get; set; }
+        internal static List<SpatialOcr> Warmed { get; } = new();
+        internal static TaskCompletionSource? WarmupGate;
         public static int DisposeAsyncCalls, DisposeCalls;
         public ReadingSessionOptions Reading { get; init; } = ReadingSessionOptions.Fast;
         public WorkerShutdown? Shutdown { get; private set; }
@@ -2120,7 +2305,11 @@ namespace Translumo.Local
         public static bool FreshOwnership;
         public static int OwnershipMasksCreated;
         public static TaskCompletionSource? InpaintStarted, InpaintGate;
-        public Task WarmAsync(CancellationToken token) => Task.CompletedTask;
+        public async Task WarmAsync(CancellationToken token)
+        {
+            Warmed.Add(this);
+            if (WarmupGate is { } gate) await gate.Task.WaitAsync(token);
+        }
         public Task<IReadOnlyList<TextRegion>> RecognizeAsync(Bitmap bitmap, string language, CancellationToken token)
             => Task.FromResult(Regions(bitmap));
         internal async Task<(IReadOnlyList<TextRegion> Regions, bool HasOcrInputProof)> RecognizeTextFrameAsync(
@@ -2263,6 +2452,11 @@ namespace Translumo.Local
     }
     public static class ScreenCapture
     {
+        public static Rectangle VirtualBounds => new(0, 0, 3840, 2160);
+        public static bool ExcludeFromCapture(nint handle) => true;
+        public static IReadOnlyList<WindowTarget> ListWindows() => Array.Empty<WindowTarget>();
+        public static Rectangle? GetWindowBounds(nint handle) => VirtualBounds;
+        public static string WindowTitle(nint handle) => "Test";
         internal sealed class Session : IDisposable
         {
             private bool _disposed;

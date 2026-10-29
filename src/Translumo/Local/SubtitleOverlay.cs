@@ -157,9 +157,12 @@ internal static class CoverPolicy
 public sealed class SubtitleLayoutException : InvalidOperationException
 {
     public bool BackgroundRejected { get; }
-    public SubtitleLayoutException(bool backgroundRejected = false)
-        : base("There is not enough space for readable subtitles. Select a smaller set of text or zoom the page out.")
-        => BackgroundRejected = backgroundRejected;
+    public string Limit { get; }
+    public int? RegionIndex { get; }
+    public SubtitleLayoutException(bool backgroundRejected = false, string limit = "readable-placement", int? regionIndex = null)
+        : base($"There is not enough space for readable subtitles ({limit}"
+            + (regionIndex is { } index ? $", region {index}" : "") + "). Select a smaller set of text or zoom the page out.")
+        => (BackgroundRejected, Limit, RegionIndex) = (backgroundRejected, limit, regionIndex);
 }
 
 public sealed class SubtitleOverlay : Window
@@ -197,12 +200,16 @@ public sealed class SubtitleOverlay : Window
         private long backgroundPixelSamples;
         private long bubblePixels;
         private readonly long maxBubblePixels;
+        private readonly long maxBackgroundPixelSamples;
 
-        public RenderWorkBudget(long capturePixels)
+        public RenderWorkBudget(long capturePixels, int regionCount = 1)
         {
             // A large captured view needs room to qualify all its bubbles, including later results.
             // ponytail: one view's pixels with a fixed ceiling; denser views retain footprint fallback.
             maxBubblePixels = Math.Clamp(capturePixels * 2, MaxCoverPixels, MaxBackgroundPixelSamples);
+            // Dense views qualify separate placements; allow one captured-view scan per additional region, capped at 128M.
+            maxBackgroundPixelSamples = MaxBackgroundPixelSamples + Math.Min(3 * MaxBackgroundPixelSamples,
+                Math.Min(capturePixels, MaxBackgroundPixelSamples) * Math.Clamp(regionCount - 1, 0, MaxCaptionRegions));
         }
 
         public bool TryBubble(int pixels) => (bubblePixels += pixels) <= maxBubblePixels;
@@ -213,14 +220,14 @@ public sealed class SubtitleOverlay : Window
         public void CheckPlacement()
         {
             if (MeasuredWork is { } work) work.CandidateFits++;
-            if (++placementChecks > MaxPlacementChecks) throw new SubtitleLayoutException();
+            if (++placementChecks > MaxPlacementChecks) throw new SubtitleLayoutException(limit: "placement-checks");
         }
 
         public void SampleBackgroundRow(int width)
         {
             if (MeasuredWork is { } work) work.BackgroundPixels += width;
             backgroundPixelSamples += width;
-            if (backgroundPixelSamples > MaxBackgroundPixelSamples) throw new SubtitleLayoutException();
+            if (backgroundPixelSamples > maxBackgroundPixelSamples) throw new SubtitleLayoutException(limit: "background-pixels");
         }
     }
     private readonly Canvas canvas = new() { ClipToBounds = true, IsHitTestVisible = false };
@@ -538,7 +545,7 @@ public sealed class SubtitleOverlay : Window
         foreach (var border in revealStarts.Keys) SettleReveal(border);
         try
         {
-            canvas.UpdateLayout();
+            ValidateCaptionBounds();
             target.Render(canvas);
         }
         finally
@@ -1162,7 +1169,7 @@ public sealed class SubtitleOverlay : Window
             preparation.CueRegions = Array.Empty<(Drawing.Rectangle, string?)>();
             preparation.BandPixels = preparation.FootprintPixels = preparation.ContainerChecks = 0;
             preparation.PerimeterPixels = 0; preparation.OpenPaperPerimeter = null;
-            preparation.ContainerBudget = new RenderWorkBudget((long)frame.PixelWidth * frame.PixelHeight);
+            preparation.ContainerBudget = new RenderWorkBudget((long)frame.PixelWidth * frame.PixelHeight, regions.Count);
         }
         int width = frame.PixelWidth, height = frame.PixelHeight;
         var image = new Drawing.Rectangle(0, 0, width, height);
@@ -1436,6 +1443,27 @@ public sealed class SubtitleOverlay : Window
             cancellationToken, canonicalPassages, reveal, preparedCaptions!);
         if (canvas.Children.Count == 0) Hide();
         else if (!IsVisible) Show();
+        ValidateCaptionBounds();
+    }
+
+    // Canvas coordinates are the export contract; measure the arranged visual too, not just its attached properties.
+    internal void ValidateCaptionBounds()
+    {
+        canvas.UpdateLayout();
+        foreach (var border in canvas.Children.OfType<Border>().Where(border => border.Child is TextBlock))
+            _ = DrawnCaptionBounds(border);
+    }
+
+    internal static Rect DrawnCaptionBounds(Border border)
+    {
+        // The reveal scales inside this slot; exports settle that animation before drawing.
+        var offset = VisualTreeHelper.GetOffset(border);
+        var drawn = new Rect(offset.X, offset.Y, border.RenderSize.Width, border.RenderSize.Height);
+        var recorded = new Rect(Canvas.GetLeft(border), Canvas.GetTop(border), border.Width, border.Height);
+        if (Math.Abs(drawn.X - recorded.X) > .01 || Math.Abs(drawn.Y - recorded.Y) > .01
+            || Math.Abs(drawn.Width - recorded.Width) > .01 || Math.Abs(drawn.Height - recorded.Height) > .01)
+            throw new InvalidOperationException($"Caption {border.Tag} ({border.Uid}) drawn bounds {drawn} differ from recorded bounds {recorded}.");
+        return drawn;
     }
 
     internal static string[] CaptionTargets(IReadOnlyList<TextRegion> regions, IReadOnlyList<string> translations,
@@ -1455,6 +1483,42 @@ public sealed class SubtitleOverlay : Window
         CancellationToken cancellationToken, IReadOnlyList<CanonicalPassageResult>? canonicalPassages, bool reveal,
         PreparedCaptionStyles preparedCaptions)
     {
+        ArgumentNullException.ThrowIfNull(regions);
+        var withheld = new Dictionary<int, string>();
+        var workBudget = new RenderWorkBudget((long)captureBounds.Width * captureBounds.Height,
+            TextRegion.TranslationReady(regions).Count(ready => ready));
+        while (true)
+        {
+            try
+            {
+                RenderCoreAttempt(captureBounds, regions, translations, style, padding, frame, japaneseToThai,
+                    allowMissingTranslations, captionStyle, cancellationToken, canonicalPassages, reveal, preparedCaptions, withheld, workBudget);
+                return;
+            }
+            catch (SubtitleLayoutException failure) when (failure.RegionIndex is { } index
+                && index >= 0 && index < regions.Count && !withheld.ContainsKey(index)
+                && failure.Limit is "caption-length" or "readable-placement")
+            {
+                int rejected = failure.RegionIndex!.Value;
+                var rejectedMembers = new HashSet<int> { rejected };
+                foreach (var passage in canonicalPassages ?? Array.Empty<CanonicalPassageResult>())
+                    if (passage.RegionIndices.Contains(rejected)) rejectedMembers.UnionWith(passage.RegionIndices);
+                if (regions[rejected].PassageId is { } id)
+                    rejectedMembers.UnionWith(Enumerable.Range(0, regions.Count).Where(i => regions[i].PassageId == id));
+                foreach (int member in rejectedMembers) withheld.TryAdd(member, failure.Limit);
+                System.Diagnostics.Trace.TraceWarning("Withholding subtitle passage at region {0}: {1}", rejected, failure.Limit);
+                // Rebuild before covers: another caption may have borrowed the rejected passage's paper.
+                captionCache.Clear();
+            }
+        }
+    }
+
+    private void RenderCoreAttempt(Drawing.Rectangle captureBounds, IReadOnlyList<TextRegion> regions,
+        IReadOnlyList<string> translations, SubtitleStyle style, int padding, BitmapSource? frame,
+        bool japaneseToThai, bool allowMissingTranslations, CaptionStyleProfile captionStyle,
+        CancellationToken cancellationToken, IReadOnlyList<CanonicalPassageResult>? canonicalPassages, bool reveal,
+        PreparedCaptionStyles preparedCaptions, Dictionary<int, string> rejectedPassages, RenderWorkBudget workBudget)
+    {
         using var timing = MeasuredWork?.Time("renderCore");
         Dispatcher.VerifyAccess();
         if (preparedCaptions.LayoutProfiles is not null) captionStyle = captionStyle with { AutoStyling = true };
@@ -1472,7 +1536,8 @@ public sealed class SubtitleOverlay : Window
         var canonicalFallbacks = new Dictionary<int, int[]>();
         var canonicalOutcomes = new List<CanonicalPlacementOutcome>();
         // An over-budget passage is withheld whole: its source stays visible and other passages still publish.
-        var withheld = new HashSet<int>();
+        var withheldReasons = new Dictionary<int, string>(rejectedPassages);
+        var withheld = new HashSet<int>(withheldReasons.Keys);
         foreach (var passage in canonicalPassages ?? Array.Empty<CanonicalPassageResult>())
         {
             passage.Translation.Source.Validate();
@@ -1504,12 +1569,16 @@ public sealed class SubtitleOverlay : Window
                 || passage.ProtectedTargetUnits.Length > 32 || passage.ProtectedTargetUnits.Any(unit =>
                     string.IsNullOrWhiteSpace(unit) || unit.Length > 256 || !passage.Translation.Text.Contains(unit, StringComparison.Ordinal))))
                 throw new ArgumentException("Protected target units require bounded recorded layout evidence and exact canonical text.");
-            if (passage.Translation.Text.Length > MaxCaptionLength)
+            if (passage.Translation.Text.Length > MaxCaptionLength || passage.RegionIndices.Any(withheld.Contains))
             {
+                string limit = passage.Translation.Text.Length > MaxCaptionLength ? "caption-length"
+                    : passage.RegionIndices.Where(withheld.Contains).Select(index => withheldReasons[index]).First();
                 foreach (int index in passage.RegionIndices) canonicalByRegion.Remove(index);
                 withheld.UnionWith(passage.RegionIndices);
+                foreach (int index in passage.RegionIndices) withheldReasons.TryAdd(index, limit);
                 canonicalOutcomes.Add(new(passage.Translation.Source.SourceRevision, "", passage.RegionIndices.ToArray(),
-                    passage.SourceOrders.ToArray(), Array.Empty<CanonicalTextSpan>(), 0, "layout-failed", "caption-over-budget",
+                    passage.SourceOrders.ToArray(), Array.Empty<CanonicalTextSpan>(), 0, "layout-failed",
+                    limit,
                     passage.AssociationId));
             }
         }
@@ -1526,16 +1595,17 @@ public sealed class SubtitleOverlay : Window
         translations = translations.Select((value, index) => !translationReady[index] || canonicalByRegion.ContainsKey(index) ? ""
             : singleCanonical.GetValueOrDefault(index, value)).ToArray();
         long textLayoutWork = 0;
-        foreach (string? translation in translations)
+        for (int index = 0; index < translations.Count; index++)
         {
-            int length = translation?.Length ?? 0;
-            if (length > MaxCaptionLength || (textLayoutWork += (long)length * length) > MaxTextLayoutWork)
-                throw new SubtitleLayoutException();
+            int length = translations[index]?.Length ?? 0;
+            if (length > MaxCaptionLength) throw new SubtitleLayoutException(limit: "caption-length", regionIndex: index);
+            if ((textLayoutWork += (long)length * length) > MaxTextLayoutWork)
+                throw new SubtitleLayoutException(limit: "text-layout-work");
         }
         foreach (var passage in canonicalByRegion.Values.Distinct())
             if ((textLayoutWork += (long)passage.Translation.Text.Length * passage.Translation.Text.Length) > MaxTextLayoutWork)
-                throw new SubtitleLayoutException();
-        if (regions.Count > MaxCaptionRegions) throw new SubtitleLayoutException();
+                throw new SubtitleLayoutException(limit: "text-layout-work");
+        if (regions.Count > MaxCaptionRegions) throw new SubtitleLayoutException(limit: "caption-regions");
         if (captureBounds.Width <= 0 || captureBounds.Height <= 0 || padding < 0 || padding > 100)
             throw new ArgumentOutOfRangeException(nameof(captureBounds));
         if (style is not SubtitleStyle.Overlay and not SubtitleStyle.Overwrite)
@@ -1606,7 +1676,7 @@ public sealed class SubtitleOverlay : Window
             return Drawing.Rectangle.Intersect(source, captureBounds);
         }).ToArray();
         if (masks.Sum(mask => (long)mask.Width * mask.Height) > MaxCoverPixels)
-            throw new SubtitleLayoutException();
+            throw new SubtitleLayoutException(limit: "cover-pixels");
         byte[]? backgroundPixels = null;
         if (frame is not null)
         {
@@ -1627,6 +1697,8 @@ public sealed class SubtitleOverlay : Window
         var placed = new List<Drawing.Rectangle>();
         var visuals = new List<(Border Border, Drawing.Rectangle Bounds)>();
         var coverContrast = new HashSet<int>();
+        var printLikeCache = new Dictionary<(Drawing.Rectangle Bounds, Color Paper), bool>();
+        var mostlyPaperCache = new Dictionary<(Drawing.Rectangle Bounds, Drawing.Rectangle Source, Color Paper), bool>();
         void ApplyEmphasis()
         {
             if (preparedCaptions.LayoutProfiles is not null)
@@ -1665,7 +1737,8 @@ public sealed class SubtitleOverlay : Window
                                 Paint = final.Paint is { FollowForeground: true } paint ? paint with { Start = readable.Color } : final.Paint };
                         var slot = new Size(bounds.Width * scaleX, bounds.Height * scaleY);
                         border.Measure(slot);
-                        border.Arrange(new Rect(new Point(), slot));
+                        border.Arrange(new Rect(border.Parent == canvas
+                            ? new Point(Canvas.GetLeft(border), Canvas.GetTop(border)) : new Point(), slot));
                         appliedProfiles[owner] = ApplyPlacedStyle(border, text, final, regionStyles[owner], slot, out bool contained);
                         var applied = appliedProfiles[owner];
                         if (contrastAdjusted && contained && applied.Foreground == final.Foreground
@@ -1733,7 +1806,6 @@ public sealed class SubtitleOverlay : Window
             }
         }
         var sourceCovers = new (Brush Patch, Drawing.Rectangle Bounds, Brush Caption, Color Background, SourceCoverPlan? Plan, bool LetteringComplete, ResolvedCover Resolved)?[masks.Length];
-        var workBudget = new RenderWorkBudget((long)captureBounds.Width * captureBounds.Height);
         var displayStyles = new DisplayLettering?[sources.Length];
         var sourceDisplayStyles = new DisplayLettering?[sources.Length];
         var letterHeights = new Dictionary<int, double>();
@@ -2689,10 +2761,12 @@ public sealed class SubtitleOverlay : Window
         {
             using var timing = MeasuredWork?.Time("frameLines");
             if (backgroundPixels is null) return true;
+            int sampled = 0;
             bool Dark(int x, int y)
             {
                 int lx = x - captureBounds.X, ly = y - captureBounds.Y;
                 if (lx < 0 || ly < 0 || lx >= captureBounds.Width || ly >= captureBounds.Height) return false;
+                sampled++;
                 int at = (ly * captureBounds.Width + lx) * 4;
                 return Math.Max(Math.Abs(backgroundPixels[at] - paper.B), Math.Max(Math.Abs(backgroundPixels[at + 1] - paper.G),
                     Math.Abs(backgroundPixels[at + 2] - paper.R))) >= 140;
@@ -2703,16 +2777,18 @@ public sealed class SubtitleOverlay : Window
                 if (y >= source.Top && y < source.Bottom) continue;
                 int run = 0;
                 for (int x = bounds.Left; x < bounds.Right && run + bounds.Right - x >= minimumRow; x++)
-                    if ((run = Dark(x, y) ? run + 1 : 0) >= minimumRow) return true;
+                    if ((run = Dark(x, y) ? run + 1 : 0) >= minimumRow)
+                    { workBudget.SampleBackgroundRow(sampled); return true; }
             }
             for (int x = bounds.Left; x < bounds.Right; x++)
             {
                 if (x >= source.Left && x < source.Right) continue;
                 int run = 0;
                 for (int y = bounds.Top; y < bounds.Bottom && run + bounds.Bottom - y >= minimumColumn; y++)
-                    if ((run = Dark(x, y) ? run + 1 : 0) >= minimumColumn) return true;
+                    if ((run = Dark(x, y) ? run + 1 : 0) >= minimumColumn)
+                    { workBudget.SampleBackgroundRow(sampled); return true; }
             }
-            workBudget.SampleBackgroundRow(bounds.Width * bounds.Height / 4);
+            workBudget.SampleBackgroundRow(sampled);
             return false;
         }
 
@@ -2721,6 +2797,7 @@ public sealed class SubtitleOverlay : Window
         bool PrintLike(Drawing.Rectangle box, Color paper)
         {
             if (backgroundPixels is null) return false;
+            if (printLikeCache.TryGetValue((box, paper), out bool cached)) return cached;
             int Distance(int x, int y)
             {
                 int lx = x - captureBounds.X, ly = y - captureBounds.Y;
@@ -2745,13 +2822,15 @@ public sealed class SubtitleOverlay : Window
                 }
             workBudget.SampleBackgroundRow(total);
             // Lettering sits on paper: a box that is mostly ink is solid artwork, not print.
-            return total > 0 && isolated <= total / 40 && paperLike * 2 >= total;
+            return printLikeCache[(box, paper)] = total > 0 && isolated <= total / 40 && paperLike * 2 >= total;
         }
 
         bool MostlyPaper(Drawing.Rectangle bounds, Drawing.Rectangle source, Color paper)
         {
             if (backgroundPixels is null) return false;
-            int near = 0, total = 0, ink = 0, strong = 0;
+            var key = (bounds, source, paper);
+            if (mostlyPaperCache.TryGetValue(key, out bool cached)) return cached;
+            int near = 0, total = 0, ink = 0;
             for (int y = bounds.Top; y < bounds.Bottom; y += 2)
                 for (int x = bounds.Left; x < bounds.Right; x += 2)
                 {
@@ -2764,11 +2843,15 @@ public sealed class SubtitleOverlay : Window
                         Math.Abs(backgroundPixels[at + 2] - paper.R)));
                     if (distance < 24) near++;
                     else if (distance >= 40) ink++;
-                    if (distance >= 140) strong++;
+                    if (distance >= 140)
+                    {
+                        workBudget.SampleBackgroundRow(total);
+                        return mostlyPaperCache[key] = false;
+                    }
                 }
             workBudget.SampleBackgroundRow(total);
             // Clean paper: light noise is fine, but any real stroke or mark (art line, screentone, solid ink) is not.
-            return total > 0 && near >= total * 0.97 && ink <= total / 200 && strong == 0;
+            return mostlyPaperCache[key] = total > 0 && near >= total * 0.97 && ink <= total / 200;
         }
 
         PlannedCaption? FitAutoBlock(int index, double size, Drawing.Rectangle[] reserved, string? canonicalValue = null)
@@ -3366,7 +3449,7 @@ public sealed class SubtitleOverlay : Window
                         null, Drawing.Rectangle.Empty, null, Drawing.Rectangle.Empty, 0, string.Empty, neighborCovers);
                     continue;
                 }
-                throw new SubtitleLayoutException(backgroundRejected);
+                throw new SubtitleLayoutException(backgroundRejected, regionIndex: i);
             }
             if (stickered && stickerPatches.TryGetValue(i, out var patch)) visuals.Add(patch);
             placed.Add(position.Value);
@@ -3459,18 +3542,14 @@ public sealed class SubtitleOverlay : Window
             var marginValues = translations.Select((value, index) => canonicalValues.GetValueOrDefault(index, value)).ToArray();
             if (TryRenderThaiMargin(captureBounds, masks, sources, marginValues, marginIndices,
                     backgroundPixels!, frame, desktop, scaleX, scaleY, visuals, regionStyles, regions,
-                    workBudget, cancellationToken, canonicalFallbacks, canonicalByRegion))
+                    workBudget, cancellationToken, out int failedMarginIndex, canonicalFallbacks, canonicalByRegion))
             {
                 ApplyEmphasis();
                 UpdateOutcomes();
                 ApplyReveals(captureBounds, sources, marginValues, reveal);
                 return;
             }
-            if (captionStyle.Role != CaptionRole.Auto) throw new SubtitleLayoutException();
-            // Keep other passages readable when one has neither local space nor a safe margin.
-            // ponytail: margin packing remains all-or-nothing; overflow is explicit and its source stays visible.
-            visuals.RemoveAll(visual => visual.Border.Tag is int index && (marginIndices.Contains(index)
-                || canonicalFallbacks.Values.Any(group => group.Contains(index))));
+            throw new SubtitleLayoutException(regionIndex: failedMarginIndex);
         }
 
 
@@ -3532,6 +3611,7 @@ public sealed class SubtitleOverlay : Window
                             : fallback.Steps + ";fit-limited:body-floor" };
             Outcomes = Enumerable.Range(0, regions.Count).Select(index => {
                 if (withheld.Contains(index)) return new CaptionOutcome("visible-source", "layout-failed",
+                    CoverReason: withheldReasons[index],
                     MaskKind: FinalMaskKind(regions[index], measured[index]), MeasuredStyle: measured[index], FaceMatch: appliedProfiles[index].Match);
                 if (regions[index].KeepOriginal) return new CaptionOutcome("visible-source", regions[index].TitleUnreadable ? "title-unreadable" : "latin-kept", CoverReason: regions[index].TitleUnreadable ? "title-unreadable" : "latin-kept");
                 if (!translationReady[index]) return new CaptionOutcome("visible-source", allowMissingTranslations ? "pending" : "incomplete-source",
@@ -3719,7 +3799,8 @@ public sealed class SubtitleOverlay : Window
             text.WithPaint(profile);
             text.Padding = padding;
             border.Measure(borderSlot);
-            border.Arrange(new Rect(new Point(), borderSlot));
+            border.Arrange(new Rect(border.Parent is Canvas
+                ? new Point(Canvas.GetLeft(border), Canvas.GetTop(border)) : new Point(), borderSlot));
             text.UpdateLayout();
             var ink = text.BuildTextGeometry().Bounds;
             if (!referenceInk.IsEmpty && !ink.IsEmpty)
@@ -4000,11 +4081,12 @@ public sealed class SubtitleOverlay : Window
         BitmapSource? frame, Drawing.Rectangle desktop, double scaleX, double scaleY,
         List<(Border Border, Drawing.Rectangle Bounds)> visuals,
         IReadOnlyList<CaptionStyleProfile> regionStyles, IReadOnlyList<TextRegion> regions,
-        RenderWorkBudget workBudget, CancellationToken cancellationToken,
+        RenderWorkBudget workBudget, CancellationToken cancellationToken, out int failedIndex,
         IReadOnlyDictionary<int, int[]>? canonicalGroups = null,
         IReadOnlyDictionary<int, CanonicalPassageResult>? canonicalOwners = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        failedIndex = overflow[0];
         var margins = PlainMarginsForFrame(capture, masks, pixels, frame, workBudget, cancellationToken);
         if (margins.Length == 0) return false;
         // PlainMarginsForFrame already checks every pixel with BackgroundBrush before accepting a margin.
@@ -4017,6 +4099,7 @@ public sealed class SubtitleOverlay : Window
             .ThenBy(i => sources[i].Top)
             .Select((sourceIndex, rank) => (sourceIndex, number: rank + 1))
             .ToDictionary(pair => pair.sourceIndex, pair => pair.number);
+        int furthestFailure = -1;
         foreach (double fontSize in new[] { 18d, 16d, 14d, 12d })
         // ponytail: fill columns by measured height; arbitrary obstacle packing needs a richer layout.
         foreach (int firstColumn in Enumerable.Range(0, margins.Length))
@@ -4028,14 +4111,15 @@ public sealed class SubtitleOverlay : Window
                 .Select(visual => visual.Bounds.Bottom + 1).DefaultIfEmpty(margin.Top).Max()).ToArray();
             bool fits = true;
             int column = firstColumn;
-            for (int orderIndex = 0; orderIndex < readingOrder.Length; orderIndex++)
+            int orderIndex;
+            for (orderIndex = 0; orderIndex < readingOrder.Length; orderIndex++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 int i = readingOrder[orderIndex];
                 var appearance = CaptionAppearance(regionStyles[i]);
                 var margin = margins[column];
                 string value = canonicalOwners?.ContainsKey(i) == true ? translations[i] : SafeThaiTranslation(translations[i]);
-                if (value.Length > MaxCaptionLength) return false;
+                if (value.Length > MaxCaptionLength) { failedIndex = i; return false; }
                 string translation = $"{numbers[i]}. {value}";
                 var text = new OutlinedTextBlock {
                     Text = translation, FontFamily = appearance.Font, FontWeight = appearance.Weight,
@@ -4070,7 +4154,12 @@ public sealed class SubtitleOverlay : Window
                     Padding = new Thickness(insetX, insetY, insetX, insetY), Child = text }, bounds));
                 tops[column] += height + 1;
             }
-            if (!fits) continue;
+            if (!fits)
+            {
+                // Preserve the captions that fit in the best attempt; retry without its actual overflow.
+                if (orderIndex > furthestFailure) { furthestFailure = orderIndex; failedIndex = readingOrder[orderIndex]; }
+                continue;
+            }
             cancellationToken.ThrowIfCancellationRequested();
             visuals.AddRange(placed);
             var badges = new List<(Border Border, Drawing.Rectangle Bounds)>();
@@ -4676,6 +4765,11 @@ public sealed class SubtitleOverlay : Window
         for (int y = caption.Top; y < caption.Bottom; y++)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            // Covered rows contribute no background samples; test the mask once instead of visiting every covered pixel.
+            if (coveredPlan is not null
+                ? coveredPlan.CoversRow(caption.Left - capture.X, y - capture.Y, caption.Width)
+                : protectedArea.Left <= caption.Left && protectedArea.Right >= caption.Right
+                    && y >= protectedArea.Top && y < protectedArea.Bottom) continue;
             workBudget.SampleBackgroundRow(caption.Width);
             for (int x = caption.Left; x < caption.Right; x++)
             {
@@ -5491,7 +5585,7 @@ public sealed class SubtitleOverlay : Window
     {
         if (pixels is null) return Brushes.White;
         cancellationToken.ThrowIfCancellationRequested();
-        if (!SourceCover.IsWithinBudget(mask)) throw new SubtitleLayoutException();
+        if (!SourceCover.IsWithinBudget(mask)) throw new SubtitleLayoutException(limit: "mask-brush-pixels");
         var fill = new byte[checked(mask.Width * mask.Height * 4)];
         var above = Sample(mask.Left + mask.Width / 2 - 6, mask.Left + mask.Width / 2 + 6, mask.Top - 8);
         var below = Sample(mask.Left + mask.Width / 2 - 6, mask.Left + mask.Width / 2 + 6, mask.Bottom + 8);

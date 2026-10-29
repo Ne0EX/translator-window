@@ -172,12 +172,12 @@ try {
             [LiveQaNative]::GetWindowRect($viewerHandle, [ref]$rect) | Out-Null
             [LiveQaNative]::SetCursorPos([int](($rect.Left + $rect.Right) / 2), [int](($rect.Top + $rect.Bottom) / 2)) | Out-Null
             $misses = 0
-            # A 'restored' export re-shows the previous captions after navigation; only a 'complete' one means translated.
-            function Complete { @(Get-ChildItem $evidence -Filter *.json | Where-Object { (Get-Content $_.FullName -Raw) -match '"phase": "complete"' }).Count }
+            # A restored layer is intermediate; complete and verified-partial are final render outcomes.
+            function Complete { @(Get-ChildItem $evidence -Filter *.json | Where-Object { (Get-Content $_.FullName -Raw) -match '"phase"\s*:\s*"(?:complete|verified-partial)"' }).Count }
             for ($screen = 0; $screen -lt [int]$parts[1]; $screen++) {
                 $before = (Complete)
                 New-Item -ItemType File -Force (Join-Path $evidence "request") | Out-Null
-                $until = (Get-Date).AddSeconds(40)
+                $until = (Get-Date).AddSeconds($(if ($screen -eq 0) { 75 } else { 40 }))
                 # A 'restored' export consumes the request; ask again so the rescan's complete view is kept too.
                 while ((Get-Date) -lt $until -and (Complete) -eq $before) {
                     # The app may be deleting the request at this moment; retry on the next poll.

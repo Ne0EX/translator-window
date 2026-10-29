@@ -8,7 +8,8 @@ font sizes, colors, and output pixels.
 Auto passage checks preserve ordered child metadata, require one caption per
 lobe at a common body size, compare shuffled result order and progressive
 completion, and retain the original lettering when a whole passage cannot fit.
-A separate independent passage must remain readable in that failure case.
+A separate independent passage must remain readable in that failure case; withheld
+members report `layout-failed`, `visible-source`, and the `readable-placement` limit.
 An absent declared sibling also keeps the source visible in final/progressive
 renders. The same renderer must recover the complete group when that sibling
 arrives, with the established complete-group pixels.

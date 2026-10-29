@@ -4,6 +4,22 @@ $tokens = $null; $parseErrors = $null
 $driver = [System.Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $PSScriptRoot 'live-qa.ps1'), [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw $parseErrors[0] }
+$completionFunctions = @($driver.FindAll({ param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Complete'
+}, $true))
+if ($completionFunctions.Count -ne 1) { throw 'Expected one completion predicate.' }
+& {
+    param($predicate)
+    function Get-ChildItem { param($Path, $Filter) $phases | ForEach-Object { [pscustomobject]@{ FullName = $_ } } }
+    function Get-Content { param($Path, [switch]$Raw) '{"phase":"' + $Path + '"}' }
+    foreach ($case in @(@('complete', 1), @('verified-partial', 1), @('restored', 0), @('verified-progress', 0), @('deferred', 0))) {
+        $phases = @($case[0])
+        if ((& $predicate) -ne $case[1]) { throw "Incorrect completion for phase $($case[0])." }
+    }
+    $phases = @('complete', 'verified-partial', 'restored')
+    if ((& $predicate) -ne 2) { throw 'Only final render outcomes may advance the driver.' }
+} $completionFunctions[0].Body.GetScriptBlock()
+Write-Output 'PASS: the actual completion predicate accepts complete/verified-partial and rejects intermediate exports.'
 $loops = @($driver.FindAll({ param($node)
     $node -is [System.Management.Automation.Language.ForStatementAst] -and $node.Extent.Text -match '^for\s*\(\$screen\s*='
 }, $true))

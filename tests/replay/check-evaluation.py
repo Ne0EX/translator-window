@@ -240,6 +240,8 @@ def report_failures(scene, report):
                 or "".join(caption_text(i, badges) for i in ordered) != passage["canonicalThai"]):
             fail("distribution", passage["id"], "ordered visual-block spans do not retain canonical Thai exactly")
     for item in items:
+        if item.get("drawnBounds") is not None and item["drawnBounds"] != item["bounds"]:
+            fail("placement", item.get("regionId"), "drawn caption bounds differ from recorded bounds")
         if not valid_box(item["bounds"]):
             fail("placement", item.get("regionId"), "invalid caption-layer bounds")
             continue
@@ -260,6 +262,7 @@ def self_check(manifest, root):
     import runpy
     from unittest.mock import patch
     runpy.run_path(str(Path(__file__).resolve().parents[1] / "composite-video.py"))["self_check"]()
+    runpy.run_path(str(Path(__file__).with_name("check-live-evidence.py")))["self_check"]()
     cache = root / ".cache"
     cache.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=cache) as folder:
@@ -343,6 +346,13 @@ def self_check(manifest, root):
     scene["canonicalPassages"] = [{"id": "role-and-detail", "regionIds": ["dialogue", "detail"],
                                   "canonicalThai": "ทาโร่ช่วยฮานาโกะโดยไม่รับเงิน"}]
     assert not report_failures(scene, report), report_failures(scene, report)
+    drawn = deepcopy(report)
+    for item in drawn["captions"]:
+        item["drawnBounds"] = list(item["bounds"])
+    assert not report_failures(scene, drawn), "Matching drawn and recorded bounds must pass"
+    drawn["captions"][0]["drawnBounds"][:2] = [0, 0]
+    assert any("drawn caption bounds differ" in failure for failure in report_failures(scene, drawn)), \
+        "A caption arranged at the origin must fail even when recorded placement is valid"
     scaled_scene, scaled_report = deepcopy(scene), deepcopy(report)
     scaled_scene.update(dpi=144, zoom=1.25)
     scaled_report.update(dpi=144, zoom=1.25)

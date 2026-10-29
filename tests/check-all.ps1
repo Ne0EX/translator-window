@@ -29,7 +29,10 @@ Step build { & $Dotnet build src/Translumo/Translumo.csproj -c Release --nologo 
 Step overlay { Run tests/overlay/OverlayCheck.csproj overlay @() }
 Step overlay-vertical { Run tests/overlay/OverlayCheck.csproj overlay @("--vertical") -NoBuild }
 Step overlay-margin-emphasis { Run tests/overlay/OverlayCheck.csproj overlay @("--check-margin-emphasis") -NoBuild }
+Step overlay-vertical-index { Run tests/overlay/OverlayCheck.csproj overlay @("--check-vertical-index") -NoBuild }
 Step layout-hold { Run tests/layout-hold/LayoutHoldCheck.csproj layout-hold @() }
+Step model-warmup { Run tests/layout-hold/LayoutHoldCheck.csproj layout-hold @("--model-warmup-only") -NoBuild }
+Step live-driver { & powershell -NoProfile -ExecutionPolicy Bypass -File tests/live-tail-check.ps1 }
 Step replay { Run tests/replay/ReplayCheck.csproj replay @() }
 Step replay-perf { Run tests/replay/ReplayCheck.csproj replay @("--performance-self-check") -NoBuild }
 Step replay-canonical { Run tests/replay/ReplayCheck.csproj replay @("--canonical-distribution-only") -NoBuild }

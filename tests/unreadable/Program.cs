@@ -464,7 +464,7 @@ for line in sys.stdin:
                 0L, Array.Empty<byte>(), 0L, recognizedCallback,
                 (Func<System.Windows.Media.Imaging.BitmapSource?, bool>)(_ => true), Task.CompletedTask,
                 CaptionStyles.ResolveInstalled(new CaptionStyleOptions()), (Action<string, object?>)((_, _) => { }),
-                null!, new ScrollAlignment.ChromeEvidence() })!;
+                null!, new ScrollAlignment.ChromeEvidence(), null! })!;
             await task;
             return task.GetType().GetProperty("Result")!.GetValue(task);
         }

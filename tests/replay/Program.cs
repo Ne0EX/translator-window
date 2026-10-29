@@ -1734,14 +1734,16 @@ internal static partial class Program
                         incompleteChain with { Id = incompleteChain.Id + (allowPartial ? "-progressive" : "-final") },
                         mixedFrame, incompleteResult, "fixed-text");
                 }
-                Require(mixedResult.Outcomes.Take(2).All(outcome => outcome.Placement == "unresolved")
+                Require(mixedResult.Outcomes.Take(2).All(outcome => outcome is {
+                        Cover: "visible-source", Placement: "layout-failed", CoverReason: "readable-placement" })
                     && mixedResult.Outcomes[2].Placement == "local"
-                    && mixedResult.Items.Count(item => item.Kind == "caption") == 1,
+                    && mixedResult.Items.Count(item => item.Kind == "caption") == 1
+                    && mixedResult.Items.All(item => item.RegionId == "independent"),
                     "An unplaceable passage must report its failure while another passage remains readable.");
                 foreach (int inkTop in new[] { 160, 232 })
                     Require(Pixels(mixedResult.Rendered).AsSpan((inkTop * fixture.Width + 292) * 4, 4)
                         .SequenceEqual(mixedPixels.AsSpan((inkTop * fixture.Width + 292) * 4, 4)),
-                        "An unresolved passage must retain the original lettering in every lobe.");
+                        "A failed passage must retain the original lettering in every lobe.");
                 if (diagnostics is not null) WriteDiagnostics(diagnostics, autoChain, joinedFrame, autoResult, "fixed-text");
                 var joinedResult = Replay(joined, joinedFrame);
                 Verify(joined, joinedResult);
@@ -2893,7 +2895,7 @@ internal static partial class Program
     private sealed record SceneItem(string Kind, string? RegionId, Box Bounds, string? Text, string[] Lines,
         string Typeface, string FontWeight, double FontSize, string Foreground, string Background,
         string? FallbackReason, Box? PaintedBounds = null, string? Treatment = null, string? Effect = null, string? Outline = null,
-        GlyphGeometry? GlyphGeometry = null)
+        GlyphGeometry? GlyphGeometry = null, Box? DrawnBounds = null)
     {
         public static SceneItem From(Border border, ReplayCase fixture, Drawing.Rectangle capture,
             Drawing.Rectangle desktop, Matrix transform)
@@ -2908,6 +2910,7 @@ internal static partial class Program
             string kind = text is null ? "cover"
                 : border.Uid == "association-badge" ? "association-badge" : "caption";
             var bounds = new Box(x, y, width, height);
+            var drawn = text is null ? (Rect?)null : SubtitleOverlay.DrawnCaptionBounds(border);
             string? fallback = kind == "caption" && border.Parent is Panel parent
                 && parent.Children.OfType<Border>().Any(other => other.Uid == "association-badge" && Equals(other.Tag, border.Tag))
                 ? "readable-margin" : null;
@@ -2918,7 +2921,10 @@ internal static partial class Program
                 _inspectPaintedBounds ? PaintedBoundsFor(border, bounds) : null, string.IsNullOrEmpty(border.Uid) ? null : border.Uid,
                 text?.Effect?.GetType().Name, text is OutlinedTextBlock { Paint.Inner: { Width: > 0 } inner } ? inner.Color.ToString()
                     : text is OutlinedTextBlock { StrokeWidth: > 0 } outlined ? outlined.Stroke?.ToString() : null,
-                text is OutlinedTextBlock fitted && fitted.Tag is DisplayFit fit ? GlyphGeometryFor(fitted, border, bounds, transform, fit) : null);
+                text is OutlinedTextBlock fitted && fitted.Tag is DisplayFit fit ? GlyphGeometryFor(fitted, border, bounds, transform, fit) : null,
+                drawn is { } actual ? new Box((int)Math.Round(actual.X / transform.M11) + desktop.X - capture.X,
+                    (int)Math.Round(actual.Y / transform.M22) + desktop.Y - capture.Y,
+                    (int)Math.Round(actual.Width / transform.M11), (int)Math.Round(actual.Height / transform.M22)) : null);
         }
     }
 

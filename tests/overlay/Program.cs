@@ -400,14 +400,14 @@ internal static partial class Program
                 budgetOverlay.Render(new Drawing.Rectangle(0, 0, 100, 100), tooManyRegions,
                     Enumerable.Repeat("caption", tooManyRegions.Length).ToArray(), SubtitleStyle.Overlay);
             }
-            catch (SubtitleLayoutException) { regionBudgetObserved = true; }
+            catch (SubtitleLayoutException failure) { regionBudgetObserved = failure.Limit == "caption-regions" && failure.RegionIndex is null; }
             try
             {
                 budgetOverlay.Render(new Drawing.Rectangle(0, 0, 100, 100),
-                    new[] { new TextRegion("source", new Drawing.Rectangle(0, 0, 10, 10), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) },
-                    new[] { new string('x', 1_025) }, SubtitleStyle.Overlay);
+                    tooManyRegions.Take(2).ToArray(),
+                    new[] { new string('x', 750), new string('x', 750) }, SubtitleStyle.Overlay);
             }
-            catch (SubtitleLayoutException) { textBudgetObserved = true; }
+            catch (SubtitleLayoutException failure) { textBudgetObserved = failure.Limit == "text-layout-work" && failure.RegionIndex is null; }
             Require(regionBudgetObserved && textBudgetObserved,
                 "Caption rendering must reject aggregate region and text work beyond its UI-thread budget.");
         }
@@ -686,8 +686,20 @@ internal static partial class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        try { Run(args); }
+        catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }
+    }
+
+    private static void Run(string[] args)
+    {
         SetProcessDpiAwarenessContext(new nint(-4));
         ThaiFontChecks.Run();
+        if (args.Contains("--check-budget-recovery"))
+        {
+            try { CheckBudgetRecovery(); CheckBackgroundBudget(); CheckUnsafeMarginFallback(); }
+            catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }
+            return;
+        }
         if (args.Contains("--check-style-geometry"))
         {
             try { CheckStyleGeometry(); }
@@ -697,7 +709,15 @@ internal static partial class Program
         if (args.Contains("--check-margin-emphasis"))
         {
             var marginApp = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
-            try { CheckDenseMarginFallback(emphasisOnly: true); } finally { marginApp.Shutdown(); }
+            try { CheckDenseMarginFallback(emphasisOnly: true); }
+            catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }
+            finally { marginApp.Shutdown(); }
+            return;
+        }
+        if (args.Contains("--check-vertical-index"))
+        {
+            try { CheckVerticalIndex(); }
+            catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }
             return;
         }
         if (args.Contains("--check-u67-paint")) { CheckLayeredReadability(); CheckPreparedRoleCues(bandOnly: true); return; }
@@ -747,6 +767,7 @@ internal static partial class Program
             return;
         }
         CheckBackgroundBudget();
+        CheckBudgetRecovery();
         CheckUnsafeMarginFallback();
         if (!args.Contains("--visual")) return;
         if (args.Contains("--margin-preview"))
@@ -1049,18 +1070,12 @@ internal static partial class Program
 
                 bool Rejects(BitmapSource candidateFrame)
                 {
-                    try
-                    {
-                        protectedOverlay.Render(new Drawing.Rectangle(0, 0, width, height),
+                    protectedOverlay.Render(new Drawing.Rectangle(0, 0, width, height),
                             new[] { new TextRegion("縦書き", new Drawing.Rectangle(280, 90, 40, 120), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) },
                             new[] { "นี่คือคำแปลยาวที่ต้องวางนอกกรอบข้อความเดิมบนหน้าการ์ตูน" },
                             SubtitleStyle.Overwrite, 6, candidateFrame, japaneseToThai: true);
-                        return false;
-                    }
-                    catch (SubtitleLayoutException)
-                    {
-                        return ((Canvas)protectedOverlay.Content).Children.Count == 0;
-                    }
+                    return protectedOverlay.Outcomes.Single().Placement == "layout-failed"
+                        && ((Canvas)protectedOverlay.Content).Children.Count == 0;
                 }
             }
             finally { protectedOverlay.Close(); }
@@ -1090,16 +1105,11 @@ internal static partial class Program
             var paddedOverlay = new SubtitleOverlay();
             try
             {
-                bool protectedPadding = false;
-                try
-                {
-                    paddedOverlay.Render(new Drawing.Rectangle(0, 0, width, height),
+                paddedOverlay.Render(new Drawing.Rectangle(0, 0, width, height),
                         new[] { new TextRegion("横書き", new Drawing.Rectangle(220, 120, 160, 30), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) },
                         new[] { "นี่คือคำแปลยาวสำหรับกรอบข้อความแนวนอนบนหน้าการ์ตูน" },
                         SubtitleStyle.Overwrite, 6, paddedArtworkFrame, japaneseToThai: true);
-                }
-                catch (SubtitleLayoutException) { protectedPadding = true; }
-                Require(protectedPadding && ((Canvas)paddedOverlay.Content).Children.Count == 0,
+                Require(paddedOverlay.Outcomes.Single().Placement == "layout-failed" && ((Canvas)paddedOverlay.Content).Children.Count == 0,
                     "Cover padding must not authorize captions across one-pixel artwork outside the source footprint.");
             }
             finally { paddedOverlay.Close(); }
@@ -1284,18 +1294,14 @@ internal static partial class Program
         var overlay = new SubtitleOverlay();
         try
         {
-            bool failed = false;
-            try
-            {
                 overlay.Render(new Drawing.Rectangle(0, 0, width, height),
                     new[] {
                         new TextRegion("縦書き", new Drawing.Rectangle(280, 90, 40, 120), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed),
                         new TextRegion("本文", new Drawing.Rectangle(340, 90, 40, 120), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed)
                     },
                     new[] { "นี่คือคำแปล", "ข้อความ" }, SubtitleStyle.Overwrite, 6, frame);
-            }
-            catch (SubtitleLayoutException) { failed = true; }
-            Require(failed && ((Canvas)overlay.Content).Children.Count == 0,
+            Require(overlay.Outcomes.Count == 2 && overlay.Outcomes.All(outcome => outcome.Placement == "layout-failed")
+                && ((Canvas)overlay.Content).Children.Count == 0,
                 "Detailed artwork without a qualified readable container must remain visible.");
         }
         finally { overlay.Close(); }
@@ -1325,16 +1331,11 @@ internal static partial class Program
         var overlay = new SubtitleOverlay();
         try
         {
-            bool failed = false;
-            try
-            {
-                overlay.Render(new Drawing.Rectangle(0, 0, width, height),
+            overlay.Render(new Drawing.Rectangle(0, 0, width, height),
                     new[] { new TextRegion("本文", new Drawing.Rectangle(290, 60, 20, 20), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) },
                     new[] { string.Join(" ", Enumerable.Repeat("สวัสดี", 40)) },
                     SubtitleStyle.Overwrite, 6, frame, japaneseToThai: true);
-            }
-            catch (SubtitleLayoutException) { failed = true; }
-            Require(failed && ((Canvas)overlay.Content).Children.Count == 0,
+            Require(overlay.Outcomes.Single().Placement == "layout-failed" && ((Canvas)overlay.Content).Children.Count == 0,
                 "A thin connector missed by the coarse margin scan must keep the margin source visible.");
         }
         finally { overlay.Close(); }
@@ -1420,6 +1421,13 @@ internal static partial class Program
                 var localText = (TextBlock)mixed.Single(border => Equals(border.Tag, localIndex) && border.Child is TextBlock).Child;
                 Require(localText.TextEffects?.Any(effect => effect.Foreground is SolidColorBrush brush && brush.Color == Colors.DeepPink) == true,
                     "A mapped local accent must survive when another caption uses a margin.");
+                // The live styled-margin failure recorded the right coordinates while arranging every border at (0,0).
+                var painted = profile with { Paint = new CaptionPaint(Colors.Black, null, null, 0, null, null, null, null, null) };
+                prepared = prepared with { Profiles = Enumerable.Repeat(painted, regions.Count).ToArray(),
+                    LayoutProfiles = Enumerable.Repeat(profile, regions.Count).ToArray() };
+                overlay.RenderPrepared(capture, regions, translations, SubtitleStyle.Overwrite, evidence, 6, frame,
+                    japaneseToThai: true, captionStyle: profile, preparedCaptions: prepared, schedulePreparation: false);
+                overlay.ValidateCaptionBounds();
                 Console.WriteLine("PASS mixed local and margin mapped accent.");
                 return;
             }
@@ -1800,16 +1808,11 @@ internal static partial class Program
                 var tinyPixels = Enumerable.Repeat((byte)255, 100 * 60 * 4).ToArray();
                 tinyFrame.WritePixels(new Int32Rect(0, 0, 100, 60), tinyPixels, 100 * 4, 0);
                 tinyFrame.Freeze();
-                bool failed = false;
-                try
-                {
-                    impossibleOverlay.Render(new Drawing.Rectangle(0, 0, 100, 60),
+                impossibleOverlay.Render(new Drawing.Rectangle(0, 0, 100, 60),
                         new[] { new TextRegion("tiny", new Drawing.Rectangle(45, 25, 10, 10), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) },
                         new[] { string.Concat(Enumerable.Repeat("\u0e21\u0e2b\u0e32\u0e27\u0e34\u0e17\u0e22\u0e32\u0e25\u0e31\u0e22", 20)) },
                         SubtitleStyle.Overwrite, 6, tinyFrame, japaneseToThai: true);
-                }
-                catch (SubtitleLayoutException) { failed = true; }
-                Require(failed && ((Canvas)impossibleOverlay.Content).Children.Count == 0,
+                Require(impossibleOverlay.Outcomes.Single().Placement == "layout-failed" && ((Canvas)impossibleOverlay.Content).Children.Count == 0,
                     "An impossible Thai caption must leave source visible instead of bypassing the 12-DIP floor.");
             }
             finally { impossibleOverlay.Close(); }
@@ -1821,15 +1824,10 @@ internal static partial class Program
                 var lowPixels = Enumerable.Repeat((byte)255, 100 * 28 * 4).ToArray();
                 lowFrame.WritePixels(new Int32Rect(0, 0, 100, 28), lowPixels, 100 * 4, 0);
                 lowFrame.Freeze();
-                bool failed = false;
-                try
-                {
-                    universalFloorOverlay.Render(new Drawing.Rectangle(0, 0, 100, 28),
+                universalFloorOverlay.Render(new Drawing.Rectangle(0, 0, 100, 28),
                         new[] { new TextRegion("thai", new Drawing.Rectangle(30, 9, 40, 10), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) },
                         new[] { "\u0e02\u0e2d\u0e1a\u0e04\u0e38\u0e13" }, SubtitleStyle.Overwrite, 0, lowFrame);
-                }
-                catch (SubtitleLayoutException) { failed = true; }
-                Require(failed && ((Canvas)universalFloorOverlay.Content).Children.Count == 0,
+                Require(universalFloorOverlay.Outcomes.Single().Placement == "layout-failed" && ((Canvas)universalFloorOverlay.Content).Children.Count == 0,
                     "Every Thai caption must use the 12-DIP floor even outside Japanese-to-Thai mode.");
             }
             finally { universalFloorOverlay.Close(); }
@@ -1947,6 +1945,12 @@ internal static partial class Program
                     { LetterHeight: null, Role: null, Weight: .1, WeightIsRelative: false })
                 && Geometry() == plainGeometry,
                 "The specialized index publishes the real source Title, retains body placement without fabricated body measurements, and keeps style-on/off geometry identical despite adversarial optional heights.");
+            preparedCaptions = preparedCaptions with { Profiles = preparedCaptions.Profiles.Select(value => value with {
+                Paint = new CaptionPaint(Colors.Black, null, null, 0, null, null, null, null, null) }).ToArray() };
+            overlay.RenderPrepared(new Drawing.Rectangle(0, 0, width, height), sourceRegions, translations,
+                SubtitleStyle.Overwrite, prepared, 6, sourceFrame, japaneseToThai: true, captionStyle: profile,
+                preparedCaptions: preparedCaptions, schedulePreparation: false);
+            overlay.ValidateCaptionBounds();
         }
         finally { overlay.Close(); }
         Console.WriteLine("Dense vertical index layout passed.");

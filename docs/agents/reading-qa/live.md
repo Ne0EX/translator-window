@@ -49,7 +49,8 @@ page; positive numeric values scroll that many wheel notches. Tameshiyo used
 `小学館 - Comet` and left turns. Window titles, counts and URLs are run inputs,
 not permanent chapter definitions.
 
-The flow waits up to 40 seconds for a new JSON export with `phase: complete`, holds
+The flow waits up to 75 seconds on the first screen and 40 seconds thereafter for a
+new JSON export with `phase: complete` or `phase: verified-partial`, holds
 one second, then navigates when another requested view remains. A `restored` export does
 not advance it. Two consecutive misses end the flow without an exception. The final
 requested view remains visible without an extra navigation key or wheel event.

@@ -284,7 +284,7 @@ internal static partial class Program
         for (int y = 10; y < 90; y++) for (int x = 10; x < 90; x++) mask[y * 100 + x] = true;
         var plan = new SourceCoverPlan(SourceCoverClass.Plain, area, area, area, mask, new byte[40000], 6400);
         var budgetType = typeof(SubtitleOverlay).GetNestedType("RenderWorkBudget", System.Reflection.BindingFlags.NonPublic)!;
-        var budget = Activator.CreateInstance(budgetType, new object[] { 10000L })!;
+        var budget = Activator.CreateInstance(budgetType, new object[] { 10000L, 1 })!;
         var fit = typeof(SubtitleOverlay).GetMethod("LinesFitCover", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
         var text = new TextBlock { Text = "ink", FontSize = 16, Foreground = Brushes.Black };
         bool Fits(Drawing.Rectangle bounds, int clearance) => (bool)fit.Invoke(null, new object?[] {
