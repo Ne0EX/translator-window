@@ -36,6 +36,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
     private Process? detectorProcess;
     private Task<string>? detectorErrors;
     private Task<ComicReply?>? pendingDetectorReply;
+    private long stageRequestId;
     private bool disposed, shuttingDown;
     private Task<WorkerShutdown>? shutdownTask;
 
@@ -52,10 +53,24 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
     public ReadingSessionOptions Reading { get; }
     // QA-only sink: absent in the product settings, no diagnostic arrays retained in regions.
     internal Action<string>? CleaningDiagnostics { get; set; }
+    internal Action<string, object?>? StageTrace { get; set; }
     internal Func<IReadOnlyList<string>>? TitleCandidates { get; set; }
     internal TimeSpan ShutdownDeadline { get; init; } = TimeSpan.FromSeconds(10);
     internal TimeSpan InpaintDeadline { get; init; } = TimeSpan.FromSeconds(8);
     public WorkerShutdown? Shutdown { get; private set; }
+
+    private Action<string, object?>? BeginStageTrace(string kind)
+    {
+        var sink = StageTrace;
+        if (sink is null) return null;
+        long requestId = Interlocked.Increment(ref stageRequestId);
+        var startedUtc = DateTimeOffset.UtcNow;
+        var timer = Stopwatch.StartNew();
+        void Emit(string stage, object? detail) => sink(stage,
+            new { requestId, kind, startedUtc, elapsedMs = timer.Elapsed.TotalMilliseconds, detail });
+        Emit("enqueued", null);
+        return Emit;
+    }
 
     public static IReadOnlyList<OcrLanguage> AvailableLanguages => OcrEngine.AvailableRecognizerLanguages
         .Select(language => new OcrLanguage(language.LanguageTag, language.DisplayName)).ToArray();
@@ -124,6 +139,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                     protectedRegions.Add(Absolute(part.Lettering, region.Bounds));
         }
         var covers = regions.Select(region => region.Cover.Parts.ToArray()).ToArray();
+        var stageTrace = BeginStageTrace("inpaint");
         await recognitionGate.WaitAsync(token);
         try
         {
@@ -132,7 +148,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
             try
             {
                 var reply = await RecognizeComicAsync(bitmap, "en", false, bounded.Token, requests,
-                    null, inpaintOnly: true, protectedRegions: protectedRegions);
+                    null, inpaintOnly: true, protectedRegions: protectedRegions, pageCancellation: token, stageTrace: stageTrace);
                 if (reply.Regions.Count != work.Length)
                     throw new InvalidOperationException("Inpainting changed the requested region count.");
                 for (int index = 0; index < work.Length; index++)
@@ -178,6 +194,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
         Func<IReadOnlyList<TextRegion>, Task>? progress, bool deferInpainting = false, Rectangle[]? readingScope = null,
         (int Top, int Bottom)? chromeBands = null)
     {
+        var stageTrace = BeginStageTrace("ocr");
         await recognitionGate.WaitAsync(token);
         try
         {
@@ -190,7 +207,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                 Func<IReadOnlyList<TextRegion>, Task>? classifiedProgress = progress is null ? null
                     : current => progress(TextRegion.ClassifySourceText(current, language));
                 var comic = await RecognizeComicAsync(bitmap, baseLanguage, vertical, token, knownRegions, classifiedProgress,
-                    deferInpainting: deferInpainting, readingScope: readingScope, chromeBands: chromeBands);
+                    deferInpainting: deferInpainting, readingScope: readingScope, chromeBands: chromeBands, stageTrace: stageTrace);
                 return (TextRegion.ClassifySourceText(WithoutContainedDuplicates(comic.Regions), language), comic.HasOcrInputProof);
             }
             if (!OcrEngine.IsLanguageSupported(ocrLanguage))
@@ -275,10 +292,11 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
         using var blank = new Bitmap(64, 64, PixelFormat.Format32bppArgb);
         using (var graphics = Graphics.FromImage(blank)) graphics.Clear(Color.White);
         ThrowIfStopping();
+        var stageTrace = BeginStageTrace("warm");
         await recognitionGate.WaitAsync(token);
         try
         {
-            await RecognizeComicAsync(blank, "ja", false, token, Array.Empty<TextRegion>(), null, warm: true);
+            await RecognizeComicAsync(blank, "ja", false, token, Array.Empty<TextRegion>(), null, warm: true, stageTrace: stageTrace);
         }
         finally { recognitionGate.Release(); }
     }
@@ -287,7 +305,8 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
         string language, bool verticalJapanese, CancellationToken token, IReadOnlyList<TextRegion> knownRegions,
         Func<IReadOnlyList<TextRegion>, Task>? progress, bool warm = false, bool deferInpainting = false,
         bool inpaintOnly = false, IReadOnlyList<Rectangle>? protectedRegions = null, Rectangle[]? readingScope = null,
-        (int Top, int Bottom)? chromeBands = null)
+        (int Top, int Bottom)? chromeBands = null, CancellationToken pageCancellation = default,
+        Action<string, object?>? stageTrace = null)
     {
         ThrowIfStopping();
         if (!File.Exists(detectorPython) || !File.Exists(detectorWorker) || !File.Exists(detectorModel))
@@ -299,7 +318,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
             || (long)region.Bounds.Y + region.Bounds.Height > imageBounds.Height
             || string.IsNullOrWhiteSpace(region.Text) || region.Text.Length > 4096))
             throw new ArgumentException("Known OCR regions must have valid image bounds and nonempty text.", nameof(knownRegions));
-        bool writingRequest = false;
+        bool sentRequest = false;
         try
         {
             // Keep the one-line protocol aligned: a canceled caller leaves its reply for the next request to drain.
@@ -342,11 +361,11 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
             try
             {
                 token.ThrowIfCancellationRequested();
-                writingRequest = true;
-                var writeToken = inpaintOnly ? token : CancellationToken.None;
-                await process.StandardInput.WriteLineAsync(request.Payload.AsMemory(), writeToken);
-                await process.StandardInput.FlushAsync(writeToken);
-                writingRequest = false;
+                // A page cancellation must never leave half a JSON line on the warm worker's stdin.
+                await process.StandardInput.WriteLineAsync(request.Payload.AsMemory(), CancellationToken.None);
+                await process.StandardInput.FlushAsync(CancellationToken.None);
+                stageTrace?.Invoke("dispatched", new { inpaintOnly });
+                if (inpaintOnly) stageTrace?.Invoke("inpaint-start", null);
                 Task<ComicReply?> replyTask;
                 lock (detectorLock)
                 {
@@ -355,16 +374,15 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                     var replyImageSize = bitmap.Size;
                     replyTask = Task.Run(() => ReadDetectorReplyAsync(process, ownedRequest, replyImageSize,
                         !inpaintOnly && !verticalJapanese && language == "ja" && OcrEngine.IsLanguageSupported(new Language("ja")),
-                        progress, token, Reading.AutoStyling));
+                        progress, token, Reading.AutoStyling, stageTrace, inpaintOnly));
                     pendingDetectorReply = replyTask;
+                    sentRequest = true;
                     request = null; // The response task owns the mapping until this protocol reply is drained.
                 }
-                try { response = await replyTask.WaitAsync(token); }
-                finally
-                {
-                    if (replyTask.IsCompleted && ReferenceEquals(pendingDetectorReply, replyTask))
-                        pendingDetectorReply = null;
-                }
+                response = await replyTask.WaitAsync(token);
+                // Cancellation can win before this continuation runs even when the reader has since
+                // completed. Retain that reply so the next request still observes its validation fault.
+                if (ReferenceEquals(pendingDetectorReply, replyTask)) pendingDetectorReply = null;
             }
             finally { request?.Dispose(); }
             if (response is null)
@@ -440,9 +458,8 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
         {
             if (inpaintOnly)
             {
-                // An interrupted request can leave a partial JSON line, so another command cannot safely follow it.
-                if (writingRequest) await StopDetectorAsync();
-                else await CancelInpaintingAsync();
+                if (sentRequest) await CancelInpaintingAsync(waitForStop: !pageCancellation.IsCancellationRequested);
+                else if (!pageCancellation.IsCancellationRequested) await StopDetectorAsync();
             }
             throw;
         }
@@ -538,7 +555,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
 
     private static async Task<ComicReply?> ReadDetectorReplyAsync(Process process, ComicRequest request, Size image,
         bool suppressGiantProgress, Func<IReadOnlyList<TextRegion>, Task>? progress, CancellationToken callerToken,
-        bool retainOwnership)
+        bool retainOwnership, Action<string, object?>? stageTrace, bool inpaintOnly)
     {
         try
         {
@@ -601,6 +618,8 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                             throw new InvalidOperationException("Local manga detector final reuse count did not match detection progress.");
                         ValidateFinalProgress(finalRegions, detected, recognized!, image);
                     }
+                    stageTrace?.Invoke("final", new { error = hasError, regions = hasRegions ? finalRegions.GetArrayLength() : 0 });
+                    if (inpaintOnly) stageTrace?.Invoke("inpaint-end", new { error = hasError });
                     return new ComicReply(line, callbackError, detected?.Select(region => region.Ownership).ToArray(),
                         detected?.Select(region => region.StyleSupport).ToArray(), remainingMaskPixels, remainingSupportPixels);
                 }
@@ -618,6 +637,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                     TextRegion.ValidatePassages(detected);
                     recognized = detected.Select(region => !string.IsNullOrWhiteSpace(region.Text)).ToArray();
                     initialReused = recognized.Count(value => value);
+                    stageTrace?.Invoke("detected", new { regions = detected.Length, reused = initialReused });
                     suppressProgress = suppressGiantProgress && ShouldTryVerticalComicColumns(detected, image);
                     if (!suppressProgress && recognized.Any(value => value))
                         callbackError = await InvokeComicProgressAsync(progress, detected, callerToken, callbackError);
@@ -652,6 +672,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                         StyleSupport = Support(item, detected[index]) ?? detected[index].StyleSupport };
                     recognized[index] = true;
                 }
+                stageTrace?.Invoke("recognized", new { chunk = chunk.GetArrayLength(), completed = recognized!.Count(value => value), regions = detected.Length });
                 if (!suppressProgress)
                     callbackError = await InvokeComicProgressAsync(progress, detected, callerToken, callbackError);
             }
@@ -883,33 +904,43 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
         => regions.Count == 0 || regions.Any(region => region.Bounds.Width > image.Width / 6
             && region.Bounds.Height > image.Height / 6);
 
-    private async Task CancelInpaintingAsync()
+    private async Task CancelInpaintingAsync(bool waitForStop)
     {
         Process? process;
         Task<ComicReply?>? reply;
         lock (detectorLock) { process = detectorProcess; reply = pendingDetectorReply; }
         if (process is null || reply is null) return;
-        using var grace = new CancellationTokenSource(TimeSpan.FromSeconds(2));
         try
         {
-            // Finish the current patch, then drain its reply and the stop acknowledgement before reusing stdin.
-            await process.StandardInput.WriteLineAsync("{\"cancel\":true}".AsMemory(), grace.Token);
-            await process.StandardInput.FlushAsync(grace.Token);
-            if (await reply.WaitAsync(grace.Token) is null)
+            await process.StandardInput.WriteLineAsync("{\"cancel\":true}".AsMemory(), CancellationToken.None);
+            await process.StandardInput.FlushAsync(CancellationToken.None);
+            var drain = DrainAsync();
+            pendingDetectorReply = drain;
+            // Navigation releases the page immediately; the next OCR request drains both protocol replies.
+            if (!waitForStop) return;
+            using var grace = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            await drain.WaitAsync(grace.Token);
+            if (ReferenceEquals(pendingDetectorReply, drain)) pendingDetectorReply = null;
+        }
+        catch (Exception error) when (error is OperationCanceledException or IOException
+            or InvalidOperationException or Win32Exception or JsonException)
+        {
+            await StopDetectorAsync();
+        }
+
+        async Task<ComicReply?> DrainAsync()
+        {
+            var response = await reply;
+            if (response is null)
                 throw new IOException("Local manga detector stopped before canceling inpainting.");
-            string? line = await process.StandardOutput.ReadLineAsync(grace.Token);
+            string? line = await process.StandardOutput.ReadLineAsync();
             using var ack = JsonDocument.Parse(line ?? "null");
             if (ack.RootElement.ValueKind != JsonValueKind.Object
                 || ack.RootElement.EnumerateObject().Count() != 1
                 || !ack.RootElement.TryGetProperty("canceled", out var canceled)
                 || canceled.ValueKind != JsonValueKind.True)
                 throw new InvalidOperationException("Local manga detector did not acknowledge canceled inpainting.");
-            if (ReferenceEquals(pendingDetectorReply, reply)) pendingDetectorReply = null;
-        }
-        catch (Exception error) when (error is OperationCanceledException or IOException
-            or InvalidOperationException or Win32Exception or JsonException)
-        {
-            await StopDetectorAsync();
+            return response;
         }
     }
 

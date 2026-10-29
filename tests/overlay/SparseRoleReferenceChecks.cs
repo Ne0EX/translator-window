@@ -108,10 +108,14 @@ internal static partial class Program
             Require(pixelsCold is > 0 and <= SourceStyleCache.MaxFramePixels
                 && overlay.StyleMatchingThreadId != Environment.CurrentManagedThreadId && cold.ElapsedMilliseconds < 3000,
                 $"Body calibration stays off dispatcher within the frame pixel budget and 3000ms; got {pixelsCold}px/{cold.Elapsed.TotalMilliseconds:F1}ms.");
+            int fitCount = overlay.StyleDisplayFitCount;
             var reused = Stopwatch.StartNew();
             var again = overlay.PrepareCaptionStylesAsync(frame, regions, targets, evidence, profile, default).GetAwaiter().GetResult();
             reused.Stop();
             Require(BodyPixels() == pixelsCold && again.Profiles[0].DisplayFit is { BodySize: 19.5 }
+                && fitCount > 0 && overlay.StyleDisplayFitCount == fitCount
+                && ReferenceEquals(prepared.Profiles[0].DisplayFit, again.Profiles[0].DisplayFit)
+                && prepared.LayoutProfiles!.SequenceEqual(again.LayoutProfiles!)
                 && reused.ElapsedMilliseconds < 300,
                 $"A repeated callback reuses body measurements without added pixels within 300ms; got {reused.Elapsed.TotalMilliseconds:F1}ms.");
             var unstyled = reference.PrepareCaptionStylesAsync(frame, regions, targets,
@@ -120,6 +124,45 @@ internal static partial class Program
                 && prepared.Hierarchies.SequenceEqual(unstyled.Hierarchies)
                 && prepared.LayoutProfiles!.SequenceEqual(unstyled.LayoutProfiles!),
                 "The independently calibrated body reference and placement profiles are identical with source styling on or off.");
+            var chapters = regions.ToArray();
+            chapters[0] = chapters[0] with { Text = "第1話" };
+            var chapter = overlay.PrepareCaptionStylesAsync(frame, chapters, targets, evidence, profile, default).GetAwaiter().GetResult();
+            DisplayFit FitOf(PreparedCaptionStyles value) => value.Profiles[0].DisplayFit ?? value.AbstainedDisplayFits![0]!;
+            fitCount = overlay.StyleDisplayFitCount;
+            var changedTargets = targets.ToArray(); changedTargets[0] = "ชื่อบทใหม่";
+            var changedTarget = overlay.PrepareCaptionStylesAsync(frame, chapters, changedTargets, evidence, profile, default).GetAwaiter().GetResult();
+            Require(overlay.StyleDisplayFitCount == fitCount + 1 && !Equals(FitOf(chapter), FitOf(changedTarget)),
+                "A changed Thai target must not reuse the old heading fit.");
+            var revised = chapters.ToArray(); revised[0] = revised[0] with { Text = "第2話" };
+            fitCount = overlay.StyleDisplayFitCount;
+            overlay.PrepareCaptionStylesAsync(frame, revised, targets, evidence, profile, default).GetAwaiter().GetResult();
+            Require(overlay.StyleDisplayFitCount == fitCount + 1,
+                "A changed source revision invalidates a fit even with the same chapter role, bounds and Thai.");
+            fitCount = overlay.StyleDisplayFitCount;
+            var fewer = overlay.PrepareCaptionStylesAsync(frame, new[] { chapters[0], chapters[3] },
+                new[] { targets[0], targets[3] }, new[] { evidence[0], evidence[3] }, profile, default).GetAwaiter().GetResult();
+            Require(overlay.StyleDisplayFitCount == fitCount + 1
+                && fewer.Evidence[0]?.Role == chapter.Evidence[0]?.Role
+                && fewer.Evidence[0]?.Footprint == chapter.Evidence[0]?.Footprint
+                && FitOf(fewer).BodySize > FitOf(chapter).BodySize,
+                "A changed page body calibration invalidates an otherwise identical chapter fit.");
+            var dpiField = typeof(SubtitleOverlay).GetField("displayPixelsPerDip", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            double oldDpi = (double)dpiField.GetValue(overlay)!;
+            try
+            {
+                dpiField.SetValue(overlay, oldDpi + .5);
+                fitCount = overlay.StyleDisplayFitCount;
+                var dpiFit = overlay.PrepareCaptionStylesAsync(frame, chapters, targets, evidence, profile, default).GetAwaiter().GetResult();
+                Require(overlay.StyleDisplayFitCount == fitCount + 1 && FitOf(dpiFit).PixelsPerDip == oldDpi + .5,
+                    "A host DPI change rebuilds the heading fit with the current pixel scale.");
+            }
+            finally { dpiField.SetValue(overlay, oldDpi); }
+            overlay.PrepareCaptionStylesAsync(frame, chapters, targets, evidence, profile, default).GetAwaiter().GetResult();
+            var nextFrame = frame.Clone(); nextFrame.Freeze();
+            fitCount = overlay.StyleDisplayFitCount;
+            var next = overlay.PrepareCaptionStylesAsync(nextFrame, chapters, targets, evidence, profile, default).GetAwaiter().GetResult();
+            Require(overlay.StyleDisplayFitCount == fitCount + 1 && Equals(FitOf(next), FitOf(chapter)),
+                "A new captured frame invalidates the fit cache while identical pixels retain deterministic geometry.");
             Console.WriteLine($"body-reference: literalCapturePx=19.5 sampledPixels={pixelsCold} coldMs={cold.Elapsed.TotalMilliseconds:F1} reusedMs={reused.Elapsed.TotalMilliseconds:F1}");
         }
         finally { overlay.Close(); reference.Close(); }

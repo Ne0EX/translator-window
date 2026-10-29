@@ -200,13 +200,20 @@ internal static partial class Program
                 && shoutTitle.Profiles[0].Typeface == "Kanit" && shoutTitle.Profiles[0].Weight == FontWeights.Bold,
                 "A rich title can retain its matched bold appearance while keeping the independent Title placement hierarchy.");
             SamePlacement(null, shoutTitleRegions, shoutTitleEvidence, shoutTitle);
-            var title = overlay.PrepareCaptionStylesAsync(Frame(40), regions, targets, evidence, profile, default).GetAwaiter().GetResult();
+            var titleFrame = Frame(40);
+            var title = overlay.PrepareCaptionStylesAsync(titleFrame, regions, targets, evidence, profile, default).GetAwaiter().GetResult();
             Require(title.Evidence[0] is { LetterHeight: 40, ScaleIsEstimate: false, Role: LetteringRole.Title,
                 RoleCue: "double-body-scale", Footprint: { } footprint }
                 && footprint == new Rect(26, 26, 54, 40) && title.Profiles[0].DisplayFit is null
                 && title.AbstainedDisplayFits?[0] is { Fits: false, Steps: var steps }
                 && steps.Contains("display-abstain:unfit", StringComparison.Ordinal),
                 "A measured 40/20px Title publishes its literal footprint but records rejection when the fixed paint reserve does not fit.");
+            int titleFits = overlay.StyleDisplayFitCount;
+            var titleAgain = overlay.PrepareCaptionStylesAsync(titleFrame, regions, targets, evidence, profile, default).GetAwaiter().GetResult();
+            Require(overlay.StyleDisplayFitCount == titleFits
+                && titleAgain.AbstainedDisplayFits!.SequenceEqual(title.AbstainedDisplayFits!)
+                && titleAgain.LayoutProfiles!.SequenceEqual(title.LayoutProfiles!),
+                "A rejected heading fit is cached without losing its abstention or changing body fallback geometry.");
             SamePlacement(Frame(40), regions, evidence, title);
             for (int i = 1; i < regions.Length; i++)
                 Require(title.Evidence[i] is not null && title.Hierarchies[i] == CaptionHierarchy.Body

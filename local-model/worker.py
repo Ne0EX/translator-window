@@ -367,6 +367,9 @@ class Translator:
                                     'configurationIdentity': self._configuration_identity(),
                                     'promptRevision': CANONICAL_PROMPT_REVISION, 'glossaryIdentity': vocabulary.identity(),
                                     'finishReason': 'stop', 'mangaMode': comic, **capacities[key]}
+                        timing = getattr(self.engine, 'job_timings', {}).get(key) if self.using_native else None
+                        if timing is not None:
+                            metadata['timing'] = dict(timing)
                         self.reply_metadata[index] = metadata
                     if progress and progress_callback is not None and index not in emitted:
                         progress_callback(index, translated, metadata) if canonical else progress_callback(index, translated)

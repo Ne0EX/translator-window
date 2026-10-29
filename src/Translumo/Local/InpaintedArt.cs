@@ -105,7 +105,14 @@ internal static class InpaintedArt
                 || cx < 0 || cy < 0 || cx > image.Width - cw || cy > image.Height - ch) return Rejected("context-bounds");
             version = model.GetString()!; mask = maskValue.GetString()!;
         }
-        string contextHash = Key(Read(image, context), context.Width);
+        var contextPixels = Read(image, context);
+        string contextHash = Key(contextPixels, context.Width);
+        var localLettering = lettering; localLettering.Offset(-context.X, -context.Y);
+        var localPatch = bounds; localPatch.Offset(-context.X, -context.Y);
+        if (LetteringEraser.Erase(contextPixels, context.Width, context.Height, localLettering, default)
+            is { FlatBackground: true } paper)
+            pixels = LetteringEraser.RepairResidue(contextPixels, context.Width, localLettering, localPatch,
+                pixels, paper, preserveUnchanged: true, Array.Empty<Rectangle>(), default);
         var relative = context; relative.Offset(-lettering.X, -lettering.Y);
         string identity = $"{contextHash}|{relative.X},{relative.Y},{relative.Width},{relative.Height}|{bounds.X-lettering.X},{bounds.Y-lettering.Y},{bounds.Width},{bounds.Height}|{lettering.Width},{lettering.Height}|{mask}|{maskRef}|{version}";
         string key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity)));

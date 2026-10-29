@@ -2794,7 +2794,8 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
                         item["vertical"] = region.get("vertical", bool(region["height"] > region["width"] * .8))
                         if "rotationDeg" in region:
                             item["rotationDeg"] = region["rotationDeg"]
-                    if (verify_titles and min(region['width'], region['height']) >= 1.5 * median_height
+                    if (verify_titles and len(group) == 1 and 4 <= len(title_letters(text)) <= 24
+                            and min(region['width'], region['height']) >= 1.5 * median_height
                             and not region.get('passageId')
                             and region.get('membershipEvidence') == 'IndependentDetection'
                             and region.get('containerCompleteness') != 'Complete'):
@@ -2838,9 +2839,8 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
                     title_cache[key] = deepcopy({key: value for key, value in region.items()
                         if key in ('x', 'y', 'width', 'height', 'text', 'titleSubstitution', 'recognitionScore',
                                    'accentLines', 'stripOnly')})
-            if progress:
-                for offset in range(0, len(held), 8):
-                    emit({'recognized': [item for _, _, _, item in held[offset:offset + 8]]})
+                if progress:
+                    emit({'recognized': [item]})
     return complete()
 
 

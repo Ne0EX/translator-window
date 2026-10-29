@@ -79,6 +79,7 @@ internal static partial class Program
         CheckOverflowFillFallback();
         CheckPlacedStyleCache();
         CheckPlacedStyleGeometry();
+        CheckParentedStyleGeometry();
         CheckUnownedPatchReadability();
         CheckPaintBudgetAndRing();
     }
@@ -539,6 +540,49 @@ internal static partial class Program
             "Repainting a cached caption must roll back to its layout reference, not its last applied paint.");
         Console.WriteLine("PASS: cached caption repaint retains its original layout reference.");
     }
+    private static void CheckParentedStyleGeometry()
+    {
+        // Recorded local side-text geometry: repainting an attached caption must retain its canvas slot.
+        var placed = new Rect(1327, 862, 206, 217);
+        var slot = placed.Size;
+        const string value = "ขนาดของพื้นที่นั้น\nไม่สูงเท่ากับ\nพีระมิด แต่ขนาด\nของพื้นที่ก็ยังเป็น\nใหญ่ที่สุดในโลก";
+        var reference = new CaptionStyleProfile(CaptionRole.Auto, "Leelawadee UI", FontWeights.Normal,
+            Colors.Black, CaptionEffect.Outline, Colors.White) {
+            AutoStyling = true,
+            Paint = new CaptionPaint(Colors.Black, null, null, 0,
+                new Stroke(Colors.White, .035), null, null, null, null) };
+        var text = new OutlinedTextBlock {
+            Text = value, FontFamily = ThaiFonts.Family(reference.Typeface), FontWeight = reference.Weight,
+            FontSize = 19, Foreground = Brushes.Black, Width = slot.Width, Height = slot.Height,
+            TextWrapping = TextWrapping.NoWrap, TextAlignment = TextAlignment.Center,
+            LineHeight = 27, LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
+            Language = System.Windows.Markup.XmlLanguage.GetLanguage("th-TH")
+        }.WithPaint(reference);
+        var border = new Border { Width = slot.Width, Height = slot.Height, Child = text };
+        var canvas = new Canvas { Width = 1600, Height = 1200 };
+        Canvas.SetLeft(border, placed.X); Canvas.SetTop(border, placed.Y); canvas.Children.Add(border);
+        canvas.Measure(new Size(canvas.Width, canvas.Height));
+        canvas.Arrange(new Rect(0, 0, canvas.Width, canvas.Height)); canvas.UpdateLayout();
+        var apply = typeof(SubtitleOverlay).GetMethod("ApplyPlacedStyle",
+            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+        foreach (byte shade in new byte[] { 24, 32 })
+        {
+            var color = Color.FromRgb(shade, shade, shade);
+            var requested = reference with { Foreground = color, SourceForegroundQualified = true,
+                Paint = reference.Paint! with { Start = color } };
+            object?[] args = { border, text, requested, reference, slot, false };
+            apply.Invoke(null, args);
+            Require((bool)args[5]!, "The recorded five-line local caption must remain contained after source paint.");
+            Require(new Rect((Point)VisualTreeHelper.GetOffset(border), border.RenderSize) == placed,
+                "Final paint must keep an already-parented caption at its recorded local canvas bounds.");
+            Require(Canvas.GetLeft(border) == placed.X && Canvas.GetTop(border) == placed.Y
+                && border.Width == placed.Width && border.Height == placed.Height
+                && text.FontSize == 19 && text.Text == value,
+                "Source paint must preserve the local slot, accepted Thai lines and 19 px size.");
+        }
+        Console.WriteLine("PASS: repeated source paint preserves the recorded local bounds of an already-parented Thai caption.");
+    }
+
     private static void CheckPlacedStyleGeometry()
     {
         const string value = "\u0e01\u0e48\u0e33\u0e01\u0e34\u0e49\u0e07\u0e23\u0e31\u0e01\n\u0e2a\u0e32\u0e23\u0e1a\u0e31\u0e0d";

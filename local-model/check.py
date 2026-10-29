@@ -172,6 +172,29 @@ def check_native_client():
                 except ValueError:
                     pass
             assert penalties == [1.05, 1.3, 1.05, 1.3], penalties
+            finishes = iter(['length', 'stop'])
+            def timed_complete(path, body=None, **_):
+                return {'choices': [{'finish_reason': next(finishes), 'message': {'content': 'complete'}}],
+                        'timings': {'prompt_ms': 4, 'predicted_ms': 8}}
+            with mock.patch.object(server, '_request', timed_complete):
+                assert list(server.complete_many([('timed', 'p', 64)])) == [('timed', 'complete')]
+            timing = server.job_timings['timed']
+            assert timing['queueMs'] >= 0 and timing['httpMs'] >= 0
+            assert timing['attempts'] == 2 and timing['promptMs'] == 8 and timing['predictedMs'] == 16
+            for invalid in (None, -1, float('nan'), float('inf'), True, 'unknown', 180_001, 10**400):
+                response = {'choices': [{'finish_reason': 'stop', 'message': {'content': 'complete'}}],
+                            'timings': {'prompt_ms': invalid, 'predicted_ms': invalid}}
+                with mock.patch.object(server, '_request', return_value=response):
+                    assert list(server.complete_many([('unknown', 'p', 64)])) == [('unknown', 'complete')]
+                assert set(server.job_timings) == {'unknown'}, 'Timing from an earlier request leaked'
+                assert server.job_timings['unknown']['promptMs'] is None
+                assert server.job_timings['unknown']['predictedMs'] is None
+                assert server.job_timings['unknown']['attempts'] == 1
+            response['timings'] = {'prompt_ms': 180_000, 'predicted_ms': 1}
+            with mock.patch.object(server, '_request', return_value=response):
+                assert list(server.complete_many([('inconsistent', 'p', 64)])) == [('inconsistent', 'complete')]
+            assert server.job_timings['inconsistent']['promptMs'] is None
+            assert server.job_timings['inconsistent']['predictedMs'] is None
             server.close()
             server.close()
             assert process.terminated
@@ -593,12 +616,14 @@ def check_canonical_protocol():
             self.completions.append(options)
             return {'choices': [{'finish_reason': self.reason, 'text': 'ข้อความครบทั้งหมด'}]}
     class CanonicalNative:
-        def __init__(self): self.calls = []
+        def __init__(self): self.calls = []; self.job_timings = {}
         def tokenize(self, text): return [1, 2]
         def chat_prompt_tokens(self, text): return list(range(40))
         def complete_many(self, jobs, grammar=None, strict_completion=False):
             assert strict_completion
             self.calls.extend(jobs)
+            self.job_timings = {key: {'queueMs': index, 'httpMs': 10, 'promptMs': None,
+                                     'predictedMs': 5, 'attempts': 1} for index, (key, _, _) in enumerate(jobs)}
             for key, prompt, _ in reversed(jobs): yield key, 'ครบ:' + key[-1]
         def close(self): pass
     with tempfile.TemporaryDirectory() as directory:
@@ -626,6 +651,8 @@ def check_canonical_protocol():
             assert proof['sourceRevision'] == hashlib.sha256(expected.encode('utf-8')).hexdigest().upper()
             assert proof['finishReason'] == 'stop' and proof['promptTokens'] + output_limit <= 2048
             assert len(proof['configurationIdentity']) == 64
+            assert proof['timing']['queueMs'] == index and proof['timing']['promptMs'] is None
+            assert events[2 - index][2]['timing'] == proof['timing'], 'Staged/final per-key timings changed'
         original_identity = probe.reply_metadata[0]['configurationIdentity']
         with mock.patch('worker.THAI_MANGA_GRAMMAR_REVISION', 'thai-manga-v2'):
             assert probe._configuration_identity() != original_identity, 'Old grammar must not reuse canonical translations'

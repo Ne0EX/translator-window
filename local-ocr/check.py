@@ -517,6 +517,83 @@ def check_title_accent_lines():
     print('PASS: title lines support both axes/polarities; tied boundaries require finite, unique model evidence.')
 
 
+def check_title_progress():
+    import numpy as np
+    import threading
+    import worker
+    from unittest.mock import patch
+
+    image = np.full((120, 1200, 3), 255, dtype=np.uint8)
+    source = ['普通の長い文章です' * 4, 'ドン', '大きな本文', '第一の題名', '第二の題名'] + ['本文です'] * 6
+    regions = [dict(x=10 + i*100, y=10, width=80 if i < 5 else 20,
+                    height=80 if i < 5 else 20, membershipEvidence='IndependentDetection',
+                    containerCompleteness='Unknown') for i in range(len(source))]
+    events = []
+    stop = threading.Event()
+    cancel_first = False
+
+    class Detector:
+        def detect(self, *_args, **_kwargs): return [r.copy() for r in regions]
+    class Recognizer:
+        def recognize(self, crops):
+            indices = [int(crop[0, 0, 0]) for crop in crops]
+            events.append(('read', indices))
+            return [source[i] for i in indices]
+        def score_candidates(self, *_args): raise AssertionError('Verifier is mocked')
+
+    def parts(_image, region):
+        index = (region['x'] - 10) // 100
+        crop = np.full((20, 20, 3), index, dtype=np.uint8)
+        return [(crop, None)] * (2 if index == 2 else 1)
+    def candidates(_image, current, _recognizer):
+        assert all(r.get('text') for r in current), 'Title candidates require the complete page context'
+        events.append(('candidates', None))
+        return {10: ['本当の題名']}
+    def verify(_image, index, _regions, candidates, _crops, _recognizer, _context):
+        assert index in (3, 4), 'An impossible title candidate must not enter verification'
+        assert candidates == {10: ['本当の題名']}
+        if index == 4:
+            assert any(kind == 'emit' and item['index'] == 3 for kind, item in events), \
+                'Each verified title must publish before the next title is verified'
+        events.append(('verify', index))
+        return {'from': source[index], 'to': '本当の題名', 'source': 'page:10'}, -.25
+    def emit(event):
+        for item in event.get('recognized', []):
+            events.append(('emit', json.loads(json.dumps(item))))
+            if cancel_first and item['index'] == 3: stop.set()
+
+    with patch.object(worker, 'split_chart_regions', side_effect=lambda _image, items: items), \
+            patch.object(worker, 'visual_regions', side_effect=lambda _image, items: items), \
+            patch.object(worker, 'annotate_source_evidence', side_effect=lambda _image, items: items), \
+            patch.object(worker, 'classify_patch_need'), \
+            patch.object(worker, 'recognition_parts', side_effect=parts), \
+            patch.object(worker, 'prepare_recognition_images', side_effect=lambda crops: crops), \
+            patch.object(worker, 'page_candidate_texts', side_effect=candidates), \
+            patch.object(worker, 'verify_page_title', side_effect=verify), \
+            patch.object(worker, 'title_accent_lines', return_value=None):
+        final = worker.process_image(image, 'ja', None, Detector(), Recognizer, True, emit, stop=stop)
+        second_read = [i for i, event in enumerate(events) if event[0] == 'read'][1]
+        early = {item['index'] for kind, item in events[:second_read] if kind == 'emit'}
+        assert {0, 1, 2} <= early, 'Long, short and multi-crop text must publish in its original OCR chunk'
+        emitted = [item for kind, item in events if kind == 'emit']
+        assert sorted(item['index'] for item in emitted) == list(range(len(regions))), emitted
+        assert [item['index'] for item in emitted[-2:]] == [3, 4]
+        for item in emitted:
+            assert item['text'] == final['regions'][item['index']]['text']
+            if item['index'] in (3, 4):
+                assert item['titleSubstitution'] == final['regions'][item['index']]['titleSubstitution']
+                assert item['recognitionScore'] == -.25
+        events.clear()
+        cancel_first = True
+        try:
+            worker.process_image(image, 'ja', None, Detector(), Recognizer, True, emit, stop=stop)
+            assert False, 'Cancellation after the first title must stop later verification'
+        except worker.Cancelled:
+            assert [item for kind, item in events if kind == 'verify'] == [3]
+            assert not any(kind == 'emit' and item['index'] == 4 for kind, item in events)
+    print('PASS: ordinary text streams early; titles publish individually with final metadata and cancellation.')
+
+
 def check_title_verification():
     import numpy as np
     import worker
@@ -645,6 +722,7 @@ def check_title_verification():
                 type('Detector', (), {'detect': lambda self, *_args, **_kwargs: [r.copy() for r in small]})(),
                 DisplayRecognizer)
         assert result['regions'][0]['text'] == text and not result['regions'][0].get('titleUnreadable', False), result
+    check_title_progress()
     print('PASS: independent title reads/order margin, short-beam floor, bounded candidates, progress/reuse and no SFX keep.')
 
 

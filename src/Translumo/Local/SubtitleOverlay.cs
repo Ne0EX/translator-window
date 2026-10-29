@@ -306,6 +306,9 @@ public sealed class SubtitleOverlay : Window
         internal BitmapSource? MatchFrame;
         internal double MatchPixelsPerDip;
         internal readonly Dictionary<(Drawing.Rectangle Bounds, string Revision, string Target, CaptionStyleProfile Selected), CaptionStyleProfile> Matches = new();
+        internal readonly Dictionary<(Drawing.Rectangle Bounds, string Revision, SourceStyleEvidence? Geometry,
+            string Target, CaptionStyleProfile Profile, double Body, double Scale, double PixelsPerDip), DisplayFit?> DisplayFits = new();
+        internal int DisplayFitCount;
         internal BitmapSource? CueFrame;
         internal readonly Dictionary<Drawing.Rectangle, DisplayLettering.BandColors?> Bands = new();
         internal readonly Dictionary<(Drawing.Rectangle Source, Drawing.Rectangle Context), SourceStyleEvidence> Geometry = new();
@@ -322,6 +325,7 @@ public sealed class SubtitleOverlay : Window
     private StylePreparation stylePreparation = new();
     internal int StyleAnalysisThreadId => stylePreparation.Cache.AnalysisThreadId;
     internal int StyleAnalysisCount => stylePreparation.Cache.AnalysisCount;
+    internal int StyleDisplayFitCount => stylePreparation.DisplayFitCount;
     internal int StyleMatchingThreadId { get; private set; }
     internal int StyleRoleBandPixels => stylePreparation.BandPixels;
     internal int StyleRoleContainerChecks => stylePreparation.ContainerChecks;
@@ -1016,7 +1020,10 @@ public sealed class SubtitleOverlay : Window
                     }
                 }
                 if (!ReferenceEquals(preparation.MatchFrame, frame) || preparation.MatchPixelsPerDip != pixelsPerDip)
-                { preparation.Matches.Clear(); preparation.MatchFrame = frame; preparation.MatchPixelsPerDip = pixelsPerDip; }
+                {
+                    preparation.Matches.Clear(); preparation.DisplayFits.Clear();
+                    preparation.MatchFrame = frame; preparation.MatchPixelsPerDip = pixelsPerDip;
+                }
                 foreach (var key in preparation.Matches.Keys.ToArray())
                 {
                     bool present = false;
@@ -1075,15 +1082,25 @@ public sealed class SubtitleOverlay : Window
                 {
                     void Fit(int i)
                     {
+                        token.ThrowIfCancellationRequested();
                         var bounds = regions[i].Bounds;
-                        var words = ThaiWords(targets[i]);
                         if (page[i]?.Role is LetteringRole.Title or LetteringRole.Banner or LetteringRole.Heading or LetteringRole.Credit)
                         {
                             var footprint = new Rect(bounds.X, bounds.Y, bounds.Width, bounds.Height);
                             // Reserve the standard source outline plus its optional contrast guard in every mode.
                             var fitting = layoutProfiles[i] with { Paint = new CaptionPaint(Colors.Black, null, null, 0,
                                 new Stroke(Colors.White, .07), new Stroke(Colors.Black, .07), null, null, null) };
-                            var fit = DisplayFootprint.Fit(geometry[i], fitting, targets[i], footprint, body, scale, words, token, pixelsPerDip);
+                            var key = (bounds, regions[i].ContentRevision, geometry[i], targets[i], fitting, body, scale, pixelsPerDip);
+                            DisplayFit? fit;
+                            bool found;
+                            lock (preparation.DisplayFits) found = preparation.DisplayFits.TryGetValue(key, out fit);
+                            if (!found)
+                            {
+                                Interlocked.Increment(ref preparation.DisplayFitCount);
+                                fit = DisplayFootprint.Fit(geometry[i], fitting, targets[i], footprint, body, scale, ThaiWords(targets[i]), token, pixelsPerDip);
+                                lock (preparation.DisplayFits)
+                                    if (preparation.DisplayFits.Count < SourceStyleCache.MaxEntries) preparation.DisplayFits[key] = fit;
+                            }
                             layoutProfiles[i] = layoutProfiles[i] with { DisplayFit = fit };
                         }
                         if (layoutProfiles[i].DisplayFit is { Fits: false } failed)
@@ -2522,7 +2539,8 @@ public sealed class SubtitleOverlay : Window
                                 PlacementTrace?.Invoke($"region={index} wider candidate size={size} bounds={box} rejected=panel-rule");
                                 continue;
                             }
-                            if (onPaper && (!ReadablePlacement.PaperLines(backgroundPixels, width, height, box, pad,
+                            // A measured paper margin can lack a closed balloon; early non-paper rejection leaves interior == local.
+                            if ((onPaper || rule is null && paper >= 200 && interior != local) && (!ReadablePlacement.PaperLines(backgroundPixels, width, height, box, pad,
                                     rowWidths ??= text.Text.Split('\n').Select(row => {
                                         var widths = Widths(size, appearance.Font, appearance.Weight, thai);
                                         if (!widths.TryGetValue(row, out double rowWidth))
@@ -5062,6 +5080,21 @@ public sealed class SubtitleOverlay : Window
                     new ResolvedCover.Erased("display"));
             }
             byte[] patch = plan.CreatePatch(cancellationToken);
+            if (ErasedFor(pixels, capture, localSource, frame, cancellationToken).Value is { FlatBackground: true } paper)
+            {
+                var protectedAreas = new List<Drawing.Rectangle>(sources.Length * 2);
+                for (int i = 0; i < sources.Length; i++)
+                {
+                    if (sources[i] == source) continue;
+                    var other = sources[i]; other.Offset(-capture.X, -capture.Y);
+                    protectedAreas.Add(other);
+                    // Repair can make transparent pixels opaque; retain the expanded neighbor exclusions above.
+                    if (displayStyles[i]?.Cover.FootprintBounds is { } otherFootprint)
+                        protectedAreas.Add(otherFootprint);
+                }
+                patch = LetteringEraser.RepairResidue(pixels, capture.Width, localSource, plan.FootprintBounds,
+                    patch, paper, preserveUnchanged: false, protectedAreas, cancellationToken);
+            }
             long backgroundB = 0, backgroundG = 0, backgroundR = 0;
             int backgroundSamples = 0;
             for (int offset = 0; offset < patch.Length; offset += 4)

@@ -22,6 +22,7 @@ public sealed partial class LocalTranslator : IDisposable
     private Task<string>? _standardError;
     private Task<TranslationReply>? _pendingResponse;
     private int _parallelism = 1;
+    private long _requestSequence;
     private string? _workerLaunchIdentity;
     private bool _disposed;
 
@@ -33,6 +34,7 @@ public sealed partial class LocalTranslator : IDisposable
     }
 
     internal int Parallelism => Volatile.Read(ref _parallelism);
+    internal Action<string, object?>? StageTrace { get; set; }
     public Task<string[]> TranslateAsync(IReadOnlyList<string> texts, string source, string target, CancellationToken token,
         IReadOnlyList<string>? contexts = null)
         => TranslateAsync(texts, source, target, null, token, contexts);
@@ -60,6 +62,9 @@ public sealed partial class LocalTranslator : IDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(source);
         ArgumentException.ThrowIfNullOrWhiteSpace(target);
         if (canonical is null && texts.Any(text => !string.IsNullOrWhiteSpace(text))) InvalidateCanonicalCache();
+        var stageTrace = StageTrace;
+        long requestId = Interlocked.Increment(ref _requestSequence), queuedAt = Stopwatch.GetTimestamp();
+        TraceStage(stageTrace, "translation-request-enqueued", new { requestId, count = texts.Count, canonical = canonical is not null });
         await _gate.WaitAsync(token).ConfigureAwait(false);
         bool responseComplete = false;
         try
@@ -73,6 +78,7 @@ public sealed partial class LocalTranslator : IDisposable
                 if (ReferenceEquals(_pendingResponse, abandoned)) _pendingResponse = null;
             }
             token.ThrowIfCancellationRequested();
+            long admittedAt = Stopwatch.GetTimestamp();
             Process process = StartWorker();
             string? series = canonicalSeries;
             string request = canonical is not null
@@ -83,17 +89,33 @@ public sealed partial class LocalTranslator : IDisposable
                 : JsonSerializer.Serialize(new { texts, source, target, contexts, progress = true });
             await process.StandardInput.WriteLineAsync(request).ConfigureAwait(false);
             await process.StandardInput.FlushAsync().ConfigureAwait(false);
-            var responseTask = ReadResponseAsync(process, texts.Count, progress, token, canonical is not null, passageReady);
+            long dispatchedAt = Stopwatch.GetTimestamp();
+            TraceStage(stageTrace, "translation-request-dispatched", new { requestId, count = texts.Count,
+                queueMilliseconds = Stopwatch.GetElapsedTime(queuedAt, admittedAt).TotalMilliseconds,
+                preparationMilliseconds = Stopwatch.GetElapsedTime(admittedAt, dispatchedAt).TotalMilliseconds });
+            // Validation belongs to the drain too: cancellation must not hide a malformed final proof.
+            async Task<TranslationReply> ReadValidatedResponseAsync()
+            {
+                var reply = await ReadResponseAsync(process, texts.Count, progress, token, canonical is not null, passageReady,
+                    requestId, dispatchedAt, stageTrace).ConfigureAwait(false);
+                if (canonical is not null)
+                {
+                    if (reply.CanonicalProofs is null || reply.CanonicalProofs.Length != canonical.Count
+                        || !Digest(reply.ActiveConfigurationIdentity)) throw InvalidResponse();
+                    for (int index = 0; index < canonical.Count; index++)
+                    {
+                        _ = ReadNativeTiming(reply.CanonicalProofs[index]);
+                        _ = CanonicalValue(canonical[index], source, target, reply.Translations[index], reply.CanonicalProofs[index], series);
+                    }
+                }
+                TraceStage(stageTrace, "translation-request-complete", new { requestId, count = texts.Count,
+                    elapsedMilliseconds = Stopwatch.GetElapsedTime(dispatchedAt).TotalMilliseconds });
+                return reply;
+            }
+            var responseTask = ReadValidatedResponseAsync();
             _pendingResponse = responseTask;
             var response = await responseTask.WaitAsync(token).ConfigureAwait(false);
             if (ReferenceEquals(_pendingResponse, responseTask)) _pendingResponse = null;
-            if (canonical is not null)
-            {
-                if (response.CanonicalProofs is null || response.CanonicalProofs.Length != canonical.Count
-                    || !Digest(response.ActiveConfigurationIdentity)) throw InvalidResponse();
-                for (int index = 0; index < canonical.Count; index++)
-                    _ = CanonicalValue(canonical[index], source, target, response.Translations[index], response.CanonicalProofs[index], series);
-            }
             responseComplete = true;
             token.ThrowIfCancellationRequested();
             if (response.CallbackError is not null)
@@ -102,7 +124,8 @@ public sealed partial class LocalTranslator : IDisposable
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
-            if (canonical is not null) StopWorker();
+            TraceStage(stageTrace, "translation-request-canceled", new { requestId,
+                elapsedMilliseconds = Stopwatch.GetElapsedTime(queuedAt).TotalMilliseconds });
             throw;
         }
         catch when (responseComplete) { throw; }
@@ -117,7 +140,8 @@ public sealed partial class LocalTranslator : IDisposable
 
     private async Task<TranslationReply> ReadResponseAsync(Process process, int count,
         Func<int, string, Task>? progress, CancellationToken callerToken, bool canonical = false,
-        Action<int, string, JsonElement>? passageReady = null)
+        Action<int, string, JsonElement>? passageReady = null, long requestId = 0, long dispatchedAt = 0,
+        Action<string, object?>? stageTrace = null)
     {
         var received = new string?[count];
         var seen = new bool[count];
@@ -190,8 +214,13 @@ public sealed partial class LocalTranslator : IDisposable
             {
                 if (!root.TryGetProperty("canonical", out var proof) || proof.ValueKind != JsonValueKind.Object) throw InvalidResponse();
                 progressProofs![responseIndex] = proof.Clone();
+                var timing = ReadNativeTiming(proof);
                 // Each passage is shown once its own proof validates; caching still waits for the final reply.
                 passageReady?.Invoke(responseIndex, translation, progressProofs[responseIndex]!.Value);
+                TraceStage(stageTrace, "translation-passage-received", new { requestId, index = responseIndex,
+                    sourceRevision = proof.GetProperty("sourceRevision").GetString(), nativeTiming = timing,
+                    elapsedMilliseconds = Stopwatch.GetElapsedTime(dispatchedAt).TotalMilliseconds,
+                    canceled = callerToken.IsCancellationRequested });
                 continue;
             }
             if (callbackError is null && !callerToken.IsCancellationRequested)
@@ -204,6 +233,34 @@ public sealed partial class LocalTranslator : IDisposable
 
     private static InvalidOperationException InvalidResponse()
         => new("Local translation worker returned an invalid response.");
+
+    private static void TraceStage(Action<string, object?>? trace, string stage, object detail)
+    {
+        try { trace?.Invoke(stage, detail); }
+        catch (Exception error) { Debug.WriteLine("Translation stage trace failed: " + error.Message); }
+    }
+
+    private static object? ReadNativeTiming(JsonElement proof)
+    {
+        if (!proof.TryGetProperty("timing", out var timing)) return null;
+        if (timing.ValueKind != JsonValueKind.Object || timing.EnumerateObject().Count() != 5
+            || !timing.TryGetProperty("attempts", out var attempts) || !attempts.TryGetInt32(out int count)
+            || count is < 1 or > 2) throw InvalidResponse();
+        double? Milliseconds(string field, bool nullable = false, int jobs = 1)
+        {
+            if (!timing.TryGetProperty(field, out var value)) throw InvalidResponse();
+            if (nullable && value.ValueKind == JsonValueKind.Null) return null;
+            // At most two 180-second HTTP attempts per job; a bounded request contains at most 64 jobs.
+            if (value.ValueKind != JsonValueKind.Number || !value.TryGetDouble(out double number)
+                || !double.IsFinite(number) || number < 0 || number > jobs * 2 * 180_000d) throw InvalidResponse();
+            return number;
+        }
+        double? prompt = Milliseconds("promptMs", true), predicted = Milliseconds("predictedMs", true);
+        if (prompt > count * 180_000d || predicted > count * 180_000d || prompt + predicted > count * 180_000d)
+            throw InvalidResponse();
+        return new { queueMs = Milliseconds("queueMs", jobs: 64)!.Value, httpMs = Milliseconds("httpMs")!.Value,
+            promptMs = prompt, predictedMs = predicted, attempts = count };
+    }
 
     private async Task<InvalidOperationException> WorkerStoppedAsync()
     {

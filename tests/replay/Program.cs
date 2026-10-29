@@ -115,6 +115,7 @@ internal static partial class Program
                 VerifyPerformanceReporting();
                 return 0;
             }
+            _progressiveProcessing = args.Contains("--processing-progressive");
             processingReport = Value(args, "--processing-report");
             string? processingSequence = Value(args, "--processing-sequence");
             Require(processingSequence is null || (processingReport is not null && Value(args, "--processing") is null),
@@ -423,7 +424,10 @@ internal static partial class Program
                 ? Array.FindIndex(fixture.Regions, region => region.Id == pendingId) : null;
             Require(pendingRegion is null || pendingRegion.Value >= 0,
                 $"{fixture.Id}: progressive region must identify an existing text region.");
-            var first = Replay(fixture, frame, performance);
+            ReplayResult first;
+            _coverOnlyPath = diagnostics is null ? null : Path.Combine(diagnostics, fixture.Id + ".cover-only.png");
+            try { first = Replay(fixture, frame, performance); }
+            finally { _coverOnlyPath = null; }
             // Compare fresh all-ready placement with completion through the same live renderer instance.
             var second = Replay(fixture, frame, performance: performance && pendingRegion is not null,
                 pendingRegionIndex: pendingRegion);
@@ -1988,6 +1992,42 @@ internal static partial class Program
         } : null;
         Box[]? detected = null;
         IReadOnlyList<TextRegion> regions;
+        using var ownedTranslator = sharedTranslator is null ? CreateProcessingTranslator(root) : null;
+        var translator = sharedTranslator ?? ownedTranslator!;
+        string[] translations;
+        System.Collections.Immutable.ImmutableArray<CanonicalPassageResult> canonical;
+        ReplayResult? progressiveRender = null;
+        var placementTrace = diagnostics is null ? null : new List<string>();
+        string? coverOnlyPath = diagnostics is not null && ocr.Reading.Inpainting
+            ? Path.Combine(diagnostics, input.Id + ".cover-only.png") : null;
+        if (_progressiveProcessing)
+        {
+            try
+            {
+                var (progressive, rendered) = ProcessProgressively(bitmap, input, ocr, translator, cancellation.Token, previous, chromeEvidence,
+                    placementTrace is null ? null : placementTrace.Add, coverOnlyPath);
+                progressiveRender = rendered;
+                regions = progressive.Regions;
+                frame = progressive.Frame ?? frame;
+                translations = progressive.Translations.ToArray();
+                canonical = System.Collections.Immutable.ImmutableArray.CreateRange(progressive.CanonicalPassages
+                    ?? Array.Empty<CanonicalPassageResult>());
+                detected = regions.Select(region => Box.From(region.Bounds)).ToArray();
+                var bindings = CanonicalPassages.Bind(regions);
+                _processingMeasurement?.TranslationRequest(bindings.Select(binding => binding.Source.SourceText).ToArray(),
+                    bindings.Select(binding => binding.Source.Scope).ToArray(), input.SourceLanguage, input.TargetLanguage);
+                _processingMeasurement?.TranslationCompleted();
+                _processingMeasurement?.Inventory("progressive-complete");
+            }
+            finally
+            {
+                ocr.CleaningDiagnostics = null;
+                if (placementTrace is not null)
+                    WritePlacementTrace(diagnostics!, input.Id + ".placement-trace.txt", placementTrace);
+            }
+        }
+        else
+        {
         _processingMeasurement?.Begin("ocr-call");
         try
         {
@@ -2006,10 +2046,6 @@ internal static partial class Program
         }
         _processingMeasurement?.End("ocr-call", true);
         _processingMeasurement?.Inventory("ocr-ready");
-        using var ownedTranslator = sharedTranslator is null ? CreateProcessingTranslator(root) : null;
-        var translator = sharedTranslator ?? ownedTranslator!;
-        string[] translations;
-        System.Collections.Immutable.ImmutableArray<CanonicalPassageResult> canonical;
         _processingMeasurement?.Begin("translation-call");
         try
         {
@@ -2058,6 +2094,7 @@ internal static partial class Program
                 throw;
             }
         }
+        }
         if (diagnostics is not null)
         {
             Directory.CreateDirectory(diagnostics);
@@ -2085,12 +2122,10 @@ internal static partial class Program
                 RegionId = processingRegions.FirstOrDefault(region => SameSourceText(region.RecognizedText, passage.SourceText))?.Id
             }).ToArray(), false, false, detected ?? Array.Empty<Box>(), AutoStyle: input.AutoStyle);
         ReplayResult result;
-        var placementTrace = diagnostics is null ? null : new List<string>();
         _processingMeasurement?.Begin("replay-call");
         var layoutClock = System.Diagnostics.Stopwatch.StartNew();
-        _coverOnlyPath = diagnostics is not null && ocr.Reading.Inpainting
-            ? Path.Combine(diagnostics, input.Id + ".cover-only.png") : null;
-        try { result = Replay(fixture, frame, canonical: canonical, observedRegions: regions,
+        _coverOnlyPath = coverOnlyPath;
+        try { result = progressiveRender ?? Replay(fixture, frame, canonical: canonical, observedRegions: regions,
             placementTrace: placementTrace is null ? null : placementTrace.Add, emphasisTranslator: translator,
             cancellationToken: cancellation.Token); _processingMeasurement?.End("replay-call", true); }
         catch (SubtitleLayoutException error)
@@ -2105,7 +2140,7 @@ internal static partial class Program
         {
             _coverOnlyPath = null;
             ocr.CleaningDiagnostics = null;
-            if (placementTrace is not null)
+            if (placementTrace is not null && !_progressiveProcessing)
                 WritePlacementTrace(diagnostics!, input.Id + ".placement-trace.txt", placementTrace);
         }
         layoutClock.Stop();
@@ -2129,7 +2164,8 @@ internal static partial class Program
         }
         var members = joined.SelectMany(passage => passage.RegionIndices).Select(index => index.ToString()).ToHashSet();
         Verify(fixture with { Regions = fixture.Regions.Where(region => !members.Contains(region.Id)).ToArray() }, result);
-        Console.WriteLine($"PASS complete processing: {regions.Count} recognized regions reached {result.Items.Count(item => item.Kind == "caption")} captions in {layoutClock.ElapsedMilliseconds} ms of layout.");
+        string layout = _progressiveProcessing ? "." : $" in {layoutClock.ElapsedMilliseconds} ms of layout.";
+        Console.WriteLine($"PASS complete processing: {regions.Count} recognized regions reached {result.Items.Count(item => item.Kind == "caption")} captions{layout}");
     }
 
     private static void WritePlacementTrace(string directory, string name, IEnumerable<string> trace)

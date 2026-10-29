@@ -9,6 +9,82 @@ using Translumo.Local;
 
 internal static partial class Program
 {
+    private static void CheckResidueRepair()
+    {
+        foreach (var ground in new[] { System.Drawing.Color.White, System.Drawing.Color.FromArgb(239, 205, 91) })
+        foreach (int noise in new[] { 0, 1, 4, 6, 8 })
+        {
+            // A connected low-contrast compression grid must not connect every glyph to the image boundary.
+            var source = Frame((x, y) => x % 6 == 0 || y % 6 == 0
+                ? System.Drawing.Color.FromArgb(ground.R - noise, ground.G - noise, ground.B - noise) : ground);
+            DrawLettering(source, System.Drawing.Color.FromArgb(38, 31, 24));
+            // A faint source halo is much wider than the old one-pixel cover dilation.
+            for (int y = 18; y < 28; y++) for (int x = 26; x < 48; x++)
+                if (source[(y * Width + x) * 4] == ground.B)
+                    Set(source, x, y, System.Drawing.Color.FromArgb(ground.R - 12, ground.G - 12, ground.B - 12));
+            // Faint artwork also crosses the box. It stays separate from the enclosed halo by a column of paper.
+            for (int y = 0; y < Height; y++)
+                Set(source, 24, y, System.Drawing.Color.FromArgb(ground.R - 6, ground.G - 6, ground.B - 6));
+            // A line crossing the text and its ring is protected art, not a glyph.
+            for (int x = 0; x < Width; x++) Set(source, x, 16, System.Drawing.Color.Black);
+            var reference = LetteringEraser.Erase(source, Width, Height, TextRegion, default);
+            Require(reference is { FlatBackground: true }, "Original flat paper must qualify independently of its cleaned output.");
+            Require(reference!.PaperNoise == noise, "The paper noise floor must follow its original supporting ring pixels.");
+            var patch = (byte[])source.Clone();
+            var bounds = new Rectangle(0, 0, Width, Height);
+            var protectedArea = new Rectangle(31, 18, 2, 10);
+            var repaired = LetteringEraser.RepairResidue(source, Width, TextRegion, bounds, patch, reference!,
+                preserveUnchanged: false, new[] { protectedArea }, default);
+            for (int y = 0; y < Height; y++) for (int x = 0; x < Width; x++)
+            {
+                int at = (y * Width + x) * 4;
+                if (!TextRegion.Contains(x, y) || protectedArea.Contains(x, y) || y == 16 || x == 24)
+                    Require(repaired.AsSpan(at, 4).SequenceEqual(source.AsSpan(at, 4)),
+                        "Residue repair must preserve outside pixels, neighbors and strong or faint crossing artwork.");
+            }
+            int halo = (20 * Width + 29) * 4;
+            Require(repaired[halo] == ground.B && repaired[halo + 1] == ground.G && repaired[halo + 2] == ground.R,
+                "A source-correlated faint halo must disappear from the actual paper output.");
+            Require(ReferenceEquals(repaired, LetteringEraser.RepairResidue(source, Width, TextRegion, bounds,
+                repaired, reference!, false, new[] { protectedArea }, default)), "A clean output must be unchanged by a second pass.");
+            Require(ReferenceEquals(patch, LetteringEraser.RepairResidue(source, Width, TextRegion, bounds,
+                patch, reference! with { FlatBackground = false }, false, Array.Empty<Rectangle>(), default)),
+                "Textured art without an independently qualified paper reference must never be flattened.");
+
+            // A neighboring display's footprint can extend beyond its OCR box. Its transparent exclusion must survive
+            // repair, including source-correlated pixels which otherwise look exactly like the local faint halo.
+            var neighborFootprint = new Rectangle(29, 18, 5, 10);
+            var permitted = Enumerable.Repeat(true, Width * Height).ToArray();
+            var plan = new SourceCoverPlan(SourceCoverClass.Plain, bounds, bounds, bounds, permitted,
+                (byte[])source.Clone(), Width * Height);
+            var excluded = plan.Excluding(new[] { (neighborFootprint, (SourceCoverPlan?)null) }, _ => { }, default)!
+                .CreatePatch();
+            Require(excluded[halo + 3] == 0 && !protectedArea.Contains(29, 20),
+                "The expanded neighbor fixture must exclude a pixel beyond its smaller OCR box.");
+            var sourceOnly = LetteringEraser.RepairResidue(source, Width, TextRegion, bounds, excluded, reference!,
+                false, new[] { protectedArea }, default);
+            Require(sourceOnly[halo + 3] == 255,
+                "Protecting only the OCR box would incorrectly make the excluded neighbor pixel opaque.");
+            var footprintProtected = LetteringEraser.RepairResidue(source, Width, TextRegion, bounds, excluded, reference!,
+                false, new[] { protectedArea, neighborFootprint }, default);
+            for (int y = neighborFootprint.Top; y < neighborFootprint.Bottom; y++)
+                for (int x = neighborFootprint.Left; x < neighborFootprint.Right; x++)
+                {
+                    int at = (y * Width + x) * 4;
+                    Require(footprintProtected.AsSpan(at, 4).SequenceEqual(excluded.AsSpan(at, 4)),
+                        "Residue repair must retain transparent exclusions across the full neighboring display footprint.");
+                }
+
+            var inpaint = (byte[])source.Clone();
+            int glyph = (20 * Width + 26) * 4;
+            for (int c = 0; c < 3; c++) inpaint[glyph + c] = (byte)((source[glyph + c] + (c == 0 ? ground.B : c == 1 ? ground.G : ground.R)) / 2);
+            var restored = LetteringEraser.RepairResidue(source, Width, TextRegion, bounds, inpaint, reference!,
+                true, Array.Empty<Rectangle>(), default);
+            Require(restored[glyph] == ground.B && restored[halo] == source[halo],
+                "Patch residue must clear changed source strokes while unchanged protected pixels remain intact.");
+        }
+    }
+
     private static void CheckUnclaimedContainerInk()
     {
         bool Inside(int x, int y, int inset) => Math.Pow((x - 40d) / (14 - inset), 2)

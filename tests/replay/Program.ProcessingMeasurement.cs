@@ -59,7 +59,12 @@ internal static partial class Program
         public bool TranslationOwnersObserved { get; set; }
         public bool NativeChildObserved { get; set; }
         public ProcessingMeasurement(object identity, string root) { this.identity = identity; this.root = root; }
-        public void Record(string stage, object? data = null) => events.Enqueue(new { stage, trial = Trial, elapsedTicks = clock.ElapsedTicks, elapsedMilliseconds = clock.Elapsed.TotalMilliseconds, observedUtc = DateTimeOffset.UtcNow, data });
+        public void Record(string stage, object? data = null)
+        {
+            var entry = new { stage, trial = Trial, elapsedTicks = clock.ElapsedTicks, elapsedMilliseconds = clock.Elapsed.TotalMilliseconds, observedUtc = DateTimeOffset.UtcNow, data };
+            events.Enqueue(entry);
+            if (_progressiveProcessing) Console.WriteLine("TIMING " + JsonSerializer.Serialize(entry));
+        }
         public void Begin(string stage) { active[stage] = clock.ElapsedTicks; Record(stage + "-start"); }
         public void End(string stage, bool succeeded)
         {

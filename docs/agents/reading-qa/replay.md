@@ -79,6 +79,15 @@ A sequence has `schemaVersion: 1` and at least two `trials`, each with `fixtureP
 For one scene use `--processing <scene.json>` instead of `--processing-sequence`.
 Retain the same report gate and artifact checks for direct invocations.
 
+For saved-frame pipeline timing, also append `--processing-progressive`. This runs
+the production OCR/progress/translation queues and exports their final overlay,
+including placement traces and the cleaned-only image. The report records the
+resolved caption profile, OCR and native translation stages, preparation and render
+durations; `TIMING` log lines preserve events if the run is interrupted. Compare
+identical inputs and reading modes, exclude warmups, and use `progressive-pipeline`
+and `render-final` durations. This does not measure live capture, browser page turns
+or compositor visibility. The default processing path remains sequential.
+
 To replay a reading mode, append `--reading fast`, `--reading best`,
 `--reading custom:on:off` (inpainting only), or `--reading custom:off:on`
 (auto-styling only) to the direct DLL command above. The switch sets both the OCR

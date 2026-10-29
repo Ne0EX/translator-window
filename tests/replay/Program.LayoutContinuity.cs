@@ -110,6 +110,123 @@ internal static partial class Program
             && SubtitleOverlay.LineBreakPenalty(StackRegressionText, narrowCaption.Text!) >= .5,
             "A truly narrow paper interior must keep a local penalised wrap when safe wider placement cannot fit.");
         Console.WriteLine($"PASS narrow renderer: fs{narrowCaption.FontSize}, {narrowCaption.Lines.Length} local lines, finite penalty retained.");
+        VerifyOpenPaperArtwork();
+    }
+
+    private static void VerifyOpenPaperArtwork()
+    {
+        const int width = 500, height = 420;
+        var source = new Drawing.Rectangle(238, 140, 24, 140);
+        var fixture = new ReplayCase("open-paper-expansion", "layout-regression", width, height, 144, 1,
+            "ja", "th", "private", new[] { new RegionFixture("open", Box.From(source), "今日は必ずやり遂げる", StackRegressionText) },
+            Array.Empty<ContainerFixture>(), Array.Empty<ProtectedFixture>(), Array.Empty<PassageFixture>(), AutoStyle: true);
+        byte[] Page(bool dark = false)
+        {
+            var pixels = new byte[width * height * 4];
+            Array.Fill(pixels, (byte)255);
+            if (!dark) Paint(pixels, width, height, new Drawing.Rectangle(0, 0, width, height), (x, y) => {
+                byte paper = (x + y) % 2 == 0 ? (byte)255 : (byte)230;
+                return (paper, paper, paper);
+            });
+            if (dark) Paint(pixels, width, height, new Drawing.Rectangle(120, 40, 260, 340),
+                (_, _) => ((byte)96, (byte)96, (byte)96));
+            for (int glyph = 0; glyph < 5; glyph++)
+                Paint(pixels, width, height, new Drawing.Rectangle(source.X + 4, source.Y + 8 + glyph * 25, 16, 18),
+                    (_, _) => dark ? ((byte)245, (byte)245, (byte)245) : ((byte)18, (byte)18, (byte)18));
+            return pixels;
+        }
+        ReplayResult Render(byte[] pixels, string id, out string[] trace)
+        {
+            var frame = BitmapSource.Create(width, height, 144, 144, PixelFormats.Bgra32, null, pixels, width * 4);
+            frame.Freeze();
+            var events = new System.Collections.Generic.List<string>();
+            // A delivered patch follows the same free-lettering placement path as an open balloon whose flood failed.
+            using var sourceStream = new MemoryStream();
+            var encoder = new PngBitmapEncoder();
+            encoder.Frames.Add(BitmapFrame.Create(frame));
+            encoder.Save(sourceStream);
+            sourceStream.Position = 0;
+            using var page = new Drawing.Bitmap(sourceStream);
+            var patchBounds = Drawing.Rectangle.Inflate(source, 6, 6);
+            using var patch = new Drawing.Bitmap(patchBounds.Width, patchBounds.Height);
+            using (var graphics = Drawing.Graphics.FromImage(patch))
+                graphics.Clear(Drawing.Color.FromArgb(pixels[(source.Y * width + source.X) * 4],
+                    pixels[(source.Y * width + source.X) * 4 + 1], pixels[(source.Y * width + source.X) * 4 + 2]));
+            using var patchStream = new MemoryStream();
+            patch.Save(patchStream, System.Drawing.Imaging.ImageFormat.Png);
+            using var payload = JsonDocument.Parse(JsonSerializer.Serialize(new {
+                x = patchBounds.X, y = patchBounds.Y, png = Convert.ToBase64String(patchStream.ToArray()) }));
+            InpaintedArt.Clear();
+            var delivered = InpaintedArt.Accept(page, patchBounds, payload.RootElement);
+            Require(delivered is PatchState.Delivered, "The open-paper fixture must supply a valid delivered patch.");
+            var observed = new TextRegion(fixture.Regions[0].RecognizedText, source,
+                TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation,
+                MembershipConfidence: PassageMembershipConfidence.Confirmed) {
+                Cover = RegionCover.Single(new CoverPart(new(0, 0, source.Width, source.Height),
+                    new(-6, -6, patchBounds.Width, patchBounds.Height), delivered)) };
+            var result = Replay(fixture with { Id = id }, frame, placementTrace: events.Add,
+                observedRegions: new[] { observed }, reading: new ReadingSessionOptions(true, true));
+            Verify(fixture with { Id = id }, result);
+            if (pixels[(source.Y * width + source.X) * 4] >= 200)
+                Require(result.Outcomes.Single().CoverKind == "inpainted",
+                    "Light-paper regression must exercise placement over a delivered patch.");
+            InpaintedArt.Clear();
+            trace = events.ToArray();
+            return result;
+        }
+        var clean = Page();
+        Require(!ReadablePlacement.OnPaper(clean, width, height, source, out int paper, out _) && paper == 255,
+            "The open-paper regression must exercise failed balloon qualification on light paper.");
+        Require(LetteringEraser.Erase(clean, width, height, source, default) is not { FlatBackground: true },
+            "Textured paper must use the delivered patch rather than a flat-paper cover plan.");
+        var expanded = Render(clean, "clean-open-paper", out var cleanTrace);
+        var cleanCaption = expanded.Items.Single(item => item.Kind == "caption");
+        Require(cleanCaption.FallbackReason is null && cleanCaption.Bounds.Width > source.Width + 24
+            && cleanTrace.Any(line => line.Contains("wider selected")),
+            $"Clear open paper must retain a local wider caption: {cleanCaption.Bounds}.");
+        // Place rounded artwork where the clean caption would expand, leaving the original lettering untouched.
+        var art = Drawing.Rectangle.FromLTRB(cleanCaption.Bounds.X, cleanCaption.Bounds.Y,
+            source.Left - 8, cleanCaption.Bounds.Y + cleanCaption.Bounds.Height);
+        Require(art.Width >= 8 && art.Height >= 24, "The expansion must expose enough paper beside the source to exercise artwork protection.");
+        bool Artwork(int x, int y) => Math.Pow((x - (art.Left + art.Width / 2d)) / (art.Width / 2d), 2)
+            + Math.Pow((y - (art.Top + art.Height / 2d)) / (art.Height / 2d), 2) <= 1;
+        var illustrated = (byte[])clean.Clone();
+        Paint(illustrated, width, height, art, (x, y) => Artwork(x, y)
+            ? ((byte)160, (byte)160, (byte)160) : ((byte)255, (byte)255, (byte)255));
+        var guarded = Render(illustrated, "open-paper-neighbor-art", out var artTrace);
+        var guardedCaption = guarded.Items.Single(item => item.Kind == "caption");
+        Require(guardedCaption.FallbackReason is null && guardedCaption.Bounds.Drawing.IntersectsWith(source),
+            "Light paper must keep the translation beside its source.");
+        var rendered = Pixels(guarded.Rendered);
+        for (int y = art.Top; y < art.Bottom; y++)
+        for (int x = art.Left; x < art.Right; x++)
+            if (Artwork(x, y))
+            {
+                int offset = (y * width + x) * 4;
+                Require(illustrated.AsSpan(offset, 4).SequenceEqual(rendered.AsSpan(offset, 4)),
+                    $"Wider open-paper lettering changed neighboring artwork at {x},{y}.");
+            }
+        Require(artTrace.Any(line => line.Contains("rejected=artwork")),
+            "Light paper must reject wider candidates across artwork.");
+        var dark = Page(dark: true);
+        Require(!ReadablePlacement.OnPaper(dark, width, height, source, out paper, out _) && paper < 200,
+            "The dark control must remain outside light-paper eligibility.");
+        var darkResult = Render(dark, "dark-open-paper-control", out var darkTrace);
+        Require(darkResult.Items.Single(item => item.Kind == "caption").FallbackReason is null
+            && !darkTrace.Any(line => line.Contains("rejected=artwork")),
+            "Dark free lettering must retain its local placement without the light-paper row restriction.");
+        var mixed = (byte[])dark.Clone();
+        Paint(mixed, width, height, new Drawing.Rectangle(source.Right, 40, 118, 340),
+            (_, _) => ((byte)255, (byte)255, (byte)255));
+        Require(!ReadablePlacement.OnPaper(mixed, width, height, source, out paper, out var interior)
+            && paper >= 200 && interior == source,
+            "One bright neighboring sample must not qualify mixed artwork as a paper margin.");
+        var mixedResult = Render(mixed, "mixed-artwork-control", out var mixedTrace);
+        var mixedCaption = mixedResult.Items.Single(item => item.Kind == "caption");
+        Require(mixedCaption.FallbackReason is null && mixedCaption.Bounds.Drawing.IntersectsWith(source)
+            && !mixedTrace.Any(line => line.Contains("rejected=artwork")),
+            "Mixed light/dark free lettering must retain local placement without the light-paper row restriction.");
+        Console.WriteLine("PASS open-paper renderer: clean expansion, neighboring artwork preserved, dark and mixed-art controls retained.");
     }
 
     // Private pixels stay outside Git; this fixed-text check accepts the saved export and its captured scene explicitly.

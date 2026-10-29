@@ -42,12 +42,21 @@ internal static class Program
     {
         if (args.Contains("--chrome-only", StringComparer.Ordinal)) { CheckChromeTransport(); return; }
         bool visual = args.Contains("--visual", StringComparer.Ordinal);
-        string root = Path.GetFullPath(args.FirstOrDefault(argument => argument != "--visual" && argument != "--inpaint-only") ?? ".");
+        string root = Path.GetFullPath(args.FirstOrDefault(argument => argument != "--visual" && argument != "--inpaint-only"
+            && argument != "--ocr-cancel-only") ?? ".");
+        if (args.Contains("--ocr-cancel-only", StringComparer.Ordinal))
+        {
+            string focusedOutput = Path.Combine(root, "artifacts/unreadable-check");
+            Directory.CreateDirectory(focusedOutput);
+            await OcrCancellationDrainChecks.Run(root, focusedOutput);
+            return;
+        }
         if (args.Contains("--inpaint-only", StringComparer.Ordinal))
         {
             string focusedOutput = Path.Combine(root, "artifacts/unreadable-check");
             Directory.CreateDirectory(focusedOutput);
             await CheckDeferredInpainting(root, focusedOutput);
+            await OcrCancellationDrainChecks.Run(root, focusedOutput);
             return;
         }
         CheckChromeTransport();
@@ -67,6 +76,7 @@ internal static class Program
         await CleaningTransportChecks.Run(root, output);
         await CheckLatinRecognition(root, output);
         await CheckDeferredInpainting(root, output);
+        await OcrCancellationDrainChecks.Run(root, output);
         string transportMarker = Path.Combine(output, "ui-returned.marker");
         File.Delete(transportMarker);
         const string knownText = "\"quoted\" + plus / slash";
@@ -638,13 +648,14 @@ while (line := lines.get()) is not None:
     mode = open(mode_file, encoding='utf-8').read()
     with mmap.mmap(-1, frame['length'], tagname=frame['name'], access=mmap.ACCESS_READ) as shared:
         assert shared[0] == 255
-        if mode in ('stop', 'hang'):
+        if mode in ('stop', 'slow-stop', 'hang'):
             with open(marker + '.tmp', 'w', encoding='utf-8') as log:
                 json.dump({'pid':os.getpid(), 'mapping':frame['name']}, log)
             os.replace(marker + '.tmp', marker)
             if mode == 'hang': time.sleep(60)
             else:
                 assert stop.wait(60), 'No stop reached the inpainting worker'
+                if mode == 'slow-stop': time.sleep(2.5)
                 print(json.dumps({'error':'cancelled'}), flush=True)
                 continue
         regions = []
@@ -672,6 +683,8 @@ while (line := lines.get()) is not None:
         var regions = new[] { owner, new TextRegion("untouched", new Rectangle(130, 10, 30, 20)) };
         using var ocr = new SpatialOcr(tessdata, python, worker, worker, new ReadingSessionOptions(true, true))
         { InpaintDeadline = TimeSpan.FromSeconds(1) };
+        var stages = new List<(string Stage, JsonElement Data)>();
+        ocr.StageTrace = (stage, data) => { lock (stages) stages.Add((stage, JsonSerializer.SerializeToElement(data))); };
         async Task<int> TextWorker()
         {
             var text = await ocr.RecognizeTextFrameAsync(bitmap, "en-comic", CancellationToken.None,
@@ -695,6 +708,15 @@ while (line := lines.get()) is not None:
             Require(textRequest.RootElement.GetProperty("ownership").GetBoolean(),
                 "AutoStyling must request ownership with text recognition.");
         var delivered = await ocr.InpaintFrameAsync(bitmap, regions, CancellationToken.None);
+        lock (stages)
+        {
+            var paintStages = stages.Where(item => item.Data.GetProperty("kind").GetString() == "inpaint").ToArray();
+            Require(paintStages.Select(item => item.Stage).SequenceEqual(new[] { "enqueued", "dispatched", "inpaint-start", "final", "inpaint-end" })
+                && paintStages.Select(item => item.Data.GetProperty("requestId").GetInt64()).Distinct().Count() == 1
+                && paintStages.Select(item => item.Data.GetProperty("elapsedMs").GetDouble()).SequenceEqual(
+                    paintStages.Select(item => item.Data.GetProperty("elapsedMs").GetDouble()).OrderBy(value => value)),
+                "Inpainting stage events must carry one request identity and monotonic elapsed timestamps.");
+        }
         using (var paintRequest = JsonDocument.Parse(File.ReadAllLines(requests)[^1]))
             Require(!paintRequest.RootElement.TryGetProperty("ownership", out _),
                 "The separate inpainting request must not regenerate styling ownership.");
@@ -743,10 +765,44 @@ while (line := lines.get()) is not None:
             cancellation.Cancel();
             try { await pending; throw new Exception("Canceled inpainting returned a result."); }
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
-            Require(!process.HasExited && !MappingExists(mapping),
-                "Navigation cancellation must release its capture while preserving the worker that honors stop.");
+            Require(!process.HasExited, "Navigation cancellation must preserve the worker that honors stop.");
+            Require(await TextWorker() == firstPid && !MappingExists(mapping),
+                "The next OCR request must drain the canceled capture before receiving its own reply.");
         }
         Require(await TextWorker() == firstPid, "OCR after navigation must use the same warm worker PID.");
+        File.WriteAllText(modeFile, "slow-stop");
+        File.Delete(marker);
+        using (var process = Process.GetProcessById(firstPid))
+        using (var cancellation = new CancellationTokenSource())
+        {
+            _ = process.Handle;
+            var pending = ocr.InpaintFrameAsync(bitmap, regions, cancellation.Token);
+            await Until(() => File.Exists(marker));
+            using var started = JsonDocument.Parse(File.ReadAllText(marker));
+            string mapping = started.RootElement.GetProperty("mapping").GetString()!;
+            cancellation.Cancel();
+            try { await pending.WaitAsync(TimeSpan.FromSeconds(1)); throw new Exception("Canceled inpainting returned a result."); }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+            Require(!process.HasExited && MappingExists(mapping),
+                "Navigation must return before a slow patch stops, retaining its warm worker and owned mapping.");
+            long canceledRequest;
+            lock (stages) canceledRequest = stages.Last(item => item.Stage == "inpaint-start").Data.GetProperty("requestId").GetInt64();
+            var oldTrace = ocr.StageTrace;
+            var nextStages = new List<(string Stage, JsonElement Data)>();
+            ocr.StageTrace = (stage, data) => { lock (nextStages) nextStages.Add((stage, JsonSerializer.SerializeToElement(data))); };
+            using (var nextPage = new CancellationTokenSource(TimeSpan.FromMilliseconds(100)))
+            {
+                try { await ocr.InpaintFrameAsync(bitmap, regions, nextPage.Token); throw new Exception("Canceled drain returned a result."); }
+                catch (OperationCanceledException) when (nextPage.IsCancellationRequested) { }
+            }
+            Require(await TextWorker().WaitAsync(TimeSpan.FromSeconds(5)) == firstPid && !MappingExists(mapping),
+                "A stop slower than the old two-second grace must drain once and keep the worker PID across navigation.");
+            lock (stages) lock (nextStages)
+                Require(stages.Any(item => item.Stage == "inpaint-end" && item.Data.GetProperty("requestId").GetInt64() == canceledRequest)
+                    && nextStages.All(item => item.Data.GetProperty("requestId").GetInt64() != canceledRequest),
+                    "An abandoned reply must retain its captured trace sink instead of reporting against the next page.");
+            ocr.StageTrace = oldTrace;
+        }
         File.WriteAllText(modeFile, "hang");
         File.Delete(marker);
         using (var process = Process.GetProcessById(firstPid))

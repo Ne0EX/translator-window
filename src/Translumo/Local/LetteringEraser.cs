@@ -10,11 +10,96 @@ namespace Translumo.Local;
 // pixels that differ from it (the lettering and its outline) are replaced, and the lettering's own fill and outline colors
 // are read back so the translation can be lettered the same way. Coordinates are capture-local.
 // FlatBackground: original ring pixels support a constant fill or a gentle smooth band, without texture.
-internal sealed record ErasedLettering(Rectangle Bounds, byte[] Patch, Color Fill, Color? Outline, Color Background, bool FlatBackground);
+internal sealed record ErasedLettering(Rectangle Bounds, byte[] Patch, Color Fill, Color? Outline, Color Background, bool FlatBackground)
+{
+    internal byte[]? BackgroundRows { get; init; }
+    internal int PaperNoise { get; init; }
+}
 
 internal static class LetteringEraser
 {
     internal const int MaxPixels = 600_000;
+
+    internal static byte[] RepairResidue(byte[] source, int width, Rectangle lettering,
+        Rectangle patchBounds, byte[] patch, ErasedLettering reference, bool preserveUnchanged,
+        IReadOnlyList<Rectangle> protectedAreas, CancellationToken token)
+    {
+        if (!reference.FlatBackground) return patch;
+        var qualified = Rectangle.Intersect(lettering, reference.Bounds);
+        var area = Rectangle.Intersect(qualified, patchBounds);
+        if (area.Width <= 0 || area.Height <= 0) return patch;
+        token.ThrowIfCancellationRequested();
+        // Follow art beyond the tight OCR box, ignoring only the noise measured on its independently qualified paper.
+        // Exact paper has a zero noise floor, so even a faint crossing line remains protected.
+        var support = reference.Bounds;
+        var boundaryConnected = new bool[checked(support.Width * support.Height)];
+        var pending = new Queue<int>();
+        void Protect(int x, int y)
+        {
+            int index = (y - support.Y) * support.Width + x - support.X;
+            if (boundaryConnected[index]) return;
+            int original = (y * width + x) * 4;
+            int row = (y - support.Y) * 3;
+            int blue = reference.BackgroundRows?[row] ?? reference.Background.B;
+            int green = reference.BackgroundRows?[row + 1] ?? reference.Background.G;
+            int red = reference.BackgroundRows?[row + 2] ?? reference.Background.R;
+            if (Math.Max(Math.Abs(source[original] - blue), Math.Max(Math.Abs(source[original + 1] - green),
+                Math.Abs(source[original + 2] - red))) <= reference.PaperNoise) return;
+            boundaryConnected[index] = true;
+            pending.Enqueue(index);
+        }
+        for (int x = support.Left; x < support.Right; x++)
+        { Protect(x, support.Top); Protect(x, support.Bottom - 1); }
+        for (int y = support.Top; y < support.Bottom; y++)
+        {
+            token.ThrowIfCancellationRequested();
+            Protect(support.Left, y); Protect(support.Right - 1, y);
+        }
+        int visited = 0;
+        while (pending.Count > 0)
+        {
+            if ((visited++ & 255) == 0) token.ThrowIfCancellationRequested();
+            int index = pending.Dequeue();
+            int x = index % support.Width + support.X, y = index / support.Width + support.Y;
+            for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++)
+                if (support.Contains(x + dx, y + dy)) Protect(x + dx, y + dy);
+        }
+        byte[]? repaired = null;
+        for (int y = area.Top; y < area.Bottom; y++)
+        {
+            token.ThrowIfCancellationRequested();
+            for (int x = area.Left; x < area.Right; x++)
+            {
+                if (boundaryConnected[(y - support.Y) * support.Width + x - support.X]) continue;
+                bool protectedPixel = false;
+                foreach (var bounds in protectedAreas) if (bounds.Contains(x, y)) { protectedPixel = true; break; }
+                if (protectedPixel) continue;
+                int original = (y * width + x) * 4;
+                int target = ((y - patchBounds.Y) * patchBounds.Width + x - patchBounds.X) * 4;
+                int expected = ((y - reference.Bounds.Y) * reference.Bounds.Width + x - reference.Bounds.X) * 4;
+                if (patch[target + 3] is not (0 or 255)) continue;
+                bool residual = false, changed = false, matchesSource = true;
+                int sourceContrast = 0;
+                for (int channel = 0; channel < 3; channel++)
+                {
+                    int ground = reference.Patch[expected + channel];
+                    int ink = source[original + channel] - ground;
+                    int clean = (patch[target + 3] == 0 ? source[original + channel] : patch[target + channel]) - ground;
+                    sourceContrast = Math.Max(sourceContrast, Math.Abs(ink));
+                    residual |= clean != 0;
+                    changed |= clean != ink;
+                    // Only an attenuated original colour is residue; unrelated reconstructed detail remains intact.
+                    if (ink == 0 ? clean != 0 : ink * clean < 0 || Math.Abs(clean) > Math.Abs(ink)) matchesSource = false;
+                }
+                // Inpaint protection is transported as unchanged source pixels, so those must remain untouched.
+                // Ring noise cannot distinguish faint artwork from paper; only source ink above it is repairable.
+                if (!residual || !matchesSource || sourceContrast <= reference.PaperNoise || preserveUnchanged && !changed) continue;
+                repaired ??= (byte[])patch.Clone();
+                reference.Patch.AsSpan(expected, 4).CopyTo(repaired.AsSpan(target, 4));
+            }
+        }
+        return repaired ?? patch;
+    }
 
     internal static ErasedLettering? Erase(byte[] pixels, int width, int height, Rectangle text, CancellationToken token)
     {
@@ -147,6 +232,26 @@ internal static class LetteringEraser
             }
             // Small border/outline intrusions may cross the ring; screentone must still fail on its original pixels.
             return rawCount > 0 && supported >= rawCount * .85 ? result : null;
+        }
+
+        int paperNoise = 0;
+        if (flat)
+        {
+            var deviations = new int[256];
+            for (int y = 0; y < h; y++)
+            {
+                token.ThrowIfCancellationRequested();
+                for (int x = 0; x < w; x++)
+                {
+                    if (text.Contains(bounds.Left + x, bounds.Top + y)) continue;
+                    int at = At(bounds.Left + x, bounds.Top + y), bg = (y * w + x) * 3;
+                    deviations[Math.Max(Math.Abs(pixels[at] - background[bg]), Math.Max(Math.Abs(pixels[at + 1] - background[bg + 1]),
+                        Math.Abs(pixels[at + 2] - background[bg + 2]))) ]++;
+                }
+            }
+            // Use the same supporting fraction as the paper qualification, excluding its permitted art intrusions.
+            int needed = (rawCount * (uniform ? 90 : 85) + 99) / 100, supported = deviations[0];
+            while (supported < needed) supported += deviations[++paperNoise];
         }
 
         double Luma(byte b, byte g, byte r) => 0.299 * r + 0.587 * g + 0.114 * b;
@@ -339,7 +444,7 @@ internal static class LetteringEraser
                         whole[i * 4 + c] = (byte)Math.Round(background[i * 3 + c] * t + pixels[at + c] * (1 - t));
                     whole[i * 4 + 3] = 255;
                 }
-            return new(bounds, whole, fill, outline, surround, flat);
+            return new(bounds, whole, fill, outline, surround, flat) { BackgroundRows = ramp, PaperNoise = paperNoise };
         }
 
         // Replace the lettering and a 2-pixel antialias fringe; every other pixel keeps the source.
@@ -407,6 +512,6 @@ internal static class LetteringEraser
                 for (int c = 0; c < 3; c++) patch[i * 4 + c] = covered[i] ? background[i * 3 + c] : pixels[at + c];
                 patch[i * 4 + 3] = 255;
             }
-        return new(bounds, patch, fill, outline, surround, flat);
+        return new(bounds, patch, fill, outline, surround, flat) { BackgroundRows = ramp, PaperNoise = paperNoise };
     }
 }

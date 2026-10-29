@@ -29,7 +29,8 @@ for line in sys.stdin:
                 'configurationIdentity': 'A' * 64, 'promptRevision': 'canonical-passage-v5',
                 'glossaryIdentity': 'vocab-0123abcd', 'finishReason': 'stop',
                 'mangaMode': request['source'].endswith(('-comic', '-vert')),
-                'promptTokens': 40, 'outputTokenLimit': 128, 'contextTokenLimit': 2048})
+                'promptTokens': 40, 'outputTokenLimit': 128, 'contextTokenLimit': 2048,
+                'timing': {'queueMs': 2, 'httpMs': 10, 'promptMs': 3, 'predictedMs': 5, 'attempts': 1}})
         if texts == ['canon-error']:
             print(json.dumps({'error': 'forced canonical failure'}), flush=True)
             continue
@@ -38,14 +39,25 @@ for line in sys.stdin:
         if texts == ['canon-bad-glossary']: proofs[0]['glossaryIdentity'] = 'vocab-0123abcg'
         if texts == ['canon-short-glossary']: proofs[0]['glossaryIdentity'] = 'vocab-123abcd'
         if texts == ['canon-old-glossary']: proofs[0]['glossaryIdentity'] = 'unidic-names-v1+vocab-0123abcd'
+        if texts == ['canon-bad-timing']: proofs[0]['timing']['queueMs'] = -1
+        if texts == ['canon-oversized-timing']: proofs[0]['timing']['httpMs'] = 360_001
+        if texts == ['canon-inconsistent-timing']:
+            proofs[0]['timing'].update(promptMs=180_000, predictedMs=1)
         for index in reversed(range(len(texts))):
             item = {'index': index, 'translation': translations[index], 'canonical': proofs[index]}
             print(json.dumps(item), flush=True)
             if texts == ['canon-duplicate']: print(json.dumps(item), flush=True)
+            if index == len(texts) - 1 and texts[0].startswith('canon-page-'): time.sleep(0.4)
         if texts == ['canon-slow']: time.sleep(0.4)
+        if len(texts) == 1 and texts[0].startswith('canon-cancel-'): time.sleep(0.4)
+        if texts == ['canon-cancel-error']:
+            print(json.dumps({'error': 'forced canceled canonical failure'}), flush=True)
+            continue
+        if texts == ['canon-cancel-bad-proof']: proofs[0]['sourceRevision'] = 'B' * 64
         if texts == ['canon-mismatch']: translations[0] = 'wrong final'
         print(json.dumps({'translations': translations, 'canonical': proofs,
-            'activeConfigurationIdentity': 'A' * 64, 'parallelism': 4}), flush=True)
+            'activeConfigurationIdentity': 'invalid' if texts == ['canon-cancel-bad-active'] else 'A' * 64,
+            'parallelism': 4}), flush=True)
         if texts == ['canon-exit']: break
         continue
     progress = request.get("progress", False)
