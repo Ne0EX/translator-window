@@ -47,7 +47,7 @@ for (shown, scrolls), progressive in product((([2, 10], [6, 12]), ([2], [12]), (
         if progressive:
             chain = (root / command[command.index('-/filter_complex') + 1]).read_text(encoding='utf-8')
             assert f"gte(t,{shown[-1]:.6f})*lt(t,20.000000)" in chain, chain
-            assert 'blend=all_expr=' in chain and '/0.200000' in chain, chain
+            assert f"fade=t=in:st={shown[-1]:.6f}:d=0.200000:alpha=1" in chain, chain
             if len(shown) > 1:
                 assert 'gte(t,2.000000)*lt(t,6.000000)' in chain, chain
         else:
