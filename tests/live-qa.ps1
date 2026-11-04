@@ -41,6 +41,9 @@ if (Test-Path $settings) { Copy-Item $settings $backup -Force }
 $env:DOTNET_ROOT = Join-Path $root ".tools\dotnet"
 $A = [System.Windows.Automation.AutomationElement]
 $Tree = [System.Windows.Automation.TreeScope]
+# A system "Application Error" box steals focus and covers the page, so the read would be contaminated.
+$errorBox = $A::RootElement.FindAll($Tree::Children, [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { "$($_.Current.Name)" -like "*Application Error*" } | Select-Object -First 1
+if ($errorBox) { throw "Close the '$($errorBox.Current.Name)' window before a live read; it would cover the page and take focus." }
 
 function Find-Window([string]$prefix, [int]$processId, [int]$seconds = 60) {
     $deadline = (Get-Date).AddSeconds($seconds)
@@ -132,7 +135,12 @@ try {
         }
     }
     $app = Find-Window "Translumo Local" $appProcess.Id
-    Select-Item (Combo $app "Capture") { param($n) $n -eq "Window" }
+    # The window can appear before its controls are in the UIA tree; wait up to 30 s for them.
+    $capture = $null; $deadline = (Get-Date).AddSeconds(30)
+    while (-not $capture) {
+        try { $capture = Combo $app "Capture" } catch { if ((Get-Date) -gt $deadline) { throw }; Start-Sleep -Milliseconds 500 }
+    }
+    Select-Item $capture { param($n) $n -eq "Window" }
     Start-Sleep -Milliseconds 500
     (Named $app "Refresh").GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
     Start-Sleep -Milliseconds 500

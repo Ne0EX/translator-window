@@ -10,6 +10,7 @@ internal static partial class Program
 {
     private static void CheckGeometryRoleIsolation()
     {
+        CheckHeavyDisplayWeights();
         var control = new Rectangle(40, 40, 213, 43);
         byte[] ControlPixels(bool icon, bool secondLarge)
         {
@@ -161,9 +162,9 @@ internal static partial class Program
                 "A chapter heading with unknown height leaves its display fit unknown without crashing.");
             var wide = overlay.PrepareCaptionStylesAsync(null, regions, targets, unknownFootprint, profile, default).GetAwaiter().GetResult();
             Require(wide.Evidence[0] is { Role: LetteringRole.Title, Footprint: null }
-                && wide.Profiles[0] is { Typeface: "Kanit", Weight: var bold, Match.Fit: "role-default" }
-                && bold == FontWeights.Bold,
-                "An unknown footprint uses the 180x60 OCR box to fit the literal Kanit Bold role default without claiming measured geometry.");
+                && wide.Profiles[0] is { Typeface: "Kanit", Weight: var fallbackWeight, Match.Fit: "role-default" }
+                && fallbackWeight == profile.Weight,
+                "An unknown footprint uses the 180x60 OCR box to fit Kanit at the selected body weight without claiming measured geometry.");
             var tinyRegions = (TextRegion[])regions.Clone();
             tinyRegions[0] = tinyRegions[0] with { Bounds = new Rectangle(20, 20, 12, 12) };
             var tiny = overlay.PrepareCaptionStylesAsync(null, tinyRegions, targets, unknownFootprint, profile, default).GetAwaiter().GetResult();
@@ -236,5 +237,88 @@ internal static partial class Program
             Console.WriteLine("PASS geometry role isolation: independent source geometry, style-invariant placement, rich-title fit abstention and body controls.");
         }
         finally { overlay.Close(); reference.Close(); }
+    }
+
+    private static void CheckHeavyDisplayWeights()
+    {
+        var failures = new System.Collections.Generic.List<string>();
+        foreach (var (serif, title) in new[] { (false, ""), (true, "春夏秋"), (true, "古事記") })
+        {
+            int width = serif ? 600 : 800, height = serif ? 760 : 300;
+            var visual = new DrawingVisual();
+            var ink = serif ? Brushes.White : Brushes.Black;
+            var ground = serif ? new SolidColorBrush(Color.FromRgb(170, 25, 85)) : Brushes.White;
+            var lines = new System.Collections.Generic.List<(string Text, Rect Bounds, bool Vertical)>();
+            Rect Draw(System.Windows.Media.DrawingContext drawing, string content, string family, int weight, double size, Point origin, bool vertical)
+            {
+                var face = new Typeface(new FontFamily(family), FontStyles.Normal, FontWeight.FromOpenTypeWeight(weight), FontStretches.Normal);
+                Require(face.TryGetGlyphTypeface(out var glyph) && glyph.FamilyNames.Values.Contains(family)
+                    && glyph.Weight.ToOpenTypeWeight() == weight, "Weight regressions require the exact Japanese source face.");
+                var group = new GeometryGroup();
+                foreach (var (text, index) in (vertical ? content.Select(character => character.ToString()) : new[] { content }).Select((text, index) => (text, index)))
+                    group.Children.Add(new FormattedText(text, System.Globalization.CultureInfo.GetCultureInfo("ja-JP"),
+                        FlowDirection.LeftToRight, face, size, ink, 1).BuildGeometry(new Point(origin.X, origin.Y + index * size)));
+                drawing.DrawGeometry(ink, null, group);
+                return group.Bounds;
+            }
+            Rect bounds;
+            using (var drawing = visual.RenderOpen())
+            {
+                drawing.DrawRectangle(ground, null, new Rect(0, 0, width, height));
+                if (serif)
+                {
+                    bounds = Draw(drawing, title, "Yu Mincho", 600, 180, new Point(220, 20), true);
+                    bounds.Union(Draw(drawing, "日本文学", "Yu Mincho", 400, 36, new Point(170, 20), true));
+                    lines.Add((title + "日本文学", bounds, true));
+                }
+                else
+                {
+                    var heading = Draw(drawing, "第2話「春夏秋冬」", "Yu Gothic UI", 700, 36, new Point(40, 30), false);
+                    var date = Draw(drawing, "2026年10月31日", "Yu Gothic UI", 400, 16, new Point(40, 85), false);
+                    bounds = heading; bounds.Union(date);
+                    lines.Add(("第2話「春夏秋冬」", heading, false)); lines.Add(("2026年10月31日", date, false));
+                }
+                for (int i = 0; i < 3; i++) Draw(drawing, "本文", "Yu Gothic UI", 400, 20, new Point(40 + i * 160, height - 70), false);
+            }
+            var bitmap = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32); bitmap.Render(visual);
+            var frame = new FormatConvertedBitmap(bitmap, PixelFormats.Bgra32, null, 0); frame.Freeze();
+            bounds.Inflate(6, 6);
+            var box = Rectangle.FromLTRB((int)Math.Floor(bounds.Left), (int)Math.Floor(bounds.Top), (int)Math.Ceiling(bounds.Right), (int)Math.Ceiling(bounds.Bottom));
+            var region = new TextRegion(serif ? title + "日本文学" : "第2話「春夏秋冬」2026年10月31日", box) {
+                Cover = RegionCover.Single(new CoverPart(new Rectangle(0,0,box.Width,box.Height),
+                    Rectangle.Inflate(new Rectangle(0,0,box.Width,box.Height), serif ? 90 : 0, serif ? 90 : 0), new PatchState.NotNeeded())),
+                AccentLines = lines.Select(line => new SourceTextLine(line.Text,
+                    Rectangle.FromLTRB((int)Math.Floor(line.Bounds.Left)-box.Left-3, (int)Math.Floor(line.Bounds.Top)-box.Top-3,
+                        (int)Math.Ceiling(line.Bounds.Right)-box.Left+3, (int)Math.Ceiling(line.Bounds.Bottom)-box.Top+3), line.Vertical)).ToArray() };
+            var regions = new[] { region }.Concat(Enumerable.Range(0,3).Select(i => new TextRegion("本文", new Rectangle(35+i*160,height-75,55,45)))).ToArray();
+            var profile = CaptionStyles.ResolveInstalled(new CaptionStyleOptions(CaptionRole.Auto)) with { AutoStyling = true };
+            var overlay = new SubtitleOverlay { Opacity = 0, ShowActivated = false };
+            try
+            {
+                var evidence = overlay.PrepareStyleEvidenceAsync(frame, regions, true, default).GetAwaiter().GetResult();
+                var prepared = overlay.PrepareCaptionStylesAsync(frame, regions, new[] { "บทใหม่", "คำ", "คำ", "คำ" }, evidence, profile, default).GetAwaiter().GetResult();
+                int analyses = overlay.StyleLineAnalysisCount;
+                var sameFrame = frame.Clone(); sameFrame.Freeze();
+                var sameEvidence = overlay.PrepareStyleEvidenceAsync(sameFrame, regions, true, default).GetAwaiter().GetResult();
+                var repeated = overlay.PrepareCaptionStylesAsync(sameFrame, regions, prepared.Targets, sameEvidence, profile, default).GetAwaiter().GetResult();
+                Require(analyses > 0 && overlay.StyleLineAnalysisCount == analyses
+                    && repeated.Evidence[0]?.StrokeEm == prepared.Evidence[0]?.StrokeEm,
+                    "An identical new capture reuses only pixel-proven line measurements.");
+                var changedPixels = new byte[width * height * 4]; frame.CopyPixels(changedPixels, width * 4, 0);
+                for (int y = box.Y + box.Height / 2; y < box.Y + box.Height / 2 + 4; y++)
+                    for (int x = box.X + box.Width / 2; x < box.X + box.Width / 2 + 4; x++) changedPixels[(y * width + x) * 4] ^= 1;
+                var changedFrame = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, changedPixels, width * 4);
+                changedFrame.Freeze();
+                var changedEvidence = overlay.PrepareStyleEvidenceAsync(changedFrame, regions, true, default).GetAwaiter().GetResult();
+                overlay.PrepareCaptionStylesAsync(changedFrame, regions, prepared.Targets, changedEvidence, profile, default).GetAwaiter().GetResult();
+                Require(overlay.StyleLineAnalysisCount > analyses, "Changed sampled source pixels invalidate cached line evidence.");
+                var actual = prepared.Profiles[0];
+                string name = serif ? "heavy serif title " + title : "bold heading with small date";
+                Console.WriteLine($"Weight regression {name}: {actual.Typeface}/{actual.Weight.ToOpenTypeWeight()}, stroke={prepared.Evidence[0]?.StrokeEm}, reasons={string.Join(',', prepared.Evidence[0]?.UnknownReasons ?? Array.Empty<string>())}");
+                if (actual.Weight.ToOpenTypeWeight() < 700 || serif && actual.Typeface != "Trirong") failures.Add(name);
+            }
+            finally { overlay.Close(); }
+        }
+        Require(failures.Count == 0, "Source-heavy display weights must survive preparation: " + string.Join(", ", failures));
     }
 }

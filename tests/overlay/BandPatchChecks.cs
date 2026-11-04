@@ -57,8 +57,8 @@ internal static partial class Program
             if (original[(y * width + x) * 4] != rebuilt[(y * width + x) * 4])
             { support[y * width + x] = true; labels[(y - bounds.Top) * bounds.Width + x - bounds.Left] = 1; }
         var raw = SourceStyleMeasurements.MeasurePatch(original, rebuilt, width, height, support: support);
-        Require(raw is { PatchEvidence: true, Foreground: var rawFill } && rawFill == pink,
-            "Changed band art independently measures as pink, so this fixture exercises the fill overwrite hazard.");
+        Require(raw is null,
+            "Changed band art matching the surrounding ground must be rejected as lettering fill.");
         var sourceBand = DisplayLettering.MeasureBand(original, width, height, bounds, default, measureGeometry: true);
         Require(sourceBand is { LetterHeight: 40, Ink: var sourceInk, Highlight: var sourceHighlight }
             && sourceInk == yellow && sourceHighlight == highlight,
@@ -79,10 +79,9 @@ internal static partial class Program
         {
             var prepared = overlay.PrepareCaptionStylesAsync(frame, new[] { region }, new[] { "test" },
                 new SourceStyleEvidence?[] { null }, profile, default).GetAwaiter().GetResult();
-            Require(prepared.Evidence[0] is { Role: LetteringRole.Banner, RoleCue: "display-band", PatchEvidence: true,
-                    Foreground: var actualInk, ForegroundGradient: var gradient, Fill: { } fill }
+            Require(prepared.Evidence[0] is { Role: LetteringRole.Banner, RoleCue: "display-band",
+                    Foreground: var actualInk, ForegroundGradient: var gradient }
                 && actualInk == yellow && gradient == (yellow, highlight)
-                && fill.Stops.SequenceEqual(new[] { yellow, highlight }) && fill.AngleDeg == 90
                 && prepared.Profiles[0].Foreground == yellow,
                 "A delivered pink patch cannot overwrite independently sampled yellow band fill or gradient.");
             Console.WriteLine("PASS: delivered pink art preserves independently sampled yellow band gradient.");

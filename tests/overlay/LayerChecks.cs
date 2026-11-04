@@ -118,12 +118,98 @@ internal static partial class Program
             "Reusing cached text effects must replace the old fill suppression, never accumulate hidden layers.");
         CheckRichPadding();
         CheckInlineEmphasisRaster();
+        CheckPaintedTextOwnership();
         CheckBodyDigests(selected);
         var watch = Stopwatch.StartNew();
         for (int index = 0; index < 8; index++) LayerRaster(rich.Paint!);
         watch.Stop();
         Require(watch.Elapsed.TotalMilliseconds <= 250, $"Eight layered captions exceed the 250ms model-free rendering guard: {watch.Elapsed.TotalMilliseconds:F1}ms.");
         Console.WriteLine($"PASS check-layers: round-trip color/outline/glow gates; role/override/equality/padding/gradient checks; eight-caption render={watch.Elapsed.TotalMilliseconds:F1}ms.");
+    }
+
+    private static void CheckPaintedTextOwnership()
+    {
+        const int width = 360, height = 110;
+        var apply = typeof(SubtitleOverlay).GetMethod("ApplyPlacedStyle",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+        int checkedCases = 0;
+        foreach (string firstLine in new[] { "อ่านกับคุณ", "Read with you" })
+        foreach (string newline in new[] { "\n", "\r\n" })
+        foreach (string trailing in new[] { "", " " })
+        foreach (bool inspectContent in new[] { false, true })
+        foreach (var (name, fill, end, outline, accent) in new[] {
+            ("plain", Colors.Black, (Color?)null, (Color?)null, false),
+            ("outlined", Colors.Black, (Color?)null, (Color?)Colors.White, false),
+            ("white-on-dark", Colors.White, (Color?)null, (Color?)Colors.Black, false),
+            ("title", Colors.White, (Color?)null, (Color?)Colors.Magenta, false),
+            ("banner", Colors.Yellow, (Color?)null, (Color?)Colors.DeepPink, false),
+            ("gradient", Colors.Red, (Color?)Colors.Blue, (Color?)null, false),
+            ("accent", Colors.Black, (Color?)null, (Color?)Colors.White, true) })
+        {
+            string value = firstLine + trailing + newline + firstLine;
+            var text = new OutlinedTextBlock {
+                Text = value, FontFamily = ThaiFonts.Family("Leelawadee UI"), FontSize = 24,
+                Width = width, Height = height, Padding = new Thickness(6), Foreground = new SolidColorBrush(fill),
+                TextWrapping = TextWrapping.NoWrap, TextAlignment = TextAlignment.Center,
+                LineHeight = 32, LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
+                Language = XmlLanguage.GetLanguage("th-TH")
+            };
+            var effects = new TextEffectCollection();
+            if (accent) effects.Add(new TextEffect { PositionStart = 0, PositionCount = 2, Foreground = Brushes.DeepPink });
+            text.TextEffects = effects;
+            var border = new Border { Width = width, Height = height, Child = text };
+            border.Measure(new Size(width, height)); border.Arrange(new Rect(0, 0, width, height)); border.UpdateLayout();
+            if (inspectContent) _ = text.ContentStart.GetCharacterRect(System.Windows.Documents.LogicalDirection.Forward);
+            byte[] nativeBefore = RasterLayer(border, width, height);
+            Rect acceptedInk = text.BuildTextGeometry().Bounds;
+            var reference = new CaptionStyleProfile(CaptionRole.Auto, "Leelawadee UI", FontWeights.Normal,
+                fill, CaptionEffect.None, Colors.White);
+            var requested = reference with { Paint = new CaptionPaint(fill, null, end, 90,
+                outline is { } edge ? new Stroke(edge, .05) : null, null, null, null, null) };
+            for (int repaint = 0; repaint < 2; repaint++)
+            {
+                object?[] arguments = { border, text, requested, reference, new Size(width, height), false };
+                apply.Invoke(null, arguments);
+                Require((bool)arguments[5]!, name + " paint must fit the accepted slot.");
+                text.TextEffects = effects.Clone();
+                border.UpdateLayout();
+                byte[] pixels = RasterLayer(border, width, height);
+                var native = new DrawingVisual();
+                using (var context = native.RenderOpen())
+                    if (VisualTreeHelper.GetDrawing(text) is { } drawing) context.DrawDrawing(drawing);
+                byte[] nativePaint = RasterLayer(native, width, height);
+                Require(!Enumerable.Range(0, width * height).Any(index => nativePaint[index * 4 + 3] != 0),
+                    $"Layered {name} must suppress native text pixels, including trailing={trailing.Length}, newline={newline.Length}, content={inspectContent}, repaint={repaint}.");
+                int Colored(Color color) => Enumerable.Range(0, width * height).Count(index => {
+                    int at = index * 4;
+                    return pixels[at + 3] > 240 && Math.Abs(pixels[at] - color.B) < 15
+                        && Math.Abs(pixels[at + 1] - color.G) < 15 && Math.Abs(pixels[at + 2] - color.R) < 15;
+                });
+                if (end is null) Require(Colored(fill) > 20, name + " must retain its visible fill.");
+                else
+                {
+                    int red = 0, blue = 0;
+                    for (int at = 0; at < pixels.Length; at += 4)
+                        if (pixels[at + 3] > 240)
+                        {
+                            if (pixels[at + 2] > pixels[at] + 40) red++;
+                            if (pixels[at] > pixels[at + 2] + 40) blue++;
+                        }
+                    Require(red > 20 && blue > 20, "Layered paint must retain both ends of its gradient.");
+                }
+                if (outline is { } stroke) Require(Colored(stroke) > 20, name + " must retain its outline color.");
+                if (accent) Require(Colored(Colors.DeepPink) > 10, "Layered paint must retain its inline accent.");
+                Require(text.Text == value && text.FontSize == 24 && text.BuildTextGeometry().Bounds == acceptedInk
+                    && text.Width == width && text.Height == height && border.Width == width && border.Height == height,
+                    "Paint ownership must preserve canonical text, font size, glyph geometry, and the accepted slot.");
+                text.ClearPaint();
+                border.UpdateLayout();
+                Require(RasterLayer(border, width, height).SequenceEqual(nativeBefore),
+                    "Clearing layered paint must restore the exact native caption pixels and inline accent.");
+            }
+            checkedCases++;
+        }
+        Console.WriteLine($"PASS: {checkedCases} Thai/Latin LF/CRLF paint controls suppress native glyphs, preserve colors and geometry, and restore after ClearPaint.");
     }
 
     private static void CheckInlineEmphasisRaster()

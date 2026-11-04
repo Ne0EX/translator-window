@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
@@ -91,7 +91,7 @@ internal static class SourceStyleMeasurements
                 Color color = MedianColor(mode.Select(i => colors[i]));
                 if (palette.Any(prior => DeltaE(prior, color) <= 10)) continue;
                 palette.Add(color);
-                var fill = colors.Select(c => DeltaE(c, color) <= 12).ToArray();
+                var fill = colors.Select(c => Within(c, color, 12)).ToArray();
                 var family = new List<(Glyph Glyph, bool Outline)>();
                 foreach (var glyph in Components(fill, sample.Width, sample.Height, token))
                 {
@@ -232,13 +232,104 @@ internal static class SourceStyleMeasurements
     internal static double? MeasureLineWeight(byte[] source, byte[] clean, int width, int height,
         System.Drawing.Rectangle line, bool vertical, out Color? baseInk, CancellationToken token = default, bool[]? excluded = null,
         int characterCount = 0, double? referenceEmPixels = null)
+        => MeasureLineTraits(source, clean, width, height, line, vertical, out baseInk, token, excluded,
+            characterCount, referenceEmPixels)?.NormalizedStroke;
+
+    internal static SourceStyleEvidence? MeasureLineTraits(byte[] source, byte[] clean, int width, int height,
+        System.Drawing.Rectangle line, bool vertical, out Color? baseInk, CancellationToken token = default, bool[]? excluded = null,
+        int characterCount = 0, double? referenceEmPixels = null, Paint? knownFill = null, double? referenceCellPixels = null,
+        bool measureOutlineAbsence = true, bool recoverFragmentedCells = false)
     {
+        var measured = MeasureLineTraitsCore(source, clean, width, height, line, vertical, out baseInk, token, excluded,
+            characterCount, referenceEmPixels, knownFill, referenceCellPixels, measureOutlineAbsence, recoverFragmentedCells, false, false);
+        if (referenceEmPixels is not null || measured?.StrokeEm is not null
+            || measured?.LineRidgeRatios is { } ratios && ThaiFaceMatcher.LineRidgeWeight(ratios) is not null) return measured;
+        if (measured?.UnknownReasons?.Any(reason => reason is "weight:resolution" or "weight:unstable" or "patch-line:cells" or "patch-line:components") != true)
+            return measured;
+        foreach (bool enclosed in new[] { false, true })
+        {
+            if (enclosed && knownFill is not null) break;
+            var recovered = MeasureLineTraitsCore(source, clean, width, height, line, vertical, out _, token, excluded,
+                characterCount, referenceEmPixels, knownFill, referenceCellPixels, false, recoverFragmentedCells, true, enclosed);
+            if (recovered?.StrokeEm is not { } stroke) continue;
+            return measured! with { StrokeEm = stroke, Contrast = recovered.Contrast, LetterHeight = recovered.LetterHeight,
+                WeightClass = ThaiFonts.ClassifyWeight(stroke),
+                WeightSource = enclosed ? "patch-enclosed" : "patch-coverage",
+                UnknownReasons = measured.UnknownReasons!.Where(reason => !reason.StartsWith("weight:", StringComparison.Ordinal)
+                    && reason is not ("patch-line:cells" or "patch-line:components")).ToArray() };
+        }
+        return measured;
+    }
+
+    internal static SourceStyleEvidence? MeasureBodyTraits(byte[] source, byte[] clean, int width, int height,
+        System.Drawing.Rectangle bounds, bool vertical, CancellationToken token, bool[] excluded)
+    {
+        long area = (long)width * height;
+        if (width < 3 || height < 3 || area > SourceStyleCache.MaxRegionPixels || source.LongLength != area * 4
+            || clean.LongLength != source.LongLength || excluded.LongLength != area || bounds.Width < 3 || bounds.Height < 3
+            || !new System.Drawing.Rectangle(0, 0, width, height).Contains(bounds)) return null;
+        // Whitespace separates text columns and furigana before character pitch is measured.
+        int cross = vertical ? bounds.Width : bounds.Height;
+        var occupied = new bool[cross];
+        for (int y = bounds.Top; y < bounds.Bottom; y++)
+        {
+            token.ThrowIfCancellationRequested();
+            for (int x = bounds.Left; x < bounds.Right; x++)
+            {
+                int i = y * width + x;
+                int at = i * 4;
+                if (source[at] == clean[at] && source[at + 1] == clean[at + 1] && source[at + 2] == clean[at + 2]) continue;
+                if (!excluded[i] && Separated(At(source, i), At(clean, i), 20))
+                    occupied[vertical ? x - bounds.Left : y - bounds.Top] = true;
+            }
+        }
+        var strips = new List<(int Start, int End)>();
+        for (int i = 0; i < cross; i++)
+        {
+            if (!occupied[i]) continue;
+            int start = i;
+            while (i + 1 < cross && (occupied[i + 1] || i + 2 < cross && occupied[i + 2])) i++;
+            strips.Add((start, i + 1));
+        }
+        if (strips.Count == 0) return null;
+        int largest = strips.Max(strip => strip.End - strip.Start);
+        var measured = new List<SourceStyleEvidence>();
+        foreach (var strip in strips.Where(strip => strip.End - strip.Start >= largest * .5))
+        {
+            var line = vertical ? new System.Drawing.Rectangle(bounds.Left + strip.Start, bounds.Top, strip.End - strip.Start, bounds.Height)
+                : new System.Drawing.Rectangle(bounds.Left, bounds.Top + strip.Start, bounds.Width, strip.End - strip.Start);
+            double cell = strip.End - strip.Start;
+            int count = Math.Max(3, (int)Math.Ceiling((vertical ? line.Height : line.Width) / cell));
+            // Body has no display-role cue: unresolved opaque cores must not promote ordinary small dialogue.
+            var core = MeasureLineTraitsCore(source, clean, width, height, line, vertical, out _, token, excluded,
+                count, null, null, cell, false, true, false, false);
+            if (core is null || core.UnknownReasons?.Any(reason => reason == "weight:resolution"
+                || reason.StartsWith("patch-line:", StringComparison.Ordinal)) == true) return null;
+            var traits = MeasureLineTraitsCore(source, clean, width, height, line, vertical, out _, token, excluded,
+                count, null, null, cell, true, true, true, false);
+            if (traits?.StrokeEm is null) return null;
+            measured.Add(traits);
+        }
+        if (measured.Count == 0 || measured.Any(item => ThaiFonts.ClassifyWeight(item.StrokeEm!.Value) != ThaiFonts.ClassifyWeight(measured[0].StrokeEm!.Value))) return null;
+        return new SourceStyleEvidence(StrokeEm: Median(measured.Select(item => item.StrokeEm!.Value)),
+            Contrast: measured.All(item => item.Contrast is not null) ? Median(measured.Select(item => item.Contrast!.Value)) : null,
+            Foreground: measured.All(item => item.Foreground is { } color && DeltaE(color, measured[0].Foreground!.Value) <= 10) ? measured[0].Foreground : null,
+            Outlines: measured.All(item => item.Outlines is { Length: 0 }) ? Array.Empty<Stroke>() : null,
+            WeightSource: "patch-body");
+    }
+
+    private static SourceStyleEvidence? MeasureLineTraitsCore(byte[] source, byte[] clean, int width, int height,
+        System.Drawing.Rectangle line, bool vertical, out Color? baseInk, CancellationToken token, bool[]? excluded,
+        int characterCount, double? referenceEmPixels, Paint? knownFill, double? referenceCellPixels,
+        bool measureOutlineAbsence, bool recoverFragmentedCells, bool recoverEdges, bool enclosedInk)
+    {
+        static SourceStyleEvidence Unknown(string reason) => new(UnknownReasons: new[] { "patch-line:" + reason });
         baseInk = null;
         long area = (long)width * height;
         if (width < 3 || height < 3 || area > SourceStyleCache.MaxRegionPixels || source.LongLength != area * 4
             || clean.LongLength != area * 4 || excluded is not null && excluded.LongLength != area
             || line.Width < 3 || line.Height < 3
-            || !(new System.Drawing.Rectangle(0, 0, width, height)).Contains(line)) return null;
+            || !(new System.Drawing.Rectangle(0, 0, width, height)).Contains(line)) return Unknown("dimensions");
         var candidates = new List<int>();
         var inkCandidates = new List<int>();
         bool unusableBoundary = false;
@@ -252,34 +343,72 @@ internal static class SourceStyleMeasurements
                 bool boundary = x == 0 || y == 0 || x == width - 1 || y == height - 1;
                 if (source[i * 4 + 3] != 255 || clean[i * 4 + 3] != 255)
                 {
-                    if (!boundary) return null;
+                    if (!boundary) return Unknown("nonopaque");
                     unusableBoundary = true;
                     continue;
                 }
+                int offset = i * 4;
+                if (source[offset] == clean[offset] && source[offset + 1] == clean[offset + 1] && source[offset + 2] == clean[offset + 2]) continue;
                 Color color = At(source, i);
-                if (DeltaE(color, At(clean, i)) >= 20)
+                if (Separated(color, At(clean, i), 20))
                 {
                     candidates.Add(i);
                     if (!boundary) inkCandidates.Add(i);
                 }
             }
         }
-        if (inkCandidates.Count < 30 || inkCandidates.Count > line.Width * line.Height * .5) return null;
+        if (inkCandidates.Count < 30 || referenceCellPixels is null && knownFill is null && inkCandidates.Count > line.Width * line.Height * .5) return Unknown("changed-support");
         var changedInk = new bool[(int)area];
         foreach (int i in candidates) changedInk[i] = true;
-        var innerInk = InkInner(source, changedInk, width)?.Fill;
-        var mode = inkCandidates.Where(i => innerInk is null || innerInk[i])
+        var innerInk = InkInner(source, changedInk, width, requireCore: referenceCellPixels is not null)?.Fill;
+        var mode = inkCandidates.Where(i => knownFill is { } paint
+                ? paint.Stops.Any(color => Within(At(source, i), color, 12)) : innerInk is null || innerInk[i])
             .GroupBy(i => { var c = At(source, i); return (c.R >> 4, c.G >> 4, c.B >> 4); })
             .OrderByDescending(group => group.Count()).FirstOrDefault();
-        if (mode is null || mode.Count() < 20) return null;
+        if (mode is null || mode.Count() < 20) return Unknown("fill-mode");
         Color ink = MedianColor(mode.Select(i => At(source, i)));
+        Color? edgeGround = null;
+        if (recoverEdges)
+        {
+            var other = Enumerable.Range(line.Top, line.Height).SelectMany(y => Enumerable.Range(line.Left, line.Width).Select(x => y * width + x))
+                .Where(i => excluded?[i] != true && !Within(At(source, i), ink, 12)).Select(i => At(source, i)).ToArray();
+            if (other.Length < 30) return Unknown("edge-ground");
+            edgeGround = MedianColor(other);
+            ink = inkCandidates.GroupBy(i => { var c = At(source, i); return (c.R >> 4, c.G >> 4, c.B >> 4); })
+                .Where(group => group.Count() >= 20).Select(group => MedianColor(group.Select(i => At(source, i))))
+                .OrderByDescending(color => DeltaE(color, edgeGround.Value)).First();
+            if (DeltaE(ink, edgeGround.Value) < 20) return Unknown("edge-contrast");
+            if (enclosedInk) { var outer = ink; ink = edgeGround.Value; edgeGround = outer; }
+        }
         baseInk = ink;
         var mask = new bool[(int)area];
         // Resolve whole source-color components before applying the OCR/support bounds.
+        var palette = new Dictionary<int, bool>();
         for (int i = 0; i < area; i++)
-            mask[i] = source[i * 4 + 3] == 255 && DeltaE(At(source, i), ink) <= 12;
-        if (unusableBoundary || characterCount < 2 || characterCount > 128) return null;
-        double cell = (vertical ? line.Height : line.Width) / (double)characterCount;
+        {
+            int offset = i * 4;
+            if (source[offset + 3] != 255) continue;
+            int rgb = source[offset] | source[offset + 1] << 8 | source[offset + 2] << 16;
+            if (!palette.TryGetValue(rgb, out bool matches))
+            {
+                Color color = At(source, i);
+                matches = Within(color, ink, 12);
+                if (edgeGround is { } ground)
+                {
+                    double dr = ink.R - ground.R, dg = ink.G - ground.G, db = ink.B - ground.B;
+                    double alpha = Math.Clamp(((color.R - ground.R) * dr + (color.G - ground.G) * dg + (color.B - ground.B) * db)
+                        / (dr * dr + dg * dg + db * db), 0, 1);
+                    var blend = Color.FromRgb((byte)Math.Round(ground.R + alpha * dr), (byte)Math.Round(ground.G + alpha * dg), (byte)Math.Round(ground.B + alpha * db));
+                    // The half-coverage contour includes antialiasing without treating a nearby art colour as ink.
+                    matches = alpha >= .5 && Within(color, blend, 12);
+                }
+                palette[rgb] = matches;
+            }
+            mask[i] = matches;
+        }
+        if (unusableBoundary || characterCount < 2 || characterCount > 128) return Unknown("line-evidence");
+        double cell = referenceCellPixels is > 0 && double.IsFinite(referenceCellPixels.Value)
+            ? referenceCellPixels.Value : (vertical ? line.Height : line.Width) / (double)characterCount;
         var components = Components(mask, width, height, token).Where(component =>
         {
             var bounds = component.Bounds;
@@ -290,7 +419,13 @@ internal static class SourceStyleMeasurements
                 || component.Pixels.Any(i => excluded?[i] == true || clean[i * 4 + 3] != 255)) return false;
             var core = component.Pixels.Where(i => mask[i - 1] && mask[i + 1]
                 && mask[i - width] && mask[i + width]).ToArray();
-            return core.Length > 0 && core.Count(i => DeltaE(At(source, i), At(clean, i)) >= 20) >= core.Length * .9;
+            if (enclosedInk)
+            {
+                var edge = component.Pixels.Where(i => Neighbors.Any(offset => !mask[i + offset.Y * width + offset.X])).ToArray();
+                return core.Length > 0 && edge.Length > 0 && edge.Count(i => Neighbors.Any(offset =>
+                    changedInk[i + offset.Y * width + offset.X])) >= edge.Length * .9;
+            }
+            return core.Length > 0 && core.Count(i => Separated(At(source, i), At(clean, i), 20)) >= core.Length * .9;
         }).ToArray();
         // Tall narrow strokes need a turn across the line axis to establish a glyph, not a rail.
         if (components.Any(component => (vertical ? component.Bounds.Width : component.Bounds.Height) > cell * 1.5))
@@ -310,20 +445,46 @@ internal static class SourceStyleMeasurements
                 return false;
             }).ToArray();
         }
-        if (components.Length < 3) return null;
+        if (components.Length < 3) return Unknown("components");
+        if (referenceCellPixels is not null)
+        {
+            // Detached Mincho strokes belong to their character cell, not a lighter font or a subtitle.
+            var pieces = components;
+            double Along(Glyph glyph) => vertical ? glyph.Bounds.Top + glyph.Bounds.Height / 2 : glyph.Bounds.Left + glyph.Bounds.Width / 2;
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                var cells = new List<List<Glyph>>();
+                foreach (var component in pieces.OrderBy(Along))
+                {
+                    // Recover failed grouping without letting tiny detached strokes drag a complete character's centre.
+                    double center = cells.Count == 0 ? 0 : attempt == 0 ? cells[^1].Average(Along)
+                        : cells[^1].Sum(g => Along(g) * g.Pixels.Length) / cells[^1].Sum(g => g.Pixels.Length);
+                    if (cells.Count == 0 || Along(component) - center > .6 * cell) cells.Add(new List<Glyph>());
+                    cells[^1].Add(component);
+                }
+                components = cells.Select((group, id) => {
+                    var indices = group.SelectMany(glyph => glyph.Pixels).ToArray();
+                    return new Glyph(id, indices, Bounds(indices, width));
+                }).ToArray();
+                if (!recoverFragmentedCells) break;
+                int largestCell = components.Max(component => component.Pixels.Length);
+                if (components.Count(component => component.Pixels.Length >= largestCell / 5d) >= 3) break;
+            }
+        }
         int largest = components.Max(component => component.Pixels.Length);
         var lettering = components.Where(component => component.Pixels.Length >= largest / 5d).ToArray();
-        if (lettering.Length < 3) return null;
+        if (lettering.Length < 3) return Unknown("cells");
         Array.Clear(mask);
         foreach (var component in lettering)
             foreach (int index in component.Pixels) mask[index] = true;
+        if (referenceCellPixels is not null && mask.Count(value => value) > line.Width * line.Height * .5) return Unknown("support-area");
         var distance = Distance(mask, width, height, token);
         var skeleton = Thin(mask, width, height, token);
         var widths = RidgeWidths(distance, skeleton, width, height);
-        if (widths.Length < 30) return null;
+        if (widths.Length < 30) return Unknown("skeleton-count");
         double strokeWidth = Median(widths);
         // One- and two-pixel strokes are too quantized to classify reliably.
-        if (strokeWidth <= 2) return null;
+        bool unresolvedStroke = strokeWidth <= 2;
         var low = Enumerable.Repeat(int.MaxValue, characterCount).ToArray();
         var high = Enumerable.Repeat(int.MinValue, characterCount).ToArray();
         foreach (var component in lettering) foreach (int i in component.Pixels)
@@ -337,33 +498,85 @@ internal static class SourceStyleMeasurements
         }
         var heights = Enumerable.Range(0, characterCount).Where(i => high[i] >= low[i])
             .Select(i => high[i] - low[i] + 1).OrderBy(value => value).ToArray();
-        if (heights.Length < Math.Max(3, characterCount / 2)) return null;
+        if (heights.Length < Math.Max(3, characterCount / 2)) return Unknown("cell-count");
         // Mixed full-height ideographs and shorter kana share the same font scale.
         double letterHeight = heights[^1];
-        if (letterHeight < 8 || letterHeight > Median(heights.Select(value => (double)value)) * 2) return null;
-        if (referenceEmPixels is { } em && (!double.IsFinite(em) || em <= 0)) return null;
+        if (letterHeight < 8 || letterHeight > Median(heights.Select(value => (double)value)) * 2) return Unknown("letter-height");
+        if (referenceEmPixels is { } em && (!double.IsFinite(em) || em <= 0)) return Unknown("em");
         double ratio = strokeWidth / (referenceEmPixels ?? letterHeight);
         // Calibration supplies the actual rendered em and cannot depend on the classifier being calibrated.
-        if (referenceEmPixels.HasValue) return ratio;
+        if (referenceEmPixels.HasValue) return new SourceStyleEvidence(NormalizedStroke: unresolvedStroke ? null : ratio);
+        var horizontalWidths = new List<double>(); var verticalWidths = new List<double>();
+        Span<int> adjacentRidges = stackalloc int[8];
+        for (int i = width + 1; i < mask.Length - width - 1; i++)
+        {
+            if (!skeleton[i] || SkeletonNeighbors(i, skeleton, width, adjacentRidges) != 2) continue;
+            int dx = Math.Abs(adjacentRidges[0] % width - adjacentRidges[1] % width);
+            int dy = Math.Abs(adjacentRidges[0] / width - adjacentRidges[1] / width);
+            if (dx > dy) horizontalWidths.Add(RidgeWidth(i, distance, width));
+            if (dy > dx) verticalWidths.Add(RidgeWidth(i, distance, width));
+        }
+        // Directional medians reject intersections and antialiased tips that mimic serif contrast.
+        double? contrast = null;
+        bool resolvedStems = false;
+        if (horizontalWidths.Count >= 30 && verticalWidths.Count >= 30)
+        {
+            double horizontal = Median(horizontalWidths), upright = Median(verticalWidths);
+            contrast = Math.Max(horizontal, upright) / Math.Max(2, Math.Min(horizontal, upright));
+            // Both widths carry one-pixel raster uncertainty; their separation must exceed that combined error.
+            resolvedStems = Math.Abs(horizontal - upright) > 2;
+        }
+        var reasons = new List<string>();
+        if (unresolvedStroke && !resolvedStems) reasons.Add("weight:resolution");
+        var labels = mask.Select(value => value ? (byte)1 : (byte)0).ToArray();
+        // Serif hairlines may be quantized while the independently sampled stems still resolve weight.
+        double? strokeEm = unresolvedStroke && !resolvedStems ? null : MeasureStrokeEm(source, labels, mask, distance, skeleton, lettering, width, height,
+            1, vertical, 0, letterHeight, token, reasons, reference: enclosedInk ? edgeGround : null,
+            clean: enclosedInk ? null : clean, resolvedStems: resolvedStems, recoverRidges: recoverEdges);
+        bool absentOutline = false;
+        if (measureOutlineAbsence)
+        {
+            var outside = Distance(mask.Select(value => !value).ToArray(), width, height, token);
+            var ring = Enumerable.Range(0, mask.Length).Where(i => outside[i] >= 2 && outside[i] <= 3 && excluded?[i] != true).ToArray();
+            absentOutline = ring.Length >= 64 && ring.Count(i => DeltaE(At(source, i), At(clean, i)) < 3) >= ring.Length * .9;
+            if (!absentOutline && ring.Length >= 64)
+            {
+                // Reconstruction may shift ground colour; a halo joined to paper still differs from the cleaned ground beneath it.
+                var ground = new bool[mask.Length];
+                var modes = ring.GroupBy(i => { var color = At(source, i); return (color.R >> 4, color.G >> 4, color.B >> 4); })
+                    .OrderByDescending(group => group.Count()).Take(5);
+                foreach (var ringMode in modes)
+                {
+                    Color color = MedianColor(ringMode.Select(i => At(source, i)));
+                    if (DeltaE(color, ink) < 20) continue;
+                    var plane = Enumerable.Range(0, mask.Length).Select(i => !mask[i] && Within(At(source, i), color, 12)).ToArray();
+                    foreach (var component in Components(plane, width, height, token))
+                        if (component.Bounds.Left == 0 || component.Bounds.Top == 0 || component.Bounds.Right == width || component.Bounds.Bottom == height)
+                        {
+                            Color cleanedGround = MedianColor(component.Pixels.Select(i => At(clean, i)));
+                            foreach (int i in component.Pixels) ground[i] = Within(At(clean, i), cleanedGround, 12);
+                        }
+                }
+                absentOutline = ring.Count(i => ground[i] || DeltaE(At(source, i), At(clean, i)) < 3) >= ring.Length * .9;
+            }
+        }
+        var traits = new SourceStyleEvidence(Foreground: ink, Fill: new Paint(new[] { ink }, 0),
+            Outlines: absentOutline ? Array.Empty<Stroke>() : null, NormalizedStroke: unresolvedStroke ? null : ratio, Contrast: contrast,
+            // The continuous patch measurement is not the calibration raster used by the categorical bins.
+            StrokeEm: strokeEm, LetterHeight: letterHeight,
+            WeightSource: strokeEm is not null ? "patch-ink" : unresolvedStroke ? null : "patch-line-ridge",
+            LineRidgeRatios: new double?[] { unresolvedStroke ? null : ratio },
+            UnknownReasons: reasons.ToArray());
         // Qualified horizontal and vertical strokes must agree; <=2px strokes remain quantized.
         var selected = ThaiFaceMatcher.LineRidgeWeight(new[] { (double?)ratio });
         if (selected is not null)
         {
-            var horizontal = new List<double>(); var upright = new List<double>();
-            Span<int> neighbors = stackalloc int[8];
-            for (int i = width + 1; i < mask.Length - width - 1; i++)
-            {
-                if (!skeleton[i] || SkeletonNeighbors(i, skeleton, width, neighbors) != 2) continue;
-                int dx = Math.Abs(neighbors[0] % width - neighbors[1] % width);
-                int dy = Math.Abs(neighbors[0] / width - neighbors[1] / width);
-                if (dx > dy) horizontal.Add(RidgeWidth(i, distance, width));
-                if (dy > dx) upright.Add(RidgeWidth(i, distance, width));
-            }
-            foreach (var population in new[] { horizontal, upright })
+            foreach (var population in new[] { horizontalWidths, verticalWidths })
                 if (population.Count >= 30 && Median(population) > 2 && ThaiFaceMatcher.LineRidgeWeight(new[] { (double?)(Median(population) / letterHeight) }) != selected)
-                    return null;
+                    return traits with { NormalizedStroke = null, LineRidgeRatios = null,
+                        WeightSource = strokeEm is not null ? "patch-ink" : null };
         }
-        return ratio;
+        return traits;
     }
 
     internal static SourceStyleEvidence? MeasurePatch(byte[] source, byte[] clean, int width, int height,
@@ -406,6 +619,8 @@ internal static class SourceStyleMeasurements
             { discarded[i] = changed[i] || excluded?[i] == true; changed[i] = false; }
             else supported[i] = true;
         }
+        if (excluded is not null) for (int i = 0; i < area; i++)
+            if (excluded[i]) { discarded[i] = true; changed[i] = false; }
         foreach (var component in Components(changed, width, height, token))
         {
             if (component.Bounds.Left != 0 && component.Bounds.Top != 0
@@ -432,8 +647,8 @@ internal static class SourceStyleMeasurements
         for (int i = 0; i < area; i++) if (changed[i])
         {
             Color color = At(source, i);
-            if (DeltaE(color, fill) <= 15) labels[i] = 1;
-            else if (outline is { } outer && DeltaE(color, outer) <= 15) labels[i] = 2;
+            if (Within(color, fill, 15)) labels[i] = 1;
+            else if (outline is { } outer && Within(color, outer, 15)) labels[i] = 2;
             else labels[i] = 4;
         }
         var near = Distance(changed.Select(value => !value).ToArray(), width, height, token);
@@ -443,6 +658,25 @@ internal static class SourceStyleMeasurements
                 && difference[i] >= 3 && near[i] <= 8) labels[i] = 4;
         var measured = Measure(source, width, height, labels, stride, vertical, rotation, token, clean: clean);
         if (measured.Fill is null || measured.LetterHeight is null) return null;
+        foreach (var color in measured.Fill.Stops)
+        {
+            var sourceColour = Enumerable.Range(0, (int)area).Select(i => Within(At(source, i), color, 15)).ToArray();
+            int claimed = Enumerable.Range(0, (int)area).Count(i => changed[i] && sourceColour[i]);
+            int exterior = Components(sourceColour, width, height, token)
+                .Where(component => component.Bounds.Left == 0 || component.Bounds.Top == 0
+                    || component.Bounds.Right == width || component.Bounds.Bottom == height)
+                .Sum(component => component.Pixels.Count(i => changed[i]));
+            // A colour connected to the crop exterior belongs to surrounding art, not contained lettering.
+            if (claimed > 0 && exterior > claimed / 2) return null;
+        }
+        var ring = Enumerable.Range(0, (int)area).Where(i => !changed[i] && !discarded[i] && near[i] >= 3 && near[i] <= 6).ToArray();
+        if (ring.Length >= 24 && measured.Fill is { } paint)
+        {
+            var ground = MedianColor(ring.Select(i => At(source, i)));
+            if (paint.Stops.Any(color => DeltaE(color, ground) < 20
+                || ring.Count(i => DeltaE(At(source, i), color) < 20) > ring.Length * .1))
+                return null;
+        }
         return measured with { WeightSource = measured.StrokeEm is null ? null : "patch-core", PatchEvidence = true };
     }
 
@@ -552,7 +786,7 @@ internal static class SourceStyleMeasurements
     }
 
     private static double? MeasureStrokeEm(byte[] pixels, byte[] labels, bool[] fill, double[] distance, bool[] skeleton,
-        Glyph[] glyphs, int width, int height, int stride, bool vertical, double rotation, double letterHeight, CancellationToken token, List<string> reasons, Color? reference = null, byte[]? clean = null, bool lineCore = false)
+        Glyph[] glyphs, int width, int height, int stride, bool vertical, double rotation, double letterHeight, CancellationToken token, List<string> reasons, Color? reference = null, byte[]? clean = null, bool lineCore = false, bool resolvedStems = false, bool recoverRidges = false)
     {
         token.ThrowIfCancellationRequested();
         double angle = rotation * Math.PI / 180, cosine = Math.Cos(angle), sine = Math.Sin(angle);
@@ -629,27 +863,41 @@ internal static class SourceStyleMeasurements
             .Where(i => skeleton[i] && distance[i] > 0 && SkeletonNeighbors(i, skeleton, width) == 2
                 && (linePixels is null || linePixels.Contains(i)))
             .Select(i => RidgeWidth(i, distance, width)).ToArray();
-        if (ridges.Length > 0 && Median(ridges) <= 2) { reasons.Add("weight:resolution"); return null; }
+        if (!resolvedStems && ridges.Length > 0 && Median(ridges) <= 2) { reasons.Add("weight:resolution"); return null; }
         var corePixels = Enumerable.Range(0, labels.Length).Where(i => fill[i] && distance[i] >= 1.5 && (linePixels is null || linePixels.Contains(i))).ToArray();
         if (corePixels.Length == 0) corePixels = Enumerable.Range(0, labels.Length).Where(i => fill[i] && (linePixels is null || linePixels.Contains(i))).ToArray();
         double core = Median(corePixels.Select(Difference));
         if (core < 1) { reasons.Add("weight:contrast"); return null; }
         double[] areas = new double[2]; int[] lengths = new int[2];
+        var stems = new[] { new List<double>(), new List<double>() };
         for (int c = 0; c < cells.Count; c++) foreach (var glyph in cells[c]) foreach (int i in glyph.Pixels)
         {
             if (!fill[i]) continue;
             areas[c % 2] += Math.Clamp(Difference(i) / core, 0, 1);
-            if (skeleton[i] && SkeletonNeighbors(i, skeleton, width) == 2) lengths[c % 2]++;
+            if (skeleton[i] && SkeletonNeighbors(i, skeleton, width) == 2)
+            {
+                lengths[c % 2]++;
+                if ((resolvedStems || recoverRidges) && RidgeWidth(i, distance, width) is > 2 and var stem) stems[c % 2].Add(stem);
+            }
         }
         if (lengths[0] + lengths[1] < 100 || lengths[0] == 0 || lengths[1] == 0)
         { reasons.Add("weight:skeleton-count"); return null; }
         double a = areas[0] / lengths[0], b = areas[1] / lengths[1], stroke = (areas[0] + areas[1]) / (lengths[0] + lengths[1]);
-        if (Math.Abs(a - b) / Math.Max(a, b) > .2) { reasons.Add("weight:unstable"); return null; }
+        if (Math.Abs(a - b) / Math.Max(a, b) > .2)
+        {
+            // Different kanji have different hairline density; agreeing resolved stems still establish one weight.
+            bool sameHeavyClass = recoverRidges && Math.Min(a, b) > 2
+                && ThaiFonts.ClassifyWeight(a / em) is WeightClass.Bold or WeightClass.Black
+                && ThaiFonts.ClassifyWeight(a / em) == ThaiFonts.ClassifyWeight(b / em);
+            if (!sameHeavyClass && (!(resolvedStems || recoverRidges) || stems.Any(group => group.Count < 30)
+                || Math.Abs(Median(stems[0]) - Median(stems[1])) / Math.Max(Median(stems[0]), Median(stems[1])) > .2))
+            { reasons.Add("weight:unstable"); return null; }
+        }
         if (stride > 1 && stroke < 1.5) { reasons.Add("weight:sample-stride"); return null; }
         return stroke / em;
     }
 
-    private static (bool[] Fill, Color Outer)? InkInner(byte[] pixels, bool[] fill, int width)
+    private static (bool[] Fill, Color Outer)? InkInner(byte[] pixels, bool[] fill, int width, bool requireCore = false)
     {
         var histogram = new Dictionary<int, int>();
         for (int i = 0; i < fill.Length; i++) if (fill[i])
@@ -683,6 +931,9 @@ internal static class SourceStyleMeasurements
             if (boundary > 0 && enclosed >= boundary * .9)
             {
                 var inner = Enumerable.Range(0, fill.Length).Select(i => fill[i] && group[i] == (candidate == 0)).ToArray();
+                // Antialias shades can be enclosed too; a real fill needs the existing 64-pixel core proof.
+                if (requireCore && Enumerable.Range(width + 1, fill.Length - 2 * width - 2).Count(i => inner[i]
+                    && Neighbors.All(offset => inner[i + offset.Y * width + offset.X])) < 64) continue;
                 var outer = Enumerable.Range(0, fill.Length).Where(i => fill[i] && !inner[i]).Select(i => At(pixels, i));
                 return (inner, MedianColor(outer));
             }
@@ -1404,6 +1655,8 @@ internal static class SourceStyleMeasurements
     private static bool[] Thin(bool[] mask, int width, int height, CancellationToken token)
     {
         var skeleton = (bool[])mask.Clone(); var remove = new List<int>(); bool changed;
+        var active = Enumerable.Range(width + 1, Math.Max(0, (height - 2) * width - 2))
+            .Where(i => mask[i] && i % width > 0 && i % width < width - 1).ToList();
         Span<bool> p = stackalloc bool[8];
         do
         {
@@ -1411,9 +1664,8 @@ internal static class SourceStyleMeasurements
             for (int pass = 0; pass < 2; pass++)
             {
                 remove.Clear();
-                for (int y = 1; y < height - 1; y++) for (int x = 1; x < width - 1; x++)
+                foreach (int i in active)
                 {
-                    int i = y * width + x;
                     if (!skeleton[i]) continue;
                     p[0] = skeleton[i - width]; p[1] = skeleton[i - width + 1]; p[2] = skeleton[i + 1]; p[3] = skeleton[i + width + 1];
                     p[4] = skeleton[i + width]; p[5] = skeleton[i + width - 1]; p[6] = skeleton[i - 1]; p[7] = skeleton[i - width - 1];
@@ -1427,6 +1679,8 @@ internal static class SourceStyleMeasurements
                 foreach (int i in remove) skeleton[i] = false;
                 changed |= remove.Count > 0;
             }
+            // Thinning only removes ink; blank pixels can never become candidates in a later pass.
+            active.RemoveAll(i => !skeleton[i]);
         } while (changed);
         return skeleton;
     }
@@ -1464,7 +1718,21 @@ internal static class SourceStyleMeasurements
         return 2 * (radius + correction);
     }
 
-    internal static double DeltaE(Color first, Color second) => DeltaE(Lab(first), Lab(second));
+    [ThreadStatic] private static (ulong Key, double Value)[]? colorDistances;
+
+    internal static double DeltaE(Color first, Color second)
+    {
+        uint a = (uint)(first.R << 16 | first.G << 8 | first.B), b = (uint)(second.R << 16 | second.G << 8 | second.B);
+        if (a == b) return 0;
+        // Exact bounded memoization avoids repeating CIEDE2000 for flat ink and ground colours.
+        ulong key = ((ulong)a << 24) | b;
+        var cache = colorDistances ??= new (ulong, double)[4096];
+        ref var entry = ref cache[(int)((key ^ (key >> 12) ^ (key >> 24) ^ (key >> 36)) & 4095)];
+        if (entry.Key == key) return entry.Value;
+        double value = DeltaE(Lab(first), Lab(second));
+        entry = (key, value);
+        return value;
+    }
 
     internal static double DeltaE((double L, double A, double B) first, (double L, double A, double B) second)
     {
@@ -1487,15 +1755,43 @@ internal static class SourceStyleMeasurements
         static double Cos(double degrees) => Math.Cos(degrees * Math.PI / 180);
     }
 
+    internal static bool Within(Color first, Color second, double limit)
+    {
+        if (first.R == second.R && first.G == second.G && first.B == second.B) return limit >= 0;
+        var a = Lab(first); var b = Lab(second);
+        double middle = (a.L + b.L) / 2, square = Square(middle - 50);
+        double lightnessScale = 1 + .015 * square / Math.Sqrt(20 + square);
+        return Math.Abs(a.L - b.L) <= limit * lightnessScale && DeltaE(first, second) <= limit;
+    }
+
+    internal static bool Separated(Color first, Color second, double limit)
+    {
+        var a = Lab(first); var b = Lab(second);
+        double middle = (a.L + b.L) / 2, square = Square(middle - 50);
+        double lightnessScale = 1 + .015 * square / Math.Sqrt(20 + square);
+        return Math.Abs(a.L - b.L) >= limit * lightnessScale || DeltaE(first, second) >= limit;
+    }
+
+    [ThreadStatic] private static (uint Key, double L, double A, double B)[]? labColors;
+    private static readonly double[] LinearChannels = Enumerable.Range(0, 256).Select(channel => {
+        double value = channel / 255d;
+        return value <= .04045 ? value / 12.92 : Math.Pow((value + .055) / 1.055, 2.4);
+    }).ToArray();
+
     private static (double L, double A, double B) Lab(Color color)
     {
-        static double Linear(byte channel) { double value = channel / 255d; return value <= .04045 ? value / 12.92 : Math.Pow((value + .055) / 1.055, 2.4); }
+        uint key = (uint)(color.R << 16 | color.G << 8 | color.B) + 1;
+        var cache = labColors ??= new (uint, double, double, double)[4096];
+        ref var entry = ref cache[unchecked(key * 2654435761u) >> 20];
+        if (entry.Key == key) return (entry.L, entry.A, entry.B);
+        static double Linear(byte channel) => LinearChannels[channel];
         static double F(double value) => value > 216d / 24389 ? Math.Cbrt(value) : value * 841 / 108 + 4d / 29;
         double r = Linear(color.R), g = Linear(color.G), b = Linear(color.B);
         double x = F((r * .4124564 + g * .3575761 + b * .1804375) / .95047);
         double y = F(r * .2126729 + g * .7151522 + b * .0721750);
         double z = F((r * .0193339 + g * .1191920 + b * .9503041) / 1.08883);
-        return (116 * y - 16, 500 * (x - y), 200 * (y - z));
+        entry = (key, 116 * y - 16, 500 * (x - y), 200 * (y - z));
+        return (entry.L, entry.A, entry.B);
     }
 
     private static double[]? Solve(double[,] coefficients, double[] values)
@@ -1521,7 +1817,16 @@ internal static class SourceStyleMeasurements
         return result;
     }
 
-    private static Color At(byte[] pixels, int i) => Color.FromRgb(pixels[i * 4 + 2], pixels[i * 4 + 1], pixels[i * 4]);
+    [ThreadStatic] private static (uint Key, Color Value)[]? pixelColors;
+    private static Color At(byte[] pixels, int i)
+    {
+        int offset = i * 4;
+        uint key = (uint)(pixels[offset + 2] << 16 | pixels[offset + 1] << 8 | pixels[offset]) + 1;
+        var cache = pixelColors ??= new (uint, Color)[4096];
+        ref var entry = ref cache[unchecked(key * 2654435761u) >> 20];
+        if (entry.Key != key) entry = (key, Color.FromRgb(pixels[offset + 2], pixels[offset + 1], pixels[offset]));
+        return entry.Value;
+    }
     private static Color Rgb(double r, double g, double b) => Color.FromRgb((byte)Math.Clamp(Math.Round(r), 0, 255), (byte)Math.Clamp(Math.Round(g), 0, 255), (byte)Math.Clamp(Math.Round(b), 0, 255));
     internal static Color MedianColor(IEnumerable<Color> values) { var colors = values.ToArray(); return Rgb(Median(colors.Select(c => (double)c.R)), Median(colors.Select(c => (double)c.G)), Median(colors.Select(c => (double)c.B))); }
     private static double Median(IEnumerable<double> values) { double[] sorted = values.Order().ToArray(); return sorted.Length == 0 ? 0 : Quantile(sorted, .5); }

@@ -101,7 +101,7 @@ internal static class LetteringEraser
         return repaired ?? patch;
     }
 
-    internal static ErasedLettering? Erase(byte[] pixels, int width, int height, Rectangle text, CancellationToken token)
+    internal static ErasedLettering? Erase(byte[] pixels, int width, int height, Rectangle text, CancellationToken token, bool requireFlat = false)
     {
         int margin = Math.Max(3, Math.Min(text.Width, text.Height) / 10);
         var bounds = Rectangle.Intersect(Rectangle.Inflate(text, margin, margin), new Rectangle(1, 1, width - 2, height - 2));
@@ -166,6 +166,7 @@ internal static class LetteringEraser
         bool uniform = rawCount > 0 && flatCount >= rawCount * .9;
         var ramp = uniform ? null : SmoothBand();
         bool flat = uniform || ramp is not null;
+        if (requireFlat && !flat) return null;
         var background = new byte[w * h * 3];
         for (int y = 0; y < h; y++)
             for (int x = 0; x < w; x++)

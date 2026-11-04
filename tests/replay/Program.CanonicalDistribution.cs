@@ -113,6 +113,58 @@ internal static partial class Program
                 new CoverPart(new Drawing.Rectangle(0, 0, 40, 120), new Drawing.Rectangle(-5, -5, 50, 130), new PatchState.Pending()),
                 new CoverPart(new Drawing.Rectangle(10, 50, 40, 120), new Drawing.Rectangle(5, 45, 50, 130), new PatchState.Missing(PatchFailure.Disabled)) })),
             "Joined fragments must keep both cover parts, rebased onto the joined bounds.");
+        var paragraph = new TextRegion("好みだとか良いとかそういう言葉ほど出てこなくて余計なことばかり言ってしまう",
+            new Drawing.Rectangle(1394, 341, 367, 199)) {
+            SourceEvidenceBounds = new Drawing.Rectangle(1333, 298, 826, 640),
+            Cover = Needed(new Drawing.Rectangle(1394, 341, 367, 199), new PatchState.Delivered("paragraph")) };
+        var suffix = new TextRegion("余計なことばかり言ってしまう", new Drawing.Rectangle(1381, 383, 121, 177)) {
+            SourceEvidenceBounds = new Drawing.Rectangle(1333, 298, 653, 746),
+            Cover = Needed(new Drawing.Rectangle(1381, 383, 121, 177), new PatchState.Delivered("suffix")) };
+        foreach (var duplicate in new[] { new[] { paragraph, suffix }, new[] { suffix, paragraph } })
+        {
+            var deduplicated = SpatialOcr.WithoutContainedDuplicates(duplicate);
+            Require(deduplicated.Count == 1 && deduplicated[0].Text == paragraph.Text
+                && deduplicated[0].Bounds == new Drawing.Rectangle(1381, 341, 380, 219)
+                && deduplicated[0].SourceEvidenceBounds == new Drawing.Rectangle(1333, 298, 826, 746)
+                && deduplicated[0].Cover.Equals(new RegionCover(new[] {
+                    new CoverPart(new Drawing.Rectangle(13, 0, 367, 199), new Drawing.Rectangle(8, -5, 377, 209), new PatchState.Delivered("paragraph")),
+                    new CoverPart(new Drawing.Rectangle(0, 42, 121, 177), new Drawing.Rectangle(-5, 37, 131, 187), new PatchState.Delivered("suffix")) })),
+                "A fully repeated suffix with partial spatial containment must join once in either input order and retain both covers and source bounds.");
+        }
+        foreach (var texts in new[] { new[] { "あいう", "あいうえお" }, new[] { "あいうあいう", "あいうあいうえお" } })
+        {
+            var boundary = SpatialOcr.WithoutContainedDuplicates(new[] {
+                new TextRegion(texts[0], new Drawing.Rectangle(100, 100, 100, 100)),
+                new TextRegion(texts[1], new Drawing.Rectangle(170, 100, 100, 100)) });
+            Require(boundary.Count == 1 && boundary[0].Text == texts[1]
+                && boundary[0].Bounds == new Drawing.Rectangle(100, 100, 170, 100),
+                "A full prefix read must preserve the complete longer text without adding a repeated tail.");
+        }
+        foreach (var repeated in new[] { "ありがとう", "あいうあいう" })
+        {
+            var separate = new[] {
+                new TextRegion(repeated, new Drawing.Rectangle(100, 100, 100, 100)),
+                new TextRegion(repeated, new Drawing.Rectangle(170, 100, 100, 100)) };
+            Require(SpatialOcr.WithoutContainedDuplicates(separate).SequenceEqual(separate),
+                "Identical independent phrases below the existing strong-overlap rule must remain separate, even when periodic.");
+            var overlapping = SpatialOcr.WithoutContainedDuplicates(new[] { separate[0],
+                separate[1] with { Bounds = new Drawing.Rectangle(140, 100, 100, 100) } });
+            Require(overlapping.Count == 1 && overlapping[0].Text == repeated,
+                "Identical reads with strong overlap still follow the existing duplicate rule.");
+        }
+        foreach (int x in new[] { 1761, 1751 })
+        {
+            var neighboring = new[] { paragraph, suffix with { Bounds = new Drawing.Rectangle(x, 383, 121, 177) } };
+            Require(SpatialOcr.WithoutContainedDuplicates(neighboring).SequenceEqual(neighboring),
+                "A repeated clause in a separate or barely overlapping neighboring region must remain distinct.");
+        }
+        foreach (var members in new[] {
+            new[] { paragraph with { PassageId = "narration" }, suffix },
+            new[] { paragraph, suffix with { PassageId = "narration" } },
+            new[] { paragraph with { PassageId = "narration", PassageCount = 2 },
+                suffix with { PassageId = "narration", PassageOrder = 1, PassageCount = 2 } } })
+            Require(SpatialOcr.WithoutContainedDuplicates(members).SequenceEqual(members),
+                "Established passage membership must prevent boundary deduplication of either region.");
         var contained = SpatialOcr.WithoutContainedDuplicates(new[] {
             new TextRegion("あいうえおかきくけこ", new Drawing.Rectangle(100, 100, 100, 200)),
             new TextRegion("かきく", new Drawing.Rectangle(110, 120, 40, 60)) {

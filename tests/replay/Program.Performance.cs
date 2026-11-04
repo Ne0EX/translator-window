@@ -246,6 +246,7 @@ internal static partial class Program
 
     private static void VerifyPerformanceReporting()
     {
+        VerifyStylePreparationReuse();
         VerifyScRgbConversion();
         VerifyFrameComparisonReporting();
         VerifyProcessingMeasurement();
@@ -293,6 +294,114 @@ internal static partial class Program
             File.Delete(path);
         }
         Console.WriteLine("PASS performance reporting: empty, even-median, nearest-rank tail and failed partial report checks.");
+    }
+
+    private static void VerifyStylePreparationReuse()
+    {
+        const int width = 400, height = 160;
+        var pixels = Enumerable.Repeat((byte)255, width * height * 4).ToArray();
+        for (int y = 40; y < 80; y++) for (int x = 40; x < 340; x++)
+            if (x % 50 < 8 || y is >= 55 and < 63)
+                for (int c = 0; c < 3; c++) pixels[(y * width + x) * 4 + c] = 0;
+        BitmapSource Frame()
+        {
+            var result = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, pixels, width * 4);
+            result.Freeze(); return result;
+        }
+        var bounds = new System.Drawing.Rectangle(30, 30, 320, 60);
+        var regions = new[] { new TextRegion("\u7b2c2\u8a71\u300c\u6625\u590f\u79cb\u51ac\u300d", bounds) {
+            Cover = RegionCover.Single(new CoverPart(new System.Drawing.Rectangle(0, 0, bounds.Width, bounds.Height),
+                new System.Drawing.Rectangle(0, 0, bounds.Width, bounds.Height), new PatchState.NotNeeded())) } };
+        var profile = CaptionStyles.ResolveInstalled(new CaptionStyleOptions(CaptionRole.Auto)) with { AutoStyling = true };
+        var overlay = new SubtitleOverlay { Opacity = 0, ShowActivated = false };
+        try
+        {
+            PreparedCaptionStyles Prepare()
+            {
+                var frame = Frame();
+                var evidence = overlay.PrepareStyleEvidenceAsync(frame, regions, true, default).GetAwaiter().GetResult();
+                return overlay.PrepareCaptionStylesAsync(frame, regions, new[] { "\u0e1a\u0e17\u0e43\u0e2b\u0e21\u0e48" }, evidence, profile, default).GetAwaiter().GetResult();
+            }
+            var first = Prepare(); int analyses = overlay.StyleLineAnalysisCount;
+            var repeated = Prepare();
+            Require(analyses > 0 && overlay.StyleLineAnalysisCount == analyses
+                && first.Evidence[0]?.StrokeEm == repeated.Evidence[0]?.StrokeEm,
+                "Repeated capture preparation must perform zero new difference analyses and retain its measured weight.");
+            void CheckBatches(BitmapSource heldFrame)
+            {
+                var heldEvidence = overlay.PrepareStyleEvidenceAsync(heldFrame, regions, true, default).GetAwaiter().GetResult();
+                for (int batch = 0; batch < 3; batch++)
+                {
+                    var work = new SubtitleOverlay.LayoutWork();
+                    SubtitleOverlay.MeasuredWork = work;
+                    try
+                    {
+                        overlay.PrepareCaptionStylesAsync(heldFrame, regions, new[] { batch == 0 ? "" : "next " + batch },
+                            heldEvidence, profile, default).GetAwaiter().GetResult();
+                    }
+                    finally { SubtitleOverlay.MeasuredWork = null; }
+                    Require(work.Milliseconds.ContainsKey("prepareDifferencePatch") == (batch == 0)
+                        && (batch == 0 || !work.Milliseconds.ContainsKey("prepareSourceLettering")),
+                        "Progressive targets on one frozen frame must reuse completed source lettering, including abstentions.");
+                }
+            }
+            CheckBatches(Frame());
+            var textured = (byte[])pixels.Clone();
+            for (int at = 0; at < textured.Length; at += 4)
+                textured[at] = textured[at + 1] = textured[at + 2] = (byte)((uint)at * 2654435761u >> 24);
+            Require(LetteringEraser.Erase(textured, width, height, bounds, default, requireFlat: true) is null,
+                "The texture control must reject flat-paper erasure.");
+            var texturedFrame = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, textured, width * 4);
+            texturedFrame.Freeze();
+            CheckBatches(texturedFrame);
+            CheckBatches(Frame()); // Returning to another frame must invalidate even a cached abstention.
+            var invalidationFrame = Frame();
+            var invalidationEvidence = overlay.PrepareStyleEvidenceAsync(invalidationFrame, regions, true, default).GetAwaiter().GetResult();
+            void CheckInputs(TextRegion[] source, SourceStyleEvidence?[] observations)
+            {
+                for (int call = 0; call < 2; call++)
+                {
+                    var work = new SubtitleOverlay.LayoutWork();
+                    SubtitleOverlay.MeasuredWork = work;
+                    try { overlay.PrepareCaptionStylesAsync(invalidationFrame, source, source.Select(_ => "next").ToArray(),
+                        observations, profile, default).GetAwaiter().GetResult(); }
+                    finally { SubtitleOverlay.MeasuredWork = null; }
+                    Require(work.Milliseconds.ContainsKey("prepareSourceLettering") == (call == 0),
+                        "Source, neighbor, support, cleaning or evidence changes must invalidate lettering; identical inputs must reuse it.");
+                }
+            }
+            CheckInputs(regions, invalidationEvidence);
+            CheckInputs(new[] { regions[0] with { Text = regions[0].Text + "!" } }, invalidationEvidence);
+            CheckInputs(new[] { regions[0] with { Cover = RegionCover.Single(regions[0].Cover.Parts[0] with {
+                Patch = new PatchState.Missing(PatchFailure.NotProduced) }) } }, invalidationEvidence);
+            CheckInputs(new[] { regions[0] with { StyleSupport = new OwnershipMask(bounds, new byte[bounds.Width * bounds.Height]) } }, invalidationEvidence);
+            CheckInputs(regions, new[] { invalidationEvidence[0]! with { StrokeEm = .12 } });
+            CheckInputs(new[] { regions[0], new TextRegion("neighbor", new System.Drawing.Rectangle(200, 30, 40, 40)) },
+                new[] { invalidationEvidence[0], SourceStyleEvidence.Unknown });
+            using var sourceStream = new MemoryStream();
+            var encoder = new BmpBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(invalidationFrame)); encoder.Save(sourceStream);
+            sourceStream.Position = 0;
+            using var sourceBitmap = new System.Drawing.Bitmap(sourceStream);
+            using var cleanBitmap = new System.Drawing.Bitmap(width, height);
+            using (var drawing = System.Drawing.Graphics.FromImage(cleanBitmap)) drawing.Clear(System.Drawing.Color.White);
+            using var cleanStream = new MemoryStream(); cleanBitmap.Save(cleanStream, System.Drawing.Imaging.ImageFormat.Png);
+            using var payload = JsonDocument.Parse(JsonSerializer.Serialize(new { x = 0, y = 0, png = Convert.ToBase64String(cleanStream.ToArray()) }));
+            var delivered = InpaintedArt.Accept(sourceBitmap, bounds, payload.RootElement);
+            Require(delivered is PatchState.Delivered, "The cache control must deliver real cleaned pixels.");
+            var deliveredRegions = new[] { regions[0] with { Cover = RegionCover.Single(regions[0].Cover.Parts[0] with { Patch = delivered }) } };
+            CheckInputs(deliveredRegions, invalidationEvidence);
+            InpaintedArt.Clear();
+            CheckInputs(deliveredRegions, invalidationEvidence); // Same region metadata, but the patch is no longer available.
+            Require(InpaintedArt.Accept(sourceBitmap, bounds, payload.RootElement) == delivered, "Redelivery preserves the art key.");
+            CheckInputs(deliveredRegions, invalidationEvidence); // Same art key, newly available pixel buffer.
+            InpaintedArt.Clear();
+            analyses = overlay.StyleLineAnalysisCount;
+            pixels[(60 * width + 60) * 4] ^= 1;
+            Prepare();
+            Require(overlay.StyleLineAnalysisCount > analyses, "A changed source pixel must invalidate the preparation proof.");
+        }
+        finally { overlay.Close(); }
+        Console.WriteLine("PASS preparation performance: unchanged captures reuse evidence; changed pixels invalidate it.");
     }
 
     private sealed class PerformanceMeasurement

@@ -103,11 +103,15 @@ internal static partial class Program
             if ((y - 55) % 35 < 24 && ((x - 60) % 28 < 5 || (y - 55) % 35 is >= 9 and < 14)) Paint(x, y, 255);
         var erased = LetteringEraser.Erase(pixels, width, height, core, default);
         Require(erased is { FlatBackground: true }, "A gentle dark band is reconstructable without LaMa or a white square.");
+        Require(LetteringEraser.Erase(pixels, width, height, core, default, requireFlat: true) is { } flatOnly
+            && flatOnly.Patch.SequenceEqual(erased!.Patch), "Flat-only style preparation preserves the exact qualified reconstruction.");
         int at = ((60 - erased!.Bounds.Y) * erased.Bounds.Width + 60 - erased.Bounds.X) * 4;
         Require(Math.Abs(erased.Patch[at] - 30) <= 3, "The band must retain its slope under erased glyphs.");
         for (int y = 0; y < height; y += 2) for (int x = 0; x < width; x++) Paint(x, y, (byte)(36 + y / 5));
         Require(LetteringEraser.Erase(pixels, width, height, core, default) is { FlatBackground: false },
             "A similar pale texture must not become a smooth-band erase.");
+        Require(LetteringEraser.Erase(pixels, width, height, core, default, requireFlat: true) is null,
+            "Style preparation rejects textured reconstruction before doing unused ink/paint work.");
 
         CheckContainerPatch(automatic);
         CheckContainerFringe();

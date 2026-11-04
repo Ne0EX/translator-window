@@ -29,19 +29,19 @@ internal static partial class Program
             failures.Add("Yu Mincho must match Trirong with the literal distance/margin gates, not its role default.");
         var gothicMatch = ThaiFaceMatcher.Match(selected, gothic, target);
         Console.WriteLine($"MATCH Yu Gothic Bold: {gothicMatch.Match}");
-        if (!(gothicMatch.Typeface == "Kanit" && gothicMatch.Weight == FontWeights.Bold && gothicMatch.Match is
-            { Family: "Kanit", Weight: 700, AbstainReason: "margin-floor", Fit: "role-default", Distance: null,
+        if (!(gothicMatch.Typeface == "Kanit" && gothicMatch.Weight == selected.Weight && gothicMatch.Match is
+            { Family: "Kanit", Weight: 400, AbstainReason: "margin-floor", Fit: "role-default", Distance: null,
                 FileSha256.Length: 64, BestCandidateDistance: < .45, RunnerUpDistance: not null, Margin: >= 0 and < .08 }
             && ThaiFaceMatcher.KnownDimensions(gothic) >= 2))
-            failures.Add("Yu Gothic Bold's measured separation below .08 must abstain at the margin floor to the Kanit Bold role default.");
+            failures.Add("Yu Gothic's separation below .08 must abstain at the margin floor; without calibrated weight it retains the body weight.");
         var noisePixels = new byte[128 * 128 * 4]; var noiseLabels = new byte[128 * 128];
         var random = new Random(711);
         for (int i = 0; i < noiseLabels.Length; i++)
         { noisePixels[i * 4] = (byte)random.Next(256); noisePixels[i * 4 + 1] = (byte)random.Next(256); noisePixels[i * 4 + 2] = (byte)random.Next(256); noisePixels[i * 4 + 3] = 255; }
         var noise = SourceStyleMeasurements.Measure(noisePixels, 128, 128, noiseLabels) with { Role = LetteringRole.Title, LetterHeight = 64, Footprint = new Rect(0, 0, 640, 160) };
         var abstained = ThaiFaceMatcher.Match(selected, noise, target);
-        Require(abstained is { Typeface: "Kanit", Match.AbstainReason: "insufficient-dimensions" } && abstained.Weight == FontWeights.Bold,
-            "Unowned noise must abstain to Kanit Bold with its actual reason.");
+        Require(abstained is { Typeface: "Kanit", Match.AbstainReason: "insufficient-dimensions" } && abstained.Weight == selected.Weight,
+            "Unowned noise must abstain to the body weight with its actual reason.");
         const double inkHeightPerEm = .917724609375;
         double?[] Ratios(params double[] em) => em.Select(value => (double?)(value / inkHeightPerEm)).ToArray();
         var withRidges = noise with { LineRidgeRatios = Ratios(.043) };
@@ -76,19 +76,18 @@ internal static partial class Program
         var independentlyMeasured = measuredLines with { StrokeEm = thinEvidence.StrokeEm };
         Require(ThaiFaceMatcher.Match(selected, independentlyMeasured, target).Weight.ToOpenTypeWeight() == thinFace.Weight,
             "A qualified stroke measurement takes precedence over the line-ridge estimate.");
-        // Forcing every candidate to 700 also changes the measured family separation.
+        // Missing line weight must not revive the low legacy prior or invent a Bold default.
         var unresolved = mincho with { Weight = .01, StrokeEm = null, LineRidgeRatios = new double?[] { null, null } };
         var unresolvedMatch = ThaiFaceMatcher.Match(selected, unresolved, target);
         Console.WriteLine($"MATCH unresolved: {unresolvedMatch.Match}");
-        Require(unresolvedMatch.Typeface == "Kanit" && unresolvedMatch.Weight == FontWeights.Bold
-            && unresolvedMatch.Match is { AbstainReason: "margin-floor", Fit: "role-default", Margin: >= 0 and < .08 },
-            "Unresolved Mincho line weight keeps the role-default weight and respects the family margin floor.");
-        var trirongBold = ThaiFonts.Faces.Single(face => face.Family == "Trirong" && face.Weight == 700);
-        var unresolvedKnownFace = unresolved with { FaceVector = trirongBold.Vector };
+        Require(unresolvedMatch.Weight == selected.Weight,
+            "Unresolved Mincho line weight retains the body weight independently of family selection.");
+        var trirongRegular = ThaiFonts.Faces.Single(face => face.Family == "Trirong" && face.Weight == 400);
+        var unresolvedKnownFace = unresolved with { FaceVector = trirongRegular.Vector };
         var unresolvedKnownMatch = ThaiFaceMatcher.Match(selected, unresolvedKnownFace, target);
-        Require(unresolvedKnownMatch.Typeface == "Trirong" && unresolvedKnownMatch.Weight == FontWeights.Bold
-            && unresolvedKnownMatch.Match is { Weight: 700, Distance: 0, Margin: >= .08, AbstainReason: null, Fit: "first-fit" },
-            "Known Trirong Bold descriptors keep their face and role-default weight when line weight abstains, ignoring the low legacy weight prior.");
+        Require(unresolvedKnownMatch.Typeface == "Trirong" && unresolvedKnownMatch.Weight == selected.Weight
+            && unresolvedKnownMatch.Match is { Weight: 400, Distance: 0, Margin: >= .08, AbstainReason: null, Fit: "first-fit" },
+            "Known Trirong descriptors keep their face and body weight when line weight abstains, ignoring the low legacy weight prior.");
         Require(ThaiFaceMatcher.Match(lockedWeight, unresolvedKnownFace, target).Weight == FontWeights.Bold
             && ThaiFaceMatcher.Match(selected, unresolvedKnownFace with { StrokeEm = thinEvidence.StrokeEm }, target).Weight != FontWeights.Bold,
             "Explicit and independently measured weights still take precedence when line weight abstains.");

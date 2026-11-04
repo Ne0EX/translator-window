@@ -229,7 +229,7 @@ class Detector:
                                 "vertical": bool(box_height > box_width * 0.8)})
         return regions
 
-    def refine_regions(self, image, regions, focused=False):
+    def refine_regions(self, image, regions, focused=False, _blocks=None):
         # Narrow the existing text span rather than lowering the block cutoff
         # for a desktop whose wide margins shrink manga lettering.
         height, width = image.shape[:2]
@@ -250,10 +250,14 @@ class Detector:
         view = image[:, left:right]
         scale = 1024 / max(view.shape[:2])
         sw, sh = max(1, round(view.shape[1] * scale)), max(1, round(height * scale))
-        canvas = np.zeros((1024, 1024, 3), np.uint8)
-        canvas[:sh, :sw] = cv2.cvtColor(cv2.resize(view, (sw, sh)), cv2.COLOR_BGR2RGB)
-        tensor = np.ascontiguousarray(canvas.transpose(2, 0, 1)[None], dtype=np.float32) / 255
-        raw = self.session.run(["blk"], {self.input_name: tensor})[0][0]
+        if _blocks is not None and _blocks[:2] == (left, right):
+            # The recursive focused retry still starts from the same frame's block crop.
+            _, _, canvas, tensor, raw = _blocks
+        else:
+            canvas = np.zeros((1024, 1024, 3), np.uint8)
+            canvas[:sh, :sw] = cv2.cvtColor(cv2.resize(view, (sw, sh)), cv2.COLOR_BGR2RGB)
+            tensor = np.ascontiguousarray(canvas.transpose(2, 0, 1)[None], dtype=np.float32) / 255
+            raw = self.session.run(["blk"], {self.input_name: tensor})[0][0]
         scores = raw[:, 4] * raw[:, 5:].max(axis=1)
         if not focused:
             # A weak paragraph proposal needs confident columns on the same paper.
@@ -383,7 +387,7 @@ class Detector:
             else:
                 recovered.append(region)
         if not recovered and not focused:
-            return self.refine_regions(image, regions, focused=True)
+            return self.refine_regions(image, regions, focused=True, _blocks=(left, right, canvas, tensor, raw))
         return regions + recovered
 
 
@@ -1706,7 +1710,12 @@ def recover_lobe_lettering(image, region, silhouette, x0, y0, regions):
     return dict(region, x=int(left), y=int(top), width=int(right-left), height=int(bottom-top))
 
 
-def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _recover=True):
+def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _recover=True, _gray=None):
+    # Crop reductions revisit the same page pixels; one scalar plane preserves every contour decision.
+    if not regions:
+        return []
+    if _gray is None:
+        _gray = image.min(axis=2)
     result = []
     for region in regions:
         x, y, width, height = (region[key] for key in ('x', 'y', 'width', 'height'))
@@ -1727,7 +1736,8 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
             if (x1-x0+16)*(y1-y0+16) <= 2_000_000:
                 rotated = cv2.rotate(image[y0:y1, x0:x1], cv2.ROTATE_90_CLOCKWISE)
                 # Recovery needs all independently detected regions, which this grouping-only crop does not carry.
-                children = visual_regions(rotated, [dict(x=y1-y-height, y=x-x0, width=height, height=width)], _recover=False)
+                children = visual_regions(rotated, [dict(x=y1-y-height, y=x-x0, width=height, height=width)], _recover=False,
+                                          _gray=cv2.rotate(_gray[y0:y1, x0:x1], cv2.ROTATE_90_CLOCKWISE))
                 if len(children) > 1 and 'passageId' not in children[0]:
                     # Separate balloons along a horizontal box: independent regions, in reading order.
                     for child in children:
@@ -1757,7 +1767,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
         while True:
             # Light screentone leaves white gaps between its dots that chain a balloon to the whole panel; an opening
             # keeps solid paper only.
-            paper = cv2.morphologyEx(np.uint8(image[y0:y1, x0:x1].min(axis=2) >= 232), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+            paper = cv2.morphologyEx(np.uint8(_gray[y0:y1, x0:x1] >= 232), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
             if _paper_clip is not None:
                 cx, cy, clipped, _ = _paper_clip
                 support = np.zeros_like(paper)
@@ -1800,14 +1810,14 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
         silhouette = np.uint8(labels == label)
         contours, _ = cv2.findContours(silhouette, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         cv2.drawContours(silhouette, contours, -1, 1, cv2.FILLED)
-        ink = ((image[y:y+height, x:x+width].min(axis=2) < 220)
+        ink = ((_gray[y:y+height, x:x+width] < 220)
                & (silhouette[y-y0:y-y0+height, x-x0:x-x0+width] != 0))
         source_closed = not open_support and (_paper_clip is None or _paper_clip[3])
         region = contain_lettering(dict(region, sourceEvidenceBounds=list(map(int, [x0+sx, y0+sy, sw, sh]))))
         if source_closed and _paper_clip is None and not _corners and _recover:
             expanded = recover_lobe_lettering(image, region, silhouette, x0, y0, regions)
             if expanded is not None:
-                children = visual_regions(image, [expanded], _depth, (x0, y0, silhouette, True), _corners=True)
+                children = visual_regions(image, [expanded], _depth, (x0, y0, silhouette, True), _corners=True, _gray=_gray)
                 if len(children) > 1 and all(child.get('membershipConfidence') == 'Confirmed'
                                             and child.get('containerCompleteness') == 'Complete' for child in children):
                     result.extend(children)
@@ -1819,7 +1829,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
             # Use only actual lettering inside this observed connected contour.
             ink_boxes = []
             for bx, by, bw, bh in boxes:
-                part_ink = ((image[by:by+bh, bx:bx+bw].min(axis=2) < 220)
+                part_ink = ((_gray[by:by+bh, bx:bx+bw] < 220)
                             & (silhouette[by-y0:by-y0+bh, bx-x0:bx-x0+bw] != 0))
                 if np.count_nonzero(part_ink) >= 16:
                     tx, ty, tw, th = cv2.boundingRect(np.uint8(part_ink))
@@ -1897,7 +1907,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
                 for a, b in steps or [(a, b) for index, a in enumerate(corners) for b in corners[index+1:]]:
                     dx, dy = b-a
                     length = float(np.hypot(dx, dy))
-                    if not steps and not min(sw, sh)*.15 <= length <= max(sw, sh)*.7:
+                    if not steps and not 0 < length <= max(sw, sh)*.7:
                         continue
                     distance = ((xx+x-x0-a[0])*dy - (yy+y-y0-a[1])*dx)/length
                     sides = (ink & (distance > 0), ink & (distance < 0))
@@ -2003,9 +2013,9 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
                                            membershipEvidence='Unknown' if open_support and clipped_view else 'ObservedContainerConnection', membershipConfidence='Unknown' if open_support and clipped_view else 'Confirmed',
                                            containerCompleteness=('Incomplete' if clipped_view else 'Unknown') if open_support else 'Complete', sourceEvidenceBounds=list(map(int, [x0+sx, y0+sy, sw, sh]))))
                     continue
-            # A wider tail cut cannot bypass lettering across the actual narrower neck.
+            # A wider tail cut cannot bypass lettering across the actual narrower neck; qualified paragraphs prove their own clear separator.
             if not candidates or shortest_clear != shortest_neck:
-                if not paragraphs or shortest_clear != shortest_neck:
+                if not paragraphs:
                     result.append(region)
                     continue
                 # Each group is a lobe of one passage: a sentence running on across the gap is still translated whole
@@ -2027,7 +2037,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
                     child = dict(zip(('x', 'y', 'width', 'height'), map(int, box)))
                     positive = positive_first if child_index == 0 else not positive_first
                     partition = silhouette & np.uint8(distance_support > 0 if positive else distance_support < 0)
-                    parts = visual_regions(image, [child], _depth+1, (x0, y0, partition, source_closed))
+                    parts = visual_regions(image, [child], _depth+1, (x0, y0, partition, source_closed), _gray=_gray)
                     children.extend((part['x'], part['y'], part['width'], part['height']) for part in parts)
                 if len(children) > 16:
                     result.append(region)
@@ -2070,7 +2080,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
                 if len(inside) < 8:
                     return False
                 left, right = inside[0]+x0+4, inside[-1]+x0-3
-                return right > left and not np.any(image[row, left:right].min(axis=1) < 220)
+                return right > left and not np.any(_gray[row, left:right] < 220)
             if not clear(cut):
                 narrow = [int(r)+lo+y0 for r in np.flatnonzero(band <= band.min()*1.15)]
                 narrow = [r for r in narrow if abs(r-cut) <= max(12, width//4) and clear(r)]
@@ -2095,7 +2105,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
         boxes = [(x, start, width, stop-start) for start, stop in zip(edges, edges[1:])]
         lettering = []
         for bx, by, bw, bh in boxes:
-            ink = ((image[by:by+bh, bx:bx+bw].min(axis=2) < 220)
+            ink = ((_gray[by:by+bh, bx:bx+bw] < 220)
                    & (silhouette[by-y0:by-y0+bh, bx-x0:bx-x0+bw] != 0))
             if np.count_nonzero(ink) < 16:
                 break
@@ -2107,10 +2117,10 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
         if len(boxes) < 2 or len(boxes) > 16 or len(lettering) != len(boxes):
             # Column groups set apart by a wide gap may be lobes whose notches no row pinch can see.
             if not diagonal and not _corners and (len(parts) >= 2 or wide_gap(column_gaps(
-                    image[y:y+height, x:x+width].min(axis=2) < 220))):
+                    _gray[y:y+height, x:x+width] < 220))):
                 # Stepped narration boxes overlap into one paper shape that widens where they meet, so no row pinches;
                 # their concave corners can still show the neck.
-                result.extend(visual_regions(image, [region], _depth, _paper_clip, _corners=True))
+                result.extend(visual_regions(image, [region], _depth, _paper_clip, _corners=True, _gray=_gray))
                 continue
             result.append(region)
             continue
@@ -2742,24 +2752,24 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
         if not pending:
             return complete()
         recognizer = get_recognizer()
-        line_parts = [recognition_parts(image, region) for _, region in pending]
-        crops = [prepare_recognition_images([crop for crop, _ in group]) for group in line_parts]
         verify_titles = hasattr(recognizer, 'score_candidates') and len(regions) <= 128
         heights = [min(region['width'], region['height']) for region in regions]
         median_height = float(np.median(heights)) if heights else 0
         held = []
         batch_size = 8 if progress else 32  # At most two crops per region; recognizer accepts 64.
-        for offset in range(0, len(crops), batch_size):
+        for offset in range(0, len(pending), batch_size):
             if stop is not None and stop.is_set():
                 raise Cancelled()
             batch = pending[offset:offset + batch_size]
-            groups = crops[offset:offset + batch_size]
+            # Later crops cannot help this batch; keep its pixels and ordering unchanged while starting it sooner.
+            line_parts = [recognition_parts(image, region) for _, region in batch]
+            groups = [prepare_recognition_images([crop for crop, _ in group]) for group in line_parts]
             texts = recognizer.recognize([crop for group in groups for crop in group])
             if len(texts) != sum(map(len, groups)) or any(not isinstance(text, str) for text in texts):
                 raise ValueError("Local manga recognizer returned invalid text.")
             recognized = []
             cursor = 0
-            for ((index, region), group, boxes) in zip(batch, groups, line_parts[offset:offset + batch_size]):
+            for ((index, region), group, boxes) in zip(batch, groups, line_parts):
                 parts = texts[cursor:cursor + len(group)]
                 cursor += len(group)
                 text = "".join(parts) if all(part.strip() for part in parts) else ""

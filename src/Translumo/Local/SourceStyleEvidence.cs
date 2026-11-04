@@ -650,19 +650,33 @@ internal sealed class SourceStyleCache
             var glyphs = new List<(int Height, int Area)>();
             bool Ink(int i) => light ? Math.Min(pixels[i * 4], Math.Min(pixels[i * 4 + 1], pixels[i * 4 + 2])) >= 224
                 : Math.Max(pixels[i * 4], Math.Max(pixels[i * 4 + 1], pixels[i * 4 + 2])) < 128;
+            for (int i = 0; i < length; i++)
+            {
+                if ((i & 4095) == 0) token.ThrowIfCancellationRequested();
+                seen[i] = !Ink(i);
+            }
             for (int seed = 0; seed < length; seed++)
             {
                 if ((seed & 4095) == 0) token.ThrowIfCancellationRequested();
-                if (seen[seed] || !Ink(seed)) continue;
+                if (seen[seed]) continue;
                 int head = 0, tail = 0, left = width, right = 0, top = height, bottom = 0;
-                void Visit(int i) { if (!seen[i] && Ink(i)) { seen[i] = true; queue[tail++] = i; } }
+                void Visit(int i) { if (!seen[i]) { seen[i] = true; queue[tail++] = i; } }
                 Visit(seed);
                 while (head < tail)
                 {
                     int i = queue[head++], x = i % width, y = i / width;
                     left = Math.Min(left, x); right = Math.Max(right, x); top = Math.Min(top, y); bottom = Math.Max(bottom, y);
-                    for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++)
-                        if (x + dx >= 0 && x + dx < width && y + dy >= 0 && y + dy < height) Visit(i + dy * width + dx);
+                    if (y > 0)
+                    {
+                        if (x > 0) Visit(i - width - 1); Visit(i - width);
+                        if (x + 1 < width) Visit(i - width + 1);
+                    }
+                    if (x > 0) Visit(i - 1); if (x + 1 < width) Visit(i + 1);
+                    if (y + 1 < height)
+                    {
+                        if (x > 0) Visit(i + width - 1); Visit(i + width);
+                        if (x + 1 < width) Visit(i + width + 1);
+                    }
                 }
                 int w = right - left + 1, h = bottom - top + 1;
                 if (left == 0 || top == 0 || right == width - 1 || bottom == height - 1 || tail < 16 || Math.Min(w, h) < 6
@@ -747,7 +761,9 @@ internal sealed class SourceStyleCache
         {
             if ((i & 4095) == 0) token.ThrowIfCancellationRequested();
             if (pixels[i * 4 + 3] != 255) return SourceStyleEvidence.Unknown;
-            material[i] = Distance(At(i), paper) >= 48;
+            int at = i * 4;
+            material[i] = Math.Max(Math.Abs(pixels[at + 2] - paper.R),
+                Math.Max(Math.Abs(pixels[at + 1] - paper.G), Math.Abs(pixels[at] - paper.B))) >= 48;
         }
         int head = 0, tail = 0;
         void Exterior(int i) { if (!material[i] && !exterior[i]) { exterior[i] = true; queue[tail++] = i; } }

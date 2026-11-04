@@ -97,7 +97,7 @@ internal static partial class Program
             }
             var rendered = RenderCapturedView(result.Frame!, visuals, items, bitmap.Width, bitmap.Height);
             return (result, new ReplayResult(items, Convert.ToHexString(SHA256.HashData(Pixels(rendered))),
-                rendered, overlay.Outcomes.ToArray()));
+                rendered, overlay.Outcomes.ToArray(), PreparedStyling: result.CaptionStyles?.Export(result.Regions)));
         }
         catch { _processingMeasurement?.End("progressive-pipeline", false); throw; }
         finally { overlay.Close(); }

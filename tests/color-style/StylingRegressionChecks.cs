@@ -1,0 +1,215 @@
+﻿using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Windows;
+using System.Windows.Media;
+using Translumo.Local;
+
+internal static partial class Program
+{
+    private static void CheckStylingRegressions()
+    {
+        CheckResolvedWeight();
+        var selected = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto), new[] { "Leelawadee UI" }) with { AutoStyling = true };
+        var title = new SourceStyleEvidence(Role: LetteringRole.Title, LetterHeight: 64, Footprint: new Rect(0, 0, 640, 160));
+        Require(ThaiFaceMatcher.Match(selected, title, "test").Weight == FontWeights.Normal,
+            "Unknown display weight must retain the body weight, never invent Bold.");
+        var boldSerif = ThaiFonts.Faces.Single(face => face.Family == "Trirong" && face.Weight == 700);
+        var tall = title with { Footprint = new Rect(0, 0, 180, 600), Contrast = 5,
+            StrokeEm = boldSerif.StrokeEm / ThaiFonts.CrossScriptFactor };
+        var wrapped = ThaiFaceMatcher.Match(selected, tall, "\u0e40\u0e23\u0e37\u0e48\u0e2d\u0e07\u0e23\u0e32\u0e27\u0e43\u0e19\u0e04\u0e31\u0e21\u0e20\u0e35\u0e23\u0e4c\u0e42\u0e04\u0e42\u0e0a\u0e01\u0e34 \u0e40\u0e23\u0e37\u0e48\u0e2d\u0e07\u0e23\u0e32\u0e27\u0e43\u0e19\u0e04\u0e31\u0e21\u0e20\u0e35\u0e23\u0e4c\u0e42\u0e04\u0e42\u0e0a\u0e01\u0e34");
+        Require(wrapped.Typeface == "Trirong" && wrapped.Weight == FontWeights.Bold,
+            "A wrapped translation must not replace a measured heavy serif with a lighter fallback face.");
+        var page = new[] { title, new SourceStyleEvidence(Role: LetteringRole.Body, WeightClass: WeightClass.Bold),
+            new SourceStyleEvidence(Role: LetteringRole.Body, WeightClass: WeightClass.Bold),
+            new SourceStyleEvidence(Role: LetteringRole.Body, WeightClass: WeightClass.Regular) };
+        var profiles = CaptionStyles.ForPassages(selected, page, new string?[4], new[] { "title", "body", "body", "body" },
+            new[] { "Leelawadee UI" }, out _, matchFaces: true);
+        Require(profiles[0].Weight == FontWeights.Bold && profiles[1].Weight == selected.Weight,
+            "Three measured body samples supply the display fallback without restyling body captions.");
+        var credit = CaptionStyles.ForHierarchy(selected, CaptionHierarchy.Body, title with { Role = LetteringRole.Credit },
+            new[] { "Leelawadee UI" }, "test", matchFaces: true);
+        Require(credit.Match?.Role == LetteringRole.Credit && credit.Typeface == "Kanit",
+            "Credit receives display face matching even without a page scale hierarchy.");
+        var credits = SourceStyleCache.ForPage(new[] { title },
+            new[] { new TextRegion("原作：山田太郎", new System.Drawing.Rectangle(10, 10, 300, 80)) },
+            new[] { false }, new[] { false }, 500);
+        Require(credits[0]?.Role == LetteringRole.Credit, "A credit cue and name establish the role without three page samples.");
+        var plain = title with { Foreground = Colors.White, Fill = new Paint(new[] { Colors.White }, 0), Outlines = Array.Empty<Stroke>() };
+        Require(CaptionStyles.FromSource(selected, plain).Effect == CaptionEffect.None,
+            "Measured absent outline must stay absent before the existing background contrast check.");
+        Require(CaptionStyles.FromSource(selected, plain with { Outlines = null }).Effect == CaptionEffect.None,
+            "Qualified fill without source outline evidence starts unoutlined; the actual background decides its guard.");
+        var unoutlined = CaptionStyles.FromSource(selected, plain);
+        Require(CaptionStyles.OnCover(unoutlined, Colors.Black).Effect == CaptionEffect.None
+            && CaptionStyles.OnCover(unoutlined, Colors.White).Effect == CaptionEffect.Outline,
+            "An absent source outline stays absent only when the actual caption ground has sufficient contrast.");
+        var darkPlain = CaptionStyles.FromSource(selected, plain with { Foreground = Colors.Black, Fill = new Paint(new[] { Colors.Black }, 0) });
+        Require(CaptionStyles.OnCover(darkPlain, Colors.Gray, backgroundUnevenness: 60).Effect == CaptionEffect.Outline,
+            "A plain-paper source must regain a readable edge when its placed caption crosses textured art.");
+        Require(CaptionStyles.OnCover(darkPlain, Colors.White, minimumContrast: 0).Effect == CaptionEffect.Outline
+            && CaptionStyles.OnCover(darkPlain, Colors.White, minimumContrast: 255).Effect == CaptionEffect.None,
+            "Sparse dark art cannot be averaged away when qualifying an unoutlined caption's actual background.");
+        Require(CaptionStyles.OnCover(unoutlined, Colors.Gray, backgroundUnevenness: 100, minimumContrast: 100).Effect == CaptionEffect.None,
+            "Proven minimum pixel contrast takes precedence over a textured-ground estimate.");
+        var random = new Random(619);
+        for (int i = 0; i < 10000; i++)
+        {
+            Color a = Color.FromRgb((byte)random.Next(256), (byte)random.Next(256), (byte)random.Next(256));
+            Color b = i % 5 == 0 ? a : Color.FromRgb((byte)random.Next(256), (byte)random.Next(256), (byte)random.Next(256));
+            double limit = i % 4 * 10;
+            Require(SourceStyleMeasurements.Within(a, b, limit) == (SourceStyleMeasurements.DeltaE(a, b) <= limit),
+                "The lightness bound must preserve the exact colour classification through cache collisions.");
+            Require(SourceStyleMeasurements.Separated(a, b, limit) == (SourceStyleMeasurements.DeltaE(a, b) >= limit),
+                "The lightness bound must preserve the exact difference classification through cache collisions.");
+        }
+        var raster = MeasurementRaster(stroke: 8);
+        var clean = new byte[raster.Pixels.Length];
+        for (int i = 0; i < raster.Labels.Length; i++) SetMeasuredPixel(clean, i, Colors.White);
+        for (int i = 0; i < raster.Labels.Length; i++) SetMeasuredPixel(raster.Pixels, i, raster.Labels[i] == 1 ? Colors.Black : Colors.White);
+        var traits = SourceStyleMeasurements.MeasureLineTraits(raster.Pixels, clean, raster.Width, raster.Height,
+            new System.Drawing.Rectangle(4, 4, raster.Width - 8, raster.Height - 8), false, out _,
+            characterCount: 4, referenceCellPixels: 54);
+        Require(traits is { StrokeEm: > 0, Contrast: not null, Outlines.Length: 0 },
+            "Source-minus-cleaned lettering provides weight, contrast and absent-outline evidence without accent lines or ownership.");
+        Require(traits!.Contrast <= 1.25, "Equal horizontal and vertical strokes must not acquire false serif contrast from intersections.");
+        var joinedHalo = MeasurementRaster(outline: 3);
+        var haloClean = new byte[joinedHalo.Pixels.Length];
+        for (int i = 0; i < joinedHalo.Labels.Length; i++)
+        {
+            var ground = i / joinedHalo.Width < joinedHalo.Height / 2 ? Colors.White : Colors.Gray;
+            SetMeasuredPixel(haloClean, i, ground);
+            SetMeasuredPixel(joinedHalo.Pixels, i, joinedHalo.Labels[i] == 1 ? Colors.Black : joinedHalo.Labels[i] == 2 ? Colors.White : ground);
+        }
+        var haloTraits = SourceStyleMeasurements.MeasureLineTraits(joinedHalo.Pixels, haloClean, joinedHalo.Width, joinedHalo.Height,
+            new System.Drawing.Rectangle(4, 4, joinedHalo.Width - 8, joinedHalo.Height - 8), false, out _,
+            characterCount: 4, referenceCellPixels: 54);
+        Require(haloTraits?.Foreground is not null && haloTraits.Outlines is not { Length: 0 },
+            "A white outline joined to white paper is not absent where it crosses darker art.");
+        for (int y = 54; y < 58; y++) for (int x = 0; x < raster.Width; x++)
+        {
+            SetMeasuredPixel(raster.Pixels, y * raster.Width + x, Colors.Black);
+            SetMeasuredPixel(clean, y * raster.Width + x, Colors.Black);
+        }
+        Require(SourceStyleMeasurements.MeasurePatch(raster.Pixels, clean, raster.Width, raster.Height) is null,
+            "Changed shapes connected to unchanged exterior art must not establish lettering colour.");
+        var regions = new[] { new TextRegion("君", new System.Drawing.Rectangle(1, 2, 300, 80)) };
+        var span = new EmphasisSpan("君", "คุณ", 0, Colors.HotPink);
+        var fit = new DisplayFit("คุณ", 32, 1, 0, 0, "stored", new Rect(1, 2, 300, 80), new Rect(5, 6, 90, 40),
+            50, 100, 60, 1, 2, 3, 4, 24, true) { PaintedExtent = new Rect(-50, -30, 100, 60), BodyFallback = true, PixelsPerDip = 1.5 };
+        var prepared = new PreparedCaptionStyles(new[] { plain with { LineRidgeRatios = new double?[] { .06, null } } },
+            new[] { CaptionStyles.FromSource(selected, plain) with { DisplayFit = fit } }, new[] { "title" }, new[] { CaptionHierarchy.Title }, new[] { "คุณ" }) {
+            Emphasis = new IReadOnlyList<EmphasisSpan>?[] { new[] { span } },
+            AccentMappings = new[] { new[] { new AccentMappingResult("君", "คุณ", span, "span-translation") } } };
+        var saved = prepared.Export(regions);
+        var restored = PreparedCaptionStyles.Restore(saved, regions, prepared.Targets);
+        Require(saved.GetRawText() == restored.Export(regions).GetRawText()
+            && restored.Emphasis![0]!.Single() == span && restored.Profiles[0].Paint == prepared.Profiles[0].Paint,
+            "Saved styling round trips exact paint, prepared weight and mapped accent evidence without translation.");
+        Require(restored.Profiles[0].DisplayFit == fit,
+            "Saved display fit retains painted collision bounds, body fallback and DPI, not only its public dimensions.");
+        bool rejected = false;
+        try { PreparedCaptionStyles.Restore(saved, regions, new[] { "changed" }); }
+        catch (InvalidOperationException) { rejected = true; }
+        Require(rejected, "A stale styling snapshot must fail loudly instead of drawing unverified accents.");
+        foreach (bool vertical in new[] { true, false })
+        {
+            const int across = 120, along = 280;
+            int w = vertical ? across : along, h = vertical ? along : across;
+            var fragmented = Enumerable.Repeat((byte)255, w * h * 4).ToArray();
+            var blank = fragmented.ToArray();
+            void Bar(int x, int y, int width, int height)
+            {
+                for (int row = y; row < y + height; row++) for (int column = x; column < x + width; column++)
+                    SetMeasuredPixel(fragmented, vertical ? row * w + column : column * w + row, Colors.Black);
+            }
+            foreach (int top in new[] { 16, 96 })
+            {
+                Bar(20, top, 12, 74); Bar(78, top, 12, 74);
+                Bar(20, top + 35, 70, 3);
+            }
+            Bar(78, 175, 12, 73);
+            foreach (int top in new[] { 172, 184, 196, 208 }) Bar(20, top, 35, 3);
+            Bar(20, 223, 12, 25); Bar(43, 223, 12, 25); Bar(20, 245, 35, 3);
+            var box = vertical ? new System.Drawing.Rectangle(15, 10, 80, 250)
+                : new System.Drawing.Rectangle(10, 15, 250, 80);
+            Require(SourceStyleMeasurements.MeasureLineTraits(fragmented, blank, w, h, box, vertical,
+                out _, characterCount: 3, referenceCellPixels: 75)?.UnknownReasons?.Contains("patch-line:cells") == true,
+                "An ordinary line retains its existing grouping; recovery requires a separately qualified dominant footprint.");
+            var measured = SourceStyleMeasurements.MeasureLineTraits(fragmented, blank, w, h, box, vertical,
+                out _, characterCount: 3, referenceCellPixels: 75, recoverFragmentedCells: true);
+            Require(measured is { StrokeEm: > 0, Contrast: >= 2 },
+                "Detached hairlines must not pull a neighboring complete glyph into the same character cell: "
+                    + string.Join(',', measured?.UnknownReasons ?? Array.Empty<string>()));
+        }
+        Console.WriteLine("PASS: body-weight fallback, Credit cues, diff weight/contrast, absent outline, exact styling/accent snapshot and stale-target rejection.");
+    }
+
+    private static void CheckResolvedWeight()
+    {
+        const int width = 180, height = 48;
+        var source = Enumerable.Repeat((byte)255, width * height * 4).ToArray();
+        var clean = source.ToArray();
+        void Bar(int x, int y, int w, int h, byte color)
+        {
+            for (int row = y; row < y + h; row++) for (int column = x; column < x + w; column++)
+                SetMeasuredPixel(source, row * width + column, Color.FromRgb(color, color, color));
+        }
+        for (int n = 0; n < 4; n++)
+        {
+            int x = 10 + n * 40;
+            Bar(x, 8, 5, 32, 90); Bar(x + 24, 8, 5, 32, 90); Bar(x, 22, 29, 5, 90);
+            Bar(x + 2, 8, 2, 32, 0); Bar(x + 26, 8, 2, 32, 0); Bar(x, 24, 29, 2, 0);
+        }
+        var box = new System.Drawing.Rectangle(4, 4, width - 8, height - 8);
+        var measured = SourceStyleMeasurements.MeasureLineTraits(source, clean, width, height, box, false,
+            out _, characterCount: 4, referenceCellPixels: 40);
+        Require(measured?.StrokeEm is { } stroke && ThaiFonts.ClassifyWeight(stroke) is WeightClass.Bold or WeightClass.Black,
+            "Antialiased heavy stems must not be reduced to their two-pixel opaque cores.");
+        Require(SourceStyleMeasurements.MeasureLineTraits(source, source, width, height, box, false,
+            out _, characterCount: 4, referenceCellPixels: 40)?.StrokeEm is null,
+            "Unchanged art cannot establish a source lettering weight.");
+        foreach (bool vertical in new[] { false, true })
+        {
+            int w = vertical ? height * 2 : width, h = vertical ? width : height * 2;
+            var columns = Enumerable.Repeat((byte)255, w * h * 4).ToArray();
+            for (int y = 0; y < height * 2; y++) for (int x = 0; x < width; x++)
+            {
+                int target = vertical ? x * w + y : y * w + x;
+                byte ink = source[((y % height) * width + x) * 4] < 128 ? (byte)0 : (byte)255;
+                SetMeasuredPixel(columns, target, Color.FromRgb(ink, ink, ink));
+            }
+            var traits = SourceStyleMeasurements.MeasureBodyTraits(columns, Enumerable.Repeat((byte)255, columns.Length).ToArray(),
+                w, h, new System.Drawing.Rectangle(4, 4, w - 8, h - 8), vertical, default, new bool[w * h]);
+            Require(traits?.StrokeEm is { } multi && ThaiFonts.ClassifyWeight(multi) is WeightClass.Bold or WeightClass.Black,
+                "Two text lines must not be merged into one oversized character pitch.");
+        }
+        var selected = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto), new[] { "Leelawadee UI" }) with { AutoStyling = true };
+        var body = measured! with { Role = LetteringRole.Body, WeightSource = "patch-body", WeightClass = WeightClass.Bold };
+        Require(CaptionStyles.ForHierarchy(selected, CaptionHierarchy.Body, body, new[] { "Leelawadee UI" }, "test", true,
+            fallbackBounds: new Rect(0, 0, 300, 80)).Weight.ToOpenTypeWeight() >= 700,
+            "Qualified heavy body lettering must not be discarded by the role gate or cross-script nearest-face rounding.");
+        Require(CaptionStyles.ForHierarchy(selected, CaptionHierarchy.Body, body with { StrokeEm = .05, WeightClass = WeightClass.Regular },
+            new[] { "Leelawadee UI" }, "test", true).Weight == FontWeights.Normal,
+            "Regular dialogue keeps the body treatment.");
+        foreach (string family in new[] { "Yu Gothic UI", "Yu Mincho" })
+        foreach (int size in new[] { 32, 48, 64 })
+        {
+            var typeface = new Typeface(new FontFamily(family), FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
+            Require(typeface.TryGetGlyphTypeface(out var glyph) && glyph.Weight == FontWeights.Normal,
+                "The Regular-dialogue regression needs the actual Regular source face.");
+            var text = new FormattedText("春夏秋冬山川", System.Globalization.CultureInfo.GetCultureInfo("ja-JP"),
+                FlowDirection.LeftToRight, typeface, size, Brushes.Black, 1);
+            int w = (int)Math.Ceiling(text.WidthIncludingTrailingWhitespace) + 12, h = (int)Math.Ceiling(text.Height) + 12;
+            var visual = new DrawingVisual();
+            using (var context = visual.RenderOpen())
+            { context.DrawRectangle(Brushes.White, null, new Rect(0, 0, w, h)); context.DrawText(text, new Point(6, 6)); }
+            var raster = new System.Windows.Media.Imaging.RenderTargetBitmap(w, h, 96, 96, PixelFormats.Pbgra32);
+            raster.Render(visual); var pixels = new byte[w * h * 4]; raster.CopyPixels(pixels, w * 4, 0);
+            var traits = SourceStyleMeasurements.MeasureBodyTraits(pixels, Enumerable.Repeat((byte)255, pixels.Length).ToArray(),
+                w, h, new System.Drawing.Rectangle(2, 2, w - 4, h - 4), false, default, new bool[w * h]);
+            Require(traits?.StrokeEm is not { } em || ThaiFonts.ClassifyWeight(em) is not (WeightClass.Bold or WeightClass.Black),
+                $"Regular {family}/{size} must not acquire heavy emphasis from antialias recovery: {traits?.StrokeEm}.");
+        }
+    }
+}

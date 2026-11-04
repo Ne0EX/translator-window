@@ -694,6 +694,9 @@ internal static partial class Program
     {
         SetProcessDpiAwarenessContext(new nint(-4));
         ThaiFontChecks.Run();
+        if (args.Contains("--check-delivered-background")) { CheckDeliveredBackground(); return; }
+        if (args.Contains("--check-paint-ownership")) { CheckPaintedTextOwnership(); return; }
+        if (args.Contains("--check-source-bridged-rules")) { CheckSourceBridgedRules(); CheckHeadingPanel(); return; }
         if (args.Contains("--check-budget-recovery"))
         {
             try { CheckBudgetRecovery(); CheckBackgroundBudget(); CheckUnsafeMarginFallback(); }
@@ -753,6 +756,8 @@ internal static partial class Program
         CheckErasedHalo();
         CheckCoverPolicy();
         CheckProtectedPatchClipping();
+        CheckDeliveredBackground();
+        CheckSourceBridgedRules();
         CheckRound2();
         SubtitleLayout.SelfCheck();
         ReadablePlacement.SelfCheck();

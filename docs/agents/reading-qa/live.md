@@ -114,22 +114,25 @@ $captureCrop = '960,180,1920,1908'
 The sample crop was used on the historical 3840×2160 maximized setup. Measure it for
 this run; it is not a resolution-independent constant. Frame extraction writes
 `judge/NN.png` (source | rendered) and `manifest.json`. It selects the first export
-in a navigation interval, without enforcing `phase: complete`. Check that choice;
-if it is restored, partial or from the wrong view, correct the evidence selection
-before grading and record the correction. Adjacent near-duplicates are marked
-`duplicate`; missing exports are `no-export`, not successful blank pages.
+with `phase: complete` in a navigation interval, falling back to the first
+`verified-partial` only when no complete source/render pair exists. The manifest
+records the selected `phase`; restored and unknown phases are never selected.
+Adjacent near-duplicates are marked `duplicate`; missing exports are `no-export`.
+Intervals with exports but no usable final pair are `no-final-export`.
+Keep partial and missing coverage visible when grading.
 
 `first_caption_s` is the first progressive/complete render after the action;
 `all_shown_s` is the first such event where nonzero region and translated counts
 match; `complete_s` is the completion event. They measure pipeline events, not correct
-translation or visible presentation. Report screen 00 separately as cold start and
-warm medians over the actual judged views. Account for goto/startup/final-scroll
+translation or visible presentation. The scorecard reports the first judged interval
+separately and subsequent judged-interval medians with their timing sample counts.
+These labels do not establish model cold/warm state. Account for goto/startup/final-scroll
 intervals and report missing coverage instead of silently dropping it.
 
-The generated scorecard labels its first **judged** row as cold start even when
-screen 00 is missing and that row follows a later navigation. It also includes that
-row in the warm median unless its ID is 00. Verify the real `started` interval and
-correct the reported attribution; do not repeat that label as a measured cold start.
+The scorecard lists scored, unscored, duplicate, missing and selected-phase counts.
+Timings include judgeable intervals even when their quality scores are absent;
+quality means use only scored intervals. If screen 00 is missing, the first judged
+interval keeps its actual ID and is excluded from subsequent-interval medians.
 
 The timing helpers use time-of-day and the timezone offset at analysis time.
 Cross-midnight runs or changed timezone/DST need timestamp verification. Resource

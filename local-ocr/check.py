@@ -1111,6 +1111,44 @@ def check_visual_blocks():
     print('PASS: vertical, right-to-left and offset two/three-lobe chains keep ordered visual blocks; independent bubbles, narration and folded crops stay distinct.')
 
 
+def check_visual_neck_regressions():
+    import cv2
+    import numpy as np
+    import worker
+
+    narrow = np.zeros((500, 400), np.uint8)
+    cv2.ellipse(narrow, (250, 140), (100, 100), 0, 0, 360, 255, -1)
+    cv2.ellipse(narrow, (130, 340), (90, 100), 0, 0, 360, 255, -1)
+    cv2.line(narrow, (215, 205), (170, 280), 255, 12)
+    tailed = np.zeros((500, 320), np.uint8)
+    cv2.fillPoly(tailed, [np.array([(40, 20), (220, 20), (220, 240), (140, 240), (150, 300),
+        (120, 350), (260, 410), (125, 375), (100, 450), (20, 420), (20, 210), (40, 200), (20, 160)], np.int32)], 255)
+    for silhouette, seed, glyphs, expected in (
+        (narrow, dict(x=115, y=85, width=155, height=310), [(250, 90, 15, 90), (120, 310, 15, 80)],
+         [(250, 90, 15, 90), (120, 310, 15, 80)]),
+        (tailed, dict(x=55, y=55, width=115, height=300),
+         [(left, top, 12, 15) for left in (90, 120, 150) for top in (60, 85, 110, 135)]
+         + [(left, top, 12, 15) for left in (60, 80, 100) for top in (260, 285, 310, 335)],
+         [(90, 60, 72, 90), (60, 260, 52, 90)])):
+        image = np.full((*silhouette.shape, 3), 100, np.uint8)
+        image[silhouette != 0] = 0
+        image[cv2.erode(silhouette, np.ones((5, 5), np.uint8)) != 0] = 255
+        for x, y, width, height in glyphs:
+            image[y:y+height, x:x+width] = 0
+        for scale in (1, 2):
+            source = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_NEAREST)
+            original = source.copy()
+            blocks = worker.visual_regions(source, [{key: value*scale for key, value in seed.items()}])
+            assert [tuple(block[key] for key in ('x', 'y', 'width', 'height')) for block in blocks] == [
+                tuple(value*scale for value in box) for box in expected], blocks
+            assert len({block['passageId'] for block in blocks}) == 1
+            assert [block['passageOrder'] for block in blocks] == [0, 1]
+            assert all(block['passageCount'] == 2 and block['membershipConfidence'] == 'Confirmed'
+                       and block['containerCompleteness'] == 'Complete' for block in blocks)
+            assert np.array_equal(source, original)
+    print('PASS: narrow observed necks and qualified paragraphs behind a tail keep ordered source blocks at two scales.')
+
+
 def membership_source_cases():
     """Authored source geometry/order, independent of detector/recognizer output."""
     import cv2
@@ -1684,13 +1722,15 @@ def check_patch_outcomes():
         stop.set()
         return ['text'] * len(crops)
     detector = SimpleNamespace(detect=lambda _: [dict(box, x=i * 20, width=10) for i in range(9)])
-    with patch.object(worker, 'split_chart_regions', side_effect=lambda _, r: r), patch.object(worker, 'visual_regions', side_effect=lambda _, r: r):
+    with patch.object(worker, 'split_chart_regions', side_effect=lambda _, r: r), patch.object(worker, 'visual_regions', side_effect=lambda _, r: r), \
+            patch.object(worker, 'prepare_recognition_images', wraps=worker.prepare_recognition_images) as prepared:
         try:
             worker.process_image(dark, 'ja', None, detector, lambda: SimpleNamespace(recognize=recognize),
                                  True, lambda _: None, stop=stop)
             assert False, 'Expected cancellation between batches'
         except worker.Cancelled:
             pass
+        assert prepared.call_count == 8, 'The first recognition batch must not prepare later regions before cancellation.'
     assert len(calls) == 1
     stop.clear()
     model = SimpleNamespace(clean_patch=lambda *a: (stop.set() or None))
@@ -2359,6 +2399,36 @@ def check_ownership_large_title():
     print(f'PASS: 4K process_image annotation/progressive delivery: native3198x790, decoded800x198=158400, scale4, literal glyph labels; {process_ms:.1f} ms / 3000 ms.')
 
 
+def check_refinement_reuse():
+    from types import SimpleNamespace
+    import numpy as np
+    import worker
+    image = np.full((1024, 1024, 3), 150, np.uint8)
+    image[:, ::5] = 255
+    regions = [dict(x=x, y=y, width=50, height=100, vertical=True)
+               for x, y in ((200, 200), (260, 400), (320, 600))]
+    calls = []
+    def blocks(outputs, inputs):
+        calls.append(next(iter(inputs.values())).copy())
+        return [np.array([[[94, 700, 80, 200, .9, 1]]], np.float32)]
+    detector = worker.Detector.__new__(worker.Detector)
+    detector.input_name = 'image'
+    detector.session = SimpleNamespace(run=blocks)
+    line_calls = []
+    def lines(outputs, inputs):
+        line_calls.append(next(iter(inputs.values())).copy())
+        return [np.zeros((1, 1, 1024, 1024), np.float32) for _ in outputs]
+    detector.line_session = SimpleNamespace(run=lines, get_inputs=lambda: [SimpleNamespace(name='image')])
+    assert detector.refine_regions(image, regions) == regions
+    assert len(calls) == 1, 'Focused recovery must reuse unchanged block pixels from its parent refinement.'
+    assert len(line_calls) == 2 and not np.array_equal(line_calls[0], line_calls[1]), \
+        'Focused line inference must still run on its distinct crop.'
+    image[500, 250] = 0
+    assert detector.refine_regions(image, regions) == regions and len(calls) == 2, \
+        'Refinement reuse must not survive into another frame.'
+    print('PASS: focused recovery reuses its unchanged block canvas; distinct line crops and later frames still run.')
+
+
 def check_ownership_frame_budget(tile, expected, probability):
     from contextlib import redirect_stderr
     from io import StringIO
@@ -2471,6 +2541,7 @@ def main():
     if args.device_self_check or (not args.model and not args.image):
         check_device_selection()
         check_wide_detection()
+        check_refinement_reuse()
         check_mapping_validation()
         check_progress_protocol()
         check_passage_evidence()
@@ -2485,6 +2556,7 @@ def main():
         check_independent_evidence()
         check_missing_lobe_lettering()
         check_visual_blocks()
+        check_visual_neck_regressions()
         check_membership_matrix()
         check_paragraph_refinement()
         check_narrow_container()

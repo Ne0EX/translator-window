@@ -112,15 +112,25 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
         => RecognizeFrameCoreAsync(bitmap, language, token, knownRegions, progress, deferInpainting: true, readingScope: readingScope, chromeBands: chromeBands);
 
     internal async Task<IReadOnlyList<TextRegion>> InpaintFrameAsync(Bitmap bitmap,
-        IReadOnlyList<TextRegion> regions, CancellationToken token)
+        IReadOnlyList<TextRegion> regions, CancellationToken token, IReadOnlySet<int>? unused = null)
     {
         if (!Reading.Inpainting) return regions;
-        var work = regions.SelectMany((region, owner) => region.Cover.Parts.Select((part, index) =>
+        var pending = regions.SelectMany((region, owner) => region.Cover.Parts.Select((part, index) =>
             (Region: region, Owner: owner, Part: part, Index: index)))
             .Where(item => !item.Region.KeepOriginal && !string.IsNullOrWhiteSpace(item.Region.Text)
                 && item.Part.Patch is PatchState.Pending or PatchState.Missing).ToArray();
-        if (work.Length == 0) return regions;
+        if (pending.Length == 0) return regions;
         Rectangle Absolute(Rectangle box, Rectangle owner) => new(box.X + owner.X, box.Y + owner.Y, box.Width, box.Height);
+        // Overlapping requests can have text-based protection exceptions in the worker; keep those requests intact.
+        var skipped = pending.Where(item => unused?.Contains(item.Owner) == true
+            && !pending.Any(other => (other.Owner != item.Owner || other.Index != item.Index)
+                && Absolute(item.Part.Core, item.Region.Bounds).IntersectsWith(Absolute(other.Part.Core, other.Region.Bounds))))
+            .ToArray();
+        var work = pending.Except(skipped).ToArray();
+        var covers = regions.Select(region => region.Cover.Parts.ToArray()).ToArray();
+        foreach (var item in skipped) covers[item.Owner][item.Index] = item.Part with { Patch = new PatchState.NotNeeded() };
+        IReadOnlyList<TextRegion> Result() => regions.Select((region, index) => region with { Cover = new RegionCover(covers[index]) }).ToArray();
+        if (work.Length == 0) return Result();
         // A merged OCR region can own several original cores; only those cores request patches.
         var requests = work.Select(item => {
             var core = Absolute(item.Part.Core, item.Region.Bounds);
@@ -130,6 +140,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                 new CoverPart(new Rectangle(Point.Empty, core.Size), lettering, item.Part.Patch, item.Part.CleaningMaskRef)) };
         }).ToArray();
         var protectedRegions = new List<Rectangle>();
+        protectedRegions.AddRange(skipped.Select(item => Absolute(item.Part.Core, item.Region.Bounds)));
         foreach (var region in regions)
         {
             if (region.KeepOriginal || region.Cover.Parts.Count == 0 || string.IsNullOrWhiteSpace(region.Text))
@@ -138,7 +149,6 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                 if (part.Patch is not (PatchState.Pending or PatchState.Missing))
                     protectedRegions.Add(Absolute(part.Lettering, region.Bounds));
         }
-        var covers = regions.Select(region => region.Cover.Parts.ToArray()).ToArray();
         var stageTrace = BeginStageTrace("inpaint");
         await recognitionGate.WaitAsync(token);
         try
@@ -178,7 +188,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                 Missing(PatchFailure.InferenceFailed, error.Message);
             }
             token.ThrowIfCancellationRequested();
-            return regions.Select((region, index) => region with { Cover = new RegionCover(covers[index]) }).ToArray();
+            return Result();
         }
         finally { recognitionGate.Release(); }
 
@@ -228,7 +238,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
         static long Area(System.Drawing.Rectangle box) => (long)box.Width * box.Height;
         static int SharedBoundary(string first, string second)
         {
-            for (int length = Math.Min(first.Length, second.Length) - 1; length >= 3; length--)
+            for (int length = Math.Min(first.Length, second.Length); length >= 3; length--)
                 if (first.EndsWith(second[..length], StringComparison.Ordinal)) return length;
             return 0;
         }
@@ -263,6 +273,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                     {
                         list[a] = Kept(first.Bounds); list.RemoveAt(b); changed = true; continue;
                     }
+                    if (first.Text == second.Text) continue;
                     int shared = SharedBoundary(first.Text, second.Text);
                     if (shared == 0) continue;
                     var bounds = System.Drawing.Rectangle.Union(first.Bounds, second.Bounds);

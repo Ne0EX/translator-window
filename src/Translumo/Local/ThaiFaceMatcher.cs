@@ -16,10 +16,15 @@ internal static class ThaiFaceMatcher
 {
     private static readonly string[] DecorationOrder = { "Kanit", "Mitr", "Chakra Petch", "Trirong", "Fahkwang", "Sriracha" };
 
+    internal static bool MeasuredEmphasis(SourceStyleEvidence? source) => source is { WeightSource: "patch-body", StrokeEm: { } stroke }
+        && source.Role is null or LetteringRole.Body or LetteringRole.Aside
+        && ThaiFonts.ClassifyWeight(stroke) is WeightClass.Bold or WeightClass.Black;
+
     internal static CaptionStyleProfile Match(CaptionStyleProfile selected, SourceStyleEvidence? source, string? target, double scale = 1, Rect? fallbackBounds = null)
     {
         if (!selected.AutoStyling) return selected;
         var role = source?.Role ?? LetteringRole.Body;
+        bool emphasis = MeasuredEmphasis(source);
         int? lineWeight = role is LetteringRole.Display or LetteringRole.Heading or LetteringRole.Title or LetteringRole.Credit or LetteringRole.Banner
             && source?.StrokeEm is null && source?.LineRidgeRatios is { } ratios
             ? LineRidgeWeight(ratios) : null;
@@ -31,7 +36,7 @@ internal static class ThaiFaceMatcher
             return Apply(selected.Typeface, explicitFace?.Weight ?? selected.Weight.ToOpenTypeWeight(),
                 explicitFace?.Sha256, null, "explicit-family", "explicit");
         }
-        if (role is LetteringRole.Body or LetteringRole.Aside)
+        if (role is LetteringRole.Body or LetteringRole.Aside && !emphasis)
             return Apply("Leelawadee UI", selected.Weight.ToOpenTypeWeight(), null, null,
                 source?.Role is null ? "unknown-role" : "role-gate", "body");
         var fitSource = source is { Footprint: null } && fallbackBounds is { IsEmpty: false } bounds
@@ -74,7 +79,7 @@ internal static class ThaiFaceMatcher
             }
             reason = "top-two-unfit";
         }
-        bool displayDefault = role is LetteringRole.Title or LetteringRole.Banner or LetteringRole.Heading or LetteringRole.Credit;
+        bool displayDefault = emphasis || role is LetteringRole.Title or LetteringRole.Banner or LetteringRole.Heading or LetteringRole.Credit;
         bool small = source?.LetterHeight * scale is < 18;
         string fallback = displayDefault || small ? "Kanit" : "Leelawadee UI";
         var defaultFace = NearestWeight(fallback, false);
@@ -105,8 +110,10 @@ internal static class ThaiFaceMatcher
             double weightError = double.PositiveInfinity;
             foreach (var offered in ThaiFonts.Faces)
             {
-                if (!offered.Family.Equals(family, StringComparison.OrdinalIgnoreCase) || gate && (!offered.AllowedRoles.Contains(role)
-                    || (source?.LetterHeight ?? 0) * scale < offered.MinimumPixelSize
+                if (!selected.WeightExplicit && source?.WeightClass is WeightClass.Bold or WeightClass.Black
+                    && offered.Weight < 700) continue;
+                if (!offered.Family.Equals(family, StringComparison.OrdinalIgnoreCase) || gate && (!offered.AllowedRoles.Contains(emphasis ? LetteringRole.Display : role)
+                    || (source?.LetterHeight ?? (emphasis && fallbackBounds is { } area ? Math.Min(area.Width, area.Height) : 0)) * scale < offered.MinimumPixelSize
                     || source?.StrokeEm is null && (source?.LetterHeight ?? 0) * scale < 18)) continue;
                 double error = selected.WeightExplicit ? Math.Abs(offered.Weight - selected.Weight.ToOpenTypeWeight())
                     : lineWeight is { } calibrated ? Math.Abs(offered.Weight - calibrated)
@@ -117,7 +124,7 @@ internal static class ThaiFaceMatcher
                             && (gate || selected.TypefaceExplicit)
                             && source?.Weight is { } weight && offered.Vector.Weight is { } prior
                             ? Math.Abs(prior - (source.WeightIsRelative ? weight * ThaiFonts.BodyWeight : weight))
-                            : Math.Abs(offered.Weight - (selected.TypefaceExplicit ? selected.Weight.ToOpenTypeWeight() : 700));
+                            : Math.Abs(offered.Weight - selected.Weight.ToOpenTypeWeight());
                 if (error < weightError || error == weightError && StringComparer.Ordinal.Compare(offered.Id, face?.Id) < 0)
                 { face = offered; weightError = error; }
             }
@@ -224,8 +231,12 @@ internal static class ThaiFaceMatcher
         var text = new FormattedText(target, CultureInfo.GetCultureInfo("th-TH"), FlowDirection.LeftToRight,
             new Typeface(ThaiFonts.Family(face.Family), FontStyles.Normal,
                 explicitWeight ?? FontWeight.FromOpenTypeWeight(face.Weight), FontStretches.Normal), floor, Brushes.Black, 1);
-        Rect ink = text.BuildGeometry(new Point()).Bounds;
         Thickness padding = paint?.Padding(floor, reserveReadability) ?? default;
+        double availableWidth = footprint.Width - padding.Left - padding.Right;
+        if (availableWidth <= 0) return false;
+        // Captions wrap inside their fixed footprint; an unwrapped translation is not a face rejection.
+        text.MaxTextWidth = availableWidth;
+        Rect ink = text.BuildGeometry(new Point()).Bounds;
         // Actual shaped mark bounds, including overhang, must fit at the readable floor.
         return !ink.IsEmpty && Math.Max(text.WidthIncludingTrailingWhitespace, ink.Right) - Math.Min(0, ink.Left) + padding.Left + padding.Right <= footprint.Width
             && Math.Max(text.Height, ink.Bottom) - Math.Min(0, ink.Top) + padding.Top + padding.Bottom <= footprint.Height;
@@ -240,9 +251,9 @@ internal sealed record DisplayFit(string Text, double FontSize, double Compressi
     string Steps, Rect Footprint, Rect Ink, double LetterHeight, double Width, double Height,
     double PadLeft, double PadTop, double PadRight, double PadBottom, double BodySize, bool Fits)
 {
-    internal Rect PaintedExtent { get; init; }
-    internal bool BodyFallback { get; init; }
-    internal double PixelsPerDip { get; init; } = 1;
+    [System.Text.Json.Serialization.JsonInclude] internal Rect PaintedExtent { get; init; }
+    [System.Text.Json.Serialization.JsonInclude] internal bool BodyFallback { get; init; }
+    [System.Text.Json.Serialization.JsonInclude] internal double PixelsPerDip { get; init; } = 1;
 }
 
 internal static class DisplayFootprint

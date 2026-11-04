@@ -402,8 +402,14 @@ internal sealed class OutlinedTextBlock : TextBlock
     }
     internal bool HasPaint => paint is not null;
     internal CaptionPaint? Paint => paint;
-    internal (FontFamily Font, FontWeight Weight, Rect Ink, CaptionPaint Paint)? LayoutReference { get; set; }
+    internal (FontFamily Font, FontWeight Weight, double Size, Rect Ink, CaptionPaint Paint)? LayoutReference { get; set; }
     internal (object Key, CaptionStyleProfile Profile, bool Contained)? PlacedStyle { get; set; }
+    private bool captionInkContained;
+    internal bool CaptionInkContained
+    {
+        get => captionInkContained;
+        set { if (captionInkContained != value) { captionInkContained = value; InvalidateArrange(); } }
+    }
     private object? formattedKey;
     private readonly Dictionary<string, (FormattedText Text, double Shift)> formattedLayouts = new();
     private (int Start, int Count, Matrix Transform)[] geometryEffects = Array.Empty<(int, int, Matrix)>();
@@ -415,13 +421,24 @@ internal sealed class OutlinedTextBlock : TextBlock
 
     // The footprint contains the transformed ink; clipping its larger uncompressed layout slot loses final glyphs.
     protected override Geometry? GetLayoutClip(Size layoutSlotSize)
-        => Tag is DisplayFit { Fits: true } or DisplayFit { BodyFallback: true } && !ClipToBounds ? null : base.GetLayoutClip(layoutSlotSize);
+    {
+        if (LayoutReference is not null || CaptionInkContained || Tag is DisplayFit { Fits: true } or DisplayFit { BodyFallback: true })
+        {
+            if (!ClipToBounds) return null;
+            // A styled face may exceed the reference text box while still fitting the placed footprint.
+            if ((LayoutReference is not null || CaptionInkContained) && Parent is Border { Width: > 0, Height: > 0 } border
+                && TransformToAncestor(border).Inverse is Transform inverse)
+                return new RectangleGeometry(new Rect(0, 0, border.Width, border.Height)) { Transform = inverse };
+        }
+        return base.GetLayoutClip(layoutSlotSize);
+    }
 
     internal OutlinedTextBlock WithPaint(CaptionStyleProfile style)
     {
         if (style.Paint is not { } selected) return this;
         paint = selected.FollowForeground && Foreground is SolidColorBrush fill
             ? selected with { Start = fill.Color } : selected;
+        CoerceValue(ForegroundProperty);
         Effect = null;
         Background = null;
         reserveReadability = style.AutoStyling && !style.ForegroundExplicit && !style.EffectExplicit;
@@ -440,6 +457,7 @@ internal sealed class OutlinedTextBlock : TextBlock
     {
         if (paint is null) return;
         paint = null;
+        CoerceValue(ForegroundProperty);
         if (layers is not null) { RemoveVisualChild(layers); layers = null; }
         if (fillSuppression is not null && TextEffects is not null)
         {
@@ -485,9 +503,18 @@ internal sealed class OutlinedTextBlock : TextBlock
         SuppressedFill.Freeze();
         foreach (var property in new[] { TextProperty, FontFamilyProperty, FontSizeProperty, FontStyleProperty,
             FontWeightProperty, FontStretchProperty, TextAlignmentProperty, TextEffectsProperty, LineHeightProperty,
-            PaddingProperty, ForegroundProperty, FlowDirectionProperty })
+            PaddingProperty, FlowDirectionProperty })
             property.OverrideMetadata(typeof(OutlinedTextBlock), new FrameworkPropertyMetadata(
                 property.GetMetadata(typeof(TextBlock)).DefaultValue, PaintPropertyChanged));
+        ForegroundProperty.OverrideMetadata(typeof(OutlinedTextBlock), new FrameworkPropertyMetadata(
+            ForegroundProperty.GetMetadata(typeof(TextBlock)).DefaultValue, PaintPropertyChanged,
+            (owner, value) => {
+                if (((OutlinedTextBlock)owner).paint is null || value is not Brush foreground) return value;
+                var hidden = foreground.CloneCurrentValue();
+                hidden.Opacity = 0;
+                hidden.Freeze();
+                return hidden;
+            }));
     }
 
     private static void PaintPropertyChanged(DependencyObject owner, DependencyPropertyChangedEventArgs change)

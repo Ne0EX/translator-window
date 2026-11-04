@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using System.Drawing;
 using System.Windows.Media;
 using Color = System.Windows.Media.Color;
@@ -292,32 +293,70 @@ internal static class ReadablePlacement
     // A drawn rule (panel border, frame line) running through an area: a thin line darker than the pixels 3 px to both
     // sides of it, present along at least 60% of the area's width or height. Lettering strokes are short; dark fills
     // are not thin. Text laid across a rule cannot be read, so captions never take an area this returns true for.
+    private static int RequiredRulePixels(int length) => Math.Max(40, length * 6 / 10);
+
+    private static bool ThinRulePixel(byte[] pixels, int at, int step)
+    {
+        int value = Luma(pixels, at);
+        return value < 200 && Luma(pixels, at - step) - value > 40 && Luma(pixels, at + step) - value > 40;
+    }
+
     internal static bool RuleThrough(byte[] pixels, int width, int height, Rectangle area)
     {
         area.Intersect(new Rectangle(3, 3, width - 6, height - 6));
         if (area.Width < 8 || area.Height < 8) return false;
-        int needX = Math.Max(40, area.Width * 6 / 10), needY = Math.Max(40, area.Height * 6 / 10);
+        int needX = RequiredRulePixels(area.Width), needY = RequiredRulePixels(area.Height);
         if (area.Width < needX && area.Height < needY) return false;
-        bool Thin(int at, int step)
-        {
-            int value = Luma(pixels, at);
-            return value < 200 && Luma(pixels, at - step) - value > 40 && Luma(pixels, at + step) - value > 40;
-        }
         if (area.Height >= needY)
             for (int x = area.Left; x < area.Right; x++)
             {
                 int count = 0;
                 for (int y = area.Top; y < area.Bottom && count + area.Bottom - y >= needY; y++)
-                    if (Thin((y * width + x) * 4, 12) && ++count >= needY) return true;
+                    if (ThinRulePixel(pixels, (y * width + x) * 4, 12) && ++count >= needY) return true;
             }
         if (area.Width >= needX)
             for (int y = area.Top; y < area.Bottom; y++)
             {
                 int count = 0;
                 for (int x = area.Left; x < area.Right && count + area.Right - x >= needX; x++)
-                    if (Thin((y * width + x) * 4, width * 12) && ++count >= needX) return true;
+                    if (ThinRulePixel(pixels, (y * width + x) * 4, width * 12) && ++count >= needX) return true;
             }
         return false;
+    }
+
+    internal static bool SourceBridgesRule(byte[] pixels, int width, int height, Rectangle source, Rectangle caption,
+        Action<int> sampleRow, CancellationToken token)
+    {
+        // Integer caption placement can round either center by one pixel; this proof admits no deliberate shift.
+        if (source.Width <= 0 || source.Height <= 0 || caption.Left < 0 || caption.Top < 0
+            || caption.Right > width || caption.Bottom > height
+            || Math.Abs(caption.Left + caption.Width / 2d - source.Left - source.Width / 2d) > 1
+            || Math.Abs(caption.Top + caption.Height / 2d - source.Top - source.Height / 2d) > 1) return false;
+        bool Bridges(bool rows)
+        {
+            int before = rows ? caption.Left : caption.Top, first = rows ? source.Left : source.Top;
+            int second = rows ? source.Right : source.Bottom, after = rows ? caption.Right : caption.Bottom;
+            int needBefore = RequiredRulePixels(first - before), needAfter = RequiredRulePixels(after - second);
+            if (first - before < needBefore || after - second < needAfter) return false;
+            int start = Math.Max(3, rows ? source.Top : source.Left);
+            int stop = Math.Min((rows ? height : width) - 3, rows ? source.Bottom : source.Right);
+            for (int along = start; along < stop; along++)
+            {
+                token.ThrowIfCancellationRequested();
+                sampleRow(checked(3 * (first - before + after - second)));
+                int countBefore = 0, countAfter = 0;
+                for (int at = before; at < first; at++)
+                    if (ThinRulePixel(pixels, (rows ? along * width + at : at * width + along) * 4,
+                        rows ? width * 12 : 12)) countBefore++;
+                if (countBefore < needBefore) continue;
+                for (int at = second; at < after; at++)
+                    if (ThinRulePixel(pixels, (rows ? along * width + at : at * width + along) * 4,
+                        rows ? width * 12 : 12)) countAfter++;
+                if (countAfter >= needAfter) return true;
+            }
+            return false;
+        }
+        return Bridges(true) || Bridges(false);
     }
 
     // Mean luminance and blockwise unevenness of an area. Block means (4x4) ignore fine screentone dots that read as

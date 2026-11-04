@@ -1331,8 +1331,20 @@ internal static class Program
                 0L, 0L, 0L, frame, 0, Array.CreateInstance(fingerprintType, 0), Array.Empty<OcrRegionProof>(),
                 Array.Empty<byte>(), 0L, null, null, null })!;
             File.WriteAllText(Path.Combine(directory, "request"), "");
-            Export("verified-partial", accepted: accepted);
+            var writerGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            writes.SetValue(session, writerGate.Task);
+            bool queued;
+            try
+            {
+                Export("verified-partial", accepted: accepted);
+                queued = !Flush().IsCompleted && Directory.GetFiles(directory, "*.source.png").Length == 0
+                    && File.Exists(Path.Combine(directory, "request"));
+                Export("complete", accepted: accepted, rendered: false);
+                overlay.Render(bounds, regions, new[] { "Later caption" }, SubtitleStyle.Overwrite);
+            }
+            finally { writerGate.SetResult(); }
             await Flush();
+            Require(queued, "Full evidence encoding must wait on the ordered background queue, never block the render thread.");
             var full = JsonSerializer.Deserialize<JsonElement>(File.ReadAllLines(Path.Combine(directory, "progress-layers.jsonl")).Last());
             string fullId = full.GetProperty("id").GetString()!;
             var report = JsonSerializer.Deserialize<JsonElement>(File.ReadAllText(Path.Combine(directory, fullId + ".json")));
@@ -1345,6 +1357,21 @@ internal static class Program
                 && File.Exists(Path.Combine(directory, fullId + ".rendered.png"))
                 && !File.Exists(Path.Combine(directory, "request")) && File.Exists(Path.Combine(directory, "progress-request")),
                 "A full evidence request must reuse its desktop layer and ID in the progress log without a duplicate PNG.");
+            Require(report.GetProperty("captions").EnumerateArray().Any(caption =>
+                    caption.GetProperty("text").GetString() == "Readable caption")
+                && !report.GetProperty("captions").EnumerateArray().Any(caption =>
+                    caption.GetProperty("text").GetString() == "Later caption"),
+                "A queued export must retain the accepted caption snapshot even after the live canvas changes.");
+            using (var file = File.OpenRead(Path.Combine(directory, fullId + ".rendered.png")))
+            {
+                var image = BitmapDecoder.Create(file, BitmapCreateOptions.None, BitmapCacheOption.OnLoad).Frames[0];
+                var captured = new byte[bounds.Width * bounds.Height * 4];
+                image.CopyPixels(captured, bounds.Width * 4, 0);
+                Require(captured.AsSpan().SequenceEqual(pixels[2]), "Queued pixels must retain the captured canvas, including after navigation.");
+            }
+            Require(report.GetProperty("sourceSha256").GetString() == Convert.ToHexString(
+                SHA256.HashData(File.ReadAllBytes(Path.Combine(directory, fullId + ".source.png")))),
+                "Queued evidence must hash the exact saved source PNG.");
             Console.WriteLine("PASS: opt-in progress evidence exports ordered, settled cropped layers with render-time reveal metadata.");
         }
         finally
@@ -2474,7 +2501,7 @@ namespace Translumo.Local
             return (WithPatch(new PatchState.Missing(PatchFailure.Disabled)), result.HasOcrInputProof);
         }
         internal async Task<IReadOnlyList<TextRegion>> InpaintFrameAsync(Bitmap bitmap, IReadOnlyList<TextRegion> regions,
-            CancellationToken token)
+            CancellationToken token, IReadOnlySet<int>? unused = null)
         {
             Interlocked.Increment(ref InpaintCalls);
             if (!DeferredPatchScenario) return regions;

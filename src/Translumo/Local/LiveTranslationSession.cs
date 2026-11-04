@@ -71,29 +71,38 @@ public sealed class LiveTranslationSession
         if (!source.StartsWith("ja", StringComparison.OrdinalIgnoreCase)
             || !target.StartsWith("th", StringComparison.OrdinalIgnoreCase)) return prepared;
         var mapped = new IReadOnlyList<EmphasisSpan>?[regions.Count];
+        var mappings = new AccentMappingResult[regions.Count][];
         for (int i = 0; i < regions.Count; i++)
         {
+            mappings[i] = Array.Empty<AccentMappingResult>();
             if (prepared.Evidence[i]?.Accents is not { Length: > 0 } accents || prepared.Profiles[i].ForegroundExplicit) continue;
             var passage = passages.FirstOrDefault(item => item.RegionIndices.Length == 1 && item.RegionIndices[0] == i
                 && item.Translation.Source.Blocks.Length == 1 && item.Translation.Text == prepared.Targets[i]);
             if (passage is null) continue;
+            var translations = new Dictionary<string, string>();
             try
             {
                 mapped[i] = await InlineEmphasis.MapAsync(passage.Translation.Source.SourceText, passage.Translation.Text, accents,
-                    async (span, cancellation) => (await translator.TranslateCanonicalAsync(
+                    async (span, cancellation) => translations[span] = (await translator.TranslateCanonicalAsync(
                         new CanonicalSourcePassage(System.Collections.Immutable.ImmutableArray.Create(span), "independent") { NoSheet = true },
                         source, target, cancellation).ConfigureAwait(false)).Text, token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
             catch (Exception error) { System.Diagnostics.Trace.TraceWarning("Accent translation unavailable: {0}", error.Message); }
+            mappings[i] = accents.Select(accent => {
+                var span = mapped[i]?.FirstOrDefault(item => item.SourceText == accent.SourceText);
+                return new AccentMappingResult(accent.SourceText, translations.GetValueOrDefault(accent.SourceText), span,
+                    span is not null ? "span-translation" : translations.ContainsKey(accent.SourceText) ? "unmapped" : "unavailable");
+            }).ToArray();
         }
-        return prepared with { Emphasis = mapped };
+        return prepared with { Emphasis = mapped, AccentMappings = mappings };
     }
     private readonly SubtitleOverlay _overlay;
     private readonly Action<string> _status;
     private readonly NavigationInputObserver? _navigation;
     private readonly string? _diagnosticsDirectory;
     private Task _progressWrites = Task.CompletedTask;
+    private Task _fullEvidenceWrite = Task.CompletedTask;
     private int _version;
     /// <summary>Source content within each capture; text outside it is browser or website UI and is not translated.</summary>
     internal IReadingScopeProvider? Scope { get; init; }
@@ -172,7 +181,7 @@ public sealed class LiveTranslationSession
                 () => expectedVersion == _version && !token.IsCancellationRequested, token);
             if (refreshed is null) return null;
             if (frame.CaptionStyles?.Emphasis is { } emphasis && refreshed.Targets.SequenceEqual(frame.CaptionStyles.Targets))
-                refreshed = refreshed with { Emphasis = emphasis };
+                refreshed = refreshed with { Emphasis = emphasis, AccentMappings = frame.CaptionStyles.AccentMappings };
             return frame with { CaptionStyles = refreshed };
         }
         // The pending scan borrows its frame; it stays lastScanFrame afterwards unless that was replaced meanwhile.
@@ -860,7 +869,7 @@ public sealed class LiveTranslationSession
         try
         {
             string request = Path.Combine(_diagnosticsDirectory, "request");
-            bool fullEvidence = accepted?.Frame is not null && File.Exists(request);
+            bool fullEvidence = accepted?.Frame is not null && _fullEvidenceWrite.IsCompleted && File.Exists(request);
             bool progressEvidence = rendered && File.Exists(Path.Combine(_diagnosticsDirectory, "progress-request"));
             if ((!fullEvidence && !progressEvidence) || token.IsCancellationRequested || generation != _version
                 || _navigation?.IsActive == true || !_overlay.IsVisible) return;
@@ -923,10 +932,6 @@ public sealed class LiveTranslationSession
             composite.Render(compositeDrawing);
             composite.Freeze();
             if (token.IsCancellationRequested || generation != _version || _navigation?.IsActive == true) return;
-            SaveEvidenceImage(frame, prefix + ".source.png");
-            SaveEvidenceImage(layer, prefix + ".layer.png");
-            SaveEvidenceImage(composite, prefix + ".rendered.png");
-            using var sourceFile = File.OpenRead(prefix + ".source.png");
             var assembly = typeof(LiveTranslationSession).Assembly;
             var borders = canvas.Children.OfType<Border>().ToArray();
             var contexts = TextRegion.Contexts(accepted.Regions);
@@ -934,6 +939,7 @@ public sealed class LiveTranslationSession
             var report = new {
                 schemaVersion = 1, id, capturedUtc = DateTime.UtcNow, phase, acceptedGeneration = generation,
                 sourceGeneration = accepted.Version,
+                preparedStyling = accepted.CaptionStyles?.Export(accepted.Regions),
                 // Unset ImmutableArray members (BlockTexts, ProtectedTargetUnits) throw when serialized directly.
                 canonicalPassages = accepted.CanonicalPassages?.Select(passage => new {
                     passage.Translation, passage.RegionIndices, passage.SourceOrders, passage.AssociationId,
@@ -943,7 +949,7 @@ public sealed class LiveTranslationSession
                 assemblyInformationalVersion = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion,
                 assemblyModuleVersionId = assembly.ManifestModule.ModuleVersionId,
                 source = id + ".source.png", layer = id + ".layer.png", rendered = id + ".rendered.png",
-                sourceSha256 = Convert.ToHexString(SHA256.HashData(sourceFile)),
+                sourceSha256 = (string?)null,
                 captureBounds = new[] { capture.X, capture.Y, capture.Width, capture.Height },
                 virtualScreen = new[] { desktop.X, desktop.Y, desktop.Width, desktop.Height },
                 dpi = new[] { 96 / scaleX, 96 / scaleY },
@@ -1000,9 +1006,24 @@ public sealed class LiveTranslationSession
                     };
                 }).ToArray()
             };
-            File.WriteAllText(prefix + ".json", JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true }));
-            File.Delete(request);
-            if (progressLine is not null) QueueProgressEvidence(null, prefix + ".layer.png", progressLine);
+            // Snapshot UI-owned metadata before encoding frozen pixels on the ordered evidence queue.
+            var snapshot = JsonSerializer.SerializeToNode(report)!;
+            _fullEvidenceWrite = _progressWrites = _progressWrites.ContinueWith(_ =>
+            {
+                try
+                {
+                    SaveEvidenceImage(frame, prefix + ".source.png");
+                    SaveEvidenceImage(layer, prefix + ".layer.png");
+                    SaveEvidenceImage(composite, prefix + ".rendered.png");
+                    using var sourceFile = File.OpenRead(prefix + ".source.png");
+                    snapshot["sourceSha256"] = Convert.ToHexString(SHA256.HashData(sourceFile));
+                    File.WriteAllText(prefix + ".json", snapshot.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+                    File.Delete(request);
+                    if (progressLine is not null)
+                        File.AppendAllText(Path.Combine(_diagnosticsDirectory, "progress-layers.jsonl"), progressLine + Environment.NewLine);
+                }
+                catch (Exception error) { Debug.WriteLine("Live caption evidence was not saved: " + error.Message); }
+            }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
         }
         catch (Exception error)
         {
@@ -1211,6 +1232,7 @@ public sealed class LiveTranslationSession
                 analysis.Indices.Select(index => prepared.Hierarchies[index]).ToArray(),
                 analysis.Indices.Select(index => prepared.Targets[index]).ToArray())
                 { Emphasis = prepared.Emphasis is { } emphasis ? analysis.Indices.Select(index => emphasis[index]).ToArray() : null,
+                    AccentMappings = prepared.AccentMappings is { } mappings ? analysis.Indices.Select(index => mappings[index]).ToArray() : null,
                     AbstainedDisplayFits = abstainedFits, PendingInpaint = prepared.PendingInpaint,
                     LayoutProfiles = prepared.LayoutProfiles is { } layout ? analysis.Indices.Select((index, i) =>
                         layout[index] with { DisplayFit = profiles![i].DisplayFit }).ToArray() : null } : null,
@@ -1585,7 +1607,9 @@ public sealed class LiveTranslationSession
         if (_ocr.Reading.Inpainting)
         {
             // Complete captions already use the Fast cover while optional reconstruction runs.
-            regions = await Timed("inpainting", () => _ocr.InpaintFrameAsync(bitmap, regions, token));
+            var unused = await _overlay.Dispatcher.InvokeAsync(() => _overlay.UnusedInpainting(frame, regions, preparedCaptions, token));
+            Stage("inpainting-gate", new { regions = regions.Count, unused = unused.Count });
+            regions = await Timed("inpainting", () => _ocr.InpaintFrameAsync(bitmap, regions, token, unused));
             if (version != _version || token.IsCancellationRequested) return null;
             await captionPreparationGate.WaitAsync(token);
             try

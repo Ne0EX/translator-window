@@ -8,7 +8,7 @@ using Drawing = System.Drawing;
 internal static partial class Program
 {
     // Offline replays inspect the completed layout, including worker-side preparation.
-    private static void RenderComplete(SubtitleOverlay overlay, Drawing.Rectangle captureBounds,
+    private static PreparedCaptionStyles RenderComplete(SubtitleOverlay overlay, Drawing.Rectangle captureBounds,
         IReadOnlyList<TextRegion> regions, IReadOnlyList<string> translations, SubtitleStyle style,
         int padding = 6, BitmapSource? frame = null, bool japaneseToThai = false,
         bool allowMissingTranslations = false, CaptionStyleProfile? captionStyle = null,
@@ -25,5 +25,6 @@ internal static partial class Program
                 emphasisTranslator, source, target, cancellationToken).GetAwaiter().GetResult();
         overlay.RenderPrepared(captureBounds, regions, translations, style, evidence, padding, frame,
             japaneseToThai, allowMissingTranslations, profile, cancellationToken, canonicalPassages, reveal, prepared);
+        return prepared;
     }
 }

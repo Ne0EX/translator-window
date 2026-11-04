@@ -42,6 +42,7 @@ Step scroll-alignment { Run tests/scroll-alignment/ScrollAlignmentCheck.csproj s
 Step reading-scope { Run tests/reading-scope/ReadingScopeCheck.csproj reading-scope @() }
 Step bridge { Run local-model/check/BridgeCheck.csproj bridge @($Python) }
 if (-not $SkipPython) {
+    Step read-scorecard { & $Python -B tests/check-read-scorecard.py }
     Step model-contract { & $Python -B local-model/check.py }
     Step ocr-contract { & $Python -B local-ocr/check.py --device-self-check }
     Step unreadable { Run tests/unreadable/UnreadableCheck.csproj unreadable @() }

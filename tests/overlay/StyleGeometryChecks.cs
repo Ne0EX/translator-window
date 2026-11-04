@@ -11,6 +11,7 @@ internal static partial class Program
 {
     private static void CheckStyleGeometry()
     {
+        CheckRegionalWorkGate();
         const int width = 480, height = 240;
         var regions = new[] {
             new TextRegion("\u5927\u6587\u5b57", new Rectangle(20, 20, 180, 60)),
@@ -79,9 +80,143 @@ internal static partial class Program
         CheckOverflowFillFallback();
         CheckPlacedStyleCache();
         CheckPlacedStyleGeometry();
+        CheckClippedDisplayWeight();
+        CheckHeavyReferenceFallback();
+        CheckStyledBodyClip();
         CheckParentedStyleGeometry();
         CheckUnownedPatchReadability();
         CheckPaintBudgetAndRing();
+    }
+
+    private static void CheckRegionalWorkGate()
+    {
+        const int width = 480, height = 240;
+        var pixels = Enumerable.Repeat((byte)255, width * height * 4).ToArray();
+        var regions = new[] { new TextRegion("ordinary", new Rectangle(90, 75, 50, 90)),
+            new TextRegion("another", new Rectangle(330, 75, 50, 90)) }.Select(region => region with {
+                TextCompleteness = SourceCompleteness.Complete, MembershipEvidence = PassageMembershipEvidence.IndependentDetection,
+                MembershipConfidence = PassageMembershipConfidence.Confirmed,
+                Cover = RegionCover.Single(new CoverPart(new Rectangle(0, 0, 50, 90),
+                    new Rectangle(0, 0, 50, 90), new PatchState.Pending())) }).ToArray();
+        void Ink(int x, int y) { int at = (y * width + x) * 4; pixels[at] = pixels[at + 1] = pixels[at + 2] = 0; }
+        foreach (var region in regions)
+        {
+            for (int y = 50; y <= 190; y++) { Ink(region.Bounds.X - 25, y); Ink(region.Bounds.X + 75, y); }
+            for (int x = region.Bounds.X - 25; x <= region.Bounds.X + 75; x++) { Ink(x, 50); Ink(x, 190); }
+            for (int y = 80; y < 160; y += 20) for (int yy = y; yy < y + 10; yy++)
+                for (int x = region.Bounds.X + 15; x < region.Bounds.X + 31; x++) Ink(x, yy);
+        }
+        var frame = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, pixels, width * 4); frame.Freeze();
+        var profile = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto), new[] { "Leelawadee UI" }) with { AutoStyling = true };
+        var targets = new[] { "sample", "sample" };
+        var overlay = new SubtitleOverlay { Opacity = 0, ShowActivated = false };
+        var cold = new SubtitleOverlay { Opacity = 0, ShowActivated = false };
+        try
+        {
+            PreparedCaptionStyles Prepare(SubtitleOverlay owner, TextRegion[] source)
+            {
+                var evidence = owner.PrepareStyleEvidenceAsync(frame, source, true, default).GetAwaiter().GetResult();
+                return owner.PrepareCaptionStylesAsync(frame, source, targets, evidence, profile, default).GetAwaiter().GetResult();
+            }
+            var initial = Prepare(overlay, regions);
+            var changed = regions.ToArray(); changed[1] = changed[1] with { Text = "changed" };
+            var reused = Prepare(overlay, changed);
+            var measured = Prepare(cold, changed);
+            Require(ReferenceEquals(initial.Evidence[0], reused.Evidence[0]), "Unchanged body ink must skip resampling when another recognition arrives.");
+            Require(System.Text.Json.JsonSerializer.Serialize(reused.Evidence) == System.Text.Json.JsonSerializer.Serialize(measured.Evidence),
+                "Regional reuse must equal a cold measurement, including budget and abstention reasons.");
+            overlay.RenderPrepared(new Rectangle(0, 0, width, height), changed, targets, SubtitleStyle.Overwrite,
+                reused.Evidence, 5, frame, captionStyle: profile, preparedCaptions: reused, schedulePreparation: false);
+            Require(overlay.UnusedInpainting(frame, changed, reused, default).Count == 0,
+                "Unknown paint must retain the patch-dependent readability treatment even when its background is unused.");
+            var ordinary = reused with { Evidence = reused.Evidence.Select(value => value! with { Role = LetteringRole.Body }).ToArray() };
+            Require(overlay.UnusedInpainting(frame, changed, ordinary, default).SetEquals(new[] { 0, 1 }),
+                "Complete closed white body covers must not request art the renderer cannot consume: "
+                    + System.Text.Json.JsonSerializer.Serialize(new { roles = reused.Evidence.Select(value => value?.Role),
+                        weights = reused.Profiles.Select(value => value.Weight.ToOpenTypeWeight()), overlay.Outcomes }));
+            var display = reused with { Evidence = reused.Evidence.Select(value => value! with { Role = LetteringRole.Title }).ToArray() };
+            Require(overlay.UnusedInpainting(frame, changed, display, default).Count == 0, "Titles retain the full inpaint path.");
+            var heavy = ordinary with { Profiles = ordinary.Profiles.Select(value => value with { Weight = FontWeights.Bold }).ToArray() };
+            Require(overlay.UnusedInpainting(frame, changed, heavy, default).Count == 0, "Heavy lettering retains the full inpaint path.");
+            var otherFrame = frame.Clone(); otherFrame.Freeze();
+            Require(overlay.UnusedInpainting(otherFrame, changed, ordinary, default).Count == 0, "A cover proof cannot authorize another frame.");
+            var moved = changed.ToArray(); moved[1] = moved[1] with { Bounds = new Rectangle(329, 75, 50, 90) };
+            var freshNeighbors = Prepare(overlay, moved);
+            Require(!ReferenceEquals(freshNeighbors.Evidence[0], reused.Evidence[0]), "A changed neighbour must invalidate the exclusion proof.");
+        }
+        finally { overlay.Close(); cold.Close(); }
+    }
+
+    private static void CheckHeavyReferenceFallback()
+    {
+        const string value = "ทดสอบข้อความตัวหนา";
+        const double size = 24;
+        var reference = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto), new[] { "Leelawadee UI" })
+            with { AutoStyling = true, Typeface = "Leelawadee UI", Weight = FontWeights.Normal, Effect = CaptionEffect.None };
+        double Width(FontFamily family, FontWeight weight) => new FormattedText(value,
+            System.Globalization.CultureInfo.GetCultureInfo("th-TH"), FlowDirection.LeftToRight,
+            new Typeface(family, FontStyles.Normal, weight, FontStretches.Normal), size, Brushes.Black, 1)
+            .BuildGeometry(new Point()).Bounds.Width;
+        var referenceFont = new FontFamily(reference.Typeface);
+        double boldWidth = Width(referenceFont, FontWeights.Bold);
+        string wider = new[] { "Kanit", "Trirong", "Fahkwang", "Mitr" }
+            .First(family => Width(ThaiFonts.Family(family), FontWeights.Bold) > boldWidth + 8);
+        var slot = new Size(boldWidth + 4, 100);
+        var text = new OutlinedTextBlock { Text = value, FontFamily = referenceFont, FontWeight = FontWeights.Normal,
+            FontSize = size, Foreground = Brushes.Black, TextWrapping = TextWrapping.NoWrap, TextAlignment = TextAlignment.Center,
+            Width = slot.Width, Height = slot.Height };
+        var border = new Border { Width = slot.Width, Height = slot.Height, Child = text };
+        border.Measure(slot); border.Arrange(new Rect(new Point(), slot)); border.UpdateLayout();
+        var requested = reference with { Typeface = wider, Weight = FontWeights.Bold };
+        object[] args = { border, text, requested, reference, slot, false };
+        var applied = (CaptionStyleProfile)typeof(SubtitleOverlay).GetMethod("ApplyPlacedStyle",
+            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.Invoke(null, args)!;
+        Require((bool)args[5] && applied.Typeface == reference.Typeface && applied.Weight == FontWeights.Bold
+            && text.FontSize == size && border.Width == slot.Width && border.Height == slot.Height,
+            "When a heavy display face is too wide, a fitting heavy reference face must preserve emphasis inside the unchanged slot.");
+    }
+
+    private static void CheckStyledBodyClip()
+    {
+        const string value = "ทดสอบ\nข้อความตัวหนา\nหลายบรรทัด";
+        var reference = new CaptionStyleProfile(CaptionRole.Auto, "Kanit", FontWeights.Normal,
+            Colors.Black, CaptionEffect.None, Colors.White) { AutoStyling = true };
+        foreach (var weight in new[] { FontWeights.Bold, FontWeights.Black })
+        foreach (double size in new[] { 18d, 25d, 36d })
+        foreach (bool narrow in new[] { false, true })
+        foreach (bool explicitSize in new[] { false, true })
+        {
+            var family = ThaiFonts.Family("Kanit");
+            double widest = value.Split('\n').Max(line => new FormattedText(line,
+                System.Globalization.CultureInfo.GetCultureInfo("th-TH"), FlowDirection.LeftToRight,
+                new Typeface(family, FontStyles.Normal, weight, FontStretches.Normal), size, Brushes.Black, 1)
+                .BuildGeometry(new Point()).Bounds.Width);
+            var slot = new Size(widest + (narrow ? -1 : 6), size * 6);
+            var text = new OutlinedTextBlock { Text = value, FontFamily = family, FontWeight = FontWeights.Normal,
+                FontSize = size, Foreground = Brushes.Black, TextWrapping = TextWrapping.NoWrap,
+                TextAlignment = TextAlignment.Center, ClipToBounds = explicitSize };
+            var border = new Border { Width = explicitSize ? slot.Width : double.NaN,
+                Height = explicitSize ? slot.Height : double.NaN, Padding = new Thickness(4), Child = text };
+            border.Measure(slot); border.Arrange(new Rect(new Point(), slot)); border.UpdateLayout();
+            object[] args = { border, text, reference with { Weight = weight }, reference, slot, false };
+            typeof(SubtitleOverlay).GetMethod("ApplyPlacedStyle",
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.Invoke(null, args);
+            Require((bool)args[5] && text.FontWeight.ToOpenTypeWeight() >= 700
+                && (narrow || text.FontWeight == weight && text.FontSize == size)
+                && text.FontSize >= Math.Min(size, Math.Max(12, Math.Max(Math.Ceiling(size * .8), size - 2))),
+                "The heavy body fixture must fit its outer caption bounds without losing emphasis or readability.");
+            var ink = text.BuildTextGeometry();
+            var placed = new GeometryGroup { Transform = (Transform)text.TransformToAncestor(border) };
+            placed.Children.Add(ink);
+            Require(Geometry.Combine(placed, new RectangleGeometry(new Rect(new Point(),slot)),
+                GeometryCombineMode.Exclude, null).GetArea(.001,ToleranceType.Absolute) <= .001,
+                "Every heavy body line must fit inside its drawn bounds.");
+            var clip = VisualTreeHelper.GetClip(text);
+            Require(clip is null || Geometry.Combine(ink,clip,GeometryCombineMode.Exclude,null)
+                .GetArea(.001,ToleranceType.Absolute) <= .001,
+                "A heavy body line fitting its caption must lose zero glyph area to the inner layout clip.");
+        }
+        Console.WriteLine("PASS: multiline Bold/Black body captions retain complete glyphs inside padded caption bounds.");
     }
 
     private static string CharacterLayout(TextBlock text)
@@ -581,6 +716,50 @@ internal static partial class Program
                 "Source paint must preserve the local slot, accepted Thai lines and 19 px size.");
         }
         Console.WriteLine("PASS: repeated source paint preserves the recorded local bounds of an already-parented Thai caption.");
+    }
+
+    private static void CheckClippedDisplayWeight()
+    {
+        var reference = new CaptionStyleProfile(CaptionRole.Auto, "Kanit", FontWeights.Bold,
+            Colors.Black, CaptionEffect.None, Colors.White) { AutoStyling = true };
+        const string value = "\u0e01\u0e02\u0e04\u0e07\u0e08\u0e09\u0e0a\u0e0b \u0e14\u0e15\u0e16\u0e17\u0e18\u0e19 1234567890";
+        var footprint = new Rect(0, 0, 800, 48);
+        var evidence = new SourceStyleEvidence(LetterHeight: 36, Footprint: footprint, Role: LetteringRole.Heading);
+        var flags = System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic;
+        var create = typeof(SubtitleOverlay).GetMethod("DisplayCaption", flags)!;
+        var apply = typeof(SubtitleOverlay).GetMethod("ApplyPlacedStyle", flags)!;
+        foreach (double dpi in new[] { 1d, 1.5, 2d })
+        foreach (var weight in new[] { FontWeights.Bold, FontWeights.Black })
+        {
+            var fit = DisplayFootprint.Fit(evidence, reference, value, footprint, 20, dpi,
+                new[] { value }, default)!;
+            Require(fit.Fits, "The generic heading must fit before its heavier paint is applied.");
+            var slot = new Size(footprint.Width / dpi, footprint.Height / dpi);
+            var border = (Border)create.Invoke(null, new object[] { 0, reference, fit,
+                new Rectangle(0, 0, (int)footprint.Width, (int)footprint.Height), 1 / dpi, 1 / dpi, true })!;
+            border.Width = slot.Width; border.Height = slot.Height;
+            var text = (OutlinedTextBlock)border.Child;
+            border.Measure(slot); border.Arrange(new Rect(new Point(), slot)); border.UpdateLayout();
+            object?[] arguments = { border, text, reference with { Weight = weight }, reference, slot, false };
+            apply.Invoke(null, arguments);
+            Require((bool)arguments[5]! && text.FontWeight == weight,
+                "The heavier heading fits its placed footprint and must retain the requested weight.");
+            var ink = text.BuildTextGeometry();
+            var clip = VisualTreeHelper.GetClip(text);
+            Require(clip is not null && clip.FillContainsWithDetail(ink, .01, ToleranceType.Absolute) == IntersectionDetail.FullyContains,
+                $"A contained {weight} heading must not lose either end to its pre-style text clip (dpi={dpi}, ink={ink.Bounds}, clip={clip?.Bounds}).");
+            int width = (int)Math.Ceiling(slot.Width) + 40, height = (int)Math.Ceiling(slot.Height) + 40;
+            var canvas = new Canvas { Width = width, Height = height };
+            Canvas.SetLeft(border, 20); Canvas.SetTop(border, 20); canvas.Children.Add(border);
+            canvas.Measure(new Size(width, height)); canvas.Arrange(new Rect(0, 0, width, height)); canvas.UpdateLayout();
+            var clipped = RasterLayer(canvas, width, height);
+            text.ClipToBounds = false;
+            canvas.UpdateLayout();
+            Require(clipped.Where((_, index) => index % 4 == 3).Any(alpha => alpha > 0)
+                && clipped.SequenceEqual(RasterLayer(canvas, width, height)),
+                "A fitted heavy heading must render the same complete pixels with its boundary clip enabled or disabled.");
+        }
+        Console.WriteLine("PASS: fitted Bold/Black headings retain complete glyphs inside their effective clip across DPI scales.");
     }
 
     private static void CheckPlacedStyleGeometry()

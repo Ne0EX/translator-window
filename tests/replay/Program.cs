@@ -2284,9 +2284,10 @@ internal static partial class Program
             var measurement = performance ? BeginPerformanceMeasurement(fixture, frame, captionStyle, pendingRegionIndex) : null;
             if (measurement is not null) overlay.FrameComparisonMeasured = measurement.FrameComparisons.Add;
             var firstRender = Stopwatch.StartNew();
+            PreparedCaptionStyles? exportedStyles = null;
             try
             {
-                RenderComplete(overlay, capture, regions, fixture.Regions.Select(region => region.Translation).ToArray(),
+                exportedStyles = RenderComplete(overlay, capture, regions, fixture.Regions.Select(region => region.Translation).ToArray(),
                     SubtitleStyle.Overwrite, 6, frame, japaneseToThai, allowMissingTranslations: allowMissing,
                     captionStyle: captionStyle, canonicalPassages: canonical, emphasisTranslator: emphasisTranslator,
                     source: fixture.SourceLanguage, target: fixture.TargetLanguage, cancellationToken: cancellationToken);
@@ -2479,7 +2480,7 @@ internal static partial class Program
                     $"{fixture.Id}: Stop must clear the styled caption layer.");
             }
             string hash = Convert.ToHexString(SHA256.HashData(Pixels(rendered)));
-            return new ReplayResult(items, hash, rendered, outcomes, pendingSnapshot);
+            return new ReplayResult(items, hash, rendered, outcomes, pendingSnapshot, exportedStyles?.Export(regions));
         }
         finally { overlay.Close(); }
     }
@@ -2622,6 +2623,7 @@ internal static partial class Program
             fixture.TargetLanguage,
             regions = fixture.Regions,
             layoutOutcomes = result.Outcomes,
+            preparedStyling = result.PreparedStyling,
             semanticAccuracy = "unreviewed",
             detectedRegions = fixture.DetectedRegions,
             intendedPassages = fixture.IntendedPassages,
@@ -2927,7 +2929,7 @@ internal static partial class Program
         }
     }
     private sealed record ReplayResult(IReadOnlyList<SceneItem> Items, string RenderHash, BitmapSource Rendered,
-        IReadOnlyList<CaptionOutcome> Outcomes, IReadOnlyList<SceneItem>? PendingItems = null);
+        IReadOnlyList<CaptionOutcome> Outcomes, IReadOnlyList<SceneItem>? PendingItems = null, JsonElement? PreparedStyling = null);
     private sealed record SceneItem(string Kind, string? RegionId, Box Bounds, string? Text, string[] Lines,
         string Typeface, string FontWeight, double FontSize, string Foreground, string Background,
         string? FallbackReason, Box? PaintedBounds = null, string? Treatment = null, string? Effect = null, string? Outline = null,
