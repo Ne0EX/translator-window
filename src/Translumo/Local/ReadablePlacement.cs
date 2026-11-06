@@ -35,13 +35,18 @@ internal static class ReadablePlacement
     // browser background), not page area; captions never grow into them. A toolbar or bookmark strip crossing the top
     // must not hide the margin, so 90% of the column suffices. Sampled every 4 columns and 8 rows.
     internal static bool[] OffPageColumns(byte[] pixels, int width, int height)
+        => OffPageColumns(pixels, width, height, new Rectangle(0, 0, width, height));
+
+    internal static bool[] OffPageColumns(byte[] pixels, int width, int height, Rectangle sample)
     {
         var result = new bool[(width + 3) / 4];
-        var values = new int[(height + 7) / 8];
-        for (int x = 0; x < width; x += 4)
+        sample.Intersect(new Rectangle(0, 0, width, height));
+        if (sample.Width <= 0 || sample.Height <= 0) return result;
+        var values = new int[(sample.Height + 7) / 8];
+        for (int x = (sample.Left + 3) / 4 * 4; x < sample.Right; x += 4)
         {
             int count = 0;
-            for (int y = 0; y < height; y += 8) values[count++] = Luma(pixels, (y * width + x) * 4);
+            for (int y = sample.Top; y < sample.Bottom; y += 8) values[count++] = Luma(pixels, (y * width + x) * 4);
             Array.Sort(values, 0, count);
             int median = values[count / 2], near = 0;
             for (int i = 0; i < count; i++) if (Math.Abs(values[i] - median) <= 6) near++;

@@ -56,6 +56,19 @@ public sealed partial class LocalTranslator
         internal CanonicalBatch? Batch;
     }
     private sealed record CanonicalCached(CanonicalTranslation Value, int Bytes, LinkedListNode<string> Position);
+    internal static CanonicalTranslation? ReuseExactTitle(CanonicalSourcePassage passage, IEnumerable<CanonicalTranslation> candidates,
+        string source, string target, string configuration, string? series)
+    {
+        if (passage.VerifiedTitle is null || passage.NoSheet) return null;
+        static string Normalize(string text) => string.Concat(text.Normalize(NormalizationForm.FormKC).Where(c => !char.IsWhiteSpace(c)));
+        string title = Normalize(passage.VerifiedTitle);
+        var matches = candidates.Where(value => value.SourceLanguage == BaseLanguage(source) && value.TargetLanguage == BaseLanguage(target)
+            && value.ConfigurationIdentity == configuration && value.PromptRevision == CanonicalPromptRevision && value.Series == series
+            && (value.Source.NoSheet || value.Source.VerifiedTitle is not null)
+            && value.MangaMode == (source.EndsWith("-comic", StringComparison.OrdinalIgnoreCase) || source.EndsWith("-vert", StringComparison.OrdinalIgnoreCase))
+            && Normalize(string.Concat(value.Source.Blocks)) == title).DistinctBy(value => value.Text).Take(2).ToArray();
+        return matches.Length == 1 ? matches[0] with { Source = passage } : null;
+    }
     private static string BaseLanguage(string value) => value.Split('-', 2)[0].ToLowerInvariant();
     private string CanonicalKey(CanonicalSourcePassage passage, string source, string target, string? series)
         => JsonSerializer.Serialize(new { passage.SourceRevision, passage.VerifiedTitle, passage.NoSheet, source = BaseLanguage(source), target = BaseLanguage(target),
@@ -168,6 +181,12 @@ public sealed partial class LocalTranslator
                     _canonicalOrder.Remove(cached.Position); _canonicalOrder.AddLast(cached.Position);
                     var hit = new CanonicalWork { Key = key, Source = passage, SourceBytes = 0, Waiters = 1 };
                     hit.Completion.SetResult(cached.Value); hit.Staged.SetResult(cached.Value); work.Add(hit); continue;
+                }
+                if (_canonicalConfiguration is not null && ReuseExactTitle(passage, _canonicalCache.Values.Select(item => item.Value),
+                        source, target, _canonicalConfiguration, series) is { } title)
+                {
+                    var hit = new CanonicalWork { Key = key, Source = passage, SourceBytes = 0, Waiters = 1 };
+                    hit.Completion.SetResult(title); hit.Staged.SetResult(title); work.Add(hit); continue;
                 }
                 if (!_canonicalPending.TryGetValue(key, out var pending))
                 {

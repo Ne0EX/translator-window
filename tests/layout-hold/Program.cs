@@ -2453,6 +2453,8 @@ namespace Translumo.Local
         public SpatialOcr(string? dataPath = null, string? pythonPath = null, string? workerPath = null,
             string? modelPath = null, ReadingSessionOptions? reading = null) => Reading = reading ?? ReadingSessionOptions.Fast;
         internal Func<IReadOnlyList<string>>? TitleCandidates { get; set; }
+        internal Task<IReadOnlyList<TextRegion>> RecoverLetteringAsync(Bitmap bitmap, IReadOnlyList<TextRegion> regions,
+            IReadOnlyList<SourceStyleEvidence?> evidence, CancellationToken token) => Task.FromResult(regions);
         internal static List<SpatialOcr> Warmed { get; } = new();
         internal static TaskCompletionSource? WarmupGate;
         public static int DisposeAsyncCalls, DisposeCalls;

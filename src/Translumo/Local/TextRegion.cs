@@ -10,13 +10,172 @@ using System.Text;
 namespace Translumo.Local;
 
 public enum SourceCompleteness { Unknown, Complete, Incomplete }
-public enum PassageMembershipEvidence { Unknown, IndependentDetection, ObservedContainerConnection, SourceAnnotation, NativeParagraph }
+public enum PassageMembershipEvidence { Unknown, IndependentDetection, ObservedContainerConnection, SourceAnnotation, NativeParagraph, SharedLettering }
 public enum PassageMembershipConfidence { Unknown, Confirmed }
 
 internal enum PatchFailure { Disabled, WeightsMissing, LoadFailed, NotProduced, InferenceFailed, Rejected, ArtUnavailable, DeadlineExceeded }
 internal enum SourceTextDisposition { None, LatinKept, LatinMixed }
 internal sealed record TitleSubstitution(string From, string To, double Score, double BeamScore, string Source);
 internal sealed record SourceTextLine(string Text, Rectangle Bounds, bool Vertical);
+internal sealed record ScriptEvidence(string OriginalText, string JapaneseRead, string LatinRead, string Decision);
+
+internal static class SourceScriptCrossCheck
+{
+    internal static Bitmap CropPixels(byte[] pixels, int width, int height, Rectangle bounds, float dpiX, float dpiY)
+    {
+        if (width <= 0 || height <= 0 || pixels.LongLength != (long)width * height * 4
+            || bounds.Width <= 0 || bounds.Height <= 0 || !new Rectangle(0,0,width,height).Contains(bounds))
+            throw new ArgumentException("Script crop must be inside the packed source frame.", nameof(bounds));
+        var crop = new Bitmap(bounds.Width,bounds.Height,PixelFormat.Format32bppArgb);
+        try
+        {
+            crop.SetResolution(dpiX,dpiY);
+            var data=crop.LockBits(new Rectangle(Point.Empty,bounds.Size),ImageLockMode.WriteOnly,PixelFormat.Format32bppArgb);
+            try { for(int y=0;y<bounds.Height;y++) Marshal.Copy(pixels,((bounds.Y+y)*width+bounds.X)*4,
+                data.Scan0+y*data.Stride,bounds.Width*4); }
+            finally { crop.UnlockBits(data); }
+            return crop;
+        }
+        catch { crop.Dispose(); throw; }
+    }
+
+    internal static Rectangle TrimPlainBorder(byte[] pixels, int width, int height, int padding)
+    {
+        var full = new Rectangle(0,0,width,height);
+        if (width <= 0 || height <= 0 || padding < 0 || pixels.LongLength != (long)width * height * 4) return full;
+        bool Ground(int at) => pixels[at*4] == pixels[0] && pixels[at*4+1] == pixels[1]
+            && pixels[at*4+2] == pixels[2] && pixels[at*4+3] == pixels[3];
+        if (!Ground(width-1) || !Ground((height-1)*width) || !Ground(width*height-1)) return full;
+        int left=width,right=-1,top=height,bottom=-1;
+        for(int y=0;y<height;y++) for(int x=0;x<width;x++)
+            if(!Ground(y*width+x)) {left=Math.Min(left,x);right=Math.Max(right,x);top=Math.Min(top,y);bottom=Math.Max(bottom,y);}
+        if(right<left || left<padding || top<padding || right+padding>=width || bottom+padding>=height) return full;
+        return Rectangle.FromLTRB(left-padding,top-padding,right+padding+1,bottom+padding+1);
+    }
+
+    internal static bool PossibleLatin(byte[] pixels, int width, int height)
+    {
+        if (width <= 0 || height <= 0 || (long)width * height > 262144
+            || pixels.LongLength != (long)width * height * 4) return false;
+        var gray = new byte[width * height]; var histogram = new int[256];
+        long total = 0;
+        for (int i = 0; i < gray.Length; i++)
+        {
+            int value = (77 * pixels[i * 4 + 2] + 150 * pixels[i * 4 + 1] + 29 * pixels[i * 4]) >> 8;
+            gray[i] = (byte)value; histogram[value]++; total += value;
+        }
+        long weight = 0, sum = 0; double best = 0; int threshold = 0;
+        for (int i = 0; i < 255; i++)
+        {
+            weight += histogram[i]; sum += (long)i * histogram[i];
+            if (weight == 0 || weight == gray.Length) continue;
+            double gap = sum / (double)weight - (total - sum) / (double)(gray.Length - weight);
+            double score = weight * (double)(gray.Length - weight) * gap * gap;
+            if (score > best) { best = score; threshold = i; }
+        }
+        if (best == 0) return false;
+        var visited = new bool[gray.Length]; var queue = new int[gray.Length];
+        foreach (bool dark in new[] { true, false })
+        {
+            Array.Clear(visited); var glyphs = new List<(int Width, int Height)>();
+            bool Ink(int i) => (gray[i] <= threshold) == dark;
+            for (int start = 0; start < gray.Length; start++)
+            {
+                if (visited[start] || !Ink(start)) continue;
+                int head = 0, tail = 1, left = width, right = 0, top = height, bottom = 0;
+                queue[0] = start; visited[start] = true;
+                while (head < tail)
+                {
+                    int at = queue[head++], x = at % width, y = at / width;
+                    left = Math.Min(left,x); right = Math.Max(right,x); top = Math.Min(top,y); bottom = Math.Max(bottom,y);
+                    for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++)
+                    {
+                        int nx = x + dx, ny = y + dy;
+                        if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
+                        int next = ny * width + nx;
+                        if (!visited[next] && Ink(next)) { visited[next] = true; queue[tail++] = next; }
+                    }
+                }
+                if (left > 0 && top > 0 && right < width - 1 && bottom < height - 1 && bottom - top >= 2 && tail >= 4)
+                    glyphs.Add((right-left+1,bottom-top+1));
+            }
+            if (glyphs.Count < 4) continue;
+            double scale = glyphs.Select(g => g.Height).Order().ElementAt(glyphs.Count / 2);
+            var repeated = glyphs.Where(g => g.Height >= scale / 1.8 && g.Height <= scale * 1.8).ToArray();
+            // Half-em Latin shapes versus square CJK cells: the midpoint is a cost trigger, never script proof.
+            // A mixed-script row may have only one Latin word; presence, not a majority, warrants checking.
+            if (repeated.Count(g => g.Width * 4 <= g.Height * 3) >= 4)
+                return true;
+        }
+        return false;
+    }
+
+    internal static bool NeedsLatinWitness(IReadOnlyList<TextRegion> japanese, IReadOnlyList<TextRegion> latin)
+        => latin.Any(line => line.Text.Count(char.IsLetter) >= 4)
+            && japanese.Where(line => line.Text.Any(c => char.IsLetter(c)
+                && c is >= '\u3040' and <= '\u30ff' or >= '\u3400' and <= '\u9fff'))
+                .All(line => line.Text.Length == 1 && latin.Any(other => other.Bounds.Contains(line.Bounds)));
+
+    internal static IReadOnlyList<TextRegion> Apply(TextRegion original, IReadOnlyList<TextRegion> japanese,
+        IReadOnlyList<TextRegion> latin)
+    {
+        static string Letters(string value)
+        {
+            var words = value.Normalize(NormalizationForm.FormKC).ToLowerInvariant().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            // A leading single-letter icon is not evidence about the following word's script.
+            if (words.Length>1 && words[0].Length==1 && words[1].Count(char.IsLetter)>=4) words=words[1..];
+            return new(string.Concat(words).Where(c => c is >= 'a' and <= 'z').ToArray());
+        }
+        static bool HasJapanese(string value) => value.Any(c => char.IsLetter(c)
+            && c is >= '\u3040' and <= '\u30ff' or >= '\u3400' and <= '\u9fff');
+        static int Distance(string a, string b)
+        {
+            int[] row = Enumerable.Range(0, b.Length + 1).ToArray();
+            for (int i = 1; i <= a.Length; i++)
+            {
+                var next = new int[b.Length + 1]; next[0] = i;
+                for (int j = 1; j <= b.Length; j++) next[j] = Math.Min(Math.Min(next[j - 1] + 1, row[j] + 1), row[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1));
+                row = next;
+            }
+            return row[^1];
+        }
+        static bool Agrees(string a, string b) => a.Length is >= 4 and <= 512 && b.Length is >= 4 and <= 512
+            && (Distance(a,b)*8<=Math.Max(a.Length,b.Length) || a.StartsWith(b,StringComparison.Ordinal) || b.StartsWith(a,StringComparison.Ordinal));
+        var agreed = latin.Where(line => {
+            string a = Letters(line.Text);
+            if (a.Length < 4 || HasJapanese(line.Text)) return false;
+            var peers = japanese.Where(other => other.Bounds.IntersectsWith(line.Bounds)).ToArray();
+            string b = Letters(string.Concat(peers.Select(other => other.Text)));
+            // Reuse the independent-reading allowance: at most one edited letter in eight.
+            return Agrees(a,b);
+        }).ToArray();
+        if (agreed.Length == 0) return new[] { original };
+        var native = japanese.Where(line => HasJapanese(line.Text)).ToArray();
+        var symbols = native.Where(line => line.Text.Length == 1).ToArray();
+        if (symbols.Any(line => !agreed.Any(other => other.Bounds.Contains(line.Bounds)))) return new[] { original };
+        native = native.Except(symbols).ToArray();
+        var proof = new ScriptEvidence(original.Text, string.Join(" | ", japanese.Select(line => line.Text)),
+            string.Join(" | ", agreed.Select(line => line.Text)), native.Length == 0 ? "latin-agreement" : "mixed-script-lines");
+        if (native.Length == 0)
+        {
+            string all = Letters(string.Concat(japanese.Select(line => line.Text)));
+            string confirmed = Letters(string.Concat(agreed.Select(line => line.Text)));
+            if (!Agrees(all,confirmed)) return new[] { original };
+            return new[] { original with { Text = string.Join(" ", agreed.Select(line => line.Text)),
+                Disposition = SourceTextDisposition.LatinKept, ScriptEvidence = proof, AccentLines = null } };
+        }
+        var children = native.Concat(agreed).OrderBy(line => line.Bounds.Top).ThenBy(line => line.Bounds.Left).ToArray();
+        if (children.Length > 16) return new[] { original };
+        return children.Select(line => {
+            var bounds = line.Bounds; bounds.Offset(original.Bounds.Location);
+            var local = new Rectangle(Point.Empty, bounds.Size);
+            return new TextRegion(line.Text, bounds, TextCompleteness: SourceCompleteness.Complete,
+                MembershipEvidence: PassageMembershipEvidence.IndependentDetection, MembershipConfidence: PassageMembershipConfidence.Confirmed) {
+                Cover = RegionCover.Single(new CoverPart(local, local, new PatchState.NotNeeded())),
+                Disposition = TextRegion.ClassifySourceText(line.Text, "ja"), ScriptEvidence = proof };
+        }).ToArray();
+    }
+}
 
 /// <summary>Whether the worker rebuilt the art under one piece of lettering. Pending exists only during progress; a final
 /// reply ends every needed patch Delivered (ArtKey proves the source pixels) or Missing with its reason.</summary>
@@ -69,6 +228,7 @@ public sealed record TextRegion(string Text, Rectangle Bounds,
     internal double? RecognitionScore { get; init; }
     // Bounds are relative to the region, so verified scroll reuse retains the line geometry.
     internal SourceTextLine[]? AccentLines { get; init; }
+    internal ScriptEvidence? ScriptEvidence { get; init; }
     // Only verified source movement may retain an already complete passage outside the view.
     internal string? VerifiedPassageContext { get; init; }
     internal bool StripOnly { get; init; }
@@ -197,7 +357,7 @@ public sealed record TextRegion(string Text, Rectangle Bounds,
             bool usable = blocks.All(item => item.Region.TextCompleteness == SourceCompleteness.Complete
                 && !string.IsNullOrWhiteSpace(item.Region.Text)
                 && item.Region.MembershipConfidence == PassageMembershipConfidence.Confirmed
-                && item.Region.MembershipEvidence is PassageMembershipEvidence.ObservedContainerConnection or PassageMembershipEvidence.SourceAnnotation);
+                && item.Region.MembershipEvidence is PassageMembershipEvidence.ObservedContainerConnection or PassageMembershipEvidence.SourceAnnotation or PassageMembershipEvidence.SharedLettering);
             bool complete = blocks.Length == blocks[0].Region.PassageCount
                 && blocks.Select(item => item.Region.PassageOrder).SequenceEqual(Enumerable.Range(0, blocks.Length));
             bool verified = blocks.All(item => !string.IsNullOrWhiteSpace(item.Region.VerifiedPassageContext))

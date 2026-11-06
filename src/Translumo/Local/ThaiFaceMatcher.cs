@@ -254,10 +254,130 @@ internal sealed record DisplayFit(string Text, double FontSize, double Compressi
     [System.Text.Json.Serialization.JsonInclude] internal Rect PaintedExtent { get; init; }
     [System.Text.Json.Serialization.JsonInclude] internal bool BodyFallback { get; init; }
     [System.Text.Json.Serialization.JsonInclude] internal double PixelsPerDip { get; init; } = 1;
+    [System.Text.Json.Serialization.JsonInclude] internal double? LineHeight { get; init; }
+    [System.Text.Json.Serialization.JsonInclude] internal double? MinRowInkGap { get; init; }
 }
 
 internal static class DisplayFootprint
 {
+    internal static DisplayFit[]? FitColumns(SourceStyleEvidence[] sources, CaptionStyleProfile style,
+        string[][] words, Rect[] boxes, double bodySize, double scale, double pixelsPerDip,
+        System.Threading.CancellationToken token)
+    {
+        if (sources.Length is < 2 or > 16 || words.Length != sources.Length || boxes.Length != sources.Length
+            || !(scale > 0) || !(pixelsPerDip > 0) || !(bodySize > 0)
+            || sources.Any(source => source.Vertical != true || source.LetterHeight is not > 0)
+            || boxes.Any(box => box.IsEmpty || box.Width <= 0 || box.Height <= 0)) return null;
+        var members = words.Select(member => member.Where(word => !string.IsNullOrWhiteSpace(word)).ToArray()).ToArray();
+        if (members.Any(member => member.Length is < 1 or > 24)) return null;
+        var face = ThaiFonts.Faces.FirstOrDefault(face => face.Family == style.Typeface && face.Weight == style.Weight.ToOpenTypeWeight());
+        double minimum = Math.Max(bodySize, (face?.MinimumPixelSize ?? 0) / scale);
+        double maximum = Math.Min(160 / scale, sources.Min(source => source.LetterHeight!.Value) * (face?.MarkHeightPerEm ?? 1));
+        if (maximum < minimum) return null;
+        var typeface = new Typeface(ThaiFonts.Family(style.Typeface), FontStyles.Normal, style.Weight, FontStretches.Normal);
+        DisplayFit[] Measure(double size)
+        {
+            FormattedText Format(string value) => new(value, CultureInfo.GetCultureInfo("th-TH"), FlowDirection.LeftToRight,
+                typeface, size / pixelsPerDip, Brushes.Black, pixelsPerDip);
+            var shapes = new Dictionary<string, (double Advance, Rect Ink)>(StringComparer.Ordinal);
+            (double Advance, Rect Ink) Shape(string value)
+            {
+                if (shapes.TryGetValue(value, out var found)) return found;
+                var text = Format(value);
+                var raw = text.BuildGeometry(new Point()).Bounds;
+                if (!raw.IsEmpty) raw = new Rect(raw.X * pixelsPerDip, raw.Y * pixelsPerDip,
+                    raw.Width * pixelsPerDip, raw.Height * pixelsPerDip);
+                return shapes[value] = (text.WidthIncludingTrailingWhitespace * pixelsPerDip + 1, raw);
+            }
+            double clearance = Math.Max(2, size * .1);
+            var result = new DisplayFit[sources.Length];
+            for (int i = 0; i < result.Length; i++)
+            {
+                token.ThrowIfCancellationRequested();
+                Thickness pad = style.Paint?.Padding(size)
+                    ?? new Thickness(style.Effect == CaptionEffect.None ? 0 : Math.Ceiling(size * .09));
+                bool RowFits(string value)
+                {
+                    var shaped = Shape(value);
+                    return !shaped.Ink.IsEmpty && Math.Max(shaped.Advance, shaped.Ink.Right)
+                        + pad.Left - Math.Min(0, shaped.Ink.Left) + pad.Right <= boxes[i].Width;
+                }
+                var rows = new List<string>();
+                string row = "";
+                foreach (string word in members[i])
+                {
+                    string candidate = row + word;
+                    if (row.Length > 0 && !RowFits(candidate.Trim()))
+                    {
+                        rows.Add(row.Trim()); row = word.TrimStart();
+                    }
+                    else row = candidate;
+                }
+                rows.Add(row.Trim());
+                var rowShapes = rows.Select(Shape).ToArray();
+                if (rowShapes.Any(shape => shape.Ink.IsEmpty)) return Array.Empty<DisplayFit>();
+                // Measured ascent/descent includes the marks actually drawn, without unused font line-box space.
+                double lineHeight = Math.Ceiling(rowShapes.Max(shape => shape.Ink.Bottom) - rowShapes.Min(shape => shape.Ink.Top)
+                    + pad.Top + pad.Bottom + clearance);
+                double? minGap = rows.Count < 2 ? null : rowShapes.Zip(rowShapes.Skip(1), (above, below) =>
+                    lineHeight + below.Ink.Top - above.Ink.Bottom - pad.Top - pad.Bottom).Min();
+                string value = string.Join("\n", rows);
+                var text = Format(value);
+                text.LineHeight = lineHeight / pixelsPerDip;
+                double advance = text.WidthIncludingTrailingWhitespace + 1 / pixelsPerDip;
+                text.MaxTextWidth = Math.Max(1, advance); text.TextAlignment = TextAlignment.Center;
+                Rect Raw() { var box = text.BuildGeometry(new Point()).Bounds;
+                    return box.IsEmpty ? box : new Rect(box.X * pixelsPerDip, box.Y * pixelsPerDip, box.Width * pixelsPerDip, box.Height * pixelsPerDip); }
+                var raw = Raw();
+                if (raw.IsEmpty) return Array.Empty<DisplayFit>();
+                double left = pad.Left - Math.Min(0, raw.Left), top = pad.Top - Math.Min(0, raw.Top);
+                var ink = raw; ink.Offset(left, top);
+                double width = Math.Max(advance * pixelsPerDip, raw.Right) + left + pad.Right;
+                double height = Math.Max(text.Height * pixelsPerDip, raw.Bottom) + top + pad.Bottom;
+                double paintedWidth = raw.Width + 2 * Math.Max(pad.Left, pad.Right);
+                double paintedHeight = raw.Height + 2 * Math.Max(pad.Top, pad.Bottom);
+                result[i] = new(value, size, 1, 0, 0, "source-columns;packed-rows;shared-size", boxes[i], ink,
+                    raw.Height - (rows.Count - 1) * text.LineHeight * pixelsPerDip, width, height, left, top,
+                    pad.Right + Math.Max(0, raw.Right - advance * pixelsPerDip),
+                    pad.Bottom + Math.Max(0, raw.Bottom - text.Height * pixelsPerDip), bodySize,
+                    width <= boxes[i].Width && paintedHeight <= boxes[i].Height + .001
+                        && (minGap is null || minGap >= clearance - .001))
+                {
+                    PaintedExtent = new Rect(-paintedWidth / 2, -paintedHeight / 2, paintedWidth, paintedHeight),
+                    PixelsPerDip = pixelsPerDip, LineHeight = text.LineHeight * pixelsPerDip, MinRowInkGap = minGap
+                };
+            }
+            return result;
+        }
+        bool Fits(DisplayFit[] value) => value.Length == sources.Length && value.All(fit => fit.Fits);
+        var best = Measure(minimum);
+        if (!Fits(best)) return null;
+        double low = minimum, high = maximum;
+        for (int step = 0; step < 20; step++)
+        {
+            double middle = (low + high) / 2;
+            var candidate = Measure(middle);
+            if (Fits(candidate)) { low = middle; best = candidate; } else high = middle;
+        }
+        return best;
+    }
+
+    internal static Rect[] ColumnBoxes(Rect[] columns, Rect[] otherRegions, Rect image)
+    {
+        return columns.Select((column, index) => {
+            // Borrow at most one source-column width on each side before shrinking below the readable floor.
+            double margin = Math.Max(0, Math.Min(column.Width, Math.Min(column.Left - image.Left, image.Right - column.Right)));
+            foreach (var (other, shared) in columns.Where((_, i) => i != index).Select(box => (box, true))
+                         .Concat(otherRegions.Select(box => (box, false))))
+            {
+                if (other.Bottom <= column.Top || other.Top >= column.Bottom) continue;
+                double gap = Math.Max(other.Left - column.Right, column.Left - other.Right);
+                margin = Math.Min(margin, Math.Max(0, gap / (shared ? 2 : 1)));
+            }
+            return new Rect(column.Left - margin, column.Top, column.Width + 2 * margin, column.Height);
+        }).ToArray();
+    }
+
     // Prepared off dispatcher. A failed display fit keeps its source anchor and exact
     // page body size; ordinary placement must still reject unsafe painted extents.
     internal static DisplayFit FitBodyFallback(DisplayFit failed, CaptionStyleProfile style, string value,
@@ -407,7 +527,7 @@ internal static class DisplayFootprint
 
     internal static DisplayFit? Fit(SourceStyleEvidence? source, CaptionStyleProfile style, string value,
         Rect bounds, double bodySize, double scale, string[] words, System.Threading.CancellationToken token,
-        double pixelsPerDip = 1)
+        double pixelsPerDip = 1, bool preserveSourceSpan = false)
     {
         if (!style.AutoStyling || source?.Role is not (LetteringRole.Title or LetteringRole.Banner or LetteringRole.Heading or LetteringRole.Credit)
             || source.LetterHeight is not > 0
@@ -629,6 +749,13 @@ internal static class DisplayFootprint
         string Join(string first, string next) => first.Length == 0 ? next : next.Length == 0 ? first : first + ";" + next;
         bool vertical = source.Vertical == true || source.Vertical is null
             && footprint.Height > footprint.Width * 2.5 && bounds.Height > bounds.Width * 1.5;
+        if (preserveSourceSpan && !vertical)
+        {
+            var row = Sized(value, start, bodySize, 1, "source-row")
+                ?? Sized(value, start, bodySize, .85, "source-row;compress");
+            if (row is not null) return Complete(row);
+            return Candidate(value, bodySize, 1, "source-row;unfit") with { Fits = false, PixelsPerDip = pixelsPerDip };
+        }
         bool singleLine = !vertical || words.Length < 2;
         if (singleLine && Sized(value, start, preferredFloor, 1, steps) is { } plain) return Complete(plain);
         if (singleLine && preferredFloor <= start && Candidate(value, preferredFloor, .85, steps).Fits)

@@ -13,6 +13,7 @@ internal static class CanonicalChecks
 {
     internal static async Task Run(string python, string worker)
     {
+        RecoveredTitleReuseChecks.Run();
         string model = Path.Combine(Path.GetTempPath(), "canonical-model-" + Guid.NewGuid());
         Directory.CreateDirectory(model);
         string asset = Path.Combine(model, "fixture.gguf");

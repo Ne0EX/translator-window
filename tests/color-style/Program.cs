@@ -28,6 +28,7 @@ internal static partial class Program
     {
         try
         {
+            CheckRecoveredLettering();
             if (args.Contains("--styling-regressions")) { CheckStylingRegressions(); return; }
             CheckStylingRegressions();
             if (args.Contains("--check-region-geometry")) { CheckRegionGeometry(); return; }

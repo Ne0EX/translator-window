@@ -20,6 +20,135 @@ internal enum LetteringRole { Body, Aside, Display, Heading, Title, Credit, Bann
 [System.Text.Json.Serialization.JsonConverter(typeof(System.Text.Json.Serialization.JsonStringEnumConverter<WeightClass>))]
 internal enum WeightClass { Thin, Light, Regular, Bold, Black }
 
+internal static class TitleLettering
+{
+    internal static IReadOnlyList<TextRegion> TranslationCandidates(IReadOnlyList<TextRegion> regions,
+        IReadOnlyList<SourceStyleEvidence?> evidence)
+    {
+        var unread = regions.Where(region => !region.KeepOriginal && string.IsNullOrWhiteSpace(region.Text)).ToArray();
+        if (unread.Length == 0) return regions;
+        TextRegion[]? pending = null;
+        for (int i = 0; i < regions.Count; i++)
+            if (evidence[i] is { Role: LetteringRole.Title or LetteringRole.Heading,
+                    Footprint: { } footprint, LetterHeight: > 0 } source
+                && unread.Any(region => Math.Min(region.Bounds.Width, region.Bounds.Height) is var scale
+                    && scale >= source.LetterHeight / 1.8 && scale <= source.LetterHeight * 1.8
+                    && AdjacentLines(footprint, new System.Windows.Rect(region.Bounds.X, region.Bounds.Y,
+                        region.Bounds.Width, region.Bounds.Height))))
+            {
+                pending ??= regions.ToArray();
+                pending[i] = regions[i] with { TextCompleteness = SourceCompleteness.Unknown };
+            }
+        return pending ?? regions;
+    }
+
+    internal static bool NeedsColourRecovery(SourceStyleEvidence? source)
+        => source is { GlyphOwnership: false, Fill: null, Foreground: { } colour, Outline: not null,
+                Role: LetteringRole.Title or LetteringRole.Heading or LetteringRole.Display or LetteringRole.Banner }
+            && Math.Max(colour.R, Math.Max(colour.G, colour.B)) - Math.Min(colour.R, Math.Min(colour.G, colour.B)) >= 64;
+
+    internal static string? ReplacementFailure(TextRegion region, SourceStyleEvidence? source, string? translation = null,
+        DisplayFit? fit = null)
+    {
+        if (source?.Role == LetteringRole.Credit && region.Disposition == SourceTextDisposition.LatinMixed
+            && !string.IsNullOrWhiteSpace(translation) && !CleanThaiName(translation)) return "credit-unclean-name";
+        if (region.TitleSubstitution?.Source == "glyph-components"
+            && (source?.GlyphOwnership != true || region.Cover.Parts.Count == 0
+                || region.Cover.Parts.Any(part => part.Patch is not PatchState.Delivered))) return "title-erase-unproven";
+        if (region.TitleSubstitution?.Source == "glyph-components" && translation is { Length: > 0 }
+            && (fit?.Fits != true || (fit.LineHeight is > 0 ? fit.FontSize < fit.BodySize
+                || fit.Text.Contains('\n') && !(fit.MinRowInkGap >= Math.Max(2, fit.FontSize * .1) - .001)
+                : (source?.Vertical == true ? fit.PaintedExtent.Height / fit.Footprint.Height
+                    : fit.PaintedExtent.Width / fit.Footprint.Width) < .8))) return "title-unfit-span";
+        if (source is { Role: LetteringRole.Heading, Footprint: { } heading }
+            && heading.Height > heading.Width * 2.5 && region.AccentLines is { Length: 1 } headingLines
+            && headingLines[0].Vertical && fit?.Fits != true) return "title-unfit-heading-span";
+        if (source is not { Role: LetteringRole.Title, Footprint: { } footprint, LetterHeight: > 0 }
+            || footprint.IsEmpty || region.Cover.Parts.Count == 0) return null;
+        var parts = region.Cover.Parts.Select(part => new System.Windows.Rect(
+            region.Bounds.X + part.Lettering.X, region.Bounds.Y + part.Lettering.Y,
+            part.Lettering.Width, part.Lettering.Height)).ToArray();
+        var covered = parts.Aggregate(System.Windows.Rect.Union);
+        covered.Inflate(source.SampleStride, source.SampleStride);
+        if (!covered.Contains(footprint)) return "title-incomplete-footprint";
+        if (!source.GlyphOwnership && region.AccentLines is { Length: 1 } lines && !lines[0].Vertical
+            && footprint.Width >= 2.5 * footprint.Height
+            && lines[0].Bounds.Height <= source.LetterHeight * 1.8
+            && lines[0].Bounds.Width >= 2 * lines[0].Bounds.Height)
+        {
+            var line = lines[0].Bounds;
+            double margin = source.LetterHeight.Value / 4;
+            if (footprint.Left > region.Bounds.X + line.Left + margin
+                || footprint.Right < region.Bounds.X + line.Right - margin) return "title-incomplete-span";
+        }
+        if (region.MembershipEvidence == PassageMembershipEvidence.SharedLettering && !source.GlyphOwnership)
+            return "title-unproven-group-mask";
+        return null;
+    }
+
+    private static bool CleanThaiName(string value) => value.Any(character => character is >= '\u0e01' and <= '\u0e2e')
+        && value.All(character => character is >= '\u0e01' and <= '\u0e3a' or >= '\u0e40' and <= '\u0e4e'
+            || char.IsWhiteSpace(character) || character is '-' or '\'');
+
+    internal static IReadOnlyList<TextRegion> Group(IReadOnlyList<TextRegion> regions, IReadOnlyList<SourceStyleEvidence?> evidence)
+    {
+        if (regions.Count != evidence.Count) throw new ArgumentException("Every title needs source evidence.");
+        var candidates = Enumerable.Range(0, regions.Count).Where(i => !regions[i].KeepOriginal
+            && (regions[i].PassageId is null || regions[i].PassageId!.StartsWith("lettering:", StringComparison.Ordinal))
+            && !string.IsNullOrWhiteSpace(regions[i].Text) && regions[i].TextCompleteness == SourceCompleteness.Complete
+            && evidence[i] is { Role: LetteringRole.Title or LetteringRole.Heading or LetteringRole.Banner, GroupingColor: not null,
+                GroupingStrokeMin: > 0, GroupingStrokeMax: > 0, Footprint: not null, LetterHeight: > 0 }).ToArray();
+        TextRegion[]? grouped = null;
+        var used = new HashSet<int>();
+        foreach (int first in candidates)
+        {
+            if (used.Contains(first)) continue;
+            var members = new List<int> { first };
+            foreach (int other in candidates)
+                if (other != first && !used.Contains(other) && members.All(member => Match(member, other))) members.Add(other);
+            if (members.Count is < 2 or > 16) continue;
+            bool vertical = evidence[first]!.Footprint!.Value.Height > evidence[first]!.Footprint!.Value.Width;
+            members = (vertical ? members.OrderByDescending(i => regions[i].Bounds.X).ThenBy(i => regions[i].Bounds.Y)
+                : members.OrderBy(i => regions[i].Bounds.Y).ThenBy(i => regions[i].Bounds.X)).ToList();
+            string? existing = regions[members[0]].PassageId;
+            string identity = existing is not null && members.All(i => regions[i].PassageId == existing
+                && regions[i].PassageCount == members.Count) ? existing
+                : "lettering:" + Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
+                    string.Join(";", members.Select(i => regions[i].Bounds.ToString())))));
+            grouped ??= regions.ToArray();
+            for (int order = 0; order < members.Count; order++)
+            {
+                int i = members[order]; used.Add(i);
+                grouped[i] = regions[i] with { PassageId = identity, PassageOrder = order, PassageCount = members.Count,
+                    MembershipEvidence = PassageMembershipEvidence.SharedLettering, MembershipConfidence = PassageMembershipConfidence.Confirmed };
+            }
+        }
+        return grouped is null || grouped.SequenceEqual(regions) ? regions : grouped;
+
+        bool Match(int first, int second)
+        {
+            var a = evidence[first]!; var b = evidence[second]!;
+            if (a.Role != b.Role || SourceStyleMeasurements.DeltaE(a.GroupingColor!.Value, b.GroupingColor!.Value) > 10
+                || a.GroupingStrokeMin > b.GroupingStrokeMax || b.GroupingStrokeMin > a.GroupingStrokeMax
+                || Math.Max(a.LetterHeight!.Value, b.LetterHeight!.Value) > Math.Min(a.LetterHeight.Value, b.LetterHeight.Value) * 1.8) return false;
+            return AdjacentLines(a.Footprint!.Value, b.Footprint!.Value);
+        }
+    }
+
+    private static bool AdjacentLines(System.Windows.Rect x, System.Windows.Rect y)
+    {
+        bool vertical = x.Height > x.Width * 2.5 && y.Height > y.Width * 2.5;
+        bool horizontal = x.Width > x.Height * 2.5 && y.Width > y.Height * 2.5;
+        if (!vertical && !horizontal || x.IntersectsWith(y)) return false;
+        double overlap = vertical ? Math.Min(x.Bottom, y.Bottom) - Math.Max(x.Top, y.Top)
+            : Math.Min(x.Right, y.Right) - Math.Max(x.Left, y.Left);
+        double smaller = vertical ? Math.Min(x.Height, y.Height) : Math.Min(x.Width, y.Width);
+        var union = System.Windows.Rect.Union(x, y);
+        return overlap >= smaller / 2 && (vertical ? union.Width <= Math.Max(x.Height, y.Height)
+            : union.Height <= Math.Max(x.Width, y.Width));
+    }
+}
+
 // Source observations, not a caption preset. Unknown properties never acquire confidence
 // from the other properties or from translation, geometry, paper brightness or emotion.
 internal sealed record SourceStyleEvidence(Color? Foreground = null, Color? Outline = null,
@@ -31,7 +160,8 @@ internal sealed record SourceStyleEvidence(Color? Foreground = null, Color? Outl
     string[]? UnknownReasons = null, int SampleStride = 1, string? RoleCue = null,
     bool WeightIsRelative = false, bool GlyphOwnership = false, FaceVector? FaceVector = null, bool ScaleIsEstimate = false,
     double? StrokeEm = null, WeightClass? WeightClass = null, string? WeightSource = null, bool PatchEvidence = false,
-    SourceAccent[]? Accents = null, double?[]? LineRidgeRatios = null)
+    SourceAccent[]? Accents = null, double?[]? LineRidgeRatios = null,
+    Color? GroupingColor = null, double? GroupingStrokeMin = null, double? GroupingStrokeMax = null)
 {
     internal SourceStyleConfidence GradientConfidence => ForegroundGradient is null ? SourceStyleConfidence.Unknown : SourceStyleConfidence.Qualified;
     internal SourceStyleConfidence ForegroundConfidence => Foreground is null ? SourceStyleConfidence.Unknown : SourceStyleConfidence.Qualified;
@@ -55,7 +185,7 @@ internal sealed class SourceStyleCache
     internal const int MaxFramePixels = 1_048_576;
     internal const int MaxEntries = 256;
     private object? frame;
-    private readonly Dictionary<(Rectangle Identity, Rectangle Source, OwnershipMask? Ownership), SourceStyleEvidence> current = new();
+    private readonly Dictionary<(Rectangle Identity, Rectangle Source, OwnershipMask? Ownership, string? RecoveredText), SourceStyleEvidence> current = new();
     private readonly Dictionary<string, SourceStyleEvidence> proofs = new();
     private readonly Queue<string> order = new();
     private int remaining;
@@ -228,8 +358,8 @@ internal sealed class SourceStyleCache
         {
             int length = sw * sh;
             var seen = new byte[length]; var queue = new int[length];
-            var components = new List<(Rectangle Bounds, int Area, double Seed)>();
-            var monochrome = new List<(Rectangle Bounds, int Area, double Seed)>();
+            var components = new List<(Rectangle Bounds, int Area, double Seed, int Perimeter)>();
+            var monochrome = new List<(Rectangle Bounds, int Area, double Seed, int Perimeter)>();
             double fx = (source.Left - crop.Left) / (double)stride, fy = (source.Top - crop.Top) / (double)stride;
             double fw = source.Width / (double)stride, fh = source.Height / (double)stride;
             double bestScore = 0;
@@ -260,8 +390,8 @@ internal sealed class SourceStyleCache
                     {
                         if ((seed & 4095) == 0) token.ThrowIfCancellationRequested();
                         if (seen[seed] != 0) continue;
-                        int head = 0, tail = 1, left = sw, top = sh, right = 0, bottom = 0;
-                        queue[0] = seed; seen[seed] = 1;
+                        int head = 0, tail = 1, left = sw, top = sh, right = 0, bottom = 0, perimeter = 0;
+                        queue[0] = seed; seen[seed] = 2;
                         while (head < tail)
                         {
                             if ((head & 4095) == 0) token.ThrowIfCancellationRequested();
@@ -270,9 +400,11 @@ internal sealed class SourceStyleCache
                             for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++)
                             {
                                 int nx = x + dx, ny = y + dy;
-                                if ((uint)nx >= sw || (uint)ny >= sh) continue;
+                                if ((uint)nx >= sw || (uint)ny >= sh)
+                                { if (Math.Abs(dx) + Math.Abs(dy) == 1) perimeter++; continue; }
                                 int n = ny * sw + nx;
-                                if (seen[n] == 0) { seen[n] = 1; queue[tail++] = n; }
+                                if (seen[n] == 1 && Math.Abs(dx) + Math.Abs(dy) == 1) perimeter++;
+                                if (seen[n] == 0) { seen[n] = 2; queue[tail++] = n; }
                             }
                         }
                         int w = right - left + 1, h = bottom - top + 1;
@@ -283,7 +415,7 @@ internal sealed class SourceStyleCache
                             || fw > fh * 1.5 && Math.Abs(top + h / 2.0 - fy - fh / 2) > fh * .8) continue;
                         double overlap = Math.Max(0, Math.Min(right + 1, fx + fw) - Math.Max(left, fx))
                             * Math.Max(0, Math.Min(bottom + 1, fy + fh) - Math.Max(top, fy));
-                        components.Add((new Rectangle(left, top, w, h), tail, overlap));
+                        components.Add((new Rectangle(left, top, w, h), tail, overlap, perimeter));
                         if (components.Count > 128) break;
                     }
                 }
@@ -295,7 +427,7 @@ internal sealed class SourceStyleCache
                 foreach (var reference in components)
                 {
                     int count = 0; double score = 0; Rectangle bounds = Rectangle.Empty;
-                    bool Eligible((Rectangle Bounds, int Area, double Seed) component) => component.Bounds.Height >= reference.Bounds.Height / 1.8
+                    bool Eligible((Rectangle Bounds, int Area, double Seed, int Perimeter) component) => component.Bounds.Height >= reference.Bounds.Height / 1.8
                         && component.Bounds.Height <= reference.Bounds.Height && component.Area >= reference.Area / 4.0;
                     var connected = new bool[components.Count];
                     var pending = new int[components.Count];
@@ -334,9 +466,15 @@ internal sealed class SourceStyleCache
                     if (count >= 3 && heights[count - 1] >= heights[count - 2] * 1.5)
                         continue;
                     bestScore = score; bestColor = color;
+                    var strokes = Enumerable.Range(0, components.Count).Where(i => connected[i] && components[i].Perimeter > 0)
+                        .Select(i => 2.0 * components[i].Area / components[i].Perimeter / components[i].Bounds.Height).Order().ToArray();
+                    Color? groupingColor = color.R >= 0 ? Color.FromRgb((byte)color.R, (byte)color.G, (byte)color.B)
+                        : color.R == -1 ? Colors.Black : color.R == -2 ? Colors.White : null;
                     best = new SourceStyleEvidence(LetterHeight: letterHeight, SampleStride: stride,
                         Footprint: new System.Windows.Rect(crop.X + bounds.X * stride, crop.Y + bounds.Y * stride,
-                            bounds.Width * stride, bounds.Height * stride));
+                            bounds.Width * stride, bounds.Height * stride), GroupingColor: groupingColor,
+                        GroupingStrokeMin: strokes.Length > 0 ? strokes[strokes.Length / 4] : null,
+                        GroupingStrokeMax: strokes.Length > 0 ? strokes[Math.Min(strokes.Length - 1, strokes.Length * 3 / 4)] : null);
                 }
             }
             // Multiple omitted aligned pieces suggest fragmented glyphs; a lone ornament does not void repeated lettering.
@@ -462,7 +600,7 @@ internal sealed class SourceStyleCache
     {
         var heights = evidence.Where(value => value is { LetterHeight: > 0, ScaleIsEstimate: false })
             .Select(value => value!.LetterHeight!.Value).Order().ToArray();
-        double? body = heights.Length >= 3 ? heights[heights.Length / 2]
+        double? body = heights.Length >= 3 ? (heights[(heights.Length - 1) / 2] + heights[heights.Length / 2]) / 2
             : bodyReference is > 0 && double.IsFinite(bodyReference.Value) ? bodyReference : null;
         var roles = new LetteringRole?[evidence.Count];
         var cues = new string?[evidence.Count];
@@ -497,6 +635,18 @@ internal sealed class SourceStyleCache
                 && footprint.Width + measured.Effects.Max(effect => 2 * effect.Radius + Math.Abs(effect.Dx)) > regions[i].Bounds.Width * .7;
             if (bands[i] || wideStack) { roles[i] = LetteringRole.Banner; cues[i] = bands[i] ? "display-band" : "wide-fill-halo-stack"; }
         }
+        // A short mixed-script line beside display lettering is a credit candidate, not ordinary dialogue.
+        for (int i = 0; i < regions.Count; i++)
+        {
+            var region = regions[i];
+            if (balloons[i] || region.Disposition != SourceTextDisposition.LatinMixed || region.Text.Any(char.IsDigit)
+                || region.Text.Count(char.IsLetter) is < 2 or > 30 || region.Bounds.Width < region.Bounds.Height * 2) continue;
+            if (Enumerable.Range(0, regions.Count).Any(other => other != i && roles[other] == LetteringRole.Title
+                && evidence[other]?.LetterHeight is > 0 && region.Bounds.Height < evidence[other]!.LetterHeight
+                && Rectangle.Inflate(region.Bounds, (int)Math.Ceiling(evidence[other]!.LetterHeight!.Value),
+                    (int)Math.Ceiling(evidence[other]!.LetterHeight!.Value)).IntersectsWith(regions[other].Bounds)))
+            { roles[i] = LetteringRole.Credit; cues[i] = "bilingual-credit-near-title"; }
+        }
         var weights = evidence.Where((value, index) => roles[index] == LetteringRole.Body && value is { Weight: > 0, WeightIsRelative: false })
             .Select(value => value!.Weight!.Value).Order().ToArray();
         double? bodyWeight = weights.Length >= 3 ? weights[weights.Length / 2] : null;
@@ -512,17 +662,18 @@ internal sealed class SourceStyleCache
         => Get(pixels, width, height, source, source, null, token);
 
     internal SourceStyleEvidence Get(byte[] pixels, int width, int height, TextRegion region, CancellationToken token)
-        => Get(pixels, width, height, region.Bounds, region.SourceEvidenceBounds ?? region.Bounds, region.Ownership, token);
+        => Get(pixels, width, height, region.Bounds, region.SourceEvidenceBounds ?? region.Bounds, region.Ownership, token,
+            region.TitleSubstitution?.Source == "glyph-components" ? region.Text : null);
 
     private SourceStyleEvidence Get(byte[] pixels, int width, int height, Rectangle identity, Rectangle source,
-        OwnershipMask? ownership, CancellationToken token)
+        OwnershipMask? ownership, CancellationToken token, string? recoveredText = null)
     {
         token.ThrowIfCancellationRequested();
-        var currentKey = (identity, source, ownership);
+        var currentKey = (identity, source, ownership, recoveredText);
         if (current.TryGetValue(currentKey, out var cached)) { ownership?.TakeLabels(); return cached; }
         var image = new Rectangle(0, 0, width, height);
         if (source.Width <= 0 || source.Height <= 0 || !image.Contains(source)) return SourceStyleEvidence.Unknown;
-        int margin = Math.Max(6, (int)Math.Ceiling(source.Height * .15));
+        int margin = recoveredText is not null ? 2 : Math.Max(6, (int)Math.Ceiling(source.Height * .15));
         var crop = Rectangle.Intersect(image, Rectangle.Inflate(source, margin, margin));
         var proofCrop = crop;
         int stride = ownership?.Scale ?? 1;
@@ -568,7 +719,8 @@ internal sealed class SourceStyleCache
             }
         }
         // Complete source/context bytes prove scroll reuse; coordinates and readiness are absent.
-        string pixelsKey = crop.Width + ":" + crop.Height + ":" + Convert.ToHexString(hash.GetHashAndReset());
+        string pixelsKey = crop.Width + ":" + crop.Height + ":" + Convert.ToHexString(hash.GetHashAndReset())
+            + (recoveredText is null ? "" : ":reading:" + recoveredText);
         string key = pixelsKey + (ownership is null ? "" : $":{ownership.Hash}:{ownership.Kind}:{ownership.Bounds.X - crop.X}:{ownership.Bounds.Y - crop.Y}:{ownership.Bounds.Width}:{ownership.Bounds.Height}:{ownership.Scale}:{ownership.Vertical}:{ownership.RotationDeg}");
         byte[]? labels = ownership?.TakeLabels();
         bool hasProof = proofs.TryGetValue(key, out var evidence);
@@ -608,6 +760,9 @@ internal sealed class SourceStyleCache
                     OutlineRatio = ownership.Kind == "ink" ? null : flat.OutlineRatio ?? measured.OutlineRatio,
                     GlyphOwnership = ownership.Kind == "glyph"
                 };
+                if (recoveredText is not null && ownership.Kind == "glyph")
+                    evidence = SourceStyleMeasurements.RecoveredPaint(copy, sampledWidth, sampledHeight, sampled,
+                        stride, recoveredText, ownership.Vertical == true, measured, token) with { GlyphOwnership = true };
             }
             else evidence = evidence with { Fill = evidence.Foreground is { } color ? new Paint(new[] { color }, 0)
                     : evidence.ForegroundGradient is { } gradient ? new Paint(new[] { gradient.Top, gradient.Bottom }, 90) : null,

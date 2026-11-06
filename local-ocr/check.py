@@ -333,6 +333,8 @@ def check_passage_evidence():
         else: raise AssertionError('Invalid passage contract was accepted')
     native = {**complete, 'membershipEvidence': 'NativeParagraph', 'membershipConfidence': 'Confirmed'}
     assert worker.passage_metadata(native)['membershipEvidence'] == 'NativeParagraph', 'Native known-region metadata must roundtrip'
+    lettering = {**complete, 'membershipEvidence': 'SharedLettering', 'membershipConfidence': 'Confirmed'}
+    assert worker.passage_metadata(lettering)['membershipEvidence'] == 'SharedLettering', 'Measured title grouping must survive known-region reuse'
     shifted, _ = worker.reconcile_known_regions(
         [{"x": 20, "y": 20, "width": 30, "height": 40, "text": "new", "sourceEvidenceBounds": [20, 20, 30, 40]}],
         [{"x": 14, "y": 16, "width": 30, "height": 40, "text": "cached"}], 100, 100)
@@ -2550,6 +2552,13 @@ def main():
         check_page_candidate_lines()
         check_title_accent_lines()
         check_title_verification()
+        from check_lettering import check as check_lettering
+        check_lettering()
+        from check_colour_regions import check as check_colour_regions
+        check_colour_regions()
+        from check_colour_regions import check_title, check_siblings
+        check_title()
+        check_siblings()
         check_joined_crops()
         check_long_column_glyph_gap()
         check_open_balloon_independent()

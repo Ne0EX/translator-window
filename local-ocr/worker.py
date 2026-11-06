@@ -1092,7 +1092,7 @@ def passage_metadata(item):
     output = {} if passage is None else dict(passageId=passage, passageOrder=order, passageCount=count)
     for key, allowed in [('textCompleteness', ('Unknown', 'Complete', 'Incomplete')),
                          ('containerCompleteness', ('Unknown', 'Complete', 'Incomplete')),
-                         ('membershipEvidence', ('Unknown', 'IndependentDetection', 'ObservedContainerConnection', 'SourceAnnotation', 'NativeParagraph')),
+                         ('membershipEvidence', ('Unknown', 'IndependentDetection', 'ObservedContainerConnection', 'SourceAnnotation', 'NativeParagraph', 'SharedLettering')),
                          ('membershipConfidence', ('Unknown', 'Confirmed'))]:
         value = item.get(key, 'Unknown')
         if value not in allowed:
@@ -1359,7 +1359,7 @@ def title_read_support(read, candidate):
             and title_order_margin(read, candidate) > 0)
 
 
-def title_line_parts(image, region):
+def title_line_parts(image, region, whole_envelopes=False):
     """Find separated lettering rows/columns with data-derived luminance and projection thresholds."""
     x, y, width, height = (region[key] for key in ('x', 'y', 'width', 'height'))
     if 'recognitionPerspective' in region or 'recognitionAffine' in region:
@@ -1389,6 +1389,8 @@ def title_line_parts(image, region):
         return []
     projection8 = np.uint8(np.rint(projection * 255 / projection.max()))
     _, active = cv2.threshold(projection8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    if whole_envelopes:
+        active=np.uint8(projection>0)*255
     edges = np.flatnonzero(np.diff(np.r_[0, active.ravel() > 0, 0]))
     merged = list(zip(edges[::2], edges[1::2]))
     if not 1 <= len(merged) <= 16:
@@ -1399,16 +1401,23 @@ def title_line_parts(image, region):
     for start, stop in merged:
         start, stop = max(0, int(start)-1), min(len(projection), int(stop)+1)
         box = [start, 0, stop-start, height] if vertical else [0, start, width, stop-start]
+        if whole_envelopes:
+            selected=[p for p in components if (start<=p[0]+p[2]/2<stop if vertical else start<=p[1]+p[3]/2<stop)]
+            if not selected:continue
+            first=min(p[1 if vertical else 0] for p in selected)
+            last=max(p[1]+p[3] if vertical else p[0]+p[2] for p in selected)
+            if vertical:box[1],box[3]=max(0,int(first)-1),min(height,int(last)+1)-max(0,int(first)-1)
+            else:box[0],box[2]=max(0,int(first)-1),min(width,int(last)+1)-max(0,int(first)-1)
         left, top, w, h = box
         parts.append((crop[top:top+h, left:left+w], box))
     return parts
 
 
-def title_accent_lines(image, region, title, recognizer):
+def title_accent_lines(image, region, title, recognizer, max_length=24, max_distance=None, parts=None):
     """Align any number of independently read rows/columns to the verified title."""
-    if not 4 <= len(title) <= 24:
+    if not 4 <= len(title) <= max_length:
         return None
-    parts = title_line_parts(image, region)
+    parts = title_line_parts(image, region) if parts is None else parts
     if not parts or len(parts) > len(title):
         return None
     crops = prepare_recognition_images([crop for crop, _ in parts])
@@ -1432,6 +1441,8 @@ def title_accent_lines(image, region, title, recognizer):
     ranked = paths.get(len(title), [])
     if not ranked:
         return None
+    if max_distance is not None and ranked[0][0] > max_distance * len(title_letters(title)):
+        return None
     if len(ranked) > 1 and ranked[0][0] == ranked[1][0]:
         if not hasattr(recognizer, 'score_candidates') or len(ranked) > 2 and ranked[0][0] == ranked[2][0]:
             return None
@@ -1453,6 +1464,18 @@ def title_accent_lines(image, region, title, recognizer):
     cuts = [0] + ranked[0][1]
     return [{'text': title[start:stop], 'bounds': box, 'vertical': region.get('vertical', False)}
             for start, stop, (_, box) in zip(cuts, cuts[1:], parts)]
+
+
+def colour_accent_lines(image, region, recognizer):
+    x,y,w,h=(region[key] for key in ('x','y','width','height'))
+    pixels=image[y:y+h,x:x+w]
+    # Existing core-support and chroma tolerances; only coloured multiline text needs the extra reads.
+    if np.count_nonzero(np.ptp(pixels,axis=2)>=64)<48:
+        return None
+    # A light column cannot lose its envelope to a neighbouring heavy accent's projection vote.
+    parts=title_line_parts(image,region,whole_envelopes=True)
+    if len(parts)<2:return None
+    return title_accent_lines(image,region,region['text'],recognizer,max_length=128,max_distance=1/8,parts=parts)
 
 
 def split_title_reads(image, region, recognizer):
@@ -2537,7 +2560,18 @@ def attach_inpainting(image, regions, inpainter, cache, stop=None, mask_cache=No
             # The worker has neither clean ground truth nor a protected-art plane;
             # segmentation alone cannot prove it is safer than the rectangle.
             unverified_seg = resolved is not None and resolved[2] == 'seg'
-            proposal = plan(image, box, protected=others, check=check)
+            if resolved is not None and resolved[2]=='glyph' and (region.get('titleSubstitution') or {}).get('source')=='glyph-components':
+                from cleaning import glyph_plan
+                from lettering import stroke_interval
+                labels,scale,_=resolved
+                bounds=region['letteringBounds']
+                if scale!=1:raise AllocationLimit('glyph-native-mask-required')
+                width=float(np.median(stroke_interval(labels==2,1))) if np.any(labels==2) else 0.
+                proposal=glyph_plan(image,bounds,labels,width,protected=others,check=check)
+            elif (region.get('titleSubstitution') or {}).get('source')=='glyph-components':
+                region['patchMissing']='not-produced'
+                continue
+            else:proposal = plan(image, box, protected=others, check=check)
             if proposal is None:
                 continue
             if unverified_seg:
@@ -2555,8 +2589,19 @@ def attach_inpainting(image, regions, inpainter, cache, stop=None, mask_cache=No
                 cache[key] = cached
             if cache[key] is not None:
                 dx, dy, png = cache[key]
+                quality=None
+                if proposal.kind=='glyph':
+                    from lettering import erase_quality
+                    patch=cv2.imdecode(np.frombuffer(base64.b64decode(png),np.uint8),cv2.IMREAD_COLOR)
+                    quality=erase_quality(image,proposal,patch)
+                    if not quality['accepted']:
+                        region['patchMissing']='not-produced'
+                        region['cleaning']=proposal.diagnostics(image,diagnostics)
+                        region['cleaning']['quality']=quality
+                        continue
                 region["inpaint"] = {"x": proposal.box[0] + dx, "y": proposal.box[1] + dy, "png": png}
                 region['cleaning'] = proposal.diagnostics(image, diagnostics)
+                if quality is not None:region['cleaning']['quality']=quality
                 if diagnostics:
                     region['cleaning']['cacheHit'] = hit
                 region['maskKind'] = proposal.kind
@@ -2654,15 +2699,73 @@ def serve(requests, emit, handle, inpainting):
             emit(reply)
 
 
+def recover_lettering(image, known, hints, detector, get_recognizer, stop=None):
+    from lettering import recover, read_recovered, covers_source_span
+    from cleaning import MaskCache
+    regions,_ = reconcile_known_regions([],known,image.shape[1],image.shape[0],
+        verified_titles={id(item) for item in known or ()})
+    if not isinstance(hints,list) or not 1<=len(hints)<=16 or len(regions)!=len(hints):
+        raise ValueError('Invalid lettering recovery batch.')
+    if not hasattr(detector,'cleaning_cache'):detector.cleaning_cache=MaskCache()
+    def check():
+        if stop is not None and stop.is_set():raise Cancelled()
+    for region,hint in zip(regions,hints):
+        check()
+        if (not isinstance(hint,dict) or hint.get('role') not in ('Title','Heading','Display','Banner')
+            or not isinstance(hint.get('height'),(int,float)) or not 1<=hint['height']<=20000
+            or not isinstance(hint.get('colour'),list) or len(hint['colour'])!=3
+            or any(type(c) is not int or not 0<=c<=255 for c in hint['colour'])
+            or hint.get('stroke') is not None and (not isinstance(hint['stroke'],list) or len(hint['stroke'])!=2
+                or any(type(v) not in (int,float) or not np.isfinite(v) or not 0<v<1 for v in hint['stroke']))):
+            raise ValueError('Invalid lettering recovery evidence.')
+        extents=protected_regions([hint.get('extent')],image.shape[1],image.shape[0])
+        box=[region[k] for k in ('x','y','width','height')]
+        recovered=recover(image,box,extents[0],hint['height'],hint['colour'],hint['stroke'],check)
+        reading=read_recovered(recovered,get_recognizer(),prepare_recognition_images,title_read_distance,
+                              title_letters,title_edit_distance) if recovered is not None and covers_source_span(recovered,box) else None
+        if reading is None:
+            region['titleUnreadable']=True
+            continue
+        text,score=reading;old=region['text']
+        region.update(zip(('x','y','width','height'),map(int,recovered['bounds'])))
+        region.update(text=text,titleSubstitution=dict(source='glyph-components',score=score,beamScore=score,**{'from':old,'to':text}),
+                      recognitionScore=score,titleUnreadable=False,vertical=recovered['vertical'])
+        classify_patch_need(image,[region]);region['needsPatch']=True
+        region['patchMissing']='disabled'
+        x,y,w,h=region['letteringBounds'];cx,cy,cw,ch=recovered['bounds']
+        labels=np.zeros((h,w),np.uint8)
+        owned=recovered['labels'].copy();owned[owned==3]=1
+        labels[cy-y:cy-y+ch,cx-x:cx-x+cw]=owned
+        png=base64.b64encode(cv2.imencode('.png',labels)[1]).decode('ascii')
+        reference=detector.cleaning_cache.remember(image,region,dict(png=png,scale=1),kind='glyph')
+        if reference is None:
+            region['titleUnreadable']=True
+            continue
+        region['cleaningMaskRef']=reference
+        region['sourceEvidenceBounds']=region['letteringBounds']
+        pad=max(6,int(np.ceil(h*.15)));scale=1
+        while ((w+2*pad+scale-1)//scale)*((h+2*pad+scale-1)//scale)>262144:scale+=1
+        sampled=labels[::scale,::scale]
+        region['ownership']=dict(png=base64.b64encode(cv2.imencode('.png',sampled)[1]).decode('ascii'),scale=scale,kind='glyph')
+        region['ownershipReason']=None
+        region['accentLines']=[dict(text=text,bounds=[0,0,cw,ch],vertical=recovered['vertical'])]
+    failed={r.get('passageId') for r in regions if r.get('titleUnreadable') and r.get('passageId')}
+    for region in regions:
+        if region.get('passageId') in failed:region['titleUnreadable']=True
+    return dict(regions=regions,reused=0)
+
+
 def process_image(image, language, known, detector, get_recognizer, progress=False, emit=None, finish=None, stop=None,
                   inpaint_only=False, ownership=False, cleaning_masks=False, reading_scope=None, chrome_bands=None,
-                  title_candidates=None):
+                  title_candidates=None, lettering=None):
     if type(inpaint_only) is not bool:
         raise ValueError("Inpaint-only must be a boolean.")
     if type(ownership) is not bool:
         raise ValueError("Ownership must be a boolean.")
     if type(cleaning_masks) is not bool:
         raise ValueError('Cleaning masks must be a boolean.')
+    if lettering is not None:
+        return recover_lettering(image,known,lettering,detector,get_recognizer,stop)
     if title_candidates is None:
         title_candidates = []
     if (not isinstance(title_candidates, list) or len(title_candidates) > 8
@@ -2716,6 +2819,9 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
             options['ownership'] = True
         regions = detector.detect(image, **options)
         if language == "ja":
+            if ownership:
+                from lettering import sibling_boxes
+                regions += sibling_boxes(image,regions)
             regions = split_chart_regions(image, regions)
             regions = visual_regions(image, regions)
         strip_scope = getattr(detector, 'strip_scope', reading_scope)
@@ -2725,7 +2831,8 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
         regions = annotate_source_evidence(image, regions)
     height, width = image.shape[:2]
     strip_scope = None if inpaint_only else getattr(detector, 'strip_scope', reading_scope)
-    verified_titles = set()
+    # Inpaint-only requests erase already-read text; OCR cache admission must not drop them.
+    verified_titles = {id(item) for item in known or ()} if inpaint_only else set()
     if language == 'ja' and not inpaint_only:
         cached = [deepcopy(value) for key, value in title_cache.items() if key[:2] == title_context]
         if cached:
@@ -2786,6 +2893,9 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
                         lines.append({'text': part, 'bounds': [x-region['x'], y-region['y'], w, h], 'vertical': vertical})
                     if len(lines) == len(parts):
                         region['accentLines'] = lines
+                    elif ownership:
+                        aligned=colour_accent_lines(image,region,recognizer)
+                        if aligned is not None:region['accentLines']=aligned
                     if ownership or cleaning_masks:
                         attach([region])
                     item = {"index": index, "text": text}
@@ -2921,7 +3031,7 @@ def main():
             reply = process_image(image, language, request.get("known"), detector, get_recognizer,
                                   progress, emit, finish, stop, inpaint_only,
                                   request.get("ownership", False), request.get('cleaningMasks', False), scope, bands,
-                                  request.get('titleCandidates'))
+                                  request.get('titleCandidates'),request.get('lettering'))
             if request.get("warm") is True and language == "ja":
                 # Session start: load the recognizer and run it once so the first page skips model and kernel setup.
                 from PIL import Image

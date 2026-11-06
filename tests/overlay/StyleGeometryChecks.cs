@@ -11,6 +11,7 @@ internal static partial class Program
 {
     private static void CheckStyleGeometry()
     {
+        CheckTitleReplacement();
         CheckRegionalWorkGate();
         const int width = 480, height = 240;
         var regions = new[] {

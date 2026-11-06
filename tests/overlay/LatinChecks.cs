@@ -13,6 +13,56 @@ internal static partial class Program
 {
     private static void CheckLatin()
     {
+        byte[] LetterCells(int cellWidth)
+        {
+            var pixels = Enumerable.Repeat((byte)255, 160 * 36 * 4).ToArray();
+            for (int cell = 0; cell < 6; cell++)
+                for (int y = 10; y < 24; y++) for (int x = 10 + cell * 24; x < 10 + cell * 24 + cellWidth; x++)
+                { int at = (y * 160 + x) * 4; pixels[at] = pixels[at + 1] = pixels[at + 2] = 0; }
+            return pixels;
+        }
+        Require(SourceScriptCrossCheck.PossibleLatin(LetterCells(7),160,36)
+            && !SourceScriptCrossCheck.PossibleLatin(LetterCells(14),160,36),
+            "The cheap script trigger admits repeated half-em shapes but skips a row of square glyphs; it makes no keep decision.");
+        Require(SourceScriptCrossCheck.TrimPlainBorder(LetterCells(7),160,36,8) == new Rectangle(2,2,143,30),
+            "Only exactly uniform margins may be trimmed from a script-proof crop; glyph pixels and padding stay intact.");
+        var cropPixels=LetterCells(7); cropPixels[3]=127;
+        foreach(var box in new[] { new Rectangle(0,0,160,36),new Rectangle(7,8,29,20),new Rectangle(159,35,1,1) })
+        {
+            using var crop=SourceScriptCrossCheck.CropPixels(cropPixels,160,36,box,144,120);
+            Require(crop.HorizontalResolution==144 && crop.VerticalResolution==120,
+                "Buffered native-script crops preserve source DPI.");
+            for(int y=0;y<box.Height;y++) for(int x=0;x<box.Width;x++)
+                Require(crop.GetPixel(x,y).ToArgb()==BitConverter.ToInt32(cropPixels,((box.Y+y)*160+box.X+x)*4),
+                    "Buffered native-script crops preserve every BGRA byte, including alpha and edge pixels.");
+        }
+        var mixedCells = Enumerable.Repeat((byte)255, 260 * 36 * 4).ToArray();
+        for (int cell = 0; cell < 10; cell++)
+            for (int y = 10; y < 24; y++) for (int x = 10 + cell * 24; x < 10 + cell * 24 + (cell < 4 ? 7 : 14); x++)
+            { int at = (y * 260 + x) * 4; mixedCells[at] = mixedCells[at + 1] = mixedCells[at + 2] = 0; }
+        Require(SourceScriptCrossCheck.PossibleLatin(mixedCells,260,36),
+            "A Latin word in a mixed-script row needs checking even when most glyphs are square.");
+        var hallucination = new TextRegion("ここでは文章です", new Rectangle(20, 30, 400, 120));
+        var english = new[] { new TextRegion("All rights reserved", new Rectangle(10, 10, 200, 20)) };
+        var kept = SourceScriptCrossCheck.Apply(hallucination, english, english);
+        Require(kept.Count == 1 && kept[0].KeepOriginal && kept[0].ScriptEvidence?.Decision == "latin-agreement",
+            "Independent Latin reads must stop a Japanese hallucination before translation.");
+        var nativeHeading = new TextRegion("日本語の見出し", new Rectangle(10, 40, 180, 30));
+        var mixed = SourceScriptCrossCheck.Apply(hallucination, english.Append(nativeHeading).ToArray(), english);
+        Require(mixed.Any(region => region.Text == nativeHeading.Text && !region.KeepOriginal)
+            && mixed.Any(region => region.KeepOriginal) && mixed.All(region => region.Bounds != hallucination.Bounds),
+            "Mixed script paragraphs preserve Japanese translation and protect only the Latin line bounds.");
+        Require(SourceScriptCrossCheck.Apply(hallucination, new[] { nativeHeading }, english).Single() == hallucination,
+            "English guesses cannot override native Japanese ink without independent Latin agreement.");
+        var icon = new TextRegion("の", new Rectangle(10,10,12,20));
+        Require(SourceScriptCrossCheck.Apply(hallucination, english.Append(icon).Append(nativeHeading).ToArray(), english)
+            .All(region => region.Text != icon.Text), "A one-symbol native read contained by agreed Latin must not create a new Japanese caption.");
+        Require(SourceScriptCrossCheck.Apply(hallucination, english.Append(icon with { Bounds = new(230,10,12,20) }).ToArray(), english)
+            .Single() == hallucination, "An unexplained native symbol outside agreed Latin cannot justify splitting a paragraph.");
+        Require(SourceScriptCrossCheck.NeedsLatinWitness(new[] { icon }, english)
+            && !SourceScriptCrossCheck.NeedsLatinWitness(new[] { nativeHeading }, english)
+            && !SourceScriptCrossCheck.NeedsLatinWitness(new[] { icon with { Bounds = new(230,10,12,20) } }, english),
+            "A third Latin reader may resolve an embedded symbol, never an independent Japanese line.");
         foreach (var (text, expected) in new[] {
             ("Kineingotame_Nokichoneが", SourceTextDisposition.LatinKept),
             ("©Ryu Hidari", SourceTextDisposition.LatinKept), ("123", SourceTextDisposition.LatinKept),

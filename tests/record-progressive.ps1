@@ -1,5 +1,5 @@
 # record-progressive.ps1 -Name <out-name> -Flow <steps> -Mode <Best quality|Fast>: one progressive-video live recording of the t20-surgical build.
-param([string]$Name, [string]$Flow, [string]$Mode)
+param([string]$Name, [string]$Flow, [string]$Mode, [string]$Window = ' - Comet')
 $W = Split-Path $PSScriptRoot -Parent
 $Q = Join-Path (Split-Path $W -Parent) 'qa'
 $evidence = Join-Path $W '.cache\live-qa'
@@ -17,7 +17,7 @@ $watcher = Start-Job -ArgumentList $evidence, $stop -ScriptBlock {
 }
 try {
     Set-Location $W
-    & powershell -NoProfile -ExecutionPolicy Bypass -File tests\gpu-lane.ps1 powershell -NoProfile -ExecutionPolicy Bypass -File tests\record-read.ps1 -Out $out -Window ' - Comet' -Flow $Flow -Mode $Mode
+    & powershell -NoProfile -ExecutionPolicy Bypass -File tests\gpu-lane.ps1 powershell -NoProfile -ExecutionPolicy Bypass -File tests\record-read.ps1 -Out $out -Window $Window -Flow $Flow -Mode $Mode
     "record exit $LASTEXITCODE"
 } finally {
     New-Item -ItemType File -Force $stop | Out-Null

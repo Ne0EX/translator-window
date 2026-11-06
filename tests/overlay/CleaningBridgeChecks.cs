@@ -207,8 +207,9 @@ internal static partial class Program
                 new SourceStyleEvidence?[4], profile, default).GetAwaiter().GetResult();
             Require(result.Evidence[0] is { Role: LetteringRole.Title, Accents.Length: 1 } title && title.Accents[0].SourceText == "B"
                 && title.Accents[0].Foreground == Colors.HotPink
-                && result.Evidence[1]?.Accents is null && result.Hierarchies[1] == CaptionHierarchy.Body,
-                "Qualified patch lettering supplies a title accent, while the same measurable accent stays off body text.");
+                && result.Evidence[1] is { Accents.Length: 1 } body && body.Accents[0].SourceText == "B"
+                && body.Accents[0].Foreground == Colors.HotPink && result.Hierarchies[1] == CaptionHierarchy.Body,
+                "Qualified changed glyphs supply accents in both titles and body dialogue without changing hierarchy.");
         }
         finally { overlay.Clear(); overlay.Close(); InpaintedArt.Clear(); }
     }

@@ -20,6 +20,80 @@ internal static class InlineEmphasis
 {
     internal const string Unreproduced = "emphasis-unreproduced";
 
+    internal static IReadOnlyList<EmphasisSpan>? FromTagged(string source, string canonical, string marked,
+        IReadOnlyList<SourceAccent> accents, out string reason)
+    {
+        reason = "marker-invalid";
+        // shortcut: identical tags cannot prove reordered identities; use numbered markers before supporting multiple accents.
+        if (accents.Count != 1) return null;
+        var plain = new StringBuilder(); var ranges = new List<(int Start, int Length)>();
+        int cursor = 0;
+        while (cursor < marked.Length)
+        {
+            int open = marked.IndexOf("<em>", cursor, StringComparison.Ordinal);
+            if (open < 0) { plain.Append(marked.AsSpan(cursor)); break; }
+            plain.Append(marked.AsSpan(cursor, open - cursor));
+            int close = marked.IndexOf("</em>", open + 4, StringComparison.Ordinal);
+            if (close < 0 || close == open + 4) return null;
+            string inner = marked.Substring(open + 4, close - open - 4);
+            if (inner.Contains('<') || inner.Contains('>')) return null;
+            ranges.Add((plain.Length, inner.Length)); plain.Append(inner); cursor = close + 5;
+        }
+        if (ranges.Count != accents.Count || plain.ToString().Contains('<') || plain.ToString().Contains('>')) return null;
+        var value = Lexical(plain.ToString()); var target = Lexical(canonical);
+        if (value.Text.Length == 0 || value.Text != target.Text) { reason = "marker-changed-text"; return null; }
+        var spans = new List<EmphasisSpan>();
+        for (int i = 0; i < ranges.Count; i++)
+        {
+            var range = ranges[i];
+            int first = value.Starts.FindIndex(at => at >= range.Start), last = value.Ends.FindLastIndex(at => at <= range.Start + range.Length);
+            if (first < 0 || last < first) return null;
+            int start = target.Starts[first], end = target.Ends[last];
+            spans.Add(new EmphasisSpan(accents[i].SourceText, canonical.Substring(start, end - start), start, accents[i].Foreground));
+        }
+        var verified = Verify(source, canonical, spans);
+        reason = verified is null ? "marker-word-boundary" : "sentence-markers";
+        return verified;
+
+        static (string Text, List<int> Starts, List<int> Ends) Lexical(string text)
+        {
+            var result = new StringBuilder(); var starts = new List<int>(); var ends = new List<int>();
+            var elements = StringInfo.GetTextElementEnumerator(text);
+            while (elements.MoveNext())
+            {
+                string element = elements.GetTextElement();
+                foreach (char c in element.Normalize(NormalizationForm.FormKC))
+                    if (char.IsLetterOrDigit(c) || char.IsSymbol(c) || char.IsSurrogate(c) || c == '-'
+                        || char.GetUnicodeCategory(c) is UnicodeCategory.NonSpacingMark
+                        or UnicodeCategory.SpacingCombiningMark or UnicodeCategory.EnclosingMark)
+                    { result.Append(c); starts.Add(elements.ElementIndex); ends.Add(elements.ElementIndex + element.Length); }
+            }
+            return (result.ToString(), starts, ends);
+        }
+    }
+
+    internal static async Task<(IReadOnlyList<EmphasisSpan>? Spans, string Reason)> MapTaggedAsync(string source,
+        string canonical, IReadOnlyList<SourceAccent> accents, Func<string, CancellationToken, Task<string>> translate,
+        CancellationToken token)
+    {
+        if (accents.Count != 1 || source.Contains('<') || source.Contains('>')) return (null, "marker-source-ambiguous");
+        var ordered = accents.Select(accent => (Accent: accent, Start: source.IndexOf(accent.SourceText, StringComparison.Ordinal)))
+            .OrderBy(item => item.Start).ToArray();
+        int end = 0; var marked = new StringBuilder();
+        foreach (var item in ordered)
+        {
+            if (item.Accent.SourceText.Length == 0 || item.Start < end
+                || source.IndexOf(item.Accent.SourceText, item.Start + 1, StringComparison.Ordinal) >= 0)
+                return (null, "marker-source-ambiguous");
+            marked.Append(source.AsSpan(end, item.Start - end)); marked.Append("<em>").Append(item.Accent.SourceText).Append("</em>");
+            end = item.Start + item.Accent.SourceText.Length;
+        }
+        marked.Append(source.AsSpan(end));
+        string reply = await translate(marked.ToString(), token).ConfigureAwait(false);
+        var spans = FromTagged(source, canonical, reply, ordered.Select(item => item.Accent).ToArray(), out string reason);
+        return (spans, reason);
+    }
+
     internal static async Task<IReadOnlyList<EmphasisSpan>?> MapAsync(string source, string canonical,
         IReadOnlyList<SourceAccent>? accents, Func<string, CancellationToken, Task<string>> translate, CancellationToken token)
     {

@@ -94,7 +94,9 @@ internal static class CanonicalPassages
             CanonicalSourcePassage? source = null;
             if (blocks.Length == count && blocks.Select(item => item.Region.PassageOrder).SequenceEqual(Enumerable.Range(0, count)))
                 source = new CanonicalSourcePassage(blocks.Select(item => item.Region.Text).ToImmutableArray(), count == 1 ? "independent" : $"joined:{count}")
-                { VerifiedTitle = count == 1 && blocks[0].Region.TitleSubstitution?.To == blocks[0].Region.Text ? blocks[0].Region.Text : null };
+                { VerifiedTitle = blocks.All(item => item.Region.TitleSubstitution?.Source == "glyph-components")
+                    ? string.Concat(blocks.Select(item => item.Region.Text))
+                    : count == 1 && blocks[0].Region.TitleSubstitution?.To == blocks[0].Region.Text ? blocks[0].Region.Text : null };
             else if (retained is not null && blocks[0].Region.VerifiedPassageContext is { } context)
             {
                 var known = retained.Where(item => item.AssociationId == blocks[0].Region.PassageId

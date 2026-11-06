@@ -9,6 +9,17 @@ internal static partial class Program
 {
     private static void CheckAccentMeasurements()
     {
+        Require(SourceStyleMeasurements.MedianColor(Array.Empty<Color>()) == Colors.Black &&
+            SourceStyleMeasurements.MedianColor(new[] { Color.FromRgb(10, 20, 30), Color.FromRgb(11, 23, 35) }) ==
+                Color.FromRgb(10, 22, 32), "Channel medians preserve empty and even-count rounding semantics.");
+        var medianSamples = Enumerable.Range(0, 10240).Select(i => Color.FromRgb((byte)(i % 256),
+            (byte)((i * 73) % 256), (byte)(i % 2 == 0 ? 0 : 255))).ToArray();
+        _ = SourceStyleMeasurements.MedianColor(medianSamples);
+        long medianAllocation = GC.GetAllocatedBytesForCurrentThread();
+        var medianColor = SourceStyleMeasurements.MedianColor(medianSamples);
+        medianAllocation = GC.GetAllocatedBytesForCurrentThread() - medianAllocation;
+        Require(medianColor == Color.FromRgb(128, 128, 128) && medianAllocation <= 4096,
+            "Byte-channel medians must not allocate or sort input-sized channel arrays.");
         const int width = 160, height = 160;
         var clean = Enumerable.Repeat((byte)255, width * height * 4).ToArray();
         byte[] Glyphs(bool vertical, Color[] colors)
@@ -27,6 +38,18 @@ internal static partial class Program
         {
             var line = vertical ? new Rectangle(5, 5, 35, 120) : new Rectangle(5, 5, 120, 35);
             var pixels = Glyphs(vertical, fills);
+            var plainCells = SourceStyleMeasurements.MeasureAccentCells(pixels, width, height, line, "ABCD", vertical,
+                clean: clean, recoverOutline: false);
+            var scan = new SourceStyleMeasurements.AccentScan();
+            for (int repeat = 0; repeat < 2; repeat++)
+                Require(SourceStyleMeasurements.MeasureAccentCells(pixels, width, height, line, "ABCD", vertical,
+                    clean: clean, recoverOutline: false, scan: scan)!.SequenceEqual(plainCells!),
+                    "Sharing a source-minus-cleaned scan across lines must preserve every accent cell.");
+            Require(SourceStyleMeasurements.MeasureAccentCells(pixels, width, height, line, "ABCD", vertical,
+                clean: pixels, recoverOutline: false, scan: scan) is null,
+                "An accent scan must not carry changed-ink ownership into different cleaned pixels.");
+            Require(SourceStyleMeasurements.ClassifyAccents(plainCells, out _, out _, Colors.Black).Length == 2,
+                "Plain body colour uses its changed glyphs without searching for unobserved outline families.");
             var measured = SourceStyleMeasurements.MeasureAccents(pixels, width, height, line, "ABCD", vertical,
                 Colors.Black, clean: clean);
             Require(measured.Length == 2 && measured[0].SourceText == "B" && measured[1].SourceText == "D",
@@ -146,6 +169,12 @@ internal static partial class Program
 
         SourceStyleMeasurements.AccentCell[] Cells(params Color[] colors) => colors.Select((color, index) =>
             new SourceStyleMeasurements.AccentCell(((char)('A' + index)).ToString(), color, 0)).ToArray();
+        var emphasizedBody = Cells(Colors.Black,Colors.Black,Colors.Red,Colors.Red,Colors.Red);
+        var bodyRuns = SourceStyleMeasurements.ClassifyAccents(emphasizedBody, out var bodyFill, out _, Colors.Black);
+        Require(bodyFill == Colors.Black && bodyRuns.Length == 1 && bodyRuns[0].SourceText == "CDE",
+            "Measured body ink anchors emphasis even when a coloured phrase spans most of the balloon.");
+        Require(SourceStyleMeasurements.ClassifyAccents(emphasizedBody, out _, out _, Colors.Blue).Length == 0,
+            "An absent reference colour cannot anchor body emphasis.");
         foreach (int count in new[] { 2, 3, 4 })
         {
             var shortTitle = Enumerable.Repeat(Colors.Black, count).ToArray();

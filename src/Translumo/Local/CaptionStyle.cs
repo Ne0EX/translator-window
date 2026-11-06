@@ -36,6 +36,8 @@ public sealed record CaptionStyleProfile(
     [JsonInclude] internal FaceMatch? Match { get; init; }
     [JsonInclude] internal CaptionPaint? Paint { get; init; }
     [JsonInclude] internal DisplayFit? DisplayFit { get; init; }
+    [JsonInclude] internal bool RecoveredLettering { get; init; }
+    [JsonInclude] internal TitlePlate? Plate { get; init; }
     public bool ForegroundExplicit => Choices is null || CaptionStyles.TryParseColor(Choices.Foreground, out _);
     public bool WeightExplicit => Choices is null || Choices.Weight is not null;
     public bool EffectExplicit => Choices is null || Choices.Effect is not null;
@@ -194,6 +196,25 @@ public static class CaptionStyles
         foreach (var group in Enumerable.Range(0, styles.Length).Where(i => passages[i] is not null).GroupBy(i => passages[i]))
         {
             var members = group.ToArray();
+            if (members.Length > 1 && group.Key!.StartsWith("lettering:", StringComparison.Ordinal)
+                && members.All(i => evidence[i]?.GlyphOwnership == true))
+            {
+                double? Median(Func<SourceStyleEvidence, double?> value)
+                {
+                    var samples = members.Select(i => value(evidence[i]!)).Where(v => v is not null).Select(v => v!.Value).Order().ToArray();
+                    return samples.Length == members.Length ? samples[samples.Length / 2] : null;
+                }
+                var shared = evidence[members[0]]! with { StrokeEm = Median(e => e.StrokeEm), Weight = Median(e => e.Weight),
+                    Contrast = Median(e => e.Contrast), SlantDeg = Median(e => e.SlantDeg), Irregularity = Median(e => e.Irregularity) };
+                var vector = FaceVector.FromEvidence(shared with { FaceVector = null });
+                shared = shared with { FaceVector = vector with { Brush = Median(e => e.FaceVector?.Brush),
+                    Rounded = Median(e => e.FaceVector?.Rounded), Pointed = Median(e => e.FaceVector?.Pointed),
+                    Square = Median(e => e.FaceVector?.Square) } };
+                var style = ForHierarchy(FromSource(displayBase, shared), hierarchies[members[0]], shared, installed,
+                    targets[members[0]], matchFaces, scale, fallbackBounds?[members[0]]);
+                foreach (int i in members) { styles[i] = style; notes[i] = "lettering-group"; }
+                continue;
+            }
             if (members.Length < 2 || members.All(i => Agree(styles[i], styles[members[0]]))) continue;
             foreach (int i in members)
             {
@@ -227,6 +248,7 @@ public static class CaptionStyles
 
     internal static CaptionStyleProfile OnCover(CaptionStyleProfile selected, Color background, bool patchEvidence = false, double backgroundUnevenness = 0, double? minimumContrast = null)
     {
+        if (selected.RecoveredLettering) return selected;
         if (!selected.AutoStyling || !selected.SourceForegroundQualified || selected.ForegroundExplicit) return selected;
         if (selected.Effect == CaptionEffect.None && selected.Paint is null)
             return OnBackground(selected, background);

@@ -159,6 +159,34 @@ def plan(image,box,protected=(),check=None):
     return Plan(box,context,hole,alpha,'rect',(),None,None,None,None,0.0,digest.hexdigest())
 
 
+def glyph_plan(image,box,labels,rim_width=0,protected=(),check=None):
+    """Native 512-pixel contexts, with output restricted to recovered glyphs."""
+    if check is not None:check()
+    if labels.shape!=(box[3],box[2]) or labels.dtype!=np.uint8 or labels.size>MAX_NATIVE_PIXELS:
+        raise AllocationLimit('glyph-mask-dimensions')
+    if not np.isfinite(rim_width) or rim_width<0 or rim_width>max(box[2:]):raise AllocationLimit('glyph-rim-width')
+    radius=int(np.ceil(rim_width))+2
+    x,y,w,h=box
+    expanded=intersect((x-radius,y-radius,w+2*radius,h+2*radius),image.shape[1],image.shape[0])
+    ex,ey,ew,eh=expanded
+    hole=np.zeros((eh,ew),np.uint8);hole[y-ey:y-ey+h,x-ex:x-ex+w]=np.uint8((labels>0)&(labels<5))*255
+    hole=cv2.dilate(hole,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(2*radius+1,2*radius+1)))
+    hole[protection(expanded,protected)!=0]=0
+    tiles=[]
+    for oy in range(ey,ey+eh,256):
+        for ox in range(ex,ex+ew,256):
+            ow,oh=min(256,ex+ew-ox),min(256,ey+eh-oy)
+            if not hole[oy-ey:oy-ey+oh,ox-ex:ox-ex+ow].any():continue
+            tx=max(0,min(image.shape[1]-512,ox+(ow-512)//2));ty=max(0,min(image.shape[0]-512,oy+(oh-512)//2))
+            tiles.append((tx,ty,min(512,image.shape[1]),min(512,image.shape[0]),ox,oy,ow,oh))
+    if not tiles or len(tiles)>4:raise AllocationLimit('glyph-tile-budget')
+    context=context_box(expanded,image.shape[1],image.shape[0])
+    if context[2]*context[3]>MAX_NATIVE_PIXELS:raise AllocationLimit('glyph-context-budget')
+    alpha=np.float32(hole>0)
+    digest=hashlib.sha256();digest_rows(digest,hole,check);digest_rows(digest,alpha,check)
+    return Plan(expanded,context,hole,alpha,'glyph',tuple(tiles),None,None,None,None,float(radius),digest.hexdigest())
+
+
 def render(image,proposal,infer,check=None):
     """Rebuild the bounded context while preserving all protected pixels."""
     check=check or (lambda:None)
@@ -166,6 +194,17 @@ def render(image,proposal,infer,check=None):
             or proposal.context[2]*proposal.context[3]>MAX_NATIVE_PIXELS):
         raise AllocationLimit('native-context-budget')
     x,y,w,h=proposal.box
+    if proposal.kind=='glyph' and proposal.tiles:
+        rebuilt=crop(image,proposal.box).copy()
+        for tx,ty,tw,th,ox,oy,ow,oh in proposal.tiles:
+            mask=np.zeros((th,tw),np.uint8)
+            left,top=max(x,tx),max(y,ty);right,bottom=min(x+w,tx+tw),min(y+h,ty+th)
+            mask[top-ty:bottom-ty,left-tx:right-tx]=proposal.hole[top-y:bottom-y,left-x:right-x]
+            check();result=infer(image[ty:ty+th,tx:tx+tw],mask);check()
+            if result.shape!=(th,tw,3) or result.dtype!=np.uint8:raise ValueError('Invalid inpainting result.')
+            np.copyto(rebuilt[oy-y:oy-y+oh,ox-x:ox-x+ow],result[oy-ty:oy-ty+oh,ox-tx:ox-tx+ow],
+                      where=(proposal.hole[oy-y:oy-y+oh,ox-x:ox-x+ow]>0)[...,None])
+        return x,y,rebuilt
     tx,ty,tw,th=proposal.context
     mask=np.zeros((th,tw),np.uint8)
     mask[y-ty:y-ty+h,x-tx:x-tx+w]=proposal.hole

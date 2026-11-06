@@ -2114,7 +2114,7 @@ internal static partial class Program
                 part.CleaningMaskRef, part.Cleaning)).ToArray(),
             region.LatinDisposition, region.Ownership?.Kind, region.OwnershipReason,
             region.TitleUnreadable, region.TitleSubstitution, region.RecognitionScore,
-            region.AccentLines?.Select(line => new AccentLineFixture(line.Text, Box.From(line.Bounds), line.Vertical)).ToArray())).ToArray();
+            region.AccentLines?.Select(line => new AccentLineFixture(line.Text, Box.From(line.Bounds), line.Vertical)).ToArray(), region.ScriptEvidence)).ToArray();
         var fixture = new ReplayCase(input.Id, "complete-processing", bitmap.Width, bitmap.Height, input.Dpi,
             input.Zoom, input.SourceLanguage, input.TargetLanguage, "local-capture",
             processingRegions, Array.Empty<ContainerFixture>(), input.ProtectedArtwork,
@@ -2156,6 +2156,14 @@ internal static partial class Program
         {
             var pieces = passage.RegionIndices.Select(index => result.Items.SingleOrDefault(item =>
                 item.Kind == "caption" && item.RegionId == index.ToString())).ToArray();
+            if (passage.RegionIndices.Any(index => result.Outcomes[index].Placement == "source-preserved"))
+            {
+                Require(passage.RegionIndices.All(index => result.Outcomes[index] is {
+                        Placement: "source-preserved", Cover: "visible-source", CoverKind: "none" }
+                    && !result.Items.Any(item => item.RegionId == index.ToString())),
+                    $"{fixture.Id}/{passage.RegionIndices[0]}: abstaining must preserve every member of a title passage.");
+                continue;
+            }
             Require(pieces.All(piece => piece is not null && piece.FontSize >= 12),
                 $"{fixture.Id}/{passage.RegionIndices[0]}: joined passage did not reach readable captions.");
             Require(Squash(string.Concat(pieces.Select(piece => CaptionText(piece!.Text))))
@@ -2163,6 +2171,14 @@ internal static partial class Program
                 $"{fixture.Id}/{passage.RegionIndices[0]}: joined passage text was shortened or changed.");
         }
         var members = joined.SelectMany(passage => passage.RegionIndices).Select(index => index.ToString()).ToHashSet();
+        foreach (int index in Enumerable.Range(0, result.Outcomes.Count)
+                     .Where(index => result.Outcomes[index].Placement == "source-preserved"))
+        {
+            Require(result.Outcomes[index] is { Cover: "visible-source", CoverKind: "none" }
+                && !result.Items.Any(item => item.RegionId == index.ToString()),
+                $"{fixture.Id}/{index}: source preservation drew a partial replacement.");
+            members.Add(index.ToString());
+        }
         Verify(fixture with { Regions = fixture.Regions.Where(region => !members.Contains(region.Id)).ToArray() }, result);
         string layout = _progressiveProcessing ? "." : $" in {layoutClock.ElapsedMilliseconds} ms of layout.";
         Console.WriteLine($"PASS complete processing: {regions.Count} recognized regions reached {result.Items.Count(item => item.Kind == "caption")} captions{layout}");
@@ -2895,7 +2911,8 @@ internal static partial class Program
         PassageMembershipConfidence MembershipConfidence = PassageMembershipConfidence.Confirmed, string? SourceAssociationId = null, Box? SourceEvidenceBounds = null,
         CoverPartFixture[]? CoverParts = null, string? LatinDisposition = null,
         string? OwnershipKind = null, string? OwnershipReason = null, bool TitleUnreadable = false,
-        TitleSubstitution? TitleSubstitution = null, double? RecognitionScore = null, AccentLineFixture[]? AccentLines = null);
+        TitleSubstitution? TitleSubstitution = null, double? RecognitionScore = null, AccentLineFixture[]? AccentLines = null,
+        ScriptEvidence? ScriptEvidence = null);
     private sealed record AccentLineFixture(string Text, Box Bounds, bool Vertical);
     private static string? _coverOnlyPath;
     private sealed record CoverPartFixture(Box Core, Box Lettering, string PatchState, string? Failure,

@@ -13,11 +13,179 @@ using Rectangle = System.Drawing.Rectangle;
 
 namespace Translumo.Local;
 
+internal sealed record TitlePlate(Rect SourceSpan, Rect Bounds, Color Top, Color Bottom, int Feather, string Reason,
+    byte[]? Surface = null, int RetainedErasePixels = 0)
+{
+    internal static bool Required(string? failure) => failure is "title-erase-unproven" or "title-incomplete-footprint"
+        or "title-incomplete-span" or "title-unproven-group-mask" or "title-unreadable";
+
+    internal Rect CaptionSpan(IReadOnlyList<TextRegion> regions, TextRegion owner)
+    {
+        var available = SourceSpan;
+        foreach (var region in regions)
+        {
+            if (ReferenceEquals(region, owner)) continue;
+            var b = region.Bounds; var other = new Rect(b.X, b.Y, b.Width, b.Height);
+            if (!available.IntersectsWith(other)) continue;
+            var candidates = new List<Rect>();
+            if (other.Bottom < available.Bottom) candidates.Add(new Rect(available.Left, Math.Max(available.Top, other.Bottom),
+                available.Width, available.Bottom - Math.Max(available.Top, other.Bottom)));
+            if (other.Top > available.Top) candidates.Add(new Rect(available.Left, available.Top,
+                available.Width, Math.Min(available.Bottom, other.Top) - available.Top));
+            if (other.Right < available.Right) candidates.Add(new Rect(Math.Max(available.Left, other.Right), available.Top,
+                available.Right - Math.Max(available.Left, other.Right), available.Height));
+            if (other.Left > available.Left) candidates.Add(new Rect(available.Left, available.Top,
+                Math.Min(available.Right, other.Left) - available.Left, available.Height));
+            if (candidates.Count == 0) return Rect.Empty;
+            available = candidates.OrderByDescending(box => box.Width * box.Height).First();
+        }
+        return available;
+    }
+
+    internal static TitlePlate? Measure(byte[] pixels, int width, int height, Rectangle source,
+        SourceStyleEvidence? evidence, string reason, IReadOnlyList<TextRegion> regions,
+        (Rectangle Bounds, byte[] Bgra)? verifiedErase = null)
+    {
+        if (evidence?.Role is not (LetteringRole.Title or LetteringRole.Banner or LetteringRole.Heading or LetteringRole.Display)) return null;
+        if (DisplayLettering.MeasureBand(pixels, width, height, source, default, measureGeometry: true, collectCore: true)
+            is { Core: { } core } band && core.ReadLabels() is { } labels)
+            if (MeasureBandPlate(core, labels, band) is { } measured) return measured;
+        var span = source;
+        if (evidence.Footprint is { IsEmpty: false } footprint)
+            span = Rectangle.Union(span, Rectangle.FromLTRB((int)Math.Floor(footprint.Left), (int)Math.Floor(footprint.Top),
+                (int)Math.Ceiling(footprint.Right), (int)Math.Ceiling(footprint.Bottom)));
+        var image = new Rectangle(0, 0, width, height);
+        span = Rectangle.Intersect(image, Rectangle.Inflate(span, 2, 2));
+        int feather = Math.Max(2, (int)Math.Ceiling((evidence.LetterHeight ?? source.Height) / 8));
+        var area = Rectangle.Intersect(image, Rectangle.Inflate(span, feather, feather));
+        if (area.Width == 0 || area.Height == 0 || (long)area.Width * area.Height > OwnershipMask.MaxRegionPixels) return null;
+        var top = new List<Color>(); var bottom = new List<Color>();
+        for (int y = area.Top; y < area.Bottom; y++)
+            for (int x = area.Left; x < area.Right; x++)
+            {
+                if (span.Contains(x, y) || regions.Any(region => region.Bounds != source && region.Bounds.Contains(x, y))) continue;
+                int at = (y * width + x) * 4;
+                (y < span.Top + span.Height / 2 ? top : bottom).Add(Color.FromRgb(pixels[at + 2], pixels[at + 1], pixels[at]));
+            }
+        if (top.Count == 0 || bottom.Count == 0) return null;
+        return new TitlePlate(new Rect(span.X, span.Y, span.Width, span.Height),
+            new Rect(area.X, area.Y, area.Width, area.Height), SourceStyleMeasurements.MedianColor(top),
+            SourceStyleMeasurements.MedianColor(bottom), feather, reason);
+
+        TitlePlate? MeasureBandPlate(OwnershipMask core, byte[] labels, DisplayLettering.BandColors band)
+        {
+            int margin = 2 + (int)Math.Ceiling(DisplayLettering.MeasureBandRadius(pixels, width, height, source, band.Ink));
+            int fade = Math.Max(2, margin - 2);
+            var envelope = band.CoreFootprint!.Value;
+            var coreSpan = Rectangle.FromLTRB((int)envelope.Left, (int)envelope.Top, (int)envelope.Right, (int)envelope.Bottom);
+            coreSpan = Rectangle.Union(coreSpan, source);
+            var opaque = Rectangle.Intersect(new Rectangle(0, 0, width, height), Rectangle.Inflate(coreSpan, 2, 2));
+            var bounds = Rectangle.Intersect(new Rectangle(0, 0, width, height), Rectangle.Inflate(opaque, fade, fade));
+            if ((long)bounds.Width * bounds.Height > OwnershipMask.MaxRegionPixels) return null;
+            var outside = Enumerable.Repeat(true, bounds.Width * bounds.Height).ToArray();
+            for (int y = 0; y < bounds.Height; y++) for (int x = 0; x < bounds.Width; x++)
+                if (core.Bounds.Contains(bounds.X + x, bounds.Y + y))
+                    outside[y * bounds.Width + x] = core.LabelAt(labels, bounds.X + x - core.Bounds.X, bounds.Y + y - core.Bounds.Y) == 0;
+            var distance = SourceStyleMeasurements.Distance(outside, bounds.Width, bounds.Height, default);
+            var surface = new byte[bounds.Width * bounds.Height * 4];
+            var allowed = distance.Select(value => value > 2).ToArray();
+            foreach (var neighbor in regions)
+            {
+                if (neighbor.Bounds == source) continue;
+                var overlap = Rectangle.Intersect(bounds, neighbor.Bounds);
+                for (int y = overlap.Top; y < overlap.Bottom; y++) for (int x = overlap.Left; x < overlap.Right; x++)
+                    allowed[(y - bounds.Y) * bounds.Width + x - bounds.X] = false;
+            }
+            int stepX = Math.Max(2, (int)Math.Ceiling((band.LetterHeight ?? source.Height) / 2));
+            int columns = (bounds.Width - 1 + stepX - 1) / stepX + 1;
+            int rows = (bounds.Height - 1 + fade - 1) / fade + 1;
+            var grid = new Color[columns * rows];
+            for (int gy = 0; gy < rows; gy++) for (int gx = 0; gx < columns; gx++)
+            {
+                int cx = (int)Math.Round((double)gx * (bounds.Width - 1) / (columns - 1));
+                int cy = (int)Math.Round((double)gy * (bounds.Height - 1) / (rows - 1));
+                var samples = new List<Color>();
+                for (int y = Math.Max(0, cy - fade / 2); y <= Math.Min(bounds.Height - 1, cy + fade / 2); y++)
+                for (int x = Math.Max(0, cx - stepX); x <= Math.Min(bounds.Width - 1, cx + stepX); x++)
+                    if (allowed[y * bounds.Width + x])
+                    {
+                        int at = ((bounds.Y + y) * width + bounds.X + x) * 4;
+                        samples.Add(Color.FromRgb(pixels[at + 2], pixels[at + 1], pixels[at]));
+                    }
+                // A fully covered cell uses its measured row outside the lettering, never a paint preset.
+                if (samples.Count == 0)
+                    for (int x = 0; x < bounds.Width; x++)
+                        if (allowed[cy * bounds.Width + x])
+                        {
+                            int at = ((bounds.Y + cy) * width + bounds.X + x) * 4;
+                            samples.Add(Color.FromRgb(pixels[at + 2], pixels[at + 1], pixels[at]));
+                        }
+                if (samples.Count == 0) return null;
+                grid[gy * columns + gx] = SourceStyleMeasurements.MedianColor(samples);
+            }
+            int retained = 0;
+            for (int y = 0; y < bounds.Height; y++) for (int x = 0; x < bounds.Width; x++)
+            {
+                int at = (y * bounds.Width + x) * 4, original = ((bounds.Y + y) * width + bounds.X + x) * 4;
+                if (verifiedErase is { } clean && clean.Bounds.Contains(bounds.X + x, bounds.Y + y))
+                {
+                    int from = ((bounds.Y + y - clean.Bounds.Y) * clean.Bounds.Width + bounds.X + x - clean.Bounds.X) * 4;
+                    Array.Copy(clean.Bgra, from, surface, at, 4); retained++; continue;
+                }
+                double edge = Math.Max(Math.Max(opaque.Left - bounds.X - x, bounds.X + x - opaque.Right + 1),
+                    Math.Max(opaque.Top - bounds.Y - y, bounds.Y + y - opaque.Bottom + 1));
+                double alpha = Math.Clamp(1 - edge / fade, 0, 1);
+                alpha = alpha * alpha * (3 - 2 * alpha);
+                double px = (double)x * (columns - 1) / (bounds.Width - 1), py = (double)y * (rows - 1) / (bounds.Height - 1);
+                int ix = Math.Min(columns - 2, (int)px), iy = Math.Min(rows - 2, (int)py);
+                double tx = px - ix, ty = py - iy;
+                var a = grid[iy * columns + ix]; var b = grid[iy * columns + ix + 1];
+                var c = grid[(iy + 1) * columns + ix]; var d = grid[(iy + 1) * columns + ix + 1];
+                surface[at] = Blend(a.B, b.B, c.B, d.B, pixels[original]);
+                surface[at + 1] = Blend(a.G, b.G, c.G, d.G, pixels[original + 1]);
+                surface[at + 2] = Blend(a.R, b.R, c.R, d.R, pixels[original + 2]); surface[at + 3] = 255;
+                byte Blend(byte a, byte b, byte c, byte d, byte old) => (byte)Math.Round(
+                    ((a + (b - a) * tx) * (1 - ty) + (c + (d - c) * tx) * ty) * alpha + old * (1 - alpha));
+            }
+            var first = Color.FromRgb(surface[2], surface[1], surface[0]);
+            int last = surface.Length - 4;
+            return new TitlePlate(new Rect(opaque.X, opaque.Y, opaque.Width, opaque.Height),
+                new Rect(bounds.X, bounds.Y, bounds.Width, bounds.Height), first,
+                Color.FromRgb(surface[last + 2], surface[last + 1], surface[last]), fade, reason, surface, retained);
+        }
+    }
+
+    internal SourceCoverPlan Cover(byte[] pixels, int width, int height)
+    {
+        var area = new Rectangle((int)Bounds.X, (int)Bounds.Y, (int)Bounds.Width, (int)Bounds.Height);
+        if (!new Rectangle(0, 0, width, height).Contains(area)) throw new ArgumentException("Title plate lies outside the frame.");
+        var patch = new byte[checked(area.Width * area.Height * 4)];
+        var mask = Enumerable.Repeat(true, area.Width * area.Height).ToArray();
+        if (Surface is { } surface && surface.Length == patch.Length)
+            return new SourceCoverPlan(SourceCoverClass.Gradient, new Rectangle(0, 0, width, height), area, area, mask, surface, mask.Length);
+        for (int y = 0; y < area.Height; y++) for (int x = 0; x < area.Width; x++)
+        {
+            double px = area.X + x, py = area.Y + y;
+            double distance = Math.Max(Math.Max(SourceSpan.Left - px, px - SourceSpan.Right + 1),
+                Math.Max(SourceSpan.Top - py, py - SourceSpan.Bottom + 1));
+            double opacity = Math.Clamp(1 - distance / Feather, 0, 1);
+            opacity = opacity * opacity * (3 - 2 * opacity);
+            double t = Math.Clamp((py - SourceSpan.Top) / Math.Max(1, SourceSpan.Height - 1), 0, 1);
+            int at = (y * area.Width + x) * 4, original = ((area.Y + y) * width + area.X + x) * 4;
+            patch[at] = Blend(Top.B, Bottom.B, pixels[original]);
+            patch[at + 1] = Blend(Top.G, Bottom.G, pixels[original + 1]);
+            patch[at + 2] = Blend(Top.R, Bottom.R, pixels[original + 2]); patch[at + 3] = 255;
+            byte Blend(byte a, byte b, byte old) => (byte)Math.Round((a + (b - a) * t) * opacity + old * (1 - opacity));
+        }
+        return new SourceCoverPlan(SourceCoverClass.Gradient, new Rectangle(0, 0, width, height), area, area, mask, patch, mask.Length);
+    }
+}
+
 internal sealed record DisplayLettering(SourceCoverPlan Cover, Color Ink, Color Highlight, Color Outline, byte[] SourcePixels)
 {
     private Brush? patch;
     internal readonly record struct BandColors(Color Ink, Color Highlight, Color Outline,
-        Rect? CoreFootprint = null, double? LetterHeight = null);
+        Rect? CoreFootprint = null, double? LetterHeight = null, OwnershipMask? Core = null);
 
     internal Brush Patch(CancellationToken token)
     {
@@ -49,6 +217,40 @@ internal sealed record DisplayLettering(SourceCoverPlan Cover, Color Ink, Color 
             Rectangle.Inflate(source, Math.Max(6, (int)Math.Ceiling(source.Height * .15)),
                 Math.Max(6, (int)Math.Ceiling(source.Height * .15))));
 
+    internal static double MeasureBandRadius(byte[] pixels, int width, int height, Rectangle source, Color fill)
+    {
+        var runs = new List<int>();
+        var directions = new[] { (-1, 0), (1, 0), (0, -1), (0, 1) };
+        bool white = Math.Max(fill.R, Math.Max(fill.G, fill.B)) - Math.Min(fill.R, Math.Min(fill.G, fill.B)) < 32;
+        for (int y = source.Top + 1; y < source.Bottom - 1; y += 2)
+        for (int x = source.Left + 1; x < source.Right - 1; x += 2)
+        {
+            if (!Core(x, y)) continue;
+            foreach (var (dx, dy) in directions)
+            {
+                if (Core(x + dx, y + dy)) continue;
+                int length = 0;
+                for (int step = 1; step <= source.Height / 2; step++)
+                {
+                    int xx = x + dx * step, yy = y + dy * step;
+                    if (xx < 0 || yy < 0 || xx >= width || yy >= height) break;
+                    int at = (yy * width + xx) * 4;
+                    if (!BandPixel(pixels[at + 2], pixels[at + 1], pixels[at]))
+                    { if (length > 0 || step > 2) break; continue; }
+                    length++;
+                }
+                if (length > 0) runs.Add(length);
+            }
+        }
+        return runs.Count == 0 ? 0 : runs.Order().ElementAt(runs.Count / 2);
+        bool Core(int x, int y)
+        {
+            int at = (y * width + x) * 4;
+            return white ? CorePixel(pixels[at + 2], pixels[at + 1], pixels[at]) == 1
+                : InkPixel(pixels[at + 2], pixels[at + 1], pixels[at]);
+        }
+    }
+
     // Channel-order invariance admits the same saturated-band / bright-core pattern at every primary hue.
     private static bool BandPixel(int r, int g, int b)
     {
@@ -71,7 +273,7 @@ internal sealed record DisplayLettering(SourceCoverPlan Cover, Color Ink, Color 
     }
 
     internal static BandColors? MeasureBand(byte[] pixels, int width, int height,
-        Rectangle source, CancellationToken token, bool measureGeometry = false)
+        Rectangle source, CancellationToken token, bool measureGeometry = false, bool collectCore = false)
     {
         // shortcut: bright chromatic/white cores on saturated primary bands; other textures need owned patch evidence.
         if (!CanMeasureBand(source) || !new Rectangle(0, 0, width, height).Contains(source)
@@ -131,11 +333,11 @@ internal sealed record DisplayLettering(SourceCoverPlan Cover, Color Ink, Color 
             bi = whiteRows[2, 0] + whiteRows[2, 1];
         }
         var ink = Color.FromRgb((byte)(ri / inkCount), (byte)(gi / inkCount), (byte)(bi / inkCount));
-        var geometry = measureGeometry || whiteOnly ? MeasureBandGeometry(pixels, width, height, source, token) : default;
+        var geometry = measureGeometry || whiteOnly ? MeasureBandGeometry(pixels, width, height, source, token, collectCore) : default;
         // White paper also passes the colour test; require repeated enclosed glyphs before trusting white-only ink.
         if (whiteOnly && geometry.LetterHeight is null) return null;
         if (!measureGeometry) geometry = default;
-        return new BandColors(SampleInk(0), SampleInk(1), outline, geometry.Footprint, geometry.LetterHeight);
+        return new BandColors(SampleInk(0), SampleInk(1), outline, geometry.Footprint, geometry.LetterHeight, geometry.Core);
 
         bool Interior(int x, int y)
         {
@@ -153,14 +355,15 @@ internal sealed record DisplayLettering(SourceCoverPlan Cover, Color Ink, Color 
             (byte)(inkRows[2, half] / inkSamples[half]));
     }
 
-    private static (Rect? Footprint, double? LetterHeight) MeasureBandGeometry(byte[] pixels, int width, int height,
-        Rectangle source, CancellationToken token)
+    private static (Rect? Footprint, double? LetterHeight, OwnershipMask? Core) MeasureBandGeometry(byte[] pixels, int width, int height,
+        Rectangle source, CancellationToken token, bool collectCore)
     {
         var area = BandGeometryBounds(source, width, height);
         long count = (long)area.Width * area.Height;
         if (count is <= 0 or > OwnershipMask.MaxRegionPixels) return default;
         int length = (int)count;
         var core = new byte[length]; var queue = new int[length];
+        var keptCore = collectCore ? new byte[length] : null;
         for (int y = 0; y < area.Height; y++)
         {
             token.ThrowIfCancellationRequested();
@@ -204,6 +407,7 @@ internal sealed record DisplayLettering(SourceCoverPlan Cover, Color Ink, Color 
                 || !bounds.IntersectsWith(source) || yellow == 0 && adjacent < tail / 8
                 || tail > source.Height * source.Height / 2) continue;
             footprint = footprint.IsEmpty ? bounds : Rectangle.Union(footprint, bounds);
+            if (keptCore is not null) for (int i = 0; i < tail; i++) keptCore[queue[i]] = 1;
             if (tail >= 16 && Math.Min(w, h) >= 6 && w <= h * 2 && h <= w * 2.5 && tail >= w * h * .12)
             {
                 if (glyphs.Count == 128) return default;
@@ -220,7 +424,8 @@ internal sealed record DisplayLettering(SourceCoverPlan Cover, Color Ink, Color 
         if (kept < 3) return default;
         Array.Sort(heights, 0, kept);
         // shortcut: qualified band cores establish size and extent only; outlines/rotation still need ownership evidence.
-        return (new Rect(footprint.X, footprint.Y, footprint.Width, footprint.Height), heights[kept * 4 / 5]);
+        return (new Rect(footprint.X, footprint.Y, footprint.Width, footprint.Height), heights[kept * 4 / 5],
+            keptCore is null ? null : new OwnershipMask(area, keptCore));
     }
 
     internal static DisplayLettering? TryCreate(byte[] pixels, int width, int height,
@@ -386,6 +591,7 @@ internal sealed class OutlinedTextBlock : TextBlock
     private CaptionPaint? paint;
     private ContainerVisual? layers;
     private bool reserveReadability;
+    private bool plateSupport;
     private bool layersDirty, drawingLayers;
     private TextEffect? fillSuppression;
     internal Rect PaintedBounds { get; private set; }
@@ -438,6 +644,7 @@ internal sealed class OutlinedTextBlock : TextBlock
         if (style.Paint is not { } selected) return this;
         paint = selected.FollowForeground && Foreground is SolidColorBrush fill
             ? selected with { Start = fill.Color } : selected;
+        plateSupport = style.Plate is not null;
         CoerceValue(ForegroundProperty);
         Effect = null;
         Background = null;
@@ -568,7 +775,7 @@ internal sealed class OutlinedTextBlock : TextBlock
             PaintedBounds = bounds;
             if (outer > 0) PaintedBounds = geometry.GetRenderBounds(Pen(Colors.Black, outer));
             DrawHalo(paint.Shadow, 0);
-            DrawHalo(paint.Glow, outer);
+            DrawHalo(paint.Glow, outer, plateSupport && outer == 0);
             var hard = new DrawingVisual();
             using (var draw = hard.RenderOpen())
             {
@@ -596,17 +803,21 @@ internal sealed class OutlinedTextBlock : TextBlock
             var pen = new Pen(new SolidColorBrush(color), 2 * radius) { LineJoin = LayerJoin, MiterLimit = 2.5 };
             pen.Freeze(); return pen;
         }
-        void DrawHalo(Halo? halo, double radius)
+        void DrawHalo(Halo? halo, double radius, bool support = false)
         {
             if (halo is null || halo.Opacity <= 0) return;
+            // A thin Thai core needs filled support before blur; split the measured reach without enlarging it.
+            double spread = support ? halo.Radius * FontSize / 2 : 0;
+            double blur = halo.Radius * FontSize - spread;
+            radius += spread;
             var visual = new DrawingVisual { Opacity = halo.Opacity,
                 Offset = new Vector(halo.Dx * FontSize, halo.Dy * FontSize),
-                Effect = new BlurEffect { Radius = halo.Radius * FontSize, KernelType = KernelType.Gaussian } };
+                Effect = new BlurEffect { Radius = blur, KernelType = KernelType.Gaussian } };
             var brush = new SolidColorBrush(halo.Color); brush.Freeze();
             using (var draw = visual.RenderOpen()) draw.DrawGeometry(brush, radius > 0 ? Pen(halo.Color, radius) : null, geometry);
             layers.Children.Add(visual);
             var extent = radius > 0 ? geometry.GetRenderBounds(Pen(halo.Color, radius)) : bounds;
-            extent.Inflate(halo.Radius * FontSize, halo.Radius * FontSize);
+            extent.Inflate(blur, blur);
             extent.Offset(halo.Dx * FontSize, halo.Dy * FontSize);
             PaintedBounds = Rect.Union(PaintedBounds, extent);
         }

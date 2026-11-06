@@ -90,7 +90,7 @@ internal static partial class Program
                     var result = method.Invoke(overlay, new object?[] { region, desktopSource, mask, desktopCapture, bytes, frame, sources,
                         new DisplayLettering?[sources.Length], new DisplayLettering?[sources.Length],
                         Activator.CreateInstance(typeof(SubtitleOverlay).GetNestedType("RenderWorkBudget", BindingFlags.NonPublic)!,
-                            new object[] { (long)width * height, sources.Length }), default(System.Threading.CancellationToken), null, null, null });
+                            new object[] { (long)width * height, sources.Length }), default(System.Threading.CancellationToken), null, null, null, null });
                     Require(result is not null, "The synthetic ordinary source must produce a cover: " + scenario);
                     return ((Brush, Drawing.Rectangle, Brush, Color, SourceCoverPlan?, bool, ResolvedCover, Drawing.Rectangle))result!;
                 }

@@ -10,6 +10,11 @@ internal static partial class Program
 {
     private static void CheckGeometryRoleIsolation()
     {
+        var scaleRegions = Enumerable.Range(0, 4).Select(i => new TextRegion("lettering", new Rectangle(i * 100, 20, 80, 50))).ToArray();
+        var scaleEvidence = new[] { 12d, 18d, 24d, 42d }.Select(value => (SourceStyleEvidence?)new SourceStyleEvidence(LetterHeight: value)).ToArray();
+        var scaleRoles = SourceStyleCache.ForPage(scaleEvidence, scaleRegions, new bool[4], new bool[4], 800);
+        Require(scaleRoles[3]?.Role == LetteringRole.Title,
+            "An even page sample uses the middle pair's mean: 42px lettering is twice the 21px median, independent of sample parity.");
         CheckHeavyDisplayWeights();
         var control = new Rectangle(40, 40, 213, 43);
         byte[] ControlPixels(bool icon, bool secondLarge)

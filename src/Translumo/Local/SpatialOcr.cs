@@ -24,8 +24,8 @@ namespace Translumo.Local;
 
 public sealed class SpatialOcr : IDisposable, IAsyncDisposable
 {
-    private OcrEngine? engine;
-    private string? engineLanguage;
+    private readonly Dictionary<string, OcrEngine> engines = new();
+    private readonly Dictionary<string, (IReadOnlyList<TextRegion> Japanese, IReadOnlyList<TextRegion> English, string? Witness, bool Context)> scriptCache = new();
     private TesseractEngine? fallbackEngine;
     private string? fallbackLanguage;
     private readonly string dataPath;
@@ -111,6 +111,56 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
         (int Top, int Bottom)? chromeBands = null)
         => RecognizeFrameCoreAsync(bitmap, language, token, knownRegions, progress, deferInpainting: true, readingScope: readingScope, chromeBands: chromeBands);
 
+    internal async Task<IReadOnlyList<TextRegion>> RecoverLetteringAsync(Bitmap bitmap, IReadOnlyList<TextRegion> regions,
+        IReadOnlyList<SourceStyleEvidence?> evidence, CancellationToken token)
+    {
+        bool Eligible(int i) => !regions[i].KeepOriginal && regions[i].Text.Length is >= 2 and <= 24
+            && regions[i].TitleSubstitution is null
+            && evidence[i] is { Role: LetteringRole.Title or LetteringRole.Heading or LetteringRole.Display or LetteringRole.Banner,
+                Footprint: not null, LetterHeight: > 0 }
+            && (evidence[i] is { GroupingColor: not null, GroupingStrokeMin: > 0, GroupingStrokeMax: > 0 }
+                || TitleLettering.NeedsColourRecovery(evidence[i]));
+        var indices = Enumerable.Range(0, regions.Count).Where(i => Eligible(i)
+            && (TitleLettering.NeedsColourRecovery(evidence[i])
+                || TitleLettering.ReplacementFailure(regions[i], evidence[i]) is "title-incomplete-footprint" or "title-incomplete-span")).ToHashSet();
+        foreach (var group in regions.Select((region, index) => (region, index)).Where(item => item.region.PassageId is not null)
+                     .GroupBy(item => item.region.PassageId))
+            if (group.Any(item => indices.Contains(item.index)))
+            {
+                if (group.All(item => Eligible(item.index))) indices.UnionWith(group.Select(item => item.index));
+                else indices.ExceptWith(group.Select(item => item.index));
+            }
+        if (indices.Count is 0 or > 16) return regions;
+        int[] ordered = indices.Order().ToArray();
+        var hints = ordered.Select(i => {
+            var item = evidence[i]!; var footprint = item.Footprint!.Value; var color = (item.GroupingColor ?? item.Foreground)!.Value;
+            var extent = Rectangle.Intersect(new Rectangle(0, 0, bitmap.Width, bitmap.Height), Rectangle.FromLTRB(
+                (int)Math.Floor(footprint.Left), (int)Math.Floor(footprint.Top), (int)Math.Ceiling(footprint.Right), (int)Math.Ceiling(footprint.Bottom)));
+            return (object)new { role = item.Role.ToString(), height = item.LetterHeight,
+                extent = new[] { extent.X, extent.Y, extent.Width, extent.Height }, colour = new[] { (int)color.B, color.G, color.R },
+                stroke = item.GroupingStrokeMin is > 0 && item.GroupingStrokeMax is > 0
+                    ? new[] { item.GroupingStrokeMin, item.GroupingStrokeMax } : null };
+        }).ToArray();
+        await recognitionGate.WaitAsync(token);
+        try
+        {
+            var reply = await RecognizeComicAsync(bitmap, "ja", false, token, ordered.Select(i => regions[i]).ToArray(),
+                null, deferInpainting: true, stageTrace: BeginStageTrace("lettering"), letteringRecovery: hints);
+            if (reply.Regions.Count != ordered.Length) throw new InvalidOperationException("Lettering recovery changed the member count.");
+            var result = regions.ToArray();
+            for (int n = 0; n < ordered.Length; n++)
+            {
+                int i = ordered[n];
+                result[i] = reply.Regions[n].TitleUnreadable && TitleLettering.NeedsColourRecovery(evidence[i])
+                    ? regions[i] with { TitleSubstitution = new TitleSubstitution(regions[i].Text, regions[i].Text, 0, 0,
+                        "plate-title-unreadable") }
+                    : reply.Regions[n] with { SourceAssociationId = null };
+            }
+            return TextRegion.ClassifySourceText(result, "ja-comic");
+        }
+        finally { recognitionGate.Release(); }
+    }
+
     internal async Task<IReadOnlyList<TextRegion>> InpaintFrameAsync(Bitmap bitmap,
         IReadOnlyList<TextRegion> regions, CancellationToken token, IReadOnlySet<int>? unused = null)
     {
@@ -137,7 +187,8 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
             var lettering = Absolute(item.Part.Lettering, item.Region.Bounds);
             lettering.Offset(-core.X, -core.Y);
             return new TextRegion(item.Region.Text, core) { Cover = RegionCover.Single(
-                new CoverPart(new Rectangle(Point.Empty, core.Size), lettering, item.Part.Patch, item.Part.CleaningMaskRef)) };
+                new CoverPart(new Rectangle(Point.Empty, core.Size), lettering, item.Part.Patch, item.Part.CleaningMaskRef)),
+                TitleSubstitution = item.Region.TitleSubstitution };
         }).ToArray();
         var protectedRegions = new List<Rectangle>();
         protectedRegions.AddRange(skipped.Select(item => Absolute(item.Part.Core, item.Region.Bounds)));
@@ -214,11 +265,112 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
             var ocrLanguage = new Language(baseLanguage);
             if (vertical || language.EndsWith("-comic", StringComparison.OrdinalIgnoreCase))
             {
+                Dictionary<Rectangle, IReadOnlyList<TextRegion>>? scriptRegions = null;
+                async Task<IReadOnlyList<TextRegion>> ScriptChecked(IReadOnlyList<TextRegion> current)
+                {
+                    if (baseLanguage != "ja" || vertical || !OcrEngine.IsLanguageSupported(new Language("ja"))
+                        || !OcrEngine.IsLanguageSupported(new Language("en"))) return current;
+                    if (scriptRegions is null)
+                    {
+                        scriptRegions = new();
+                        var watch = Stopwatch.StartNew(); int candidates = 0, requested = 0, reused = 0;
+                        byte[] Pixels(Bitmap image)
+                        {
+                            int width = image.Width, height = image.Height;
+                            var bytes = new byte[checked(width * height * 4)];
+                            var data = image.LockBits(new Rectangle(0,0,width,height),ImageLockMode.ReadOnly,PixelFormat.Format32bppArgb);
+                            try { for (int y=0;y<height;y++) Marshal.Copy(data.Scan0+y*data.Stride,bytes,y*width*4,width*4); }
+                            finally { image.UnlockBits(data); }
+                            return bytes;
+                        }
+                        byte[]? framePixels = null;
+                        int frameWidth=bitmap.Width, frameHeight=bitmap.Height;
+                        float dpiX=bitmap.HorizontalResolution, dpiY=bitmap.VerticalResolution;
+                        // Cloning a decoded full frame repeatedly converts the whole image for each tiny crop.
+                        Bitmap Crop(Rectangle bounds) => SourceScriptCrossCheck.CropPixels(framePixels ??= Pixels(bitmap),
+                            frameWidth,frameHeight,bounds,dpiX,dpiY);
+                        foreach (var region in current)
+                        {
+                            if (region.PassageId is not null || region.ContainerCompleteness == SourceCompleteness.Complete
+                                || region.Bounds.Width < 2.5 * region.Bounds.Height || region.Bounds.Height < 12
+                                || region.KeepOriginal) continue;
+                            var cropBounds = Rectangle.Intersect(new Rectangle(0,0,bitmap.Width,bitmap.Height),
+                                Rectangle.Inflate(region.Bounds, ScrollAlignment.ComicCropPadding,ScrollAlignment.ComicCropPadding));
+                            using var originalCrop = Crop(cropBounds);
+                            candidates++;
+                            var cropPixels = Pixels(originalCrop);
+                            if (!SourceScriptCrossCheck.PossibleLatin(cropPixels,originalCrop.Width,originalCrop.Height)
+                                && region.Text.Count(c => c is >= 'A' and <= 'Z' or >= 'a' and <= 'z') < 4) continue;
+                            var trim = SourceScriptCrossCheck.TrimPlainBorder(cropPixels, originalCrop.Width, originalCrop.Height,
+                                ScrollAlignment.ComicCropPadding);
+                            using var crop = originalCrop.Clone(trim, PixelFormat.Format32bppArgb);
+                            cropBounds = new Rectangle(cropBounds.X+trim.X,cropBounds.Y+trim.Y,trim.Width,trim.Height);
+                            cropPixels = Pixels(crop);
+                            var contextBounds = Rectangle.Intersect(new Rectangle(0,0,bitmap.Width,bitmap.Height),
+                                Rectangle.Inflate(region.Bounds,region.Bounds.Height,region.Bounds.Height));
+                            using var proof = Crop(contextBounds);
+                            string contextKey = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Pixels(proof)))
+                                + $":{contextBounds.Width}:{contextBounds.Height}:{region.Bounds.X-contextBounds.X}:{region.Bounds.Y-contextBounds.Y}:{region.Bounds.Width}:{region.Bounds.Height}";
+                            string key = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(cropPixels))
+                                + $":{cropBounds.Width}:{cropBounds.Height}";
+                            IReadOnlyList<TextRegion> Local(IReadOnlyList<TextRegion> lines) => lines.Where(line =>
+                                region.Bounds.Contains(cropBounds.X+line.Bounds.X+line.Bounds.Width/2,
+                                    cropBounds.Y+line.Bounds.Y+line.Bounds.Height/2)).Select(line => {
+                                var box = line.Bounds; box.Offset(cropBounds.X-region.Bounds.X,cropBounds.Y-region.Bounds.Y);
+                                box.Intersect(new Rectangle(Point.Empty,region.Bounds.Size));
+                                return line with { Bounds = box };
+                            }).Where(line => line.Bounds.Width>0 && line.Bounds.Height>0).ToArray();
+                            if (!scriptCache.TryGetValue(key,out var reads) && !scriptCache.TryGetValue(contextKey,out reads))
+                            {
+                                requested++;
+                                async Task<IReadOnlyList<TextRegion>[]> Pair(Bitmap image)
+                                {
+                                    using var other = (Bitmap)image.Clone();
+                                    return await Task.WhenAll(RecognizeWindowsAsync(image,"ja",token,separateScripts:true),
+                                        RecognizeWindowsAsync(other,"en",token,separateScripts:true));
+                                }
+                                var pair = await Pair(crop);
+                                var native = pair[0]; var english = pair[1]; bool context = false;
+                                if (native.Count == 0 && english.Count == 0)
+                                {
+                                    cropBounds = contextBounds; context = true;
+                                    key = contextKey; pair = await Pair(proof); native = pair[0]; english = pair[1];
+                                }
+                                string? witnessRead = null;
+                                var initial = SourceScriptCrossCheck.Apply(region,Local(native),Local(english));
+                                if (initial.Count == 1 && initial[0] == region
+                                    && SourceScriptCrossCheck.NeedsLatinWitness(Local(native),Local(english))
+                                    && File.Exists(Path.Combine(dataPath,"eng.traineddata")))
+                                {
+                                    var witness = RecognizeTesseract(context ? proof : crop,"en",false,token);
+                                    witnessRead = string.Join(" | ",native.Select(line=>line.Text))
+                                        + " | Latin witness: " + string.Join(" | ",witness.Select(line=>line.Text));
+                                    native = witness;
+                                }
+                                reads = (native,english,witnessRead,context);
+                                if (scriptCache.Count >= SourceStyleCache.MaxEntries) scriptCache.Clear();
+                                scriptCache[key] = reads;
+                            }
+                            else reused++;
+                            if (reads.Context) cropBounds = contextBounds;
+                            var checkedRegions = SourceScriptCrossCheck.Apply(region,Local(reads.Japanese),Local(reads.English))
+                                .Select(item => reads.Witness is { } witness && item.ScriptEvidence is { } evidence
+                                    ? item with { ScriptEvidence = evidence with { JapaneseRead = witness } } : item).ToArray();
+                            if (checkedRegions.Length != 1 || checkedRegions[0] != region) scriptRegions[region.Bounds] = checkedRegions;
+                        }
+                        stageTrace?.Invoke("script-check",new { candidates,requested,reused,milliseconds=watch.Elapsed.TotalMilliseconds });
+                    }
+                    if (scriptRegions.Count == 0) return current;
+                    // Build the mapping before first publication; every progressive batch keeps identical geometry.
+                    return current.SelectMany(region => scriptRegions.TryGetValue(region.Bounds, out var replacements)
+                        ? replacements.Select(item => item with { ScriptEvidence = item.ScriptEvidence! with { OriginalText = region.Text } })
+                        : new[] { region }).ToArray();
+                }
                 Func<IReadOnlyList<TextRegion>, Task>? classifiedProgress = progress is null ? null
-                    : current => progress(TextRegion.ClassifySourceText(current, language));
+                    : async current => await progress(TextRegion.ClassifySourceText(await ScriptChecked(current), language));
                 var comic = await RecognizeComicAsync(bitmap, baseLanguage, vertical, token, knownRegions, classifiedProgress,
                     deferInpainting: deferInpainting, readingScope: readingScope, chromeBands: chromeBands, stageTrace: stageTrace);
-                return (TextRegion.ClassifySourceText(WithoutContainedDuplicates(comic.Regions), language), comic.HasOcrInputProof);
+                return (TextRegion.ClassifySourceText(WithoutContainedDuplicates(await ScriptChecked(comic.Regions)), language), comic.HasOcrInputProof);
             }
             if (!OcrEngine.IsLanguageSupported(ocrLanguage))
                 return (TextRegion.ClassifySourceText(ObservedIndependentRegions(bitmap,
@@ -317,7 +469,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
         Func<IReadOnlyList<TextRegion>, Task>? progress, bool warm = false, bool deferInpainting = false,
         bool inpaintOnly = false, IReadOnlyList<Rectangle>? protectedRegions = null, Rectangle[]? readingScope = null,
         (int Top, int Bottom)? chromeBands = null, CancellationToken pageCancellation = default,
-        Action<string, object?>? stageTrace = null)
+        Action<string, object?>? stageTrace = null, IReadOnlyList<object>? letteringRecovery = null)
     {
         ThrowIfStopping();
         if (!File.Exists(detectorPython) || !File.Exists(detectorWorker) || !File.Exists(detectorModel))
@@ -363,11 +515,11 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                 }
                 process = detectorProcess;
             }
-            ComicRequest? request = await Task.Run(() => EncodeComicRequest(bitmap, language, knownRegions,
+            ComicRequest? request = await Task.Run(() => EncodeLetteringRequest(bitmap, language, knownRegions,
                 progress is not null, warm, Reading.Inpainting && !deferInpainting, inpaintOnly,
                 !warm && !inpaintOnly && Reading.AutoStyling,
                 !warm && !inpaintOnly && Reading.Inpainting && CleaningDiagnostics is not null, protectedRegions,
-                CleaningDiagnostics is not null && Reading.Inpainting && !deferInpainting, readingScope, chromeBands), token);
+                CleaningDiagnostics is not null && Reading.Inpainting && !deferInpainting, readingScope, chromeBands, letteringRecovery), token);
             ComicReply? response;
             try
             {
@@ -382,7 +534,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                 {
                     ObjectDisposedException.ThrowIf(disposed, this);
                     var ownedRequest = request;
-                    var replyImageSize = bitmap.Size;
+                    var replyImageSize = imageBounds.Size;
                     replyTask = Task.Run(() => ReadDetectorReplyAsync(process, ownedRequest, replyImageSize,
                         !inpaintOnly && !verticalJapanese && language == "ja" && OcrEngine.IsLanguageSupported(new Language("ja")),
                         progress, token, Reading.AutoStyling, stageTrace, inpaintOnly));
@@ -423,16 +575,16 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                         var recognizedText = recognized.GetString();
                         if (string.IsNullOrWhiteSpace(recognizedText))
                             throw new InvalidOperationException("Local manga recognizer returned empty text.");
-                        var parsed = ParseProgressRegion(item, bitmap.Size, false);
+                        var parsed = ParseProgressRegion(item, imageBounds.Size, false);
                         var local = parsed.Cover.Parts.SingleOrDefault()?.Lettering;
                         var lettering = local is { } box ? new Rectangle(box.X + detected.X, box.Y + detected.Y, box.Width, box.Height)
                             : (Rectangle?)null;
-                        result.Add(parsed with { Cover = ParseCover(item, detected, bitmap.Size, bitmap),
+                        result.Add(parsed with { Cover = ParseCover(item, detected, imageBounds.Size, bitmap),
                             Ownership = response.Ownership is { } masks ? masks[result.Count]
-                                : lettering is { } expected ? OwnershipMask.Parse(item, bitmap.Size, ref remainingMaskPixels,
+                                : lettering is { } expected ? OwnershipMask.Parse(item, imageBounds.Size, ref remainingMaskPixels,
                                     Reading.AutoStyling, expected, parsed.Bounds, parsed.SourceEvidenceBounds) : null,
                             StyleSupport = response.StyleSupport is { } supports ? supports[result.Count]
-                                : lettering is { } expectedSupport ? OwnershipMask.Parse(item, bitmap.Size, ref remainingSupportPixels,
+                                : lettering is { } expectedSupport ? OwnershipMask.Parse(item, imageBounds.Size, ref remainingSupportPixels,
                                     Reading.AutoStyling, expectedSupport, parsed.Bounds, parsed.SourceEvidenceBounds, "styleSupport") : null });
                         continue;
                     }
@@ -446,13 +598,13 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                     var text = string.Join(Joiner(language), words.Select(word => word.Text));
                     // Preserve detected blocks even when OCR cannot read them, so overwrite
                     // can keep their source covered instead of exposing an untranslated gap.
-                    result.Add(ParseProgressRegion(item, bitmap.Size, false) with { Text = text, Cover = ParseCover(item, detected, bitmap.Size, bitmap) });
+                    result.Add(ParseProgressRegion(item, imageBounds.Size, false) with { Text = text, Cover = ParseCover(item, detected, imageBounds.Size, bitmap) });
                 }
                 TextRegion.ValidatePassages(result);
-                if (!inpaintOnly && !verticalJapanese && language == "ja" && ShouldTryVerticalComicColumns(result, bitmap.Size)
+                if (!inpaintOnly && letteringRecovery is null && !verticalJapanese && language == "ja" && ShouldTryVerticalComicColumns(result, imageBounds.Size)
                     && OcrEngine.IsLanguageSupported(new Language("ja")))
                 {
-                    var columns = VerticalComicColumns(await RecognizeWindowsAsync(bitmap, "ja", token), bitmap.Size);
+                    var columns = VerticalComicColumns(await RecognizeWindowsAsync(bitmap, "ja", token), imageBounds.Size);
                     if (columns.Length >= 12) return (ObservedIndependentRegions(bitmap, columns), false);
                 }
                 if (CleaningDiagnostics is not null && Reading.Inpainting && !deferInpainting)
@@ -487,6 +639,14 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
         bool inpaintOnly = false, bool ownership = false, bool cleaningMasks = false,
         IReadOnlyList<Rectangle>? protectedRegions = null, bool cleaningDiagnostics = false, Rectangle[]? readingScope = null,
         (int Top, int Bottom)? chromeBands = null)
+        => EncodeLetteringRequest(bitmap, language, knownRegions, progressive, warm, inpaint, inpaintOnly, ownership,
+            cleaningMasks, protectedRegions, cleaningDiagnostics, readingScope, chromeBands);
+
+    private ComicRequest EncodeLetteringRequest(Bitmap bitmap, string language,
+        IReadOnlyList<TextRegion> knownRegions, bool progressive, bool warm = false, bool inpaint = false,
+        bool inpaintOnly = false, bool ownership = false, bool cleaningMasks = false,
+        IReadOnlyList<Rectangle>? protectedRegions = null, bool cleaningDiagnostics = false, Rectangle[]? readingScope = null,
+        (int Top, int Bottom)? chromeBands = null, IReadOnlyList<object>? lettering = null)
     {
         if (bitmap.Width < 4 || bitmap.Height < 4 || bitmap.Width > 20000 || bitmap.Height > 20000
             || (long)bitmap.Width * bitmap.Height > 100_000_000)
@@ -535,6 +695,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
             object shape = warm ? new { mapping, language, known, warm = true }
                 : progressive ? new { mapping, language, known, progress = true } : new { mapping, language, known };
             var body = JsonSerializer.SerializeToNode(shape)!.AsObject();
+            if (lettering is not null) body["lettering"] = JsonSerializer.SerializeToNode(lettering);
             if (!inpaintOnly && TitleCandidates?.Invoke() is { } titleCandidates)
                 body["titleCandidates"] = JsonSerializer.SerializeToNode(titleCandidates.Where(value => value is { Length: >= 2 and <= 24 }).Distinct(StringComparer.Ordinal).Take(8).ToArray());
             // The session asked the worker to rebuild the art under lettering over art.
@@ -995,13 +1156,14 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
             pendingDetectorReply = null;
         }
     }
-    private async Task<IReadOnlyList<TextRegion>> RecognizeWindowsAsync(Bitmap bitmap, string language, CancellationToken token)
+    private async Task<IReadOnlyList<TextRegion>> RecognizeWindowsAsync(Bitmap bitmap, string language, CancellationToken token,
+        bool separateScripts = false)
     {
-        if (engineLanguage != language)
+        if (!engines.TryGetValue(language, out var engine))
         {
             engine = OcrEngine.TryCreateFromLanguage(new Language(language))
                 ?? throw new InvalidOperationException($"Windows OCR for '{language}' is not installed.");
-            engineLanguage = language;
+            engines[language] = engine;
         }
 
         using var stream = new MemoryStream();
@@ -1026,16 +1188,20 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
             TextRegion? segment = null;
             foreach (var word in line.Words)
             {
+                bool nativeWord = TextRegion.ClassifySourceText(word.Text, "ja") != SourceTextDisposition.LatinKept;
+                if (separateScripts && segment is not null
+                    && (TextRegion.ClassifySourceText(segment.Text, "ja") != SourceTextDisposition.LatinKept) != nativeWord)
+                { lines.Add(segment); segment = null; }
                 var rect = word.BoundingRect;
                 var bounds = OcrGeometry.ToSourceBounds(new System.Windows.Rect(rect.X, rect.Y, rect.Width, rect.Height),
                     new Size((int)width, (int)height), bitmap.Size, result.TextAngle ?? 0);
-                AppendWord(lines, ref segment, new TextRegion(word.Text, bounds, MembershipEvidence: PassageMembershipEvidence.IndependentDetection, MembershipConfidence: PassageMembershipConfidence.Confirmed), joiner, false);
+                AppendWord(lines, ref segment, new TextRegion(word.Text, bounds, MembershipEvidence: PassageMembershipEvidence.IndependentDetection, MembershipConfidence: PassageMembershipConfidence.Confirmed), separateScripts && !nativeWord ? " " : joiner, false);
             }
             if (segment is not null)
                 lines.Add(segment);
         }
         token.ThrowIfCancellationRequested();
-        return GroupLines(lines, joiner);
+        return separateScripts ? lines : GroupLines(lines, joiner);
     }
 
     private IReadOnlyList<TextRegion> RecognizeTesseract(Bitmap bitmap, string language, bool vertical, CancellationToken token)

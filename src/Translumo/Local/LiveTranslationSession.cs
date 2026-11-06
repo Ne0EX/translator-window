@@ -71,14 +71,59 @@ public sealed class LiveTranslationSession
         if (!source.StartsWith("ja", StringComparison.OrdinalIgnoreCase)
             || !target.StartsWith("th", StringComparison.OrdinalIgnoreCase)) return prepared;
         var mapped = new IReadOnlyList<EmphasisSpan>?[regions.Count];
-        var mappings = new AccentMappingResult[regions.Count][];
+        var mappings = Enumerable.Range(0, regions.Count).Select(_ => Array.Empty<AccentMappingResult>()).ToArray();
+        var handled = new HashSet<int>();
+        foreach (var passage in passages)
+        {
+            var indices = passage.RegionIndices;
+            if (indices.Any(i => prepared.Evidence[i]?.Role is not (null or LetteringRole.Body or LetteringRole.Aside)
+                || prepared.Hierarchies[i] == CaptionHierarchy.Title || string.IsNullOrWhiteSpace(prepared.Targets[i]))
+                || indices.Length == 1 && prepared.Targets[indices[0]] != passage.Translation.Text) continue;
+            var accents = indices.Where(i => !prepared.Profiles[i].ForegroundExplicit)
+                .SelectMany(i => prepared.Evidence[i]?.Accents ?? Array.Empty<SourceAccent>()).ToArray();
+            if (accents.Length == 0) continue;
+            IReadOnlyList<EmphasisSpan>? spans = null; string reason = "marker-unavailable";
+            try
+            {
+                (spans, reason) = await InlineEmphasis.MapTaggedAsync(passage.Translation.Source.SourceText,
+                    passage.Translation.Text, accents, async (sentence, cancellation) => (await translator.TranslateCanonicalAsync(
+                        new CanonicalSourcePassage(ImmutableArray.Create(sentence), "independent") { NoSheet = true },
+                        source, target, cancellation).ConfigureAwait(false)).Text, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+            catch (Exception error) { Trace.TraceWarning("Accent translation unavailable: {0}", error.Message); }
+            foreach (int i in indices)
+            {
+                handled.Add(i);
+                var local = new List<EmphasisSpan>();
+                foreach (var span in spans ?? Array.Empty<EmphasisSpan>())
+                {
+                    int at = prepared.Targets[i].IndexOf(span.TargetText, StringComparison.Ordinal);
+                    if (at < 0 || prepared.Targets[i].IndexOf(span.TargetText, at + 1, StringComparison.Ordinal) >= 0
+                        || indices.Count(other => prepared.Targets[other].Contains(span.TargetText, StringComparison.Ordinal)) != 1) continue;
+                    var projected = span with { TargetStart = at };
+                    if (InlineEmphasis.Verify(regions[i].Text, prepared.Targets[i], new[] { projected }) is not null) local.Add(projected);
+                }
+                mapped[i] = InlineEmphasis.Verify(regions[i].Text, prepared.Targets[i], local.OrderBy(span => span.TargetStart).ToArray());
+                mappings[i] = (prepared.Evidence[i]?.Accents ?? Array.Empty<SourceAccent>()).Select(accent => {
+                    var span = mapped[i]?.FirstOrDefault(value => value.SourceText == accent.SourceText);
+                    return new AccentMappingResult(accent.SourceText, span?.TargetText, span,
+                        span is not null ? "sentence-markers" : spans is not null ? "marker-passage-projection" : reason);
+                }).ToArray();
+            }
+        }
         for (int i = 0; i < regions.Count; i++)
         {
-            mappings[i] = Array.Empty<AccentMappingResult>();
+            if (handled.Contains(i)) continue;
             if (prepared.Evidence[i]?.Accents is not { Length: > 0 } accents || prepared.Profiles[i].ForegroundExplicit) continue;
             var passage = passages.FirstOrDefault(item => item.RegionIndices.Length == 1 && item.RegionIndices[0] == i
                 && item.Translation.Source.Blocks.Length == 1 && item.Translation.Text == prepared.Targets[i]);
-            if (passage is null) continue;
+            if (passage is null)
+            {
+                mappings[i] = accents.Select(accent => new AccentMappingResult(accent.SourceText,null,null,
+                    regions[i].PassageCount > 1 ? "grouped-passage" : "unavailable")).ToArray();
+                continue;
+            }
             var translations = new Dictionary<string, string>();
             try
             {
@@ -961,6 +1006,7 @@ public sealed class LiveTranslationSession
                     recognizedText = region.Text, translation = accepted.Translations[index],
                     titleSubstitution = region.TitleSubstitution, titleUnreadable = region.TitleUnreadable, recognitionScore = region.RecognitionScore,
                     latinDisposition = region.LatinDisposition,
+                    scriptEvidence = region.ScriptEvidence,
                     cleaning = region.Cover.Parts.Select(part => part.Cleaning).ToArray(),
                     passageId = region.PassageId, passageOrder = region.PassageOrder, passageCount = region.PassageCount,
                     textCompleteness = region.TextCompleteness.ToString(), containerCompleteness = region.ContainerCompleteness.ToString(),
@@ -1317,6 +1363,18 @@ public sealed class LiveTranslationSession
         long lastProvisionalRender = 0;
         int lastRenderedCount = 0;
 
+        IReadOnlyList<TextRegion> GroupTitles(IReadOnlyList<TextRegion> current)
+        {
+            if (preparedCaptions is null) return current;
+            var grouped = TitleLettering.Group(current, preparedCaptions.Evidence);
+            if (ReferenceEquals(grouped, current)) return current;
+            canonicalPassages.RemoveAll(passage => passage.RegionIndices.Any(index =>
+                passage.AssociationId != grouped[index].PassageId));
+            for (int i = 0; progressiveTranslations is not null && i < grouped.Count; i++)
+                if (current[i].PassageId != grouped[i].PassageId) progressiveTranslations[i] = "";
+            return grouped;
+        }
+
         void RenderProgress(IReadOnlyList<TextRegion> currentRegions, string[] currentTranslations, bool force, CancellationToken workToken)
         {
             if (!renderProvisionalMasks || frame is null || version != _version || workToken.IsCancellationRequested
@@ -1366,7 +1424,9 @@ public sealed class LiveTranslationSession
             string[] currentTranslations, bool finalPass, CancellationToken workToken)
         {
             if (version != _version || workToken.IsCancellationRequested) return;
-            if (!TextRegion.TranslationReady(currentRegions).Any(ready => ready))
+            var candidates = !finalPass && preparedCaptions is not null
+                ? TitleLettering.TranslationCandidates(currentRegions, preparedCaptions.Evidence) : currentRegions;
+            if (!TextRegion.TranslationReady(candidates).Any(ready => ready))
             {
                 if (finalPass) await _overlay.Dispatcher.InvokeAsync(() => RenderProgress(currentRegions, currentTranslations, true, workToken));
                 return;
@@ -1382,7 +1442,7 @@ public sealed class LiveTranslationSession
                 SingleReader = true, SingleWriter = false, AllowSynchronousContinuations = false });
             await PumpProgressAsync<CanonicalPassageResult, bool>(arrivals, async (publish, deliveryToken) =>
             {
-                await _translator.TranslatePassagesAsync(currentRegions, source, target, deliveryToken, publish, retained);
+                await _translator.TranslatePassagesAsync(candidates, source, target, deliveryToken, publish, retained);
                 return true;
             }, async (reader, deliveryToken) =>
             {
@@ -1460,6 +1520,7 @@ public sealed class LiveTranslationSession
                 preparedCaptions = await Timed("preparation", () => _overlay.PrepareCaptionStylesAsync(frame, currentRegions,
                     SubtitleOverlay.CaptionTargets(currentRegions, progressiveTranslations ?? new string[currentRegions.Count], canonicalPassages),
                     styles, captionProfile, workToken));
+                currentRegions = GroupTitles(currentRegions);
                 await _overlay.Dispatcher.InvokeAsync(() =>
                 {
                     if (version != _version || workToken.IsCancellationRequested) return;
@@ -1563,6 +1624,35 @@ public sealed class LiveTranslationSession
                 styles, captionProfile, token));
         }
         finally { captionPreparationGate.Release(); }
+        var groupedTitles = GroupTitles(regions);
+        if (!ReferenceEquals(groupedTitles, regions))
+        {
+            regions = groupedTitles;
+            if (ocrResult.HasOcrInputProof) ocrProofs = ScrollAlignment.FingerprintOcrInputs(bitmap, regions);
+        }
+        if (captionProfile.AutoStyling && TextRegion.IsJapanese(source) && preparedCaptions is not null)
+        {
+            var recovered = await Timed("lettering-recovery", () => _ocr.RecoverLetteringAsync(bitmap, regions, preparedCaptions.Evidence, token));
+            if (!ReferenceEquals(recovered, regions))
+            {
+                var changed = Enumerable.Range(0, regions.Count).Where(i => regions[i].ContentRevision != recovered[i].ContentRevision
+                    || regions[i].Bounds != recovered[i].Bounds).ToHashSet();
+                canonicalPassages.RemoveAll(passage => passage.RegionIndices.Any(changed.Contains));
+                foreach (int i in changed) if (progressiveTranslations is not null) progressiveTranslations[i] = "";
+                regions = recovered;
+                int[] refreshedIndices = changed.Order().ToArray();
+                var refreshedEvidence = await Timed("style-evidence", () => _overlay.PrepareRecoveredStyleEvidenceAsync(frame,
+                    refreshedIndices.Select(i => regions[i]).ToArray(), token));
+                var refreshedStyles = styles.ToArray();
+                for (int n = 0; n < refreshedIndices.Length; n++) refreshedStyles[refreshedIndices[n]] = refreshedEvidence[n];
+                styles = refreshedStyles;
+                preparedCaptions = await Timed("preparation", () => _overlay.PrepareCaptionStylesAsync(frame, regions,
+                    SubtitleOverlay.CaptionTargets(regions, progressiveTranslations ?? new string[regions.Count], canonicalPassages),
+                    styles, captionProfile, token));
+                regions = GroupTitles(regions);
+                if (ocrResult.HasOcrInputProof) ocrProofs = ScrollAlignment.FingerprintOcrInputs(bitmap, regions);
+            }
+        }
         if (reusableTranslation?.Frame is { } previousFrame && knownRegions.Length > 0)
             await _overlay.Dispatcher.InvokeAsync(() => {
                 if (version == _version && !token.IsCancellationRequested)

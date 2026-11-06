@@ -85,6 +85,33 @@ internal static partial class Program
                 && prepared.Profiles[0].Foreground == yellow,
                 "A delivered pink patch cannot overwrite independently sampled yellow band fill or gradient.");
             Console.WriteLine("PASS: delivered pink art preserves independently sampled yellow band gradient.");
+            var failed = region with { TitleSubstitution = new TitleSubstitution("ABC", "ABC", 0, 0, "plate-title-unreadable") };
+            var plateStyle = overlay.PrepareCaptionStylesAsync(frame, new[] { failed }, new[] { "test" },
+                new SourceStyleEvidence?[] { null }, profile, default).GetAwaiter().GetResult().Profiles[0];
+            Require(plateStyle is { Plate: not null, Paint: { Inner: null, Outer: null, Glow: not null } }
+                && plateStyle.Paint.Start == yellow,
+                "A coloured backing band proves a bright core and soft support, not a solid outline around every caption glyph.");
+            var nextPlate = overlay.PrepareCaptionStylesAsync(frame, new[] { failed }, new[] { "another result" },
+                new SourceStyleEvidence?[] { null }, profile, default).GetAwaiter().GetResult().Profiles[0].Plate;
+            Require(ReferenceEquals(plateStyle.Plate, nextPlate),
+                "Progressive translations must reuse the measured plate while the source and cleaning evidence are unchanged.");
+            var pairedPixels = new byte[original.Length * 2];
+            Array.Copy(original, pairedPixels, original.Length); Array.Copy(original, 0, pairedPixels, original.Length, original.Length);
+            for (int at = original.Length; at < pairedPixels.Length; at += 4)
+                if (pairedPixels[at + 1] > 180 && pairedPixels[at] < 100) pairedPixels[at + 1]--;
+            var pairedFrame = BitmapSource.Create(width, height * 2, 96, 96, PixelFormats.Bgra32, null, pairedPixels, width * 4);
+            pairedFrame.Freeze(); var secondBounds = bounds; secondBounds.Offset(0, height);
+            var pair = new[] { failed, failed with { Bounds = secondBounds, StyleSupport = null, Cover = RegionCover.Single(new CoverPart(local, local, new PatchState.Pending())) } };
+            var preparedPair = overlay.PrepareCaptionStylesAsync(pairedFrame, pair, new[] { "first", "second" },
+                new SourceStyleEvidence?[] { null, null }, profile, default).GetAwaiter().GetResult();
+            var paired = preparedPair.Profiles;
+            Require(paired.All(value => value.Plate is not null) && paired[0].Paint == paired[1].Paint
+                && paired[0].Foreground == paired[1].Foreground && paired[0].EffectColor == paired[1].EffectColor,
+                "Two titles with the same measured source paint must share the complete caption paint, including its core and support colours.");
+            var restored = PreparedCaptionStyles.Restore(preparedPair.Export(pair), pair, new[] { "first", "second" });
+            Require(restored.Profiles[0].Plate?.Surface is { } saved && paired[0].Plate?.Surface is { } measured
+                && saved.SequenceEqual(measured) && !ReferenceEquals(paired[0].Plate, plateStyle.Plate),
+                "Exported plates must retain their exact measured pixels, and a new frame must not reuse a prior frame's plate.");
         }
         finally { overlay.Clear(); overlay.Close(); InpaintedArt.Clear(); }
     }
