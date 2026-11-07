@@ -82,6 +82,16 @@ def outside_chrome(box, bands, height):
     return (top == 0 or box[1] > top) and (bottom == height or box[1] + box[3] < bottom)
 
 
+def scope_span(scope, width, height, pad=128):
+    """The frame columns holding the reading scope, or None when one pass there would be coarser than a strip."""
+    if not scope:
+        return None
+    left = max(0, min(area[0] for area in scope) - pad)
+    right = min(width, max(area[0] + area[2] for area in scope) + pad)
+    # A strip pass is at most 2048 + 2*pad wide; staying within max(height, that) keeps its detector scale.
+    return (left, right) if 0 < right - left <= max(height, 2048 + 2 * pad) and right - left < width else None
+
+
 def keep_strip_regions(regions, scope, known=(), bands=None, height=0):
     def clear(region):
         return not region.get('stripOnly', False) or outside_chrome(
@@ -116,10 +126,24 @@ class Detector:
         if min(height, width) < 4 or max(height, width) > 20000 or height * width > 100_000_000:
             raise ValueError("Image dimensions must be 4..20000 pixels and at most 100 megapixels.")
         self.frame_segmentation = None
+        self.segmentation_span = None  # None: the plane covers the whole frame
+        self.last_blocks = scoped_blocks = None
         self.ownership_detection_seconds = 0
         self.strip_scope = reading_scope
-        regions = self._detect_regions(image, ownership)
-        if width > 2048:
+        span = scope_span(reading_scope, width, height) if width > 2048 else None
+        if span is not None:
+            # Only scoped text is kept, so one pass over the page at strip resolution replaces frame + strips.
+            left, right = span
+            regions = [dict(region, x=region['x'] + left)
+                       for region in self._detect_regions(image[:, left:right], ownership)]
+            if right - left <= height and self.last_blocks is not None:
+                # Same height, same detector scale: refinement can reuse this page pass instead of rerunning it.
+                scoped_blocks = (left, right, *self.last_blocks)
+            if self.frame_segmentation is not None:
+                self.segmentation_span = span
+        else:
+            regions = self._detect_regions(image, ownership)
+        if width > 2048 and span is None:
             scope = reading_scope
             # Keep full-context paragraphs; overlapping strips recover lettering lost at desktop scale.
             count = (width + 2047) // 2048
@@ -138,7 +162,7 @@ class Detector:
                         candidate['stripOnly'] = True
                         regions.append(candidate)
         try:
-            recovered = self.refine_regions(image, regions)
+            recovered = self.refine_regions(image, regions, _blocks=scoped_blocks)
         except Exception as error:
             print(f"Text refinement unavailable; keeping block detections: {error}", file=sys.stderr, flush=True)
             recovered = regions
@@ -185,6 +209,7 @@ class Detector:
             print("CUDA detector unavailable; continuing with local CPU inference.", file=sys.stderr, flush=True)
             self.session = ort.InferenceSession(self.model_path, self.options, providers=["CPUExecutionProvider"])
             predictions = self.session.run(["blk"], {self.input_name: blob})[0][0]
+        self.last_blocks = (canvas, blob, predictions)
         accepted = select_text_boxes(predictions)
         normal_count = len(accepted)
         # Weak detector proposals need independent lettering evidence; do not lower the general cutoff.
@@ -250,8 +275,12 @@ class Detector:
         view = image[:, left:right]
         scale = 1024 / max(view.shape[:2])
         sw, sh = max(1, round(view.shape[1] * scale)), max(1, round(height * scale))
-        if _blocks is not None and _blocks[:2] == (left, right):
-            # The recursive focused retry still starts from the same frame's block crop.
+        if _blocks is not None and _blocks[0] <= left and right <= _blocks[1]:
+            # A focused retry, or the scoped page pass, already ran blocks over a crop holding this span.
+            left, right = _blocks[:2]
+            view = image[:, left:right]
+            scale = 1024 / max(view.shape[:2])
+            sw, sh = max(1, round(view.shape[1] * scale)), max(1, round(height * scale))
             _, _, canvas, tensor, raw = _blocks
         else:
             canvas = np.zeros((1024, 1024, 3), np.uint8)
@@ -1006,7 +1035,9 @@ def reconcile_known_regions(regions, known, width, height, strip_scope=None, chr
                            **cleaning_reference(item), **title_metadata(item), **accent_lines(item),
                            **(passage_metadata(item) if all(region.get(key) == item.get(key) for key in
                                ("passageOrder", "passageCount", "membershipEvidence", "membershipConfidence", "sourceAssociationId"))
-                              else passage_metadata(region))}))
+                              else passage_metadata(region)),
+                           # Ids are frame coordinates: a scrolled cache id would orphan this frame's partners.
+                           **({"passageId": region["passageId"]} if region.get("passageId") else {})}))
         else:
             output.append(region)
     output.extend({"x": item["x"], "y": item["y"], "width": item["width"],
@@ -2414,11 +2445,15 @@ def attach_ownership(image, regions, candidates, detector, used=0, stop=None, cl
                 region["ownershipReason"] = "segmentation-missing"
                 continue
             probability, frame_width, frame_height = frame
-            if (frame_width, frame_height) != (width, height):
+            seg_left, seg_right = getattr(detector, "segmentation_span", None) or (0, width)
+            if (frame_width, frame_height) != (seg_right - seg_left, height) or seg_right > width:
                 region["ownershipReason"] = "segmentation-size"
                 continue
-            scale_x, scale_y = width / probability.shape[1], height / probability.shape[0]
-            transform = np.float32([[scale_x / scale, 0, ((scale_x - 1) / 2 - left) / scale],
+            if x + w <= seg_left or x >= seg_left + frame_width:
+                region["ownershipReason"] = "segmentation-outside"
+                continue
+            scale_x, scale_y = frame_width / probability.shape[1], height / probability.shape[0]
+            transform = np.float32([[scale_x / scale, 0, ((scale_x - 1) / 2 - (left - seg_left)) / scale],
                                     [0, scale_y / scale, ((scale_y - 1) / 2 - top) / scale]])
             probability = cv2.warpAffine(probability, transform,
                                          ((right - left - 1) // scale + 1, (bottom - top - 1) // scale + 1),

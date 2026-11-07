@@ -66,7 +66,7 @@ def check_wide_detection():
     for x, y, width, height in expected:
         image[y:y+height, x:x+width] = (0, 0, 255)
     original = image.copy()
-    with patch.object(detector, 'refine_regions', side_effect=lambda _, regions: regions) as refine, \
+    with patch.object(detector, 'refine_regions', side_effect=lambda _, regions, **kw: regions) as refine, \
             patch.object(worker, 'outlined_regions', return_value=[]), \
             patch.object(worker, 'narrow_container_regions', return_value=[]):
         regions = detector.detect(image)
@@ -114,8 +114,15 @@ def check_wide_detection():
         full = dict(x=120, y=110, width=40, height=20, vertical=False)
         toolbar = dict(x=3200, y=110, width=40, height=20, vertical=False)
         balloon = dict(x=1500, y=700, width=32, height=56, vertical=True)
-        with patch.object(detector, '_detect_regions', side_effect=[[full], [balloon], [dict(toolbar, x=toolbar['x']-1792)]]):
+        # A page-sized scope gets one pass over its columns (strip resolution) instead of frame + strips.
+        with patch.object(detector, '_detect_regions', side_effect=[[dict(balloon, x=balloon['x']-872)]]) as single:
             scoped = detector.detect(image, reading_scope=[(1000, 300, 1600, 1600)])
+            assert scoped == [balloon] and single.call_count == 1, scoped
+            assert single.call_args[0][0].shape[1] == 2728 - 872, 'The pass must cover the padded scope columns only'
+        assert worker.scope_span([(1000, 300, 1600, 1600)], 3840, 2088) == (872, 2728)
+        assert worker.scope_span([(100, 0, 3000, 900)], 3840, 2088) is None, 'A wider scope keeps the strip passes'
+        with patch.object(detector, '_detect_regions', side_effect=[[full], [balloon], [dict(toolbar, x=toolbar['x']-1792)]]):
+            scoped = detector.detect(image, reading_scope=[(1000, 300, 1600, 1600), (2700, 300, 400, 400)])
             assert scoped == [full, dict(balloon, stripOnly=True)], scoped
         with patch.object(detector, '_detect_regions', side_effect=[[full], [balloon], [dict(toolbar, x=toolbar['x']-1792)]]):
             assert detector.detect(image, chrome_bands=(180, 2088)) == [full, dict(balloon, stripOnly=True)]
@@ -175,6 +182,15 @@ def check_wide_detection():
         assert worker.protected_regions([], 3840, 2088) == ()
         assert worker.protected_regions([[1, 2, 3, 4], [5, 6, 7, 8]], 3840, 2088) == ((1, 2, 3, 4), (5, 6, 7, 8))
     print('PASS: wide captures recover small text once, preserve full-context blocks and map overlapping strips without source changes.')
+    page = np.full((2088, 3840, 3), 255, np.uint8)
+    for x, y in ((1200, 400), (1500, 400), (1800, 900)):
+        page[y:y+120, x:x+40] = (0, 0, 255)
+    with patch.object(worker, 'outlined_regions', return_value=[]),             patch.object(worker, 'narrow_container_regions', return_value=[]):
+        calls.clear()
+        scoped = detector.detect(page, reading_scope=[(1000, 300, 1600, 1600)])
+        assert len(calls) == 1 and len(scoped) == 3, 'Refinement must reuse the scoped page pass, not rerun blocks.'
+        calls.clear()
+        assert detector.refine_regions(page, scoped) == scoped and len(calls) == 1, 'Unscoped refinement still runs.'
 
 
 def check_mapping_validation():
@@ -340,6 +356,13 @@ def check_passage_evidence():
         [{"x": 14, "y": 16, "width": 30, "height": 40, "text": "cached"}], 100, 100)
     assert shifted[0]['sourceEvidenceBounds'] == [14, 16, 36, 44], 'A known box inside its guard must stay inside its evidence'
     worker.validate_passages(shifted)
+    # After a scroll, a reused member must take this frame's passage id, or its fresh partner is orphaned.
+    fresh = [{"x": 20, "y": 20, "width": 30, "height": 40, "passageId": "joined:20:20", "passageOrder": 0, "passageCount": 2},
+             {"x": 20, "y": 70, "width": 30, "height": 20, "passageId": "joined:20:20", "passageOrder": 1, "passageCount": 2}]
+    scrolled, _ = worker.reconcile_known_regions(fresh, [{"x": 18, "y": 18, "width": 32, "height": 42, "text": "cached",
+        "passageId": "joined:20:420", "passageOrder": 0, "passageCount": 2}], 100, 100)
+    assert {region['passageId'] for region in scrolled} == {"joined:20:20"}, 'Reused passage member kept a stale id'
+    worker.validate_passages(scrolled)
     try: worker.passage_metadata({**complete, 'sourceEvidenceBounds': [10, 10, 10, 10]})
     except ValueError: pass
     else: raise AssertionError('Support bounds excluding lettering were accepted')
@@ -1374,7 +1397,7 @@ def check_angled_crop():
         [[[240, 512, 100, 400, .9, 1]]], np.float32)])
     with patch.object(detector, 'refine_regions', side_effect=RuntimeError('simulated recovery failure')):
         assert len(detector.detect(image)) == 1
-    with patch.object(detector, 'refine_regions', side_effect=lambda _image, regions: regions + [dict(x=0, y=0, width=1, height=1)]), \
+    with patch.object(detector, 'refine_regions', side_effect=lambda _image, regions, **kw: regions + [dict(x=0, y=0, width=1, height=1)]), \
             patch.object(worker, 'outlined_regions', side_effect=RuntimeError('simulated outline failure')):
         assert len(detector.detect(image)) == 2
     print('PASS: tilted vertical corners, unsupported end stroke and source pixels survive rectification; upright lines remain unchanged.')
@@ -2139,6 +2162,19 @@ def check_ownership():
     failed = dict(region, text='kept')
     worker.attach_ownership(image, [failed], [failed], SimpleNamespace(frame_segmentation=None))
     assert failed['text'] == 'kept' and failed['maskKind'] == 'rect' and 'ownership' not in failed
+    # A plane from a scoped pass covers only its columns; masks must match a full-frame plane's.
+    wide = cv2.copyMakeBorder(image, 0, 0, 100, 40, cv2.BORDER_REPLICATE)
+    fresh = lambda **box: dict(dict(x=110, y=10, width=200, height=60, vertical=False, text='日本語'), **box)
+    whole, scoped, outside = fresh(), fresh(), fresh(x=330, width=20)
+    worker.classify_patch_need(wide, [whole, scoped, outside])
+    worker.attach_ownership(wide, [whole], [whole], SimpleNamespace(frame_segmentation=(
+        cv2.copyMakeBorder(frame_probability, 0, 0, 100, 40, cv2.BORDER_CONSTANT, value=0), 360, 80)))
+    worker.attach_ownership(wide, [scoped], [scoped], SimpleNamespace(frame_segmentation=(frame_probability, 220, 80),
+                                                                  segmentation_span=(100, 320)))
+    assert scoped['maskKind'] == whole['maskKind'] == 'glyph' and scoped['ownership']['png'] == whole['ownership']['png'],         'An offset segmentation plane must give the same ownership mask'
+    worker.attach_ownership(wide, [outside], [outside], SimpleNamespace(frame_segmentation=(frame_probability, 220, 80),
+                                                                    segmentation_span=(100, 320)))
+    assert outside['ownershipReason'] == 'segmentation-outside' and 'ownership' not in outside
 
     # A failed layer proof still transports bounded contrast ink independently of cleaning.
     ink_image = np.full((100, 240, 3), 255, np.uint8)
@@ -2189,8 +2225,8 @@ def check_ownership():
     detected = dict(x=10, y=10, width=200, height=60, vertical=False)
     detector.detect = lambda _, ownership=False: [detected.copy()]
     recognizer = SimpleNamespace(recognize=lambda _: ['日本語'])
-    with patch.object(worker, 'split_chart_regions', side_effect=lambda _, rows: rows), \
-            patch.object(worker, 'visual_regions', side_effect=lambda _, rows: rows), \
+    with patch.object(worker, 'split_chart_regions', side_effect=lambda _, rows, **kw: rows), \
+            patch.object(worker, 'visual_regions', side_effect=lambda _, rows, **kw: rows), \
             patch.object(worker, 'recognition_images', return_value=[image]):
         final = worker.process_image(image, 'ja', None, detector, lambda: recognizer,
             progress=True, emit=lambda event: events.append(json.loads(json.dumps(event))), ownership=True)
@@ -2451,7 +2487,7 @@ def check_ownership_frame_budget(tile, expected, probability):
     detector.line_session = SimpleNamespace(run=infer, get_inputs=lambda: [SimpleNamespace(name='image')])
     detector.session = SimpleNamespace(run=lambda *_: (_ for _ in ()).throw(AssertionError('Duplicate block inference.')))
     detector.input_name = 'image'
-    with patch.object(detector, 'refine_regions', side_effect=lambda _, rows: rows), \
+    with patch.object(detector, 'refine_regions', side_effect=lambda _, rows, **kw: rows), \
             patch.object(worker, 'outlined_regions', return_value=[]), \
             patch.object(worker, 'narrow_container_regions', return_value=[]):
         regions = detector.detect(np.full((1024, 1024, 3), 255, np.uint8), ownership=True)
@@ -2459,7 +2495,7 @@ def check_ownership_frame_budget(tile, expected, probability):
     assert len(regions) == 1 and detector.frame_segmentation[0].shape == (1024, 1024)
     assert float(detector.frame_segmentation[0][700, 700]) == .75
     detector.session = SimpleNamespace(run=lambda outputs, _: [np.array([[[512, 512, 100, 100, .9, 1]]], np.float32)])
-    with patch.object(detector, 'refine_regions', side_effect=lambda _, rows: rows), \
+    with patch.object(detector, 'refine_regions', side_effect=lambda _, rows, **kw: rows), \
             patch.object(worker, 'outlined_regions', return_value=[]), \
             patch.object(worker, 'narrow_container_regions', return_value=[]):
         detector.detect(np.full((1024, 1024, 3), 255, np.uint8))
@@ -2482,8 +2518,8 @@ def check_ownership_frame_budget(tile, expected, probability):
     recognizer = SimpleNamespace(recognize=lambda crops: ['日本語'] * len(crops))
     events = []
     log = StringIO()
-    with patch.object(worker, 'split_chart_regions', side_effect=lambda _, rows: rows), \
-            patch.object(worker, 'visual_regions', side_effect=lambda _, rows: rows), \
+    with patch.object(worker, 'split_chart_regions', side_effect=lambda _, rows, **kw: rows), \
+            patch.object(worker, 'visual_regions', side_effect=lambda _, rows, **kw: rows), \
             patch.object(worker, 'recognition_images', return_value=[tile]), \
             patch.object(ownership, 'ownership_mask', wraps=ownership.ownership_mask) as measure, redirect_stderr(log):
         started = time.perf_counter()
