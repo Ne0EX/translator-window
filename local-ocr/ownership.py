@@ -214,7 +214,10 @@ def ink_plane(image, probability, letter_height, protected=None):
         return None, 'ink:ground'
     lab = cv2.cvtColor(image.astype(np.float32) / 255, cv2.COLOR_BGR2LAB).astype(np.float64)
     ground = np.median(lab[ring], axis=0)
-    difference = delta_e00(lab, ground)
+    # Only the support and its ground ring are read; skip CIEDE2000 on the rest of the crop.
+    difference = np.zeros(lab.shape[:2])
+    used = (support != 0) | ring
+    difference[used] = delta_e00(lab[used], ground)
     cut = 20.0
     if np.percentile(difference[ring], 90) > 12:
         values = np.uint8(np.clip(np.rint(difference[support != 0]), 0, 255))
