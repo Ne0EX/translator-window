@@ -415,8 +415,100 @@ internal static class ReadablePlacement
         return blocks[blocks.Count / 2] < .05;
     }
 
+    // A site dialog's backdrop dims the whole page by one factor: paper turns dark grey while ink stays black. Returns
+    // that brightness factor (> 1) when the paper around dark-on-light lettering is neutral grey below 200, else 1.
+    // Placement geometry then runs on brightened pixels so every paper and rule threshold sees an ordinary page.
+    // Dark-on-light needs ink well below its paper; a coloured or genuinely dark background (covers, night scenes,
+    // light-on-dark lettering) never qualifies.
+    internal static double DimFactor(byte[] pixels, int width, int height, IReadOnlyList<Rectangle> sources)
+    {
+        var levels = new List<int>();
+        foreach (var own in sources)
+        {
+            var ring = Rectangle.Intersect(Rectangle.Inflate(own, 8, 8), new Rectangle(0, 0, width, height));
+            var inside = Rectangle.Intersect(own, ring);
+            if (inside.Width <= 0 || inside.Height <= 0) continue;
+            var paper = new List<int>(); int tinted = 0;
+            for (int y = ring.Top; y < ring.Bottom; y += 2)
+                for (int x = ring.Left; x < ring.Right; x += 2)
+                {
+                    if (own.Contains(x, y)) continue;
+                    int at = (y * width + x) * 4;
+                    int high = Math.Max(pixels[at], Math.Max(pixels[at + 1], pixels[at + 2]));
+                    int low = Math.Min(pixels[at], Math.Min(pixels[at + 1], pixels[at + 2]));
+                    if (high - low > 12) tinted++;
+                    paper.Add(high);
+                }
+            if (paper.Count < 8 || tinted > paper.Count / 4) continue;
+            paper.Sort();
+            int level = paper[paper.Count / 2];
+            var ink = new List<int>();
+            for (int y = inside.Top; y < inside.Bottom; y += 2)
+                for (int x = inside.Left; x < inside.Right; x += 2)
+                    ink.Add(Luma(pixels, (y * width + x) * 4));
+            ink.Sort();
+            if (ink[ink.Count / 20] <= level / 2) levels.Add(level);
+        }
+        if (levels.Count < 2) return 1;
+        levels.Sort();
+        int median = levels[levels.Count / 2];
+        return median is >= 16 and < 200 ? 255.0 / median : 1;
+    }
+
+    // Nothing on a dimmed page is brighter than its dimmed paper: a markedly brighter pixel is interface drawn above the
+    // backdrop (the dialog itself), not page. It becomes mid grey, so placement treats it as art rather than paper.
+    internal static byte[] Brightened(byte[] pixels, double factor)
+    {
+        if (factor <= 1) return pixels;
+        int above = (int)Math.Round(255 / factor * 1.25) + 8;
+        var lookup = new byte[256];
+        for (int v = 0; v < 256; v++) lookup[v] = (byte)Math.Min(255, (int)Math.Round(v * factor));
+        var result = new byte[pixels.Length];
+        for (int at = 0; at < pixels.Length; at += 4)
+        {
+            if (Math.Max(pixels[at], Math.Max(pixels[at + 1], pixels[at + 2])) > above)
+                result[at] = result[at + 1] = result[at + 2] = 128;
+            else
+            {
+                result[at] = lookup[pixels[at]]; result[at + 1] = lookup[pixels[at + 1]]; result[at + 2] = lookup[pixels[at + 2]];
+            }
+            result[at + 3] = pixels[at + 3];
+        }
+        return result;
+    }
+
+    internal static Color Brightened(Color color, double factor) => factor <= 1 ? color : Color.FromArgb(color.A,
+        (byte)Math.Min(255, (int)Math.Round(color.R * factor)), (byte)Math.Min(255, (int)Math.Round(color.G * factor)),
+        (byte)Math.Min(255, (int)Math.Round(color.B * factor)));
+
+    static void CheckDimFactor()
+    {
+        // Two lettered balloons on a page, then the same page dimmed by a dialog backdrop, then a coloured cover.
+        const int w = 200, h = 100;
+        byte[] Page(byte paperR, byte paperG, byte paperB)
+        {
+            var px = new byte[w * h * 4];
+            for (int at = 0; at < px.Length; at += 4) { px[at] = paperB; px[at + 1] = paperG; px[at + 2] = paperR; px[at + 3] = 255; }
+            foreach (int left in new[] { 30, 130 })
+                for (int y = 30; y < 70; y++) for (int x = left; x < left + 20; x++)
+                    if (y % 6 < 3) { int at = (y * w + x) * 4; px[at] = px[at + 1] = px[at + 2] = 0; }
+            return px;
+        }
+        var lettering = new[] { new Rectangle(30, 30, 20, 40), new Rectangle(130, 30, 20, 40) };
+        Require(DimFactor(Page(255, 255, 255), w, h, lettering) == 1, "An ordinary white page is not dimmed.");
+        double factor = DimFactor(Page(31, 31, 31), w, h, lettering);
+        Require(Math.Abs(factor - 255.0 / 31) < 1e-9, "A dialog backdrop's grey paper under black ink is a dimmed page.");
+        Require(Brightened(Page(31, 31, 31), factor)[0] == 255 && Brightened(Page(31, 31, 31), factor)[(30 * w + 30) * 4] == 0,
+            "Brightening restores white paper and keeps black ink.");
+        var dialog = Page(31, 31, 31); dialog[0] = dialog[1] = dialog[2] = 255;
+        Require(Brightened(dialog, factor)[0] == 128, "A dialog brighter than the dimmed paper is not page paper.");
+        Require(DimFactor(Page(170, 30, 70), w, h, lettering) == 1, "A coloured cover is not a dimmed page.");
+        Require(DimFactor(Page(31, 31, 31), w, h, new[] { lettering[0] }) == 1, "One region is not enough evidence.");
+    }
+
     internal static void SelfCheck()
     {
+        CheckDimFactor();
         const int width = 120, height = 120;
         var page = new byte[width * height * 4];
         Array.Fill(page, (byte)255);
@@ -572,9 +664,10 @@ internal static class ReadablePlacement
             { int at = (y * width + x) * 4; sky[at] = sky[at + 1] = sky[at + 2] = (byte)(255 - Math.Abs(x - 60) * 2 / 3); sky[at + 3] = 255; }
         Require(!OnPaper(sky, width, height, Rectangle.FromLTRB(52, 40, 68, 80), out _, out _), "A soft gradient sky has no drawn edge: not paper in lines.");
 
-        static void Require(bool condition, string message)
-        {
-            if (!condition) throw new InvalidOperationException(message);
-        }
+    }
+
+    static void Require(bool condition, string message)
+    {
+        if (!condition) throw new InvalidOperationException(message);
     }
 }

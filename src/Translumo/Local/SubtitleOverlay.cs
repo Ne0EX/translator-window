@@ -2081,6 +2081,12 @@ public sealed class SubtitleOverlay : Window
                 if (frame.IsFrozen) layoutPixels = backgroundPixels;
             }
         }
+        // Behind a site dialog's backdrop the page is dimmed; placement geometry measures it as the undimmed page,
+        // while colours (covers, captions, readability) keep the pixels as shown.
+        double dim = backgroundPixels is null ? 1 : ReadablePlacement.DimFactor(backgroundPixels, captureBounds.Width,
+            captureBounds.Height, sources.Select(source => { source.Offset(-captureBounds.X, -captureBounds.Y); return source; }).ToArray());
+        var geometryPixels = backgroundPixels is null ? null : ReadablePlacement.Brightened(backgroundPixels, dim);
+        if (dim > 1) PlacementTrace?.Invoke($"page dimmed factor={dim:F2}");
         var regionStyles = preparedCaptions.LayoutProfiles?.ToArray() ?? preparedCaptions.Profiles;
         var appliedProfiles = preparedCaptions.Profiles.ToArray();
         var styleNotes = preparedCaptions.Notes;
@@ -2397,7 +2403,7 @@ public sealed class SubtitleOverlay : Window
         {
             if (!paperAreas.TryGetValue(local, out var known))
             {
-                bool onPaper = ReadablePlacement.OnPaper(backgroundPixels!, captureBounds.Width, captureBounds.Height, local, out paper, out interior);
+                bool onPaper = ReadablePlacement.OnPaper(geometryPixels!, captureBounds.Width, captureBounds.Height, local, out paper, out interior);
                 paperAreas[local] = known = (onPaper, paper, interior);
             }
             (bool result, paper, interior) = known;
@@ -2460,7 +2466,7 @@ public sealed class SubtitleOverlay : Window
             return captions;
         }
         if (captionStyle.Role == CaptionRole.Auto && style == SubtitleStyle.Overwrite
-            && backgroundPixels is not null && frame is not null)
+            && geometryPixels is not null && frame is not null)
         {
             var body = regions.Select((region, index) => (Region: region, Index: index))
                 .Where(item => !deferredAuto.Contains(item.Index) && regionStyles[item.Index].DisplayFit is null
@@ -2648,8 +2654,8 @@ public sealed class SubtitleOverlay : Window
                         ? 2 * (centerX - other.Right) + 1 : 2 * (other.Left - centerX));
             }
             // Unmeasured print still sizes its own fallback from its glyphs; the box alone overstates column text.
-            double? glyphs = plannedSizes.ContainsKey(index) || letterHeights.ContainsKey(index) || backgroundPixels is null
-                || !PrintLike(source, Colors.White) ? null : SourceCover.EstimateLetterHeight(backgroundPixels, captureBounds.Width,
+            double? glyphs = plannedSizes.ContainsKey(index) || letterHeights.ContainsKey(index) || geometryPixels is null
+                || !PrintLike(source, Colors.White) ? null : SourceCover.EstimateLetterHeight(geometryPixels, captureBounds.Width,
                     captureBounds.Height, regions[index].Bounds, cancellationToken) * scaleY;
             double sourceScale = plannedSizes.TryGetValue(index, out var planned) ? planned
                 : letterHeights.TryGetValue(index, out var measured) ? measured
@@ -2701,9 +2707,9 @@ public sealed class SubtitleOverlay : Window
                                 && !CrossesFrameLine(candidate, source, paperColor)) ?? Drawing.Rectangle.Empty;
                     var local = bounds; local.Offset(-captureBounds.X, -captureBounds.Y);
                     if (!bounds.IsEmpty && captureBounds.Contains(bounds) && StaysInPanel(index, bounds)
-                        && (sourceCovers[index]?.Resolved is not ResolvedCover.FallbackSquare || backgroundPixels is null
+                        && (sourceCovers[index]?.Resolved is not ResolvedCover.FallbackSquare || geometryPixels is null
                             || !ReadablePlacement.CoversOffPage(offPage ??= ReadablePlacement.OffPageColumns(
-                                backgroundPixels, captureBounds.Width, captureBounds.Height), local))
+                                geometryPixels, captureBounds.Width, captureBounds.Height), local))
                         && !others.Any(other => other.IntersectsWith(bounds))) result = (text, bounds);
                     if (result is null) PlacementTrace?.Invoke($"region={index} sticker size={size} bounds={bounds} rejected=obstacle-or-panel");
                 }
@@ -2774,12 +2780,12 @@ public sealed class SubtitleOverlay : Window
         {
             using var timing = MeasuredWork?.Time("wider");
             var source = sources[index];
-            if (backgroundPixels is null || string.IsNullOrWhiteSpace(value) || value.Length > MaxCaptionLength
+            if (geometryPixels is null || string.IsNullOrWhiteSpace(value) || value.Length > MaxCaptionLength
                 || source.Width <= 0 || source.Height <= 0) return null;
             var local = source;
             local.Offset(-captureBounds.X, -captureBounds.Y);
             int width = captureBounds.Width, height = captureBounds.Height;
-            offPage ??= ReadablePlacement.OffPageColumns(backgroundPixels, width, height);
+            offPage ??= ReadablePlacement.OffPageColumns(geometryPixels, width, height);
             // A source in a closed container: a rectangular frame is redrawn; a balloon (a container not much larger than its
             // lettering) keeps its own path; a wide open area around the lettering (a white shirt, sky) is free space.
             var seed = local;
@@ -2791,8 +2797,8 @@ public sealed class SubtitleOverlay : Window
             {
                 var key = (index, area, reach);
                 if (!frames.TryGetValue(key, out var frame))
-                    frames[key] = frame = ReadablePlacement.RectangleFrame(backgroundPixels, width, height, area, reach) is { } candidate
-                        && ReadablePlacement.IsGenuineFrame(backgroundPixels, width, height, candidate, local, otherSources, letteringFootprint)
+                    frames[key] = frame = ReadablePlacement.RectangleFrame(geometryPixels, width, height, area, reach) is { } candidate
+                        && ReadablePlacement.IsGenuineFrame(geometryPixels, width, height, candidate, local, otherSources, letteringFootprint)
                         ? candidate : null;
                 return frame;
             }
@@ -2875,8 +2881,10 @@ public sealed class SubtitleOverlay : Window
             bool paintable = rule is not null && MostlyPaper(Drawing.Rectangle.Inflate(seedScreen, 6, 6), seedScreen, Colors.White);
             bool erased = sourceCovers[index] is { } placementCover && placementCover.Bounds.Contains(source)
                 && visuals.Any(visual => visual.Border.Child is null && Equals(visual.Border.Tag, index));
-            // A qualified cover erases the whole lettering even where its footprint sits inside the detected box.
-            if (onPaper && !(sourceCovers[index] is { LetteringComplete: true }
+            // A qualified cover erases the whole lettering even where its footprint sits inside the detected box. On a dimmed
+            // page the cover analysis (raw pixels) cannot qualify a balloon, so a complete inpaint stands in for it.
+            if (onPaper && !((sourceCovers[index] is { LetteringComplete: true }
+                    || dim > 1 && sourceCovers[index]?.Resolved is ResolvedCover.Inpainted { Complete: true })
                 && visuals.Any(visual => visual.Border.Child is null && Equals(visual.Border.Tag, index)))) return null;
             if (onPaper) erased = true;
             int rulePixels = rule?.Thickness ?? Math.Max(1, (int)Math.Round(1.5 / scaleX));
@@ -2951,7 +2959,7 @@ public sealed class SubtitleOverlay : Window
                             var screen = box; screen.Offset(captureBounds.Location);
                             bool sourceBridgedRules = heading && rule is null
                                 && !CrossesFrameLine(screen, seedScreen, Colors.White)
-                                && ReadablePlacement.SourceBridgesRule(backgroundPixels, width, height, local, box,
+                                && ReadablePlacement.SourceBridgesRule(geometryPixels, width, height, local, box,
                                     workBudget.SampleBackgroundRow, cancellationToken);
                             if (!StaysInPanel(index, screen, sourceBridgedRules: sourceBridgedRules)
                                 || CrossesFrameLine(screen, seedScreen, Colors.White)
@@ -2961,7 +2969,7 @@ public sealed class SubtitleOverlay : Window
                                 continue;
                             }
                             // A measured paper margin can lack a closed balloon; early non-paper rejection leaves interior == local.
-                            if ((onPaper || rule is null && paper >= 200 && interior != local) && (!ReadablePlacement.PaperLines(backgroundPixels, width, height, box, pad,
+                            if ((onPaper || rule is null && paper >= 200 && interior != local) && (!ReadablePlacement.PaperLines(geometryPixels, width, height, box, pad,
                                     rowWidths ??= text.Text.Split('\n').Select(row => {
                                         var widths = Widths(size, appearance.Font, appearance.Weight, thai);
                                         if (!widths.TryGetValue(row, out double rowWidth))
@@ -2979,7 +2987,7 @@ public sealed class SubtitleOverlay : Window
                             double covered = Math.Max(0, area) / Math.Max(1, (double)seed.Width * seed.Height);
                             // Plain text on paper hides nothing.
                             double cost = .4 + shared + (onPaper ? 0 : Math.Min(3, covered
-                                * (0.05 + ReadablePlacement.Detail(backgroundPixels, width, height, box, seed))));
+                                * (0.05 + ReadablePlacement.Detail(geometryPixels, width, height, box, seed))));
                             if (best is { } current && cost >= current.Cost) continue;
                             best = (box, size, text, cost);
                             fitSize ??= size;
@@ -3030,14 +3038,14 @@ public sealed class SubtitleOverlay : Window
         bool ScanOutsideRules(Drawing.Rectangle area, Drawing.Rectangle own)
         {
             using var timing = MeasuredWork?.Time("rules");
-            if (backgroundPixels is null) return false;
+            if (geometryPixels is null) return false;
             int w = captureBounds.Width, h = captureBounds.Height;
             foreach (var part in new[] {
                          Drawing.Rectangle.FromLTRB(area.Left, area.Top, Math.Min(area.Right, own.Left), area.Bottom),
                          Drawing.Rectangle.FromLTRB(Math.Max(area.Left, own.Right), area.Top, area.Right, area.Bottom),
                          Drawing.Rectangle.FromLTRB(area.Left, area.Top, area.Right, Math.Min(area.Bottom, own.Top)),
                          Drawing.Rectangle.FromLTRB(area.Left, Math.Max(area.Top, own.Bottom), area.Right, area.Bottom) })
-                if (part.Width > 0 && part.Height > 0 && ReadablePlacement.RuleThrough(backgroundPixels, w, h, part)) return true;
+                if (part.Width > 0 && part.Height > 0 && ReadablePlacement.RuleThrough(geometryPixels, w, h, part)) return true;
             return false;
         }
 
@@ -3048,11 +3056,11 @@ public sealed class SubtitleOverlay : Window
         bool BodyStaysOnPage(int index, Drawing.Rectangle bounds)
         {
             var own = sources[index];
-            if (DisplayConstrained(index) || style != SubtitleStyle.Overwrite || backgroundPixels is null
+            if (DisplayConstrained(index) || style != SubtitleStyle.Overwrite || geometryPixels is null
                 || bounds.Left >= own.Left && bounds.Right <= own.Right) return true;
             var local = bounds; local.Offset(-captureBounds.X, -captureBounds.Y);
             var source = own; source.Offset(-captureBounds.X, -captureBounds.Y);
-            offPage ??= ReadablePlacement.OffPageColumns(backgroundPixels, captureBounds.Width, captureBounds.Height);
+            offPage ??= ReadablePlacement.OffPageColumns(geometryPixels, captureBounds.Width, captureBounds.Height);
             return !ReadablePlacement.GrowsOffPage(offPage, source, local);
         }
 
@@ -3061,13 +3069,13 @@ public sealed class SubtitleOverlay : Window
         {
             if (!DisplayConstrained(index)) return BodyStaysOnPage(index, bounds);
             if (!captureBounds.Contains(bounds)) return false;
-            if (backgroundPixels is null) return true;
+            if (geometryPixels is null) return true;
             var local = bounds; local.Offset(-captureBounds.X, -captureBounds.Y);
             var own = ownedFootprint ?? sources[index];
             var source = own; source.Offset(-captureBounds.X, -captureBounds.Y);
-            offPage ??= ReadablePlacement.OffPageColumns(backgroundPixels, captureBounds.Width, captureBounds.Height);
+            offPage ??= ReadablePlacement.OffPageColumns(geometryPixels, captureBounds.Width, captureBounds.Height);
             if (!pageAreas.TryGetValue(index, out var page))
-                pageAreas[index] = page = ReadablePlacement.PageArea(backgroundPixels, captureBounds.Width, captureBounds.Height, source);
+                pageAreas[index] = page = ReadablePlacement.PageArea(geometryPixels, captureBounds.Width, captureBounds.Height, source);
             return page.Contains(local) && !CrossesFrameLine(bounds, own, Colors.White)
                 && (sourceBridgedRules || !RuleThroughOutside(local, source))
                 && !ReadablePlacement.CoversOffPage(offPage, local);
@@ -3145,10 +3153,10 @@ public sealed class SubtitleOverlay : Window
             // lettering is excluded from the rule test: a column of kanji can align like a rule.
             bool Ruled(PlannedCaption caption)
             {
-                if (backgroundPixels is null) return false;
+                if (geometryPixels is null) return false;
                 var area = caption.Bounds; area.Offset(-captureBounds.X, -captureBounds.Y);
                 var own = source; own.Offset(-captureBounds.X, -captureBounds.Y);
-                offPage ??= ReadablePlacement.OffPageColumns(backgroundPixels, captureBounds.Width, captureBounds.Height);
+                offPage ??= ReadablePlacement.OffPageColumns(geometryPixels, captureBounds.Width, captureBounds.Height);
                 return RuleThroughOutside(area, own) || ReadablePlacement.CoversOffPage(offPage, area);
             }
             const double RuledCost = 3;
@@ -3157,10 +3165,10 @@ public sealed class SubtitleOverlay : Window
             {
                 (Border, Drawing.Rectangle)? patch = stickerPatches.TryGetValue(index, out var made) ? made : null;
                 double cost = Shape(sticker) + (stickerTier == 0 ? .2 : .6);
-                if (stickerTier > 0 && backgroundPixels is not null)
+                if (stickerTier > 0 && geometryPixels is not null)
                 {
                     var under = sticker.Bounds; under.Offset(-captureBounds.X, -captureBounds.Y);
-                    if (ReadablePlacement.Underlay(backgroundPixels, captureBounds.Width, captureBounds.Height, under).Unevenness > 40) cost += 1;
+                    if (ReadablePlacement.Underlay(geometryPixels, captureBounds.Width, captureBounds.Height, under).Unevenness > 40) cost += 1;
                 }
                 candidates.Add((sticker, patch, cost + (Ruled(sticker) ? RuledCost : 0)));
             }
@@ -3200,8 +3208,9 @@ public sealed class SubtitleOverlay : Window
 
         bool ScanFrameLine(Drawing.Rectangle bounds, Drawing.Rectangle source, Color paper)
         {
+            paper = ReadablePlacement.Brightened(paper, dim);
             using var timing = MeasuredWork?.Time("frameLines");
-            if (backgroundPixels is null) return true;
+            if (geometryPixels is null) return true;
             int sampled = 0;
             bool Dark(int x, int y)
             {
@@ -3209,8 +3218,8 @@ public sealed class SubtitleOverlay : Window
                 if (lx < 0 || ly < 0 || lx >= captureBounds.Width || ly >= captureBounds.Height) return false;
                 sampled++;
                 int at = (ly * captureBounds.Width + lx) * 4;
-                return Math.Max(Math.Abs(backgroundPixels[at] - paper.B), Math.Max(Math.Abs(backgroundPixels[at + 1] - paper.G),
-                    Math.Abs(backgroundPixels[at + 2] - paper.R))) >= 140;
+                return Math.Max(Math.Abs(geometryPixels[at] - paper.B), Math.Max(Math.Abs(geometryPixels[at + 1] - paper.G),
+                    Math.Abs(geometryPixels[at + 2] - paper.R))) >= 140;
             }
             int minimumRow = Math.Max(40, bounds.Width * 6 / 10), minimumColumn = Math.Max(40, bounds.Height * 6 / 10);
             for (int y = bounds.Top; y < bounds.Bottom; y++)
@@ -3237,15 +3246,16 @@ public sealed class SubtitleOverlay : Window
         // Midtones away from ink (hatching, gradients, tone) inside the box are artwork.
         bool PrintLike(Drawing.Rectangle box, Color paper)
         {
-            if (backgroundPixels is null) return false;
+            paper = ReadablePlacement.Brightened(paper, dim);
+            if (geometryPixels is null) return false;
             if (printLikeCache.TryGetValue((box, paper), out bool cached)) return cached;
             int Distance(int x, int y)
             {
                 int lx = x - captureBounds.X, ly = y - captureBounds.Y;
                 if (lx < 0 || ly < 0 || lx >= captureBounds.Width || ly >= captureBounds.Height) return -1;
                 int at = (ly * captureBounds.Width + lx) * 4;
-                return Math.Max(Math.Abs(backgroundPixels[at] - paper.B), Math.Max(Math.Abs(backgroundPixels[at + 1] - paper.G),
-                    Math.Abs(backgroundPixels[at + 2] - paper.R)));
+                return Math.Max(Math.Abs(geometryPixels[at] - paper.B), Math.Max(Math.Abs(geometryPixels[at + 1] - paper.G),
+                    Math.Abs(geometryPixels[at + 2] - paper.R)));
             }
             int isolated = 0, total = 0, paperLike = 0;
             for (int y = box.Top; y < box.Bottom; y += 2)
@@ -3268,7 +3278,8 @@ public sealed class SubtitleOverlay : Window
 
         bool MostlyPaper(Drawing.Rectangle bounds, Drawing.Rectangle source, Color paper)
         {
-            if (backgroundPixels is null) return false;
+            if (geometryPixels is null) return false;
+            paper = ReadablePlacement.Brightened(paper, dim);
             var key = (bounds, source, paper);
             if (mostlyPaperCache.TryGetValue(key, out bool cached)) return cached;
             int near = 0, total = 0, ink = 0;
@@ -3280,8 +3291,8 @@ public sealed class SubtitleOverlay : Window
                     if (lx < 0 || ly < 0 || lx >= captureBounds.Width || ly >= captureBounds.Height) continue;
                     int at = (ly * captureBounds.Width + lx) * 4;
                     total++;
-                    int distance = Math.Max(Math.Abs(backgroundPixels[at] - paper.B), Math.Max(Math.Abs(backgroundPixels[at + 1] - paper.G),
-                        Math.Abs(backgroundPixels[at + 2] - paper.R)));
+                    int distance = Math.Max(Math.Abs(geometryPixels[at] - paper.B), Math.Max(Math.Abs(geometryPixels[at + 1] - paper.G),
+                        Math.Abs(geometryPixels[at + 2] - paper.R)));
                     if (distance < 24) near++;
                     else if (distance >= 40) ink++;
                     if (distance >= 140)
