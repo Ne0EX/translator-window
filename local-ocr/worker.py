@@ -117,9 +117,28 @@ class Detector:
         options.intra_op_num_threads = 4
         options.inter_op_num_threads = 1
         self.model_path, self.options = str(model), options
-        self.session = create_session(ort, self.model_path, options,
-                                      os.environ.get("LOCAL_OCR_DETECTOR_DEVICE", "cpu"))
+        # Auto uses CUDA when present: freeing the arena after each run holds ~0.1 GB between pages.
+        self.device = "cpu" if os.environ.get("LOCAL_OCR_DETECTOR_DEVICE", "auto") == "cpu" else "cuda"
+        self.session = create_session(ort, self.model_path, options, self.device)
         self.input_name = self.session.get_inputs()[0].name
+
+    def _run(self, name, outputs, tensor):
+        """Run the blocks or full detector graph; CUDA releases its arena and falls back to CPU on failure."""
+        model = lambda: self.model_path if name == "session" else self.full_model_path
+        if getattr(self, name, None) is None:
+            setattr(self, name, create_session(ort, model(), self.options, getattr(self, "device", "cpu")))
+        session = getattr(self, name)
+        feed = {session.get_inputs()[0].name if name == "line_session" else self.input_name: tensor}
+        if "CUDAExecutionProvider" not in getattr(session, "get_providers", list)():
+            return session.run(outputs, feed)
+        shrink = ort.RunOptions()
+        shrink.add_run_config_entry("memory.enable_memory_arena_shrinkage", "gpu:0")
+        try:
+            return session.run(outputs, feed, shrink)
+        except Exception as error:
+            print(f"CUDA detector unavailable; continuing with local CPU inference: {error}", file=sys.stderr, flush=True)
+            setattr(self, name, ort.InferenceSession(model(), self.options, providers=["CPUExecutionProvider"]))
+            return getattr(self, name).run(outputs, feed)
 
     def detect(self, image, ownership=False, reading_scope=None, chrome_bands=None):
         height, width = image.shape[:2]
@@ -188,11 +207,7 @@ class Detector:
         if ownership:
             started = time.perf_counter()
             try:
-                if self.line_session is None:
-                    self.line_session = ort.InferenceSession(self.full_model_path, self.options,
-                                                            providers=["CPUExecutionProvider"])
-                blocks, seg = self.line_session.run(["blk", "seg"],
-                    {self.line_session.get_inputs()[0].name: blob})
+                blocks, seg = self._run("line_session", ["blk", "seg"], blob)
                 predictions = blocks[0]
                 # Keep only the detector-sized plane; resize each bounded crop, never the entire 4K frame.
                 self.frame_segmentation = (seg[0, 0, :scaled_height, :scaled_width].copy(), width, height)
@@ -200,15 +215,8 @@ class Detector:
                 print(f"Ownership segmentation unavailable; keeping block detection: {error}", file=sys.stderr, flush=True)
             finally:
                 self.ownership_detection_seconds = time.perf_counter() - started
-        try:
-            if predictions is None:
-                predictions = self.session.run(["blk"], {self.input_name: blob})[0][0]
-        except Exception:
-            if "CUDAExecutionProvider" not in self.session.get_providers():
-                raise
-            print("CUDA detector unavailable; continuing with local CPU inference.", file=sys.stderr, flush=True)
-            self.session = ort.InferenceSession(self.model_path, self.options, providers=["CPUExecutionProvider"])
-            predictions = self.session.run(["blk"], {self.input_name: blob})[0][0]
+        if predictions is None:
+            predictions = self._run("session", ["blk"], blob)[0][0]
         self.last_blocks = (canvas, blob, predictions)
         accepted = select_text_boxes(predictions)
         normal_count = len(accepted)
@@ -286,7 +294,7 @@ class Detector:
             canvas = np.zeros((1024, 1024, 3), np.uint8)
             canvas[:sh, :sw] = cv2.cvtColor(cv2.resize(view, (sw, sh)), cv2.COLOR_BGR2RGB)
             tensor = np.ascontiguousarray(canvas.transpose(2, 0, 1)[None], dtype=np.float32) / 255
-            raw = self.session.run(["blk"], {self.input_name: tensor})[0][0]
+            raw = self._run("session", ["blk"], tensor)[0][0]
         scores = raw[:, 4] * raw[:, 5:].max(axis=1)
         if not focused:
             # A weak paragraph proposal needs confident columns on the same paper.
@@ -358,13 +366,8 @@ class Detector:
             canvas.fill(0)
             canvas[:sh, :sw] = cv2.cvtColor(cv2.resize(view, (sw, sh)), cv2.COLOR_BGR2RGB)
             tensor = np.ascontiguousarray(canvas.transpose(2, 0, 1)[None], dtype=np.float32) / 255
-        if self.line_session is None:
-            # ponytail: one local CPU fallback for missed white angled narration;
-            # a pruned line-head graph can reduce its cost if this becomes frequent.
-            self.line_session = ort.InferenceSession(self.full_model_path, self.options,
-                                                    providers=["CPUExecutionProvider"])
-        seg, det = self.line_session.run(["seg", "det"],
-                                        {self.line_session.get_inputs()[0].name: tensor})
+        # One local fallback for missed white angled narration.
+        seg, det = self._run("line_session", ["seg", "det"], tensor)
         probability = det[0, 0]
         contours, _ = cv2.findContours(np.uint8(probability > .3), cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
         segmentation = np.zeros((height, width), np.float32)

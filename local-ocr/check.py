@@ -27,16 +27,34 @@ def check_device_selection():
 
     cpu = Runtime()
     Session.get_inputs = lambda self: [types.SimpleNamespace(name="image")]
-    with tempfile.NamedTemporaryFile() as model, patch.object(worker, "ort", cpu), patch.dict(worker.os.environ, {}, clear=True):
+    with tempfile.NamedTemporaryFile() as model, patch.object(worker, "ort", cpu),             patch.dict(worker.os.environ, {"LOCAL_OCR_DETECTOR_DEVICE": "cpu"}, clear=True):
         worker.Detector(model.name)
     assert cpu.calls == [["CPUExecutionProvider"]], cpu.calls
+    auto = Runtime()
+    torch = types.SimpleNamespace(cuda=types.SimpleNamespace(is_available=lambda: True))
+    with tempfile.NamedTemporaryFile() as model, patch.object(worker, "ort", auto),             patch.dict(worker.os.environ, {}, clear=True), patch.dict(sys.modules, {"torch": torch}):
+        assert worker.Detector(model.name).device == "cuda"
+    assert auto.calls[0][0][0] == "CUDAExecutionProvider", auto.calls
+
+    # A CUDA run failure (for example out of memory) retries that graph on CPU and keeps the CPU session.
+    class Failing:
+        def get_providers(self): return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        def get_inputs(self): return [types.SimpleNamespace(name="image")]
+        def run(self, *args): raise RuntimeError("simulated CUDA OOM")
+    class Cpu(Failing):
+        def get_providers(self): return ["CPUExecutionProvider"]
+        def run(self, outputs, feed): return ["cpu"]
+    detector = worker.Detector.__new__(worker.Detector)
+    detector.line_session, detector.full_model_path, detector.options = Failing(), "full", None
+    with patch.object(worker.ort, "InferenceSession", lambda *args, **kwargs: Cpu()):
+        assert detector._run("line_session", ["seg"], None) == ["cpu"] and isinstance(detector.line_session, Cpu)
 
     cuda = Runtime(fail_cuda=True)
     with patch.dict(sys.modules, {"torch": types.SimpleNamespace(cuda=types.SimpleNamespace(is_available=lambda: True))}):
         session = worker.create_session(cuda, "model", None, "cuda")
     assert len(cuda.calls) == 2 and cuda.calls[1] == ["CPUExecutionProvider"], cuda.calls
     assert session.providers == ["CPUExecutionProvider"]
-    print("PASS: detector defaults to CPU and retries CPU after CUDA session creation fails.")
+    print("PASS: detector prefers CUDA, honours LOCAL_OCR_DETECTOR_DEVICE=cpu, and retries CPU after CUDA creation or run fails.")
 
 
 def check_wide_detection():

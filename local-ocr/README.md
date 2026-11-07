@@ -170,9 +170,11 @@ scroll fixture; OCR took 515 ms, including the detector and bridge.
 Run `powershell -File local-ocr/setup.ps1 -Cuda` for the tested NVIDIA configuration.
 It installs PyTorch 2.6.0+cu126 and ONNX Runtime GPU 1.23.2, replacing CPU ONNX Runtime.
 The default setup uses CPU inference and preserves an already-installed GPU runtime.
-Comic detection uses CPU by default to leave GPU memory for translation and manga
-recognition. Set `LOCAL_OCR_DETECTOR_DEVICE=cuda` to opt the detector into CUDA;
-session creation and inference fall back to CPU if CUDA fails. `LOCAL_OCR_DEVICE`
+Comic detection uses CUDA when available and releases its arena after every run, so it
+holds about 0.1 GB between pages (about 0.76 GB briefly while detecting). On the 6 GB
+laptop GPU this cut live OCR from 3.8 s to 1.9 s per screen with a 5.6 GB peak. Set
+`LOCAL_OCR_DETECTOR_DEVICE=cpu` to keep it on CPU; session creation and inference fall back
+to CPU if CUDA fails. `LOCAL_OCR_DEVICE`
 continues to control manga recognition. The worker uses no cloud inference,
 disables ONNX telemetry, and loads only local model assets. The Torch fallback
 also sets `local_files_only=True`.
