@@ -17,4 +17,5 @@
     <Compile Include="../color-style/FontChecks.cs" />
     <Content Include="../../src/Translumo/Resources/Fonts/Thai/**/*" Link="Resources/Fonts/Thai/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
+  <Import Project="../../src/Translumo/Local/ThaiWordSegmenter.props" />
 </Project>

@@ -753,6 +753,7 @@ internal static partial class Program
         CheckCaptionReveal();
         CheckLargeMaskGradient();
         CheckThaiWrapping();
+        CheckLatte();
         CheckErasedHalo();
         CheckCoverPolicy();
         CheckProtectedPatchClipping();

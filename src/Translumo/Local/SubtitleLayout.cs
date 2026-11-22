@@ -159,6 +159,8 @@ internal static class SubtitleLayout
         // Closing punctuation is never a line of its own (ให้ได้|...!); a drawn-out tail may be (แฮ่ก|~~~...).
         if (pair >= 1 || end + 2 == words.Count && !words[^1].Any(character => char.IsLetterOrDigit(character)
             || character is '~' or '\uff5e' or '\u301c')) return 1;
+        // LATTE tiers of the whole text: a break inside a word or a compound (\u0e40\u0e15\u0e23\u0e35\u0e22\u0e21|\u0e15\u0e31\u0e27, \u0e02\u0e2d\u0e1a|\u0e1f\u0e49\u0e32) the dictionaries missed.
+        pair = Math.Max(pair, ThaiWordSegmenter.BreakCost(string.Concat(words), words.Take(end + 1).Sum(word => word.Length)));
         // A straight quote glued to a word opens when it is the odd one of the text so far (คำว่า"|ยามาโตะ").
         if (words[end].TrimEnd().EndsWith('"') && words.Take(end + 1).Sum(word => word.Count(character => character == '"')) % 2 == 1) return 1;
         string left = "", right = "";

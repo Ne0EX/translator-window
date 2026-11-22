@@ -34,4 +34,6 @@
     <Compile Include="../../src/Translumo/Local/BrushDescriptor.cs" />
     <Compile Include="../../src/Translumo/Local/ThaiPassageDistribution.cs" />
   </ItemGroup>
+  <ItemGroup><Content Include="latte-fixture.json" CopyToOutputDirectory="PreserveNewest" /></ItemGroup>
+  <Import Project="../../src/Translumo/Local/ThaiWordSegmenter.props" />
 </Project>

@@ -4969,6 +4969,9 @@ public sealed class SubtitleOverlay : Window
                 for (int at = value.IndexOf(unit, StringComparison.Ordinal); at >= 0;
                      at = value.IndexOf(unit, at + unit.Length, StringComparison.Ordinal))
                     breakPositions.RemoveWhere(inside => inside > at && inside < at + unit.Length);
+            // LATTE: never inside a morpheme (graders' splits had no accepted break there); its softer tiers are BreakPenalty costs.
+            if (ThaiWordSegmenter.Tiers(value) is { } tiers)
+                breakPositions.RemoveWhere(at => at > 0 && at < value.Length && tiers[at] == ThaiWordSegmenter.InsideMorpheme);
             var starts = new List<int> { 0 };
             int previous = IcuBreakFirst(iterator);
             bool sawWord = false;
