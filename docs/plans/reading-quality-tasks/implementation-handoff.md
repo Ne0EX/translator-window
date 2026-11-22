@@ -1,10 +1,19 @@
 # Reading quality handoff
 
-Updated 2026-10-31, Asia/Bangkok. The current checkpoint below takes precedence over the earlier, interrupted and historical checkpoints.
+Updated 2026-11-23, Asia/Bangkok. The current checkpoint below takes precedence over the earlier, interrupted and historical checkpoints.
 
 QA practice is now indexed in [Reading QA practice](../../agents/reading-qa/README.md): workflow, replay/CLI commands, live recording, evidence, specialist grading and delegation. Use that guide for procedure and this handoff for current status and user decisions.
 
-## Repair first; no live test (2026-10-31, latest)
+## LATTE, Sonnet markers and nightly channel (2026-11-23, latest)
+
+Vision change (2026-11-22): local first, but opt-in cloud translation (Sign in with ChatGPT, API keys; Claude via API key only) ships in a **nightly** channel, text only, with an impact disclosure. `implement/integrated-20261103` is merged into reading-product (`4307883`). Work continues on `implement/nightly-cloud`:
+- `aee026b` LATTE Thai word tiers (OpenThai2.0-LATTE-WordSeg-Lite, ONNX, CPU): no break inside a morpheme; inside a word .9, inside a compound .5. [Replay result](../../../../qa/latte-replay-20261123/result.md): blind TH line breaks 5.15 → 7.25, Green 69 → 38 over 60 changed captions; layout about even (prefer 13 base / 9 LATTE / 38 tie) with regressions: genealogy names moved to the margin, some smaller fonts and orphan short words. check-all 22/22.
+- `9a3b28e` `-p:Channel=nightly` (NIGHTLY constant, `Cloud/` compiled only there), PR check builds it, `.github/workflows/nightly.yml` publishes a rolling `nightly` prerelease on merges into local-translator. Nothing pushed. macOS needs a non-WPF UI first. [SIWC reference](../nightly-cloud/siwc-reference.md).
+- [Sonnet 5.5 clause markers](../../../../qa/sonnet-markers-20261122/result.md), 70 joined passages, blind: Blue 12 → 4, Green 10 → 2, preferred 29/39 vs 14/19; no latency cost. Markers suit a capable cloud model (Hy-MT2 got 4/8), so they belong to the cloud backend, not the local model.
+
+Next: SIWC + API-key backend in nightly (read `/siwc/request-client-id` and `/siwc/website` first), markers in the cloud prompt, then a live read with the user's OK. Open: LATTE font/margin regressions, the fixture contains short caption snippets (check before the repo goes public).
+
+## Repair first; no live test (2026-10-31)
 
 The user's latest instruction is to fix the defects before live testing. Three bounded fixes are now implemented and verified in the isolated `implement/poc-20261031` candidate: separate qualified background paint extent from caption placement, correct two missed connected-bubble predicates, and center the Comic Days heading across source-bridged decorative rules while retaining hard frame/page/overlap guards. Final app SHA is `07D97A279F3B4BDF61556C5479C4B41C3990DF029ADE62B2D99CB4184F030E79`; worker SHA is `4321F7475A13D983A4D182FA02D43CB0335B41099929F864BDD86BCD6A915F51`. [Result and unresolved defects](../../../../qa/offline-defects-20261031/result.md), [dashboard](http://127.0.0.1:8770/offline-defects-20261031/comparison/) and [192-second comparison video](../../../../qa/offline-defects-20261031/comparison/offline-comparison.mp4) supersede the prior C3 checkpoint as current evidence. The video is an offline slideshow, not a live read or timing measurement.
 
