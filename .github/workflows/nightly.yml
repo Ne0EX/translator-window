@@ -1,0 +1,62 @@
+name: Nightly
+
+# Every merge into local-translator publishes the nightly channel (opt-in cloud sign-in and API backends) as one rolling
+# prerelease. Stable releases stay local-only and are not produced here. Model weights are not bundled (models/ is
+# not in the repository): run scripts/setup.ps1 from a checkout for OCR and local models.
+# shortcut: the zip is the app folder only, not a standalone installer; add one when the stable channel ships.
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "local-translator" ]
+
+concurrency:
+  group: nightly
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+
+    - uses: actions/setup-dotnet@v4
+      with:
+        dotnet-version: 8.0.x
+
+    - name: Check subtitle geometry and Thai segmentation
+      run: dotnet run --project tests/overlay/OverlayCheck.csproj --configuration Release
+
+    - name: Publish the nightly channel
+      run: dotnet publish src/Translumo/Translumo.csproj -c Release -r win-x64 --self-contained true -p:Channel=nightly -o artifacts/app --nologo
+
+    - name: Package
+      shell: pwsh
+      run: |
+        $short = '${{ github.sha }}'.Substring(0, 7)
+        $zip = "tsuzuki-nightly-win-x64-$short.zip"
+        Copy-Item LICENSE -Destination artifacts/app
+        Compress-Archive -Path artifacts/app/* -DestinationPath $zip
+        "ZIP=$zip" >> $env:GITHUB_ENV
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: tsuzuki-nightly-win-x64
+        path: ${{ env.ZIP }}
+        retention-days: 14
+
+    - name: Replace the rolling nightly prerelease
+      shell: pwsh
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        gh release delete nightly --cleanup-tag --yes 2>$null
+        $global:LASTEXITCODE = 0
+        gh release create nightly $env:ZIP --prerelease --target '${{ github.sha }}' --title "Nightly ${{ github.sha }}" `
+          --notes "Automated build of local-translator at ${{ github.sha }}. Nightly includes opt-in cloud translation (Sign in with ChatGPT, API keys); local translation stays the default and sends nothing. Unsigned and untested beyond CI. Models are not bundled: run scripts/setup.ps1 from a checkout."
+
+  # shortcut: the app is WPF (Windows only); a macOS job lands with the cross-platform UI.

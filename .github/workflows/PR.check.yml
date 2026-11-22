@@ -27,6 +27,9 @@ jobs:
     - name: Build the application
       run: dotnet build src/Translumo/Translumo.csproj --configuration Release --nologo
 
+    - name: Build the nightly channel
+      run: dotnet build src/Translumo/Translumo.csproj --configuration Release --nologo -p:Channel=nightly -o artifacts/nightly-check
+
     - name: Check subtitle geometry
       run: dotnet run --project tests/overlay/OverlayCheck.csproj --configuration Release
 
