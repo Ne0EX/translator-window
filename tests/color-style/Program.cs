@@ -28,9 +28,34 @@ internal static partial class Program
     {
         try
         {
+            CheckRecoveredLettering();
+            if (args.Contains("--styling-regressions")) { CheckStylingRegressions(); return; }
+            CheckStylingRegressions();
+            if (args.Contains("--check-region-geometry")) { CheckRegionGeometry(); return; }
+            if (args.Length == 2 && args[0] == "--probe-source-box") { SourceBoxProbe.Run(args[1]); return; }
+            if (args.Length == 2 && args[0] == "--write-face-vectors") { FaceVectorChecks.Write(args[1]); return; }
+            if (args.Contains("--calibrate-line-weight")) { LineWeightCalibration.Run(); return; }
+            ThaiFontChecks.Run();
+            if (args.Contains("--check-fonts")) return;
+            CheckDisplayFit();
+            if (args.Contains("--check-fit")) return;
+            if (args.Contains("--check-descriptors")) { FaceVectorChecks.CheckGeometryDescriptors(); return; }
+            if (args.Contains("--check-match")) { CheckMatching(); return; }
+            CheckMeasurements();
+            CheckAccentMeasurements();
+            CheckMeasurementTerminalsAndEffects();
+            CheckJapaneseMeasurementMatrix();
+            JapaneseLineChecks.Run();
+            LineWeightGeometryChecks.Run();
+            CheckMeasureCacheAndRoles();
+            if (args.Contains("--check-measure")) { CheckSourceStyleEvidence(); return; }
+            if (args.Length == 2 && args[0] == "--saved-covers") { CheckSavedCovers(args[1]); return; }
             CheckPlainCover();
+            CheckResidueRepair();
             CheckWhitePaperShading();
             CheckSealedGapBubble();
+            CheckEdgeLetteringAndArt();
+            CheckUnclaimedContainerInk();
             CheckBodyLetteringScale();
             CheckGradientCover();
             CheckOutlinedDarkCover();
@@ -42,10 +67,12 @@ internal static partial class Program
             CheckBoundedCover();
             CheckCancellation();
             CheckCaptionStyles();
+            CheckReadingSettings();
             CheckThaiCharacterAndHierarchy();
             CheckGradientAndHaloEvidence();
             CheckInlineEmphasisContract();
-        CheckSourceStyleEvidence();
+            CheckSourceStyleEvidence();
+            CheckMatching();
             Console.WriteLine("PASS: qualified source covers and accessible caption styles.");
             if (args.Length == 2 && args[0] == "--src01") CheckSrc01(args[1]);
         }
@@ -54,6 +81,14 @@ internal static partial class Program
             Console.Error.WriteLine(error);
             Environment.ExitCode = 1;
         }
+    }
+
+    private static void CheckMatching()
+    {
+        var failures = new System.Collections.Generic.List<Exception>();
+        try { FaceVectorChecks.Run(); } catch (Exception error) { failures.Add(error); }
+        try { CheckFaceMatches(); } catch (Exception error) { failures.Add(error); }
+        if (failures.Count != 0) throw new AggregateException("check-match failed its binding gates", failures);
     }
 
     private static void CheckBodyLetteringScale()
@@ -94,6 +129,12 @@ internal static partial class Program
         var clipped = plan.Excluding(new[] { (TextRegion, (SourceCoverPlan?)null) }, _ => { }, CancellationToken.None);
         Require(clipped is null || !clipped.ContainsFootprint(plan, _ => { }, CancellationToken.None),
             "Clipping identified lettering must report an incomplete cover independently of caption fit.");
+        foreach (var cover in new[] { plan, restricted, clipped }.Where(cover => cover is not null))
+        foreach (int y in new[] { Permitted.Top - 1, TextRegion.Top, TextRegion.Bottom, Permitted.Bottom })
+        foreach (int x in new[] { Permitted.Left - 1, TextRegion.Left, TextRegion.Right - 3 })
+        foreach (int count in new[] { 1, 7, 8, 9, Permitted.Width })
+            Require(cover!.CoversRow(x, y, count) == Enumerable.Range(x, count).All(at => cover.Covers(at, y)),
+                "A cover row must match individual pixels at boundaries and clipped holes.");
         Require(Permitted.Contains(plan!.FootprintBounds) && TextRegion.Contains(plan.FootprintBounds),
             "The automatic footprint must stay inside the permitted lettering area.");
         byte[] result = plan!.Apply(source, Width, Height, Stride);
@@ -122,6 +163,8 @@ internal static partial class Program
             new[] { TextRegion }, _ => true, CancellationToken.None);
         Require(plan is not null && plan.ContainsLettering(source, Width, TextRegion, _ => { }, CancellationToken.None),
             "Smooth light shading inside a closed white bubble must conceal all lettering without a flank footprint.");
+        Require(plan!.ContainsLettering(source, Width, TextRegion, _ => { }, CancellationToken.None, contour: true),
+            "Smooth tinted shading must remain qualified by the contour proof, unlike narrow artwork strokes.");
         byte[] covered = plan!.Apply(source, Width, Height, Stride);
         for (int y = 0; y < Height; y++)
         for (int x = 0; x < Width; x++)
@@ -295,6 +338,86 @@ internal static partial class Program
         }
     }
 
+    private static void CheckReadingSettings()
+    {
+        var defaults = new LocalWindowSettings("ja", "th", "python", "model", true, 6);
+        Require(LocalWindowSettings.FirstRunMode(null) == ReadingMode.Fast
+            && LocalWindowSettings.FirstRunMode(4096) == ReadingMode.Fast
+            && LocalWindowSettings.FirstRunMode(5999) == ReadingMode.Fast
+            && LocalWindowSettings.FirstRunMode(6144) == ReadingMode.BestQuality
+            && LocalWindowSettings.FirstRunMode(8188) == ReadingMode.BestQuality,
+            "First-run recommendations must put 6 GB cards on Best quality and keep the unreadable fallback.");
+        Require(LocalWindowSettings.ParseNvidiaSmi("8188\r\n") == 8188, "Parse a single GPU memory value.");
+        foreach (string invalid in new[] { "", "N/A", "0", "8188\n8188\n", "-1", "8188 MiB" })
+            Require(LocalWindowSettings.ParseNvidiaSmi(invalid) is null, "Unreadable or multiple GPUs must default to Fast.");
+        int probes = 0;
+        var first = LocalWindowSettings.FirstRun(defaults, () => { probes++; return 8188; });
+        Require(probes == 1 && first is { Mode: "BestQuality", CustomInpainting: true, CustomAutoStyling: true,
+            SettingsVersion: 1, ModeNoticeShown: false }, "First run seeds Custom without a migration notice.");
+        var unknown = LocalWindowSettings.FirstRun(defaults, () => null);
+        Require(unknown is { Mode: "Fast", CustomInpainting: false, CustomAutoStyling: false }, "An unreadable first run uses Fast.");
+        Require((defaults with { Mode = "Fast" }).Session() == new ReadingSessionOptions(false, false)
+            && (defaults with { Mode = "BestQuality" }).Session() == new ReadingSessionOptions(true, true)
+            && (defaults with { Mode = "unknown" }).Session() == new ReadingSessionOptions(false, false),
+            "Modes own the effective session switches.");
+        foreach (var pair in new[] { (false, false), (false, true), (true, false), (true, true) })
+        {
+            var custom = defaults with { Mode = "Custom", CustomInpainting = pair.Item1, CustomAutoStyling = pair.Item2 };
+            Require(custom.Session() == new ReadingSessionOptions(pair.Item1, pair.Item2), "Custom passes each switch independently.");
+            var fast = custom with { Mode = "Fast" };
+            var best = fast with { Mode = "BestQuality" };
+            Require(fast.Session() == new ReadingSessionOptions(false, false) && best.Session() == new ReadingSessionOptions(true, true)
+                && (best with { Mode = "Custom" }) == custom, "Returning to Custom preserves both remembered switches.");
+            Require(custom.SessionCaptionStyle() == custom.CaptionChoices()
+                && fast.SessionCaptionStyle() == new CaptionStyleOptions(CaptionRole.Auto)
+                && best.SessionCaptionStyle() == new CaptionStyleOptions(CaptionRole.Auto), "Only Custom applies saved caption overrides.");
+        }
+
+        (LocalWindowSettings Settings, bool ShowNotice) Migrate(string json, long? memory)
+        {
+            using var document = JsonDocument.Parse(json);
+            probes = 0;
+            var result = document.RootElement.Deserialize<LocalWindowSettings>()!.Migrate(
+                document.RootElement.EnumerateObject().Select(p => p.Name).ToHashSet(StringComparer.Ordinal),
+                () => { probes++; return memory; });
+            Require(probes == 1, "Legacy settings probe once.");
+            return result;
+        }
+        var absent = Migrate("""{"Source":"ja","Target":"th","Python":"python","Model":"model","Overwrite":true,"Padding":6}""", 4096);
+        Require(absent.ShowNotice && absent.Settings is { Mode: "Fast", CustomInpainting: false, CustomAutoStyling: false,
+            SettingsVersion: 1, CaptionStyleVersion: 1, ModeNoticeShown: true }, "Absent caption fields are not explicit defaults.");
+        var legacyAuto = Migrate("""{"CaptionRole":"Auto","CaptionWeight":"Normal","CaptionForeground":"#FF000000","CaptionEffect":"Outline"}""", 12288);
+        Require(legacyAuto.ShowNotice && legacyAuto.Settings is { Mode: "BestQuality", CustomInpainting: true, CustomAutoStyling: true,
+            CaptionWeight: "Auto", CaptionForeground: "Auto", CaptionEffect: "Auto" }, "v0 Auto keeps compatibility interpretation and uses the probe.");
+        var allAuto = Migrate("""{"CaptionStyleVersion":1,"CaptionRole":"Auto","CaptionTypeface":"Auto","CaptionWeight":"Auto","CaptionForeground":"Auto","CaptionEffect":"Auto"}""", 8188);
+        Require(allAuto.ShowNotice && allAuto.Settings.Mode == "BestQuality", "All-Auto legacy settings use the GPU mode with notice.");
+        var explicitStyle = Migrate("""{"CaptionStyleVersion":1,"CaptionRole":"Auto","CaptionTypeface":"Tahoma","CaptionWeight":"Normal","CaptionForeground":"#FF000000","CaptionEffect":"None"}""", 4096);
+        Require(explicitStyle.ShowNotice && explicitStyle.Settings is { Mode: "Custom", CustomInpainting: false, CustomAutoStyling: true,
+            CaptionStyleVersion: 1, SettingsVersion: 1, CaptionTypeface: "Tahoma", CaptionWeight: "Normal", CaptionForeground: "#FF000000", CaptionEffect: "None" }
+            && explicitStyle.Settings.CaptionChoices() == new CaptionStyleOptions(CaptionRole.Auto, "Tahoma", CaptionWeight.Normal, "#FF000000", CaptionEffect.None),
+            "Explicit black/Normal/no-effect survive migration unchanged.");
+        foreach (string field in new[] { "\"CaptionWeight\":\"Normal\"", "\"CaptionForeground\":\"#FF000000\"", "\"CaptionEffect\":\"None\"" })
+            Require(Migrate("{\"CaptionStyleVersion\":1,\"CaptionRole\":\"Auto\"," + field + "}", null).Settings.Mode == "Custom",
+                "Each present explicit field independently selects Custom.");
+        var dialogue = Migrate("""{"CaptionStyleVersion":1,"CaptionRole":"Dialogue","CaptionTypeface":"Auto","CaptionWeight":"Auto","CaptionForeground":"Auto","CaptionEffect":"Auto"}""", 12288);
+        Require(dialogue.Settings is { Mode: "Custom", CustomInpainting: true, CustomAutoStyling: false, CaptionRole: "Dialogue" },
+            "An explicit role keeps its previous automatic-styling behavior.");
+        var roundTrip = JsonSerializer.Deserialize<LocalWindowSettings>(JsonSerializer.Serialize(explicitStyle.Settings))!;
+        Require(roundTrip == explicitStyle.Settings && roundTrip.CaptionStyleVersion == 1 && roundTrip.SettingsVersion == 1,
+            "The new settings shape round-trips both independent versions and all choices.");
+        var again = roundTrip.Migrate(new System.Collections.Generic.HashSet<string>(), () => throw new Exception("Must not probe migrated settings."));
+        Require(again.Settings == roundTrip && !again.ShowNotice, "Persisted migration notice is shown only once.");
+        var v2 = explicitStyle.Settings with { SettingsVersion = 2 };
+        var v2RoundTrip = JsonSerializer.Deserialize<LocalWindowSettings>(JsonSerializer.Serialize(v2))!;
+        Require(v2RoundTrip == v2 && v2RoundTrip.CaptionStyleVersion == 1
+            && v2RoundTrip.Migrate(new System.Collections.Generic.HashSet<string>(),
+                () => throw new Exception("Must not probe v2 settings.")) == (v2, false),
+            "v2 settings round-trip without another migration or notice.");
+        var alreadyShown = Migrate("""{"ModeNoticeShown":true}""", null);
+        Require(!alreadyShown.ShowNotice && alreadyShown.Settings.ModeNoticeShown, "A previously shown notice is not repeated during migration.");
+        Console.WriteLine("PASS reading settings: migration/presence/versions/notice/session combinations/Custom memory/GPU recommendation.");
+    }
+
     private static void CheckCaptionStyles()
     {
         var dialogue = CaptionStyles.Resolve(new CaptionStyleOptions(), new[] { "Leelawadee UI", "Segoe UI" });
@@ -366,6 +489,16 @@ internal static partial class Program
             return pixels;
         }
         var light = SourceStyleCache.Analyze(Make(255, 0), width, height);
+        var ruby = Make(0, 255, paper: 255);
+        for (int y = 60; y < 65; y++) for (int x = 16; x < 144; x++)
+            if (x % 8 < 3) { int at = (y * width + x) * 4; ruby[at] = ruby[at + 1] = ruby[at + 2] = 0; }
+        Require(SourceStyleCache.MeasureLetterHeight(ruby, width, height) == 32,
+            "Repeated body glyphs retain their measured scale beside many small ruby components.");
+        var scales = new SourceStyleEvidence?[] { new(LetterHeight: 24), new(LetterHeight: 25), new(LetterHeight: 26),
+            new(LetterHeight: 43), new(LetterHeight: 25) };
+        Require(CaptionStyles.Hierarchies(scales).SequenceEqual(new[] { CaptionHierarchy.Body, CaptionHierarchy.Body,
+            CaptionHierarchy.Body, CaptionHierarchy.Title, CaptionHierarchy.Body }),
+            "Only independently measured display glyphs qualify; ordinary short dialogue remains body-sized.");
         var dark = SourceStyleCache.Analyze(Make(0, 255), width, height);
         Require(light.Foreground == Colors.White && light.Outline == Colors.Black
             && dark.Foreground == Colors.Black && dark.Outline == Colors.White,
@@ -430,15 +563,36 @@ internal static partial class Program
         }
         Require(SourceStyleCache.Analyze(gradient, width, height).Foreground is null,
             "Unqualified gradient/noise paper must not supply dominant ink.");
+        foreach (bool white in new[] { true, false })
+        {
+            var overArt = Make(white ? (byte)255 : (byte)0, white ? (byte)0 : (byte)255);
+            for (int y = 0; y < height; y++) for (int x = 0; x < width; x++)
+            {
+                int at = (y * width + x) * 4;
+                if (overArt[at] == 100) overArt[at] = overArt[at + 1] = overArt[at + 2] = (byte)(140 + x / 4 + y % 2 * 18);
+            }
+            var isolated = SourceStyleCache.MeasureGlyphs(overArt, width, height);
+            Require(isolated.Foreground is { } ink && (white ? ink.R >= 224 : ink.R < 128),
+                "Repeated isolated glyph cores on textured art must supply their own polarity.");
+        }
+        Require(SourceStyleCache.MeasureGlyphs(mixedPixels, width, height).Foreground is null,
+            "Conflicting isolated glyph polarities must stay unknown.");
         var artwork = Make(255, 0); for (int y = 0; y < height; y++)
         { int at = (y * width + 10) * 4; artwork[at] = artwork[at + 1] = artwork[at + 2] = 0; }
         Require(SourceStyleCache.Analyze(artwork, width, height).Foreground is null,
             "Artwork crossing the crop border cannot become glyph evidence.");
         var locked = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto, "Tahoma", CaptionWeight.Normal,
-            "#FF000000", CaptionEffect.None), new[] { "Tahoma" });
+            "#FF000000", CaptionEffect.None), new[] { "Tahoma" }) with { AutoStyling = true };
         Require(CaptionStyles.FromSource(locked, light) == locked && locked.ForegroundExplicit && locked.WeightExplicit
             && locked.TypefaceExplicit && locked.EffectExplicit, "Normal/black/None/font remain explicit in Auto.");
-        var auto = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto), new[] { "Tahoma" });
+        var auto = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto), new[] { "Tahoma" }) with { AutoStyling = true };
+        var off = auto with { AutoStyling = false };
+        Require(CaptionStyles.FromSource(off, light) == off,
+            "Auto role must not copy source colours when the session disables auto-styling.");
+        Require(CaptionStyles.FromSource(auto with { Role = CaptionRole.Dialogue }, light).Foreground == Colors.White,
+            "The session styling switch, not the layout role, controls source colours.");
+        Require(CaptionStyles.ForHierarchy(off, CaptionHierarchy.Shout, new SourceStyleEvidence(FontCategory: ThaiTypefaceCategory.Heavy),
+            new[] { "Tahoma" }) == off, "Disabled auto-styling must not copy source hierarchy.");
         Require(auto != locked && CaptionStyles.FromSource(auto, light).Foreground == Colors.White,
             "Equal-looking treatment and explicit intent must have distinct cache identities.");
         var saved = new LocalWindowSettings("ja", "th", "", "", true, 6, CaptionRole: "Auto",

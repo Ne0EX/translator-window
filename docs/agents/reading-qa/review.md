@@ -171,8 +171,11 @@ Keep missing/duplicate/export coverage separate from the score average.
 ```
 
 Validate every `status: judge` entry has all six 0–10 scores before this command:
-the helper silently skips missing scores. It writes `scorecard.md`, including warm
-medians and a six-dimension mean. Specialist replay files are a different schema;
+the helper reports missing-score counts. It writes `scorecard.md`, with the first
+judged interval separate from subsequent judged timing medians and their sample
+counts. Cold/warm state requires a trace audit. The all-shown marker checks count
+equality, not translation correctness. The six-dimension mean includes scored views
+only. Specialist replay files are a different schema;
 do not pass them to this command or invent an automatic conversion between rubrics.
 If a live batch also has specialists, a designated reviewer supplies the explicit
 six-dimension judgments from their evidence.

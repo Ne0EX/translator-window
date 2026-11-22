@@ -27,16 +27,188 @@ def check_device_selection():
 
     cpu = Runtime()
     Session.get_inputs = lambda self: [types.SimpleNamespace(name="image")]
-    with tempfile.NamedTemporaryFile() as model, patch.object(worker, "ort", cpu), patch.dict(worker.os.environ, {}, clear=True):
+    with tempfile.NamedTemporaryFile() as model, patch.object(worker, "ort", cpu),             patch.dict(worker.os.environ, {"LOCAL_OCR_DETECTOR_DEVICE": "cpu"}, clear=True):
         worker.Detector(model.name)
     assert cpu.calls == [["CPUExecutionProvider"]], cpu.calls
+    auto = Runtime()
+    torch = types.SimpleNamespace(cuda=types.SimpleNamespace(is_available=lambda: True))
+    with tempfile.NamedTemporaryFile() as model, patch.object(worker, "ort", auto),             patch.dict(worker.os.environ, {}, clear=True), patch.dict(sys.modules, {"torch": torch}):
+        assert worker.Detector(model.name).device == "cuda"
+    assert auto.calls[0][0][0] == "CUDAExecutionProvider", auto.calls
+
+    # A CUDA run failure (for example out of memory) retries that graph on CPU and keeps the CPU session.
+    class Failing:
+        def get_providers(self): return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        def get_inputs(self): return [types.SimpleNamespace(name="image")]
+        def run(self, *args): raise RuntimeError("simulated CUDA OOM")
+    class Cpu(Failing):
+        def get_providers(self): return ["CPUExecutionProvider"]
+        def run(self, outputs, feed): return ["cpu"]
+    detector = worker.Detector.__new__(worker.Detector)
+    detector.line_session, detector.full_model_path, detector.options = Failing(), "full", None
+    with patch.object(worker.ort, "InferenceSession", lambda *args, **kwargs: Cpu()):
+        assert detector._run("line_session", ["seg"], None) == ["cpu"] and isinstance(detector.line_session, Cpu)
 
     cuda = Runtime(fail_cuda=True)
     with patch.dict(sys.modules, {"torch": types.SimpleNamespace(cuda=types.SimpleNamespace(is_available=lambda: True))}):
         session = worker.create_session(cuda, "model", None, "cuda")
     assert len(cuda.calls) == 2 and cuda.calls[1] == ["CPUExecutionProvider"], cuda.calls
     assert session.providers == ["CPUExecutionProvider"]
-    print("PASS: detector defaults to CPU and retries CPU after CUDA session creation fails.")
+    print("PASS: detector prefers CUDA, honours LOCAL_OCR_DETECTOR_DEVICE=cpu, and retries CPU after CUDA creation or run fails.")
+
+
+def check_wide_detection():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import cv2
+    import numpy as np
+    import worker
+
+    calls = []
+
+    def infer(_outputs, inputs):
+        canvas = inputs['image'][0].transpose(1, 2, 0)
+        marker = np.uint8((canvas[:, :, 0] > .8) & (canvas[:, :, 1] < .2))
+        _, _, stats, _ = cv2.connectedComponentsWithStats(marker)
+        # A simulated detector cannot see a text block smaller than nine model pixels.
+        boxes = [[x+w/2, y+h/2, w, h, .9, 1] for x, y, w, h, _ in stats[1:] if min(w, h) >= 9]
+        calls.append(len(boxes))
+        return [np.asarray(boxes, np.float32).reshape(1, -1, 6)]
+
+    detector = worker.Detector.__new__(worker.Detector)
+    detector.input_name = 'image'
+    detector.session = SimpleNamespace(run=infer)
+    image = np.full((2088, 3840, 3), 255, np.uint8)
+    expected = [(1600, 1100, 1000, 80), (2555, 613, 30, 56), (1910, 100, 30, 60),
+                (1970, 100, 30, 60), (2040, 300, 30, 60), (3810, 500, 30, 60)]
+    for x, y, width, height in expected:
+        image[y:y+height, x:x+width] = (0, 0, 255)
+    original = image.copy()
+    with patch.object(detector, 'refine_regions', side_effect=lambda _, regions, **kw: regions) as refine, \
+            patch.object(worker, 'outlined_regions', return_value=[]), \
+            patch.object(worker, 'narrow_container_regions', return_value=[]):
+        regions = detector.detect(image)
+        assert len(regions) == len(expected), regions
+        for box in expected:
+            matches = [region for region in regions if worker.overlap(box,
+                [region[key] for key in ('x', 'y', 'width', 'height')]) >= box[2]*box[3]*.8]
+            assert len(matches) == 1 and matches[0]['width']*matches[0]['height'] <= box[2]*box[3]*1.4, (box, matches)
+        assert len(calls) == 3 and calls[0] == 1 and refine.call_count == 1, calls
+        assert np.array_equal(image, original)
+        json.dumps(regions)
+        calls.clear()
+        detector.detect(image[:, :2048])
+        assert len(calls) == 1, 'Ordinary captures must keep one full-view detection pass.'
+        calls.clear()
+        detector.detect(np.pad(image, ((0, 0), (0, 256), (0, 0)), constant_values=255))
+        assert len(calls) == 3, 'A slightly wider image must not create near-duplicate edge strips.'
+        calls.clear()
+        try:
+            detector.detect(np.zeros((3, 50, 3), np.uint8))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('Invalid dimensions reached inference.')
+        assert calls == []
+        existing = dict(x=80, y=20, width=200, height=100, vertical=False)
+        partial = dict(x=250, y=30, width=40, height=60, vertical=True)
+        duplicate = dict(existing, x=82, width=198)
+        with patch.object(detector, '_detect_regions', side_effect=[[existing], [partial, duplicate], []]):
+            assert detector.detect(image) == [existing, dict(partial, stripOnly=True)], 'Partial overlap is not proof that a new text block was detected already.'
+        existing = dict(x=100, y=20, width=100, height=100, vertical=True)
+        lettering = np.full((160, 3000, 3), 255, np.uint8)
+        lettering[40:90, 165:175] = 0
+        for left in (140, 135, 125):  # 60%, 65% and 75% smaller-box overlap, identical lettering.
+            shifted = dict(existing, x=left)
+            with patch.object(detector, '_detect_regions', side_effect=[[existing], [shifted], []]):
+                assert detector.detect(lettering) == [existing], 'Padding differences must not duplicate lettering.'
+        shifted = dict(existing, x=140)
+        with patch.object(detector, '_detect_regions', side_effect=[[existing], [shifted], []]):
+            assert detector.detect(255-lettering) == [existing], 'Light lettering uses the same agreement test.'
+        lettering[40:90, 220:230] = 0
+        with patch.object(detector, '_detect_regions', side_effect=[[existing], [shifted], []]):
+            assert detector.detect(lettering) == [existing, dict(shifted, stripOnly=True)], 'A strip with new lettering must survive.'
+
+        full = dict(x=120, y=110, width=40, height=20, vertical=False)
+        toolbar = dict(x=3200, y=110, width=40, height=20, vertical=False)
+        balloon = dict(x=1500, y=700, width=32, height=56, vertical=True)
+        # A page-sized scope gets one pass over its columns (strip resolution) instead of frame + strips.
+        with patch.object(detector, '_detect_regions', side_effect=[[dict(balloon, x=balloon['x']-872)]]) as single:
+            scoped = detector.detect(image, reading_scope=[(1000, 300, 1600, 1600)])
+            assert scoped == [balloon] and single.call_count == 1, scoped
+            assert single.call_args[0][0].shape[1] == 2728 - 872, 'The pass must cover the padded scope columns only'
+        assert worker.scope_span([(1000, 300, 1600, 1600)], 3840, 2088) == (872, 2728)
+        assert worker.scope_span([(100, 0, 3000, 900)], 3840, 2088) is None, 'A wider scope keeps the strip passes'
+        with patch.object(detector, '_detect_regions', side_effect=[[full], [balloon], [dict(toolbar, x=toolbar['x']-1792)]]):
+            scoped = detector.detect(image, reading_scope=[(1000, 300, 1600, 1600), (2700, 300, 400, 400)])
+            assert scoped == [full, dict(balloon, stripOnly=True)], scoped
+        with patch.object(detector, '_detect_regions', side_effect=[[full], [balloon], [dict(toolbar, x=toolbar['x']-1792)]]):
+            assert detector.detect(image, chrome_bands=(180, 2088)) == [full, dict(balloon, stripOnly=True)]
+        assert not worker.outside_chrome((10, 180, 30, 20), (180, 2000), 2088)
+        assert not worker.outside_chrome((10, 1980, 30, 20), (180, 2000), 2088)
+        assert worker.outside_chrome((10, 181, 30, 20), (180, 2000), 2088)
+        assert worker.inside_scope((990, 500, 30, 30), [(1000, 300, 1600, 1600)])
+        assert not worker.inside_scope((979, 500, 30, 30), [(1000, 300, 1600, 1600)])
+        known = [dict(toolbar, text='toolbar', stripOnly=True), dict(full, text='full', stripOnly=False)]
+        retained, count = worker.reconcile_known_regions([], known, 3840, 2088, [(1000, 300, 1600, 1600)])
+        assert len(retained) == count == 1 and retained[0]['text'] == 'full', retained
+        retained, count = worker.reconcile_known_regions([], known, 3840, 2088)
+        assert len(retained) == count == 2, retained
+        retained, count = worker.reconcile_known_regions([], known, 3840, 2088, chrome_bands=(180, 2088))
+        assert len(retained) == count == 1 and retained[0]['text'] == 'full', retained
+        joined = [dict(x=1500, y=500, width=30, height=40, text='inside', stripOnly=True,
+                       passageId='joined', passageOrder=0, passageCount=2),
+                  dict(x=2700, y=500, width=30, height=40, text='outside', stripOnly=True,
+                       passageId='joined', passageOrder=1, passageCount=2)]
+        retained, count = worker.reconcile_known_regions([], joined, 3840, 2088, [(1000, 300, 1600, 1600)])
+        assert len(retained) == count == 2 and all(region['stripOnly'] for region in retained), retained
+        retained, count = worker.reconcile_known_regions([], joined, 3840, 2088, [])
+        assert retained == [] and count == 0, retained
+        detected_inside = {key: value for key, value in joined[0].items() if key != 'text'}
+        retained, count = worker.reconcile_known_regions([detected_inside], joined[1:], 3840, 2088, [(1000, 300, 1600, 1600)])
+        assert len(retained) == 2 and count == 1 and retained[1]['text'] == 'outside', retained
+        chart = [dict(x=1500, y=500, width=30, height=40, stripOnly=True),
+                 dict(x=2700, y=500, width=30, height=40, stripOnly=True),
+                 dict(x=2700, y=600, width=30, height=40)]
+        assert worker.keep_strip_regions(chart + joined, [(1000, 300, 1600, 1600)]) == [chart[0], chart[2], *joined]
+        assert worker.keep_strip_regions(chart + joined, []) == [chart[2]]
+        assert worker.keep_strip_regions([joined[1]], [(1000, 300, 1600, 1600)], [joined[0]]) == [joined[1]]
+        # Grouping may create an off-scope chart child after initial strip admission.
+        grouped = [dict(region, text=region.get('text', f'chart-{i}')) for i, region in enumerate(chart + joined)]
+        fake = SimpleNamespace(detect=lambda _image, **_options: [grouped[0]])
+        with patch.object(worker, 'split_chart_regions', return_value=grouped), \
+                patch.object(worker, 'visual_regions', side_effect=lambda _image, items: items), \
+                patch.object(worker, 'annotate_source_evidence', side_effect=lambda _image, items: items), \
+                patch.object(worker, 'classify_patch_need'):
+            result = worker.process_image(image, 'ja', None, fake, lambda: None,
+                                          reading_scope=[(1000, 300, 1600, 1600)])
+            assert [r['text'] for r in result['regions']] == ['chart-0', 'chart-2', 'inside', 'outside']
+        try:
+            worker.reconcile_known_regions([], [dict(full, text='bad', stripOnly='yes')], 3840, 2088, [])
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('Malformed strip provenance must be rejected.')
+        for invalid in ([[-1, 0, 10, 10]], [[0, 0, 0, 10]], [[0, 0, 10, True]],
+                        [[0, 0, 3841, 10]], [[0, 0, 10]], 'scope', [[0, 0, 1, 1]] * 4097):
+            try:
+                worker.protected_regions(invalid, 3840, 2088)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f'Malformed scope accepted: {invalid!r}')
+        assert worker.protected_regions([], 3840, 2088) == ()
+        assert worker.protected_regions([[1, 2, 3, 4], [5, 6, 7, 8]], 3840, 2088) == ((1, 2, 3, 4), (5, 6, 7, 8))
+    print('PASS: wide captures recover small text once, preserve full-context blocks and map overlapping strips without source changes.')
+    page = np.full((2088, 3840, 3), 255, np.uint8)
+    for x, y in ((1200, 400), (1500, 400), (1800, 900)):
+        page[y:y+120, x:x+40] = (0, 0, 255)
+    with patch.object(worker, 'outlined_regions', return_value=[]),             patch.object(worker, 'narrow_container_regions', return_value=[]):
+        calls.clear()
+        scoped = detector.detect(page, reading_scope=[(1000, 300, 1600, 1600)])
+        assert len(calls) == 1 and len(scoped) == 3, 'Refinement must reuse the scoped page pass, not rerun blocks.'
+        calls.clear()
+        assert detector.refine_regions(page, scoped) == scoped and len(calls) == 1, 'Unscoped refinement still runs.'
 
 
 def check_mapping_validation():
@@ -78,6 +250,7 @@ def check_mapping_validation():
 def check_progress_protocol():
     import numpy as np
     import worker
+    from unittest.mock import patch
 
     for request, expected in (({}, False), ({"progress": False}, False), ({"progress": True}, True)):
         assert worker.request_progress(request) is expected
@@ -94,7 +267,7 @@ def check_progress_protocol():
     known = [{"x": 1, "y": 4, "width": 4, "height": 8, "text": "cached"}]
 
     class FakeDetector:
-        def detect(self, _image):
+        def detect(self, _image, **_options):
             return [region.copy() for region in detected]
 
     class FakeRecognizer:
@@ -128,6 +301,19 @@ def check_progress_protocol():
     assert [(item["x"], item["y"], item["width"], item["height"])
             for item in final["regions"]] == [(item["x"], item["y"], item["width"], item["height"])
                                          for item in events[0]["detected"]]
+
+    def support_only(_image, _regions, candidates, _detector, used, *_args, **_kwargs):
+        for candidate in candidates:
+            candidate['styleSupport'] = {'png': 'support', 'scale': 1}
+            candidate['rotationDeg'] = 12.0
+        return used
+    support_events = []
+    with patch.object(worker, 'attach_ownership', side_effect=support_only):
+        worker.process_image(image, 'ja', None, FakeDetector(), lambda: FakeRecognizer(), True,
+                             support_events.append, ownership=True)
+    support_items = [item for event in support_events[1:] for item in event['recognized']]
+    assert support_items and all(item.get('vertical') is True and item.get('rotationDeg') == 12.0
+                                 and 'styleSupport' in item and 'ownership' not in item for item in support_items), support_items
 
     final_recognizer = FakeRecognizer()
     legacy_events = []
@@ -181,11 +367,20 @@ def check_passage_evidence():
         else: raise AssertionError('Invalid passage contract was accepted')
     native = {**complete, 'membershipEvidence': 'NativeParagraph', 'membershipConfidence': 'Confirmed'}
     assert worker.passage_metadata(native)['membershipEvidence'] == 'NativeParagraph', 'Native known-region metadata must roundtrip'
+    lettering = {**complete, 'membershipEvidence': 'SharedLettering', 'membershipConfidence': 'Confirmed'}
+    assert worker.passage_metadata(lettering)['membershipEvidence'] == 'SharedLettering', 'Measured title grouping must survive known-region reuse'
     shifted, _ = worker.reconcile_known_regions(
         [{"x": 20, "y": 20, "width": 30, "height": 40, "text": "new", "sourceEvidenceBounds": [20, 20, 30, 40]}],
         [{"x": 14, "y": 16, "width": 30, "height": 40, "text": "cached"}], 100, 100)
     assert shifted[0]['sourceEvidenceBounds'] == [14, 16, 36, 44], 'A known box inside its guard must stay inside its evidence'
     worker.validate_passages(shifted)
+    # After a scroll, a reused member must take this frame's passage id, or its fresh partner is orphaned.
+    fresh = [{"x": 20, "y": 20, "width": 30, "height": 40, "passageId": "joined:20:20", "passageOrder": 0, "passageCount": 2},
+             {"x": 20, "y": 70, "width": 30, "height": 20, "passageId": "joined:20:20", "passageOrder": 1, "passageCount": 2}]
+    scrolled, _ = worker.reconcile_known_regions(fresh, [{"x": 18, "y": 18, "width": 32, "height": 42, "text": "cached",
+        "passageId": "joined:20:420", "passageOrder": 0, "passageCount": 2}], 100, 100)
+    assert {region['passageId'] for region in scrolled} == {"joined:20:20"}, 'Reused passage member kept a stale id'
+    worker.validate_passages(scrolled)
     try: worker.passage_metadata({**complete, 'sourceEvidenceBounds': [10, 10, 10, 10]})
     except ValueError: pass
     else: raise AssertionError('Support bounds excluding lettering were accepted')
@@ -253,6 +448,325 @@ def check_line_parts():
     image[66:82] = 255
     assert len(worker.recognition_parts(image, region)) == 1
     print("PASS: a wide block's lines of different sizes are recognized one line at a time.")
+
+
+def check_page_candidate_lines():
+    import numpy as np
+    import worker
+
+    image = np.full((220, 400, 3), 255, np.uint8)
+    image[30:55, 20:300] = 0
+    image[85:101, 20:160] = 0
+    image[146:166, 20:340] = 0
+    regions = [dict(x=10, y=10, width=370, height=180, text='canonical text'),
+               dict(x=20, y=195, width=100, height=20, text='separate'),
+               dict(x=150, y=195, width=100, height=20, text='x')]
+    original = [region.copy() for region in regions]
+    calls = []
+
+    class Recognizer:
+        def recognize(self, crops):
+            calls.append(len(crops))
+            return ['title']
+
+    assert len(worker.recognition_parts(image, regions[0])) == 1
+    candidates = worker.page_candidate_texts(image, regions, Recognizer())
+    assert candidates == {0: ['title']}, candidates
+    assert calls == [1] and regions == original
+    print('PASS: independent page-line candidates retain canonical text and source region indices.')
+
+
+def check_title_accent_lines():
+    import cv2
+    import numpy as np
+    import worker
+
+    title = 'まだ君を見上げてる'
+    image = np.full((120, 160, 3), 255, np.uint8)
+    for top in (12, 72):
+        for left in (15, 45, 75, 105):
+            cv2.rectangle(image, (left, top), (left+8, top+30), (0, 0, 0), -1)
+    region = dict(x=0, y=0, width=160, height=120, vertical=False)
+
+    class Recognizer:
+        def __init__(self, reads, mode='good'):
+            self.reads, self.mode, self.row = reads, mode, 0
+        def recognize(self, crops):
+            assert len(crops) == len(self.reads)
+            return self.reads
+        def score_candidates(self, crop, options):
+            expected = ['まだ君を', '見上げてる'][self.row]
+            self.row += 1
+            if self.mode == 'invalid': return [None] * len(options)
+            if self.mode == 'ambiguous': return [-1.] * len(options)
+            return [-1. if option == expected else -2. for option in options]
+
+    lines = worker.title_accent_lines(image, region, title, Recognizer(['まだ君を', '見上げてる']))
+    assert [line['text'] for line in lines] == ['まだ君を', '見上げてる'], lines
+    assert lines[0]['bounds'][1] < 12 < 42 < sum((lines[0]['bounds'][1], lines[0]['bounds'][3]))
+    assert lines[1]['bounds'][1] < 72 < 102 < sum((lines[1]['bounds'][1], lines[1]['bounds'][3]))
+    noisy = ['まだ、と', '見つけてる']
+    measured = worker.title_accent_lines(image, region, title, Recognizer(noisy))
+    assert [line['text'] for line in measured] == ['まだ君を', '見上げてる'], measured
+    for mode in ('ambiguous', 'invalid'):
+        assert worker.title_accent_lines(image, region, title, Recognizer(noisy, mode)) is None
+    for reads in (['違う文章', '別の文章'], ['見上げてる', 'まだ君を']):
+        assert worker.title_accent_lines(image, region, title, Recognizer(reads)) is None
+    assert worker.title_accent_lines(np.full_like(image, 255), region, title, Recognizer([])) is None
+    assert worker.title_order_margin('abcd', 'aaaa') <= 0
+    assert worker.title_order_margin('abc', 'abcdef') == 0
+
+    # Synthetic rows cover both axes, either polarity and more than the former two-line special case.
+    alphabet = 'あいうえおかきくけこさしすせそた'
+    for count in (1, 2, 3, 4):
+        reads = [alphabet[n*len(alphabet)//count:(n+1)*len(alphabet)//count] for n in range(count)]
+        page = np.full((count*60, 160, 3), 255, np.uint8)
+        for row in range(count):
+            for left in (15, 45, 75, 105):
+                cv2.rectangle(page, (left, row*60+12), (left+8, row*60+42), (0, 0, 0), -1)
+        for vertical in (False, True):
+            source = cv2.rotate(page, cv2.ROTATE_90_CLOCKWISE) if vertical else page
+            # Right-to-left columns preserve the original top-to-bottom row order.
+            for source in (source, 255-source):
+                h, w = source.shape[:2]
+                r = dict(x=0, y=0, width=w, height=h, vertical=vertical)
+                found = worker.title_accent_lines(source, r, ''.join(reads), Recognizer(reads))
+                assert found is not None and [line['text'] for line in found] == reads, (count, vertical, found)
+                assert all(line['vertical'] == vertical for line in found)
+                starts = [line['bounds'][0 if vertical else 1] for line in found]
+                assert starts == sorted(starts, reverse=vertical), starts
+    # Thin bridges and heavy horizontal strokes form one glyph, not independent title rows.
+    for count in (1, 2, 3, 4):
+        page = np.full((count*70, 180, 3), 255, np.uint8)
+        for row in range(count):
+            top = row*70+10
+            for left in (15, 50, 85, 120):
+                page[top:top+41, left+4:left+6] = 0
+                for dy in (0, 12, 24, 36):
+                    page[top+dy:top+dy+5, left:left+24] = 0
+            # A tiny subtitle between large lines must not become another title line.
+            if row < count-1:
+                for left in range(20, 150, 5):
+                    page[top+50:top+53, left:left+2] = 0
+        for vertical in (False, True):
+            source = cv2.rotate(page, cv2.ROTATE_90_CLOCKWISE) if vertical else page
+            for source in (source, 255-source):
+                h, w = source.shape[:2]
+                r = dict(x=0, y=0, width=w, height=h, vertical=vertical)
+                parts = worker.title_line_parts(source, r)
+                assert len(parts) == count, (count, vertical, [box for _, box in parts])
+                for _, box in parts:
+                    assert box[2 if vertical else 3] >= 41, box
+    print('PASS: title lines support both axes/polarities; tied boundaries require finite, unique model evidence.')
+
+
+def check_title_progress():
+    import numpy as np
+    import threading
+    import worker
+    from unittest.mock import patch
+
+    image = np.full((120, 1200, 3), 255, dtype=np.uint8)
+    source = ['普通の長い文章です' * 4, 'ドン', '大きな本文', '第一の題名', '第二の題名'] + ['本文です'] * 6
+    regions = [dict(x=10 + i*100, y=10, width=80 if i < 5 else 20,
+                    height=80 if i < 5 else 20, membershipEvidence='IndependentDetection',
+                    containerCompleteness='Unknown') for i in range(len(source))]
+    events = []
+    stop = threading.Event()
+    cancel_first = False
+
+    class Detector:
+        def detect(self, *_args, **_kwargs): return [r.copy() for r in regions]
+    class Recognizer:
+        def recognize(self, crops):
+            indices = [int(crop[0, 0, 0]) for crop in crops]
+            events.append(('read', indices))
+            return [source[i] for i in indices]
+        def score_candidates(self, *_args): raise AssertionError('Verifier is mocked')
+
+    def parts(_image, region):
+        index = (region['x'] - 10) // 100
+        crop = np.full((20, 20, 3), index, dtype=np.uint8)
+        return [(crop, None)] * (2 if index == 2 else 1)
+    def candidates(_image, current, _recognizer):
+        assert all(r.get('text') for r in current), 'Title candidates require the complete page context'
+        events.append(('candidates', None))
+        return {10: ['本当の題名']}
+    def verify(_image, index, _regions, candidates, _crops, _recognizer, _context):
+        assert index in (3, 4), 'An impossible title candidate must not enter verification'
+        assert candidates == {10: ['本当の題名']}
+        if index == 4:
+            assert any(kind == 'emit' and item['index'] == 3 for kind, item in events), \
+                'Each verified title must publish before the next title is verified'
+        events.append(('verify', index))
+        return {'from': source[index], 'to': '本当の題名', 'source': 'page:10'}, -.25
+    def emit(event):
+        for item in event.get('recognized', []):
+            events.append(('emit', json.loads(json.dumps(item))))
+            if cancel_first and item['index'] == 3: stop.set()
+
+    with patch.object(worker, 'split_chart_regions', side_effect=lambda _image, items: items), \
+            patch.object(worker, 'visual_regions', side_effect=lambda _image, items: items), \
+            patch.object(worker, 'annotate_source_evidence', side_effect=lambda _image, items: items), \
+            patch.object(worker, 'classify_patch_need'), \
+            patch.object(worker, 'recognition_parts', side_effect=parts), \
+            patch.object(worker, 'prepare_recognition_images', side_effect=lambda crops: crops), \
+            patch.object(worker, 'page_candidate_texts', side_effect=candidates), \
+            patch.object(worker, 'verify_page_title', side_effect=verify), \
+            patch.object(worker, 'title_accent_lines', return_value=None):
+        final = worker.process_image(image, 'ja', None, Detector(), Recognizer, True, emit, stop=stop)
+        second_read = [i for i, event in enumerate(events) if event[0] == 'read'][1]
+        early = {item['index'] for kind, item in events[:second_read] if kind == 'emit'}
+        assert {0, 1, 2} <= early, 'Long, short and multi-crop text must publish in its original OCR chunk'
+        emitted = [item for kind, item in events if kind == 'emit']
+        assert sorted(item['index'] for item in emitted) == list(range(len(regions))), emitted
+        assert [item['index'] for item in emitted[-2:]] == [3, 4]
+        for item in emitted:
+            assert item['text'] == final['regions'][item['index']]['text']
+            if item['index'] in (3, 4):
+                assert item['titleSubstitution'] == final['regions'][item['index']]['titleSubstitution']
+                assert item['recognitionScore'] == -.25
+        events.clear()
+        cancel_first = True
+        try:
+            worker.process_image(image, 'ja', None, Detector(), Recognizer, True, emit, stop=stop)
+            assert False, 'Cancellation after the first title must stop later verification'
+        except worker.Cancelled:
+            assert [item for kind, item in events if kind == 'verify'] == [3]
+            assert not any(kind == 'emit' and item['index'] == 4 for kind, item in events)
+    print('PASS: ordinary text streams early; titles publish individually with final metadata and cancellation.')
+
+
+def check_title_verification():
+    import numpy as np
+    import worker
+    from unittest.mock import patch
+
+    beam, title = 'とてはまったま見', 'まだ君を見上げてる'
+    image = np.full((300, 400, 3), 255, dtype=np.uint8)
+    regions = [dict(x=10, y=10, width=80, height=80),
+               dict(x=120, y=10, width=40, height=20),
+               dict(x=180, y=10, width=40, height=20),
+               dict(x=240, y=10, width=40, height=20)]
+    known = [{**regions[2], 'text': '既知の文字'}]
+    line_parts = [(image[:20, :80], [0, 0, 80, 20]), (image[:20, :80], [0, 40, 80, 20])]
+
+    class Recognizer:
+        def __init__(self, reads=None): self.reads = reads or ['まだ君を', '見上げてる']
+        def recognize(self, crops): return self.reads
+        def score_candidates(self, crop, texts): return [-1.2 if text == title else -0.84 for text in texts]
+
+    # A one-line logo needs consistent split reads on either writing axis.
+    for vertical in (False, True):
+        region = dict(regions[0], vertical=vertical)
+        assert not worker.unstable_recovered_title(image, region, title, Recognizer([title[:5], title[4:]]))
+        assert worker.unstable_recovered_title(image, region, title, Recognizer(['wrong', 'reads']))
+        assert worker.unstable_recovered_title(image, region, title, Recognizer([title]))
+
+    source = [dict(regions[0], text=beam), regions[1], regions[2]]
+    crop = [object()]
+    with patch.object(worker, 'title_line_parts', return_value=line_parts):
+        verified, score = worker.verify_page_title(image, 0, source, {1: [title]}, crop, Recognizer())
+        assert verified['from'] == beam and verified['to'] == title
+        assert score == -.84 and verified['source'] == 'page:1'
+        assert worker.verify_page_title(image, 0, source, {}, crop, Recognizer(), [title])[0]['source'] == 'context'
+        for bad in ('あ', 'あい', 'あいう', '!?'):
+            assert worker.verify_page_title(image, 0, [dict(source[0], text=bad), *source[1:]],
+                                            {1: [title]}, crop, Recognizer()) == (None, None)
+        assert worker.verify_page_title(image, 0, source, {1: [title]}, crop*2, Recognizer()) == (None, None)
+        assert worker.verify_page_title(image, 0, source, {0: [title]}, crop, Recognizer()) == (None, None)
+        assert worker.verify_page_title(image, 0, source, {1: ['2026年04月12日', 'COMIC DAYS']}, crop, Recognizer()) == (None, None)
+        for reads in (['違う文章', '別の文章'], ['見上げてる', 'まだ君を']):
+            assert worker.verify_page_title(image, 0, source, {1: [title]}, crop, Recognizer(reads)) == (None, None)
+        # A chapter suffix is a different string, even when every logo character aligns.
+        assert worker.verify_page_title(image, 0, source, {1: [title + '第3話']}, crop, Recognizer()) == (None, None)
+        # A correct beam cannot be displaced by a nearby, almost identical misread heading.
+        confident = [dict(source[0], text=title), *source[1:]]
+        assert worker.verify_page_title(image, 0, confident, {1: ['まだ君を見下げてる']}, crop,
+                                        Recognizer()) == (None, None)
+        assert worker.verify_page_title(image, 0, source, {1: ['まだ君を見下げてる'], 2: [title]}, crop,
+                                        Recognizer())[0]['to'] == title
+        assert not worker.title_read_support('あいうえ', 'あいかき')
+        assert not worker.title_read_support(title, title + '第3話')
+        # Four OCR substitutions may leave an ordered majority of each nine-letter read.
+        aligned, corrected = '春夏秋山川森月星空', '春夏秋海島湖月星虹'
+        assert worker.title_aligned_length(aligned, corrected) == 5
+        assert worker.title_read_support(aligned, corrected)
+        assert worker.verify_page_title(image, 0, source, {1: [corrected]}, crop,
+                                        Recognizer([aligned[:4], aligned[4:]]))[0]['to'] == corrected
+        assert not worker.title_read_support('春夏火山川森月星空', corrected)
+        assert not worker.title_read_support(aligned, corrected + '第3話')
+
+        with patch.object(Recognizer, 'score_candidates', return_value=[float('nan'), -.84]):
+            assert worker.verify_page_title(image, 0, source, {1: [title]}, crop, Recognizer()) == (None, None)
+
+        class BatchRecognizer(Recognizer):
+            def recognize(self, crops):
+                return [beam, title, '本文です'] if len(crops) == 3 else super().recognize(crops)
+        class Detector:
+            def detect(self, *_args, **_kwargs): return [r.copy() for r in regions]
+        events = []
+        original_parts = worker.recognition_parts
+        def parts(page, region):
+            return [(page[10:30, 10:90], (10, 10, 80, 20))] if region['x'] == 10 else original_parts(page, region)
+        with patch.object(worker, 'split_chart_regions', side_effect=lambda _image, items: items), \
+                patch.object(worker, 'visual_regions', side_effect=lambda _image, items: items), \
+                patch.object(worker, 'recognition_parts', side_effect=parts), \
+                patch.object(worker, 'page_candidate_texts', return_value={1: [title]}):
+            detector = Detector()
+            final = worker.process_image(image, 'ja', known, detector, BatchRecognizer, True,
+                                         lambda event: events.append(json.loads(json.dumps(event))))
+            def forbidden(): raise AssertionError('Verified title was re-OCRed')
+            repeated = worker.process_image(image, 'ja', final['regions'], detector, forbidden)
+            assert repeated['reused'] == len(regions) and repeated['regions'][0]['text'] == title
+            # Both crop pixels and candidate context must invalidate trusted substitutions.
+            for changed_image, context in ((image, ['別の題名よ']), (image.copy(), [])):
+                if changed_image is not image:
+                    changed_image[12, 12] = 0
+                try:
+                    worker.process_image(changed_image, 'ja', final['regions'], detector, forbidden,
+                                         title_candidates=context)
+                    assert False, 'Changed title evidence reused a verified substitution'
+                except AssertionError as error:
+                    assert str(error) == 'Verified title was re-OCRed', error
+    chunks = [item for event in events[1:] for item in event['recognized']]
+    assert chunks[-1]['text'] == final['regions'][0]['text'] == title, chunks
+    assert chunks[-1]['titleSubstitution'] == verified
+    assert chunks[-1]['accentLines'] == [{'text': title, 'bounds': [0, 0, 80, 20], 'vertical': False}]
+    assert final['regions'][2]['text'] == '既知の文字' and final['reused'] == 1
+    original = {**regions[0], 'text': title, 'titleSubstitution': verified,
+                'recognitionScore': -.84, 'accentLines': chunks[-1]['accentLines']}
+    reused, count = worker.reconcile_known_regions([regions[0]], [original], 400, 300)
+    assert count == 0 and 'text' not in reused[0]  # A prior heuristic substitution must be independently re-read.
+    plain = {key: value for key, value in original.items() if key != 'titleSubstitution'}
+    reused, count = worker.reconcile_known_regions([regions[0]], [plain], 400, 300)
+    assert count == 1 and reused[0]['accentLines'] == original['accentLines']
+    reused, count = worker.reconcile_known_regions([regions[0]], [{**plain, 'titleUnreadable': True}], 400, 300)
+    assert count == 0 and 'titleUnreadable' not in reused[0]
+    for bad in [[{'text': title, 'bounds': [79, 0, 2, 20], 'vertical': False}],
+                [{'text': '別', 'bounds': [0, 0, 80, 20], 'vertical': False}]]:
+        try:
+            worker.accent_lines({**original, 'accentLines': bad})
+            assert False, 'invalid accent evidence was accepted'
+        except ValueError: pass
+        try:
+            worker.reconcile_known_regions([regions[0]], [{**original, 'accentLines': bad}], 400, 300)
+            assert False, 'discarded title cache still requires metadata validation'
+        except ValueError: pass
+    # Failed title verification, including short SFX, remains ordinary recognized text.
+    for text in (beam, 'ドン', '怖いよ！'):
+        class DisplayRecognizer(Recognizer):
+            def recognize(self, crops): return [text, '本文です', '別の本文'][:len(crops)]
+        small = [regions[0], dict(x=120, y=10, width=10, height=10), dict(x=180, y=10, width=10, height=10)]
+        with patch.object(worker, 'split_chart_regions', side_effect=lambda _image, items: items), \
+                patch.object(worker, 'visual_regions', side_effect=lambda _image, items: items), \
+                patch.object(worker, 'page_candidate_texts', return_value={}):
+            result = worker.process_image(image, 'ja', None,
+                type('Detector', (), {'detect': lambda self, *_args, **_kwargs: [r.copy() for r in small]})(),
+                DisplayRecognizer)
+        assert result['regions'][0]['text'] == text and not result['regions'][0].get('titleUnreadable', False), result
+    check_title_progress()
+    print('PASS: independent title reads/order margin, short-beam floor, bounded candidates, progress/reuse and no SFX keep.')
 
 
 def check_joined_crops():
@@ -336,6 +850,112 @@ def check_long_column_glyph_gap():
     print("PASS: a long column keeps one crop and independent membership across a glyph-internal gap; a real separator still splits.")
 
 
+def without_source_evidence(regions):
+    import worker
+    for region in regions:
+        worker.passage_metadata(region)
+    return [{key: value for key, value in region.items() if key != 'sourceEvidenceBounds'} for region in regions]
+
+
+def check_independent_evidence():
+    import cv2
+    import numpy as np
+    import worker
+
+    image = np.full((300, 240, 3), 100, np.uint8)
+    cv2.rectangle(image, (80, 80), (180, 299), (0, 0, 0), -1)
+    image[83:280, 83:178] = 255
+    image[280:] = 0  # Fixed chrome closes the visible part of a cropped balloon.
+    region = dict(x=110, y=220, width=20, height=40)
+    image[225:233, 115:122] = 0
+    image[245:253, 115:122] = 0
+    original = image.copy()
+    observed = worker.visual_regions(image, [region])
+    assert without_source_evidence(observed) == [region], observed
+    x, y, width, height = observed[0]['sourceEvidenceBounds']
+    assert y < region['y'] and y+height == 280 > region['y']+region['height'], observed
+    assert np.array_equal(image, original)
+
+    unqualified = np.full_like(image, 100)
+    edge_region = dict(x=100, y=245, width=30, height=35)
+    observed = worker.visual_regions(unqualified, [edge_region])
+    assert without_source_evidence(observed) == [edge_region], observed
+    x, y, width, height = observed[0]['sourceEvidenceBounds']
+    assert x < edge_region['x'] and y < edge_region['y'] and y+height == image.shape[0], observed
+
+    large = np.full((1600, 2000, 3), 100, np.uint8)
+    folded = dict(x=400, y=400, width=1040, height=600, foldColumn=True)
+    observed = worker.visual_regions(large, [folded])
+    assert without_source_evidence(observed) == [folded]
+    qualified = worker.annotate_source_evidence(large, observed)
+    x, y, width, height = qualified[0]['sourceEvidenceBounds']
+    assert (width+16)*(height+16) <= 2_000_000, qualified
+    print('PASS: independent regions retain cropped-container support and unqualified context within the padded restore-proof budget.')
+
+
+def check_missing_lobe_lettering():
+    import cv2
+    import numpy as np
+    import worker
+
+    image = np.full((480, 440, 3), 100, np.uint8)
+    for cy in (140, 330):
+        cv2.ellipse(image, (220, cy), (65, 100), 0, 0, 360, (0, 0, 0), -1)
+        cv2.ellipse(image, (220, cy), (62, 97), 0, 0, 360, (255, 255, 255), -1)
+    image[230:240, 206:234] = 255
+    for top in range(285, 360, 25):
+        image[top:top+13, 205:216] = 0
+        image[top:top+13, 225:236] = 0
+    region = dict(x=195, y=280, width=50, height=90)
+    empty = image.copy()
+    for top in range(95, 132, 7):
+        image[top:top+3, 225:228] = 0
+    original = image.copy()
+    blocks = worker.visual_regions(image, [region])
+    assert len(blocks) == 2 and all(block.get('membershipConfidence') == 'Confirmed' for block in blocks), blocks
+    assert all(block.get('containerCompleteness') == 'Complete' for block in blocks)
+    assert blocks[0]['y'] <= 95 and blocks[0]['y']+blocks[0]['height'] >= 133, blocks
+    assert blocks[1]['y'] >= 280 and [block['passageOrder'] for block in blocks] == [0, 1]
+    assert np.array_equal(image, original), 'Recovering missed lettering must not change source pixels.'
+
+    outside = empty.copy()
+    outside[95:133, 60:63] = 0
+    lone = empty.copy()
+    lone[95:98, 225:228] = 0
+    attached = image.copy()
+    attached[40:134, 225:228] = 0
+    sweat = empty.copy()
+    for top in (90, 107, 124):
+        cv2.ellipse(sweat, (225, top+4), (4, 5), 0, 0, 180, (0, 0, 0), 1)
+        sweat[top:top+5, 221] = 0
+        sweat[top:top+5, 229] = 0
+    opened = image.copy()
+    opened[:95, 215:225] = 255
+    tone = empty.copy()
+    for top in range(95, 132, 7):
+        for left in (211, 218, 225):
+            tone[top:top+3, left:left+3] = 0
+    hearts = empty.copy()
+    drops = empty.copy()
+    large_marks = empty.copy()
+    for top in (80, 104, 128):
+        cv2.circle(hearts, (223, top+2), 2, (0, 0, 0), -1)
+        cv2.circle(hearts, (227, top+2), 2, (0, 0, 0), -1)
+        cv2.fillPoly(hearts, [np.array([[221, top+3], [229, top+3], [225, top+9]])], (0, 0, 0))
+        cv2.fillPoly(drops, [np.array([[225, top], [221, top+8], [225, top+11], [229, top+8]])], (0, 0, 0))
+        large_marks[top:top+17, 216:233] = 0
+    for control in (outside, lone, attached, sweat, opened, tone, hearts, drops, large_marks):
+        assert len(worker.visual_regions(control, [region])) == 1, 'Unqualified marks must not create a lobe.'
+    irregular = empty.copy()
+    for top in (80, 87, 100, 107):
+        irregular[top:top+3, 225:228] = 0
+    assert len(worker.visual_regions(irregular, [region])) == 1, 'Scattered dots are not punctuation.'
+    known = dict(x=225, y=95, width=3, height=38)
+    independent = worker.visual_regions(image, [region, known])
+    assert len(independent) == 2 and not any('passageId' in block for block in independent), independent
+    print('PASS: missed lettering is recovered only across a verified closed lobe neck; unclaimed marks stay independent.')
+
+
 def check_visual_blocks():
     from types import SimpleNamespace
     import cv2
@@ -369,7 +989,7 @@ def check_visual_blocks():
         separate = worker.visual_regions(disconnected, [region])
         assert len(separate) == count and not any('passageId' in block for block in separate), separate
         folded = dict(region, foldColumn=True)
-        assert worker.visual_regions(image, [folded]) == [folded]
+        assert without_source_evidence(worker.visual_regions(image, [folded])) == [folded]
         # A narration box can have the same recognition gaps without a lobe neck.
         box = np.full_like(image, 100)
         box[40:region['y']+region['height']+50, 155:286] = 0
@@ -377,7 +997,7 @@ def check_visual_blocks():
         for block in blocks:
             top, stop = block['y'], block['y']+block['height']
             box[top:stop, 195:245] = original[top:stop, 195:245]
-        assert worker.visual_regions(box, [region]) == [region]
+        assert without_source_evidence(worker.visual_regions(box, [region])) == [region]
         horizontal = cv2.rotate(original, cv2.ROTATE_90_CLOCKWISE)
         horizontal_region = dict(x=original.shape[0]-region['y']-region['height'], y=region['x'],
                                  width=region['height'], height=region['width'])
@@ -434,14 +1054,14 @@ def check_visual_blocks():
     assert np.array_equal(enlarged[600:1860, 600:2100], cv2.resize(original, (1500, 1260), interpolation=cv2.INTER_NEAREST))
     bridged = original.copy()
     cv2.line(bridged, (250, 185), (285, 150), (0, 0, 0), 3)
-    assert worker.visual_regions(bridged, [region]) == [region], 'Never cut lettering across a neck.'
+    assert without_source_evidence(worker.visual_regions(bridged, [region])) == [region], 'Never cut lettering across a neck.'
     narration = np.full_like(original, 100)
     narration[40:335, 100:345] = 0
     narration[43:332, 103:342] = 255
     narration[80:270, 145:325] = original[80:270, 145:325]
     # Copy only the lettering into a convex narration box, not the former bubble borders.
     narration[80:270, 145:325][silhouette[80:270, 145:325] == 0] = 255
-    assert worker.visual_regions(narration, [region]) == [region]
+    assert without_source_evidence(worker.visual_regions(narration, [region])) == [region]
     tailed = silhouette.copy()
     cv2.fillPoly(tailed, [np.array([(135, 170), (65, 150), (120, 200)], np.int32)], 255)
     tailed_image = np.full_like(original, 100)
@@ -459,7 +1079,7 @@ def check_visual_blocks():
             (285, 85*stretch, 29, 45*stretch), (150, 205*stretch, 69, 45*stretch)]
         assert np.array_equal(image, saved)
         cv2.line(image, (250, 185*stretch), (285, 150*stretch), (0, 0, 0), 3)
-        assert worker.visual_regions(image, [bounds]) == [bounds], 'A tail must not supply a false neck through lettering.'
+        assert without_source_evidence(worker.visual_regions(image, [bounds])) == [bounds], 'A tail must not supply a false neck through lettering.'
     single = np.zeros_like(silhouette)
     cv2.ellipse(single, (220, 185), (130, 160), 0, 0, 360, 255, -1)
     cv2.fillPoly(single, [np.array([(115, 170), (65, 150), (105, 210)], np.int32)], 255)
@@ -468,7 +1088,7 @@ def check_visual_blocks():
     image[cv2.erode(single, np.ones((5, 5), np.uint8)) != 0] = 255
     for left, top in [(285, 85), (305, 85), (150, 205), (180, 205), (210, 205)]:
         image[top:top+45, left:left+9] = 0
-    assert worker.visual_regions(image, [region]) == [region], 'A tail alone is not a lobe neck.'
+    assert without_source_evidence(worker.visual_regions(image, [region])) == [region], 'A tail alone is not a lobe neck.'
     cloud = np.zeros_like(silhouette)
     cv2.ellipse(cloud, (220, 185), (120, 150), 0, 0, 360, 255, -1)
     for angle in range(0, 360, 30):
@@ -478,7 +1098,7 @@ def check_visual_blocks():
     image[cv2.erode(cloud, np.ones((5, 5), np.uint8)) != 0] = 255
     for left, top in [(285, 85), (305, 85), (150, 205), (180, 205), (210, 205)]:
         image[top:top+45, left:left+9] = 0
-    assert worker.visual_regions(image, [region]) == [region], 'Offset columns of one scalloped thought cloud are not lobes.'
+    assert without_source_evidence(worker.visual_regions(image, [region])) == [region], 'Offset columns of one scalloped thought cloud are not lobes.'
     shallow = np.zeros_like(silhouette)
     for center in (175, 285):
         cv2.ellipse(shallow, (center, 200), (80, 120), 0, 0, 360, 255, -1)
@@ -529,9 +1149,47 @@ def check_visual_blocks():
         'A narrow box stacked on a wider one steps at its edge: two blocks, not a taper.'
     from unittest.mock import patch
     with patch.object(worker.cv2, 'convexityDefects', side_effect=cv2.error('non-monotonic hull')):
-        assert worker.visual_regions(original, [region]) == [region], 'Invalid contours must preserve the unsplit source region.'
+        assert without_source_evidence(worker.visual_regions(original, [region])) == [region], 'Invalid contours must preserve the unsplit source region.'
     assert np.array_equal(diagonal, original)
     print('PASS: vertical, right-to-left and offset two/three-lobe chains keep ordered visual blocks; independent bubbles, narration and folded crops stay distinct.')
+
+
+def check_visual_neck_regressions():
+    import cv2
+    import numpy as np
+    import worker
+
+    narrow = np.zeros((500, 400), np.uint8)
+    cv2.ellipse(narrow, (250, 140), (100, 100), 0, 0, 360, 255, -1)
+    cv2.ellipse(narrow, (130, 340), (90, 100), 0, 0, 360, 255, -1)
+    cv2.line(narrow, (215, 205), (170, 280), 255, 12)
+    tailed = np.zeros((500, 320), np.uint8)
+    cv2.fillPoly(tailed, [np.array([(40, 20), (220, 20), (220, 240), (140, 240), (150, 300),
+        (120, 350), (260, 410), (125, 375), (100, 450), (20, 420), (20, 210), (40, 200), (20, 160)], np.int32)], 255)
+    for silhouette, seed, glyphs, expected in (
+        (narrow, dict(x=115, y=85, width=155, height=310), [(250, 90, 15, 90), (120, 310, 15, 80)],
+         [(250, 90, 15, 90), (120, 310, 15, 80)]),
+        (tailed, dict(x=55, y=55, width=115, height=300),
+         [(left, top, 12, 15) for left in (90, 120, 150) for top in (60, 85, 110, 135)]
+         + [(left, top, 12, 15) for left in (60, 80, 100) for top in (260, 285, 310, 335)],
+         [(90, 60, 72, 90), (60, 260, 52, 90)])):
+        image = np.full((*silhouette.shape, 3), 100, np.uint8)
+        image[silhouette != 0] = 0
+        image[cv2.erode(silhouette, np.ones((5, 5), np.uint8)) != 0] = 255
+        for x, y, width, height in glyphs:
+            image[y:y+height, x:x+width] = 0
+        for scale in (1, 2):
+            source = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_NEAREST)
+            original = source.copy()
+            blocks = worker.visual_regions(source, [{key: value*scale for key, value in seed.items()}])
+            assert [tuple(block[key] for key in ('x', 'y', 'width', 'height')) for block in blocks] == [
+                tuple(value*scale for value in box) for box in expected], blocks
+            assert len({block['passageId'] for block in blocks}) == 1
+            assert [block['passageOrder'] for block in blocks] == [0, 1]
+            assert all(block['passageCount'] == 2 and block['membershipConfidence'] == 'Confirmed'
+                       and block['containerCompleteness'] == 'Complete' for block in blocks)
+            assert np.array_equal(source, original)
+    print('PASS: narrow observed necks and qualified paragraphs behind a tail keep ordered source blocks at two scales.')
 
 
 def membership_source_cases():
@@ -757,7 +1415,7 @@ def check_angled_crop():
         [[[240, 512, 100, 400, .9, 1]]], np.float32)])
     with patch.object(detector, 'refine_regions', side_effect=RuntimeError('simulated recovery failure')):
         assert len(detector.detect(image)) == 1
-    with patch.object(detector, 'refine_regions', side_effect=lambda _image, regions: regions + [dict(x=0, y=0, width=1, height=1)]), \
+    with patch.object(detector, 'refine_regions', side_effect=lambda _image, regions, **kw: regions + [dict(x=0, y=0, width=1, height=1)]), \
             patch.object(worker, 'outlined_regions', side_effect=RuntimeError('simulated outline failure')):
         assert len(detector.detect(image)) == 2
     print('PASS: tilted vertical corners, unsupported end stroke and source pixels survive rectification; upright lines remain unchanged.')
@@ -818,27 +1476,27 @@ def check_visual_paragraphs():
     assert len(ruby_blocks) == 2 and ruby_blocks[1]['x']+ruby_blocks[1]['width'] == 163, ruby_blocks
     for top in range(100, 250, 28):
         ruby[top:top+20, 220:300] = 255
-    assert worker.visual_regions(ruby, [region]) == [region], 'Ruby beside one body group is not a paragraph.'
+    assert without_source_evidence(worker.visual_regions(ruby, [region])) == [region], 'Ruby beside one body group is not a paragraph.'
 
     bridged = original.copy()
     bridged[170:173, 140:230] = 0
-    assert worker.visual_regions(bridged, [region]) == [region], 'A paragraph separator cannot cross lettering.'
+    assert without_source_evidence(worker.visual_regions(bridged, [region])) == [region], 'A paragraph separator cannot cross lettering.'
     even = balloon(range(70, 300, 30), range(100, 250, 28))
-    assert worker.visual_regions(even, [region]) == [region], 'Ordinary column spacing is not a paragraph.'
+    assert without_source_evidence(worker.visual_regions(even, [region])) == [region], 'Ordinary column spacing is not a paragraph.'
     punctuation = balloon((70, 100, 130), range(100, 250, 28))
     punctuation[110:118, 220:228] = 0
     punctuation[140:148, 220:228] = 0
-    assert worker.visual_regions(punctuation, [region]) == [region], 'A punctuation island is not a paragraph.'
+    assert without_source_evidence(worker.visual_regions(punctuation, [region])) == [region], 'A punctuation island is not a paragraph.'
     for key, value in [('foldColumn', True), ('recognitionPerspective', np.eye(3).tolist()),
                        ('recognitionAffine', [[1, 0, 0], [0, 1, 0]])]:
         transformed = dict(region, **{key: value}, recognitionSize=[245, 190])
-        assert worker.visual_regions(original, [transformed]) == [transformed]
+        assert without_source_evidence(worker.visual_regions(original, [transformed])) == [transformed]
     opened = original.copy()
     opened[:105, 165:205] = 255
-    assert worker.visual_regions(opened, [region]) == [region], 'Open page paper cannot confirm paragraph membership.'
+    assert without_source_evidence(worker.visual_regions(opened, [region])) == [region], 'Open page paper cannot confirm paragraph membership.'
     clipped = original[90:]
     clipped_region = dict(region, y=0)
-    assert worker.visual_regions(clipped, [clipped_region]) == [clipped_region], 'A clipped container cannot confirm paragraphs.'
+    assert without_source_evidence(worker.visual_regions(clipped, [clipped_region])) == [clipped_region], 'A clipped container cannot confirm paragraphs.'
 
     horizontal = balloon((), ())
     for columns, rows in [((160, 190), (80, 108, 136)), ((130, 160), (220, 248, 276, 304))]:
@@ -850,9 +1508,9 @@ def check_visual_paragraphs():
     assert [tuple(b[key] for key in ('x', 'y', 'width', 'height')) for b in blocks] == [
         (160, 80, 50, 76), (130, 220, 50, 104)], blocks
     ordinary = balloon((130, 160, 190), range(80, 310, 28))
-    assert worker.visual_regions(ordinary, [horizontal_region]) == [horizontal_region]
+    assert without_source_evidence(worker.visual_regions(ordinary, [horizontal_region])) == [horizontal_region]
     single_column = balloon((160,), (80, 108, 136, 220, 248, 276, 304))
-    assert worker.visual_regions(single_column, [horizontal_region]) == [horizontal_region], 'A pause in one column is not a paragraph.'
+    assert without_source_evidence(worker.visual_regions(single_column, [horizontal_region])) == [horizontal_region], 'A pause in one column is not a paragraph.'
     stepped = np.full((420, 360, 3), 100, np.uint8)
     containers = [(100, 30, 200, 190), (80, 180, 220, 380)]
     for left, top, right, bottom in containers:
@@ -986,10 +1644,10 @@ def check_inpainting():
     class Fake:
         calls = 0
 
-        def patches(self, image, boxes):
+        def clean_patch(self, image, proposal, check):
             Fake.calls += 1
-            x, y, w, h = boxes[0]
-            return [(x, y, np.full((h, w, 3), 128, np.uint8))]
+            x, y, w, h = proposal.box
+            return (x, y, np.full((h, w, 3), 128, np.uint8))
     regions = [{"x": 40, "y": 60, "width": 31, "height": 121, "text": "白"},
                {"x": 220, "y": 60, "width": 31, "height": 121, "text": "絵"},
                {"x": 220, "y": 60, "width": 31, "height": 121}]
@@ -1004,13 +1662,377 @@ def check_inpainting():
 
     weights = Path(__file__).resolve().parent.parent / "models" / "inpainting" / MODEL_FILE
     if weights.is_file():
+        from cleaning import plan
         clean = np.repeat(np.linspace(40, 200, 240, dtype=np.uint8)[:, None], 320, 1)[..., None].repeat(3, 2)
-        (x, y, rebuilt), = Inpainter(weights).patches(page, [(214, 54, 43, 133)])
+        x, y, rebuilt = Inpainter(weights).clean_patch(page, plan(page, (214, 54, 43, 133)))
         error = np.abs(rebuilt.astype(int) - clean[y:y + rebuilt.shape[0], x:x + rebuilt.shape[1]].astype(int)).mean()
         assert error < 20, f"Inpainted gradient differs from the art by {error:.1f}"
         print(f"PASS: inpainting rebuilds art under lettering (mean error {error:.1f}); paper and unrecognized boxes skipped.")
     else:
         print("PASS: inpainting skips paper and unrecognized boxes and reuses patches (weights absent; model not run).")
+
+
+def check_patch_outcomes():
+    import threading
+    import weakref
+    from types import SimpleNamespace
+    from unittest.mock import Mock, patch
+    import numpy as np
+    import worker
+
+    paper = np.full((200, 200, 3), 255, np.uint8)
+    paper[40:140, 40:80] = 0
+    dark = np.full((200, 200, 3), 60, np.uint8)
+    dark[40:140, 40:80] = 0
+    noise = np.random.default_rng(18).integers(0, 256, (200, 200, 3), dtype=np.uint8)
+    box = dict(x=40, y=40, width=40, height=100)
+    for page, expected in ((paper, False), (dark, True), (noise, True)):
+        regions = [box.copy()]
+        worker.classify_patch_need(page, regions)
+        assert regions == [dict(box, needsPatch=expected, letteringBounds=[35, 35, 50, 110])]
+    pale_art = paper.copy()
+    pale_art[35:145:2, 35:85] = 238
+    regions = [box.copy()]
+    worker.classify_patch_need(pale_art, regions)
+    assert regions[0]['needsPatch'], 'Pale texture inside the lettering margin is art even when the outer ring is white'
+    edge = [dict(x=0, y=0, width=20, height=20)]
+    worker.classify_patch_need(dark, edge)
+    assert edge[0]['letteringBounds'] == [0, 0, 24, 24]
+    stop = threading.Event()
+    regions = [dict(box, text='kept'), dict(box, x=110, text='second'), box.copy()]
+    worker.classify_patch_need(dark, regions)
+    owner = worker.Inpainting(Path(tempfile.gettempdir()) / 't18-no-such-model', 'cpu', stop)
+    owner.finish(dark, regions, True)
+    assert [r['patchMissing'] for r in regions] == ['weights-missing'] * 3
+    with tempfile.NamedTemporaryFile() as weights:
+        loader = Mock(side_effect=RuntimeError('load failed'))
+        with patch.dict(sys.modules, {'inpainter': SimpleNamespace(Inpainter=loader)}):
+            owner = worker.Inpainting(weights.name, 'cpu', stop)
+            for _ in range(2):
+                owner.finish(dark, regions, True)
+                assert [r['patchMissing'] for r in regions] == ['load-failed'] * 3
+                assert regions[0]['text'] == 'kept'
+            assert loader.call_count == 1
+            events = []
+            final = worker.process_image(dark, '', None, SimpleNamespace(detect=lambda _: [dict(box, text='kept')]),
+                                         lambda: None, True, events.append,
+                                         lambda image, items: owner.finish(image, items, True))
+            assert events[0]['detected'][0]['needsPatch'] is True
+            assert events[0]['detected'][0]['letteringBounds'] == [35, 35, 50, 110]
+            assert 'patchMissing' not in events[0]['detected'][0]
+            assert final['regions'][0]['text'] == 'kept'
+            assert final['regions'][0]['patchMissing'] == 'load-failed'
+            stop.set()
+            loader.reset_mock()
+            try:
+                worker.Inpainting(weights.name, 'cpu', stop).finish(dark, regions, True)
+                assert False, 'Expected cancellation'
+            except worker.Cancelled as error:
+                assert str(error) == 'cancelled'
+            assert loader.call_count == 0
+            stop.clear()
+
+        class Fake:
+            calls = 0
+            def clean_patch(self, image, proposal, check):
+                self.calls += 1
+                if self.calls == 1:
+                    raise RuntimeError('one bad region')
+                x, y, w, h = proposal.box
+                return (x, y, np.full((h, w, 3), 128, np.uint8))
+        with patch.dict(sys.modules, {'inpainter': SimpleNamespace(Inpainter=lambda *a, **k: Fake()), 'torch': None}):
+            owner = worker.Inpainting(weights.name, 'cpu', stop)
+            owner.finish(dark, regions, True)
+            assert regions[0]['patchMissing'] == 'inference-failed' and regions[0]['text'] == 'kept'
+            assert set(regions[1]['inpaint']) == {'x', 'y', 'png'} and 'patchMissing' not in regions[1]
+            assert regions[1]['inpaint']['x'] == 105 and regions[1]['inpaint']['y'] == 35
+            assert regions[2]['patchMissing'] == 'not-produced'
+            ref = weakref.ref(owner.model)
+            assert owner.unload() == {'modelReleased': True, 'reservedBytesBefore': None, 'reservedBytesAfter': None}
+            assert ref() is None and owner.cache == {} and owner.failure is None
+            assert owner.unload() == {'modelReleased': False, 'reservedBytesBefore': None, 'reservedBytesAfter': None}
+
+    cuda = SimpleNamespace(is_initialized=lambda: True, memory_reserved=Mock(side_effect=[1073741824, 402653184]),
+                           empty_cache=Mock())
+    with patch.dict(sys.modules, {'torch': SimpleNamespace(cuda=cuda)}):
+        assert owner.unload() == {'modelReleased': False, 'reservedBytesBefore': 1073741824,
+                                  'reservedBytesAfter': 402653184}
+        assert cuda.empty_cache.call_count == 1
+
+    calls = []
+    def recognize(crops):
+        calls.append(len(crops))
+        stop.set()
+        return ['text'] * len(crops)
+    detector = SimpleNamespace(detect=lambda _: [dict(box, x=i * 20, width=10) for i in range(9)])
+    with patch.object(worker, 'split_chart_regions', side_effect=lambda _, r: r), patch.object(worker, 'visual_regions', side_effect=lambda _, r: r), \
+            patch.object(worker, 'prepare_recognition_images', wraps=worker.prepare_recognition_images) as prepared:
+        try:
+            worker.process_image(dark, 'ja', None, detector, lambda: SimpleNamespace(recognize=recognize),
+                                 True, lambda _: None, stop=stop)
+            assert False, 'Expected cancellation between batches'
+        except worker.Cancelled:
+            pass
+        assert prepared.call_count == 8, 'The first recognition batch must not prepare later regions before cancellation.'
+    assert len(calls) == 1
+    stop.clear()
+    model = SimpleNamespace(clean_patch=lambda *a: (stop.set() or None))
+    try:
+        worker.attach_inpainting(dark, regions, model, {}, stop)
+        assert False, 'Expected cancellation between regions'
+    except worker.Cancelled:
+        pass
+    print('PASS: patch classification, all missing reasons, load failure containment, stop checkpoints and model release.')
+
+
+def check_inpaint_only():
+    import io
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import Mock, patch
+    import numpy as np
+    import worker
+
+    for request, expected in (({}, (False, False)), ({'inpaint': False}, (False, False)),
+                              ({'inpaint': True}, (True, False)),
+                              ({'inpaint': True, 'inpaintOnly': True}, (True, True))):
+        assert worker.request_inpainting(request) == expected
+    invalid_requests = [{key: value} for key in ('inpaint', 'inpaintOnly') for value in (None, 0, 1, 'true', [], {})]
+    invalid_requests += [{'inpaintOnly': True}, {'inpaint': False, 'inpaintOnly': True},
+                         {'inpaint': True, 'inpaintOnly': True, 'warm': True},
+                         {'inpaint': True, 'inpaintOnly': True, 'progress': True}]
+    for request in invalid_requests:
+        try:
+            worker.request_inpainting(request)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f'Invalid inpaint-only request accepted: {request}')
+
+    image = np.full((160, 220, 3), 60, np.uint8)
+    image[44:95, 152:165] = 0
+    image[50:80, 45:55] = 16
+    known = [dict(x=x, y=40, width=20, height=60, text=text, textCompleteness='Complete',
+                  containerCompleteness='Unknown', membershipEvidence='IndependentDetection', membershipConfidence='Confirmed',
+                  sourceAssociationId=text, sourceEvidenceBounds=[x, 40, 20, 60]) for x, text in ((150, 'first'), (40, 'second'))]
+    original, original_known = image.copy(), json.loads(json.dumps(known))
+    calls = []
+    def clean_patch(page, proposal, check):
+        x, y, w, h = proposal.box
+        calls.append(proposal.box)
+        return (x, y, np.full((h, w, 3), 128, np.uint8))
+    owner = worker.Inpainting('unused', 'cpu', threading.Event())
+    owner.model = SimpleNamespace(clean_patch=clean_patch)
+    forbidden = Mock(side_effect=AssertionError('Patch-only processing must not detect, group, annotate or recognize.'))
+    detector = SimpleNamespace(detect=forbidden)
+    with patch.object(worker, 'split_chart_regions', forbidden), patch.object(worker, 'visual_regions', forbidden), \
+            patch.object(worker, 'annotate_source_evidence', forbidden):
+        result = worker.process_image(image, 'ja', known, detector, forbidden,
+                                      finish=lambda page, items: owner.finish(page, items, True), inpaint_only=True)
+    assert result['reused'] == 2 and len(result['regions']) == 2
+    for before, after in zip(known, result['regions']):
+        assert all(after[key] == value for key, value in before.items()), (before, after)
+        assert after['needsPatch'] and 'inpaint' in after and 'patchMissing' not in after
+    assert calls == [(146, 36, 28, 68), (36, 36, 28, 68)], calls
+    assert np.array_equal(image, original) and known == original_known
+    detector.strip_scope = []  # A previous text request's scope cannot remove a patch-only request.
+    cached_strip = [dict(known[0], stripOnly=True)]
+    patch_only = worker.process_image(image, 'ja', cached_strip, detector, forbidden, inpaint_only=True)
+    assert patch_only['reused'] == 1 and patch_only['regions'][0]['stripOnly'], patch_only
+
+    class JsonStream(io.StringIO):
+        def reconfigure(self, **kwargs):
+            pass
+    encoded = base64.b64encode(worker.cv2.imencode('.png', image)[1]).decode('ascii')
+    request = dict(image=encoded, language='ja', known=known, inpaint=True, inpaintOnly=True)
+    replies = JsonStream()
+    incoming = JsonStream('\n'.join(json.dumps(item) for item in
+                         (request, dict(request, inpaintOnly='true'), dict(request, known=[dict(known[0], x=999)]))) + '\n')
+    with patch.object(sys, 'argv', ['worker.py', '--model', 'unused']), patch.object(sys, 'stdin', incoming), \
+            patch.object(sys, 'stdout', replies), patch.object(worker, 'Detector', return_value=detector), \
+            patch.object(worker, 'Inpainting', return_value=owner), \
+            patch.dict(sys.modules, {'manga_recognizer': SimpleNamespace(MangaRecognizer=forbidden)}):
+        worker.main()
+    protocol = [json.loads(line) for line in replies.getvalue().splitlines()]
+    assert protocol[0] == result and all('error' in reply for reply in protocol[1:]), protocol
+
+    for invalid in ({}, [dict(known[0], x=-1)], [dict(known[0], width=0)],
+                    [dict(known[0], width=100)], [dict(known[0], x=True)], [dict(known[0], text='')],
+                    [dict(known[0], sourceEvidenceBounds=[150, 40, 1, 1])]):
+        try:
+            worker.process_image(image, 'ja', invalid, detector, forbidden, inpaint_only=True)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f'Invalid patch-only known region accepted: {invalid}')
+    empty = worker.process_image(image, 'ja', [], detector, forbidden, inpaint_only=True)
+    assert empty == {'regions': [], 'reused': 0}
+    ordinary_detector = Mock(return_value=[dict(x=150, y=40, width=20, height=60, text='first')])
+    fast = worker.process_image(image, '', None, SimpleNamespace(detect=ordinary_detector), forbidden,
+                                finish=lambda page, items: owner.finish(page, items, False))
+    assert ordinary_detector.call_count == 1 and len(calls) == 2
+    assert fast['regions'][0]['patchMissing'] == 'disabled' and 'inpaint' not in fast['regions'][0]
+    print('PASS: inpaint-only validates flags and known regions, preserves source order/evidence, skips OCR, and leaves Fast unchanged.')
+
+
+def check_warm_inpainting():
+    import io
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import Mock, patch
+    import numpy as np
+    import worker
+
+    class JsonStream(io.StringIO):
+        def reconfigure(self, **kwargs):
+            pass
+
+    encoded = base64.b64encode(worker.cv2.imencode('.png', np.full((64, 64, 3), 255, np.uint8))[1]).decode('ascii')
+    warm = dict(image=encoded, language='ja', warm=True)
+    recognize = Mock(return_value=[''])
+    model = SimpleNamespace(clean_patch=Mock(side_effect=AssertionError('Warmup has no lettering to patch.')))
+    loader = Mock(return_value=model)
+    with tempfile.NamedTemporaryFile() as weights:
+        owner = worker.Inpainting(weights.name, 'cpu', threading.Event())
+        def run(requests):
+            replies = JsonStream()
+            with patch.object(sys, 'argv', ['worker.py', '--model', 'unused']), \
+                    patch.object(sys, 'stdin', JsonStream(''.join(json.dumps(request)+'\n' for request in requests))), \
+                    patch.object(sys, 'stdout', replies), \
+                    patch.object(worker, 'Detector', return_value=SimpleNamespace(detect=lambda _: [])), \
+                    patch.object(worker, 'Inpainting', return_value=owner), \
+                    patch.dict(sys.modules, {'inpainter': SimpleNamespace(Inpainter=loader), 'torch': None,
+                        'manga_recognizer': SimpleNamespace(MangaRecognizer=lambda *a, **k: SimpleNamespace(recognize=recognize))}):
+                worker.main()
+            return [json.loads(line) for line in replies.getvalue().splitlines()]
+
+        assert run([warm]) == [{'regions': [], 'reused': 0}]
+        assert loader.call_count == 0 and owner.model is None, 'Fast warmup must not load LaMa.'
+        assert run([dict(warm, inpaint=True), dict(warm, inpaint=True)]) == [
+            {'regions': [], 'reused': 0}, {'regions': [], 'reused': 0}]
+        assert loader.call_count == 1 and owner.model is model, 'Best warmup must load and reuse LaMa before a page.'
+        assert recognize.call_count == 3
+    print('PASS: Best warmup preloads LaMa once before any page; Fast warmup keeps it unloaded.')
+
+
+def check_cancel_protocol():
+    import io
+    import threading
+    import worker
+
+    stop = threading.Event()
+    owner = worker.Inpainting('unused', 'cpu', stop)
+    model = owner.model = object()
+    owner.cache['kept'] = 'patch'
+    replies = []
+    def handle(line):
+        if line == 'page\n':
+            assert stop.wait(5)
+            raise worker.Cancelled()
+        assert line == 'next\n' and not stop.is_set()
+        assert owner.model is model and owner.cache == {'kept': 'patch'}
+        return {'regions': [], 'reused': 0}
+    worker.serve(worker.start_reader(io.StringIO('page\n{"cancel":true}\nnext\n'), stop),
+                 replies.append, handle, owner)
+    assert replies == [{'error': 'cancelled'}, {'canceled': True}, {'regions': [], 'reused': 0}]
+    assert owner.model is model and owner.cache == {'kept': 'patch'} and not stop.is_set()
+    print('PASS: cooperative cancellation acknowledges after the page and reuses the loaded model/cache on the next page.')
+
+
+def check_unload_protocol():
+    import io
+    import threading
+    import worker
+
+    stop = threading.Event()
+    replies = []
+    def handle(line):
+        assert line == 'page\n'
+        assert stop.wait(5)
+        raise worker.Cancelled()
+    worker.serve(worker.start_reader(io.StringIO('page\n{"unload":true}\n'), stop), replies.append,
+                 handle, worker.Inpainting('unused', 'cpu', stop))
+    assert replies == [{'error': 'cancelled'}, {'unloaded': {
+        'modelReleased': False, 'reservedBytesBefore': None, 'reservedBytesAfter': None}}]
+    runner = r"""import json, sys, threading
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+import worker
+stop = threading.Event()
+owner = worker.Inpainting('unused', 'cpu', stop)
+page = np.full((200, 200, 3), 255, np.uint8)
+page[:, 100:] = 60
+regions = [dict(x=20, y=40, width=20, height=100), dict(x=140, y=40, width=20, height=100)]
+worker.classify_patch_need(page, regions)
+owner.finish(page, regions, False)
+assert 'inpaint' not in regions[0] and 'patchMissing' not in regions[0]
+assert regions[1]['patchMissing'] == 'disabled'
+assert 'inpainter' not in sys.modules
+assert owner.unload() == {'modelReleased': False, 'reservedBytesBefore': None, 'reservedBytesAfter': None}
+assert 'inpainter' not in sys.modules
+def emit(reply): print(json.dumps(reply), flush=True)
+def handle(line):
+    assert line == 'page\n'
+    emit({'detected': []})
+    assert stop.wait(5)
+    raise worker.Cancelled()
+worker.serve(worker.start_reader(sys.stdin, stop), emit, handle, owner)
+"""
+    with subprocess.Popen([sys.executable, '-B', '-c', runner, str(Path(__file__).parent.resolve())],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, encoding='utf-8') as process:
+        process.stdin.write('page\n')
+        process.stdin.flush()
+        assert json.loads(process.stdout.readline()) == {'detected': []}
+        process.stdin.write('{"unload":true}\n')
+        process.stdin.flush()
+        assert json.loads(process.stdout.readline()) == {'error': 'cancelled'}
+        assert json.loads(process.stdout.readline()) == {'unloaded': {
+            'modelReleased': False, 'reservedBytesBefore': None, 'reservedBytesAfter': None}}
+        assert process.poll() is None
+        process.stdin.close()
+        assert process.wait(timeout=10) == 0, process.stderr.read()
+        assert process.stdout.read() == ''
+    print('PASS: disabled never imports inpainter; page final precedes unload ack; worker lives until stdin closes.')
+
+
+def check_unload_gpu(model, image):
+    import time
+
+    def memory(pid):
+        # Windows WDDM reports per-process GPU memory as N/A, so this reads the device total; run it with the GPU otherwise idle.
+        result = subprocess.run(['nvidia-smi', '--query-gpu=memory.used', '--format=csv,noheader,nounits'],
+                                capture_output=True, text=True, check=True, timeout=10)
+        return int(result.stdout.splitlines()[0].strip())
+
+    with subprocess.Popen([sys.executable, '-B', str(Path(__file__).with_name('worker.py')), '--model', str(model)],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding='utf-8') as process:
+        try:
+            process.stdin.write(json.dumps({'image': base64.b64encode(image.read_bytes()).decode('ascii'), 'inpaint': True}) + '\n')
+            process.stdin.flush()
+            reply = json.loads(process.stdout.readline())
+            assert 'regions' in reply, reply
+            before = memory(process.pid)
+            process.stdin.write('{"unload":true}\n')
+            process.stdin.flush()
+            ack = json.loads(process.stdout.readline())['unloaded']
+            assert ack['modelReleased'] is True and ack['reservedBytesAfter'] < ack['reservedBytesBefore'], ack
+            after = memory(process.pid)
+            deadline = time.monotonic() + 5
+            # Per-page empty_cache already returns LaMa's ~0.7 GB working blocks; unload returns the ~0.2 GB of weights.
+            while before - after < 150 and time.monotonic() < deadline:
+                time.sleep(.1)
+                after = memory(process.pid)
+            assert process.poll() is None and before - after >= 150, (before, after)
+            process.stdin.close()
+            assert process.wait(timeout=10) == 0
+            print(f'PASS: acknowledged unload released {before - after} MiB on the device (torch reserved '
+                  f'{ack["reservedBytesBefore"] >> 20} -> {ack["reservedBytesAfter"] >> 20} MiB) while worker remained alive; exit code 0.')
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
 
 
 def check_block_graph(source, image_path):
@@ -1048,24 +2070,556 @@ def check_block_graph(source, image_path):
     print(f"PASS: block-only detector is bit-exact and prunes {len(source_graph.node) - len(block_graph.node)} graph nodes.")
 
 
+def check_ownership():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import hashlib
+    import cv2
+    import numpy as np
+    import ownership
+    import worker
+
+    hash_crop = np.arange(8 * 11 * 3, dtype=np.uint8).reshape(8, 11, 3)[1:7, 2:9]
+    hash_geometry = ((6, 7, 3), -2, 5, 200, 60, 4, [(9, 11, 5, 10)])
+    assert not hash_crop.flags.c_contiguous and worker.ownership_crop_key(hash_crop, hash_geometry) == \
+        hashlib.sha256(hash_crop.tobytes() + repr(hash_geometry).encode()).digest() == \
+        bytes.fromhex('a453d61564002fb81eb56fc49174323b9a25fdc2f07f810cdaace01f9e3d1a0d'), \
+        'Row hashing must retain the literal native-pixel and geometry key for a noncontiguous crop.'
+
+    image = np.full((80, 220, 3), (45, 80, 110), np.uint8)
+    expected = np.zeros((80, 220), np.uint8)
+    for x in (20, 85, 150):
+        expected[18:62, x-6:x+30] = 3
+        expected[21:59, x-3:x+27] = 2
+        expected[24:56, x:x+24] = 1
+    for label, color in ((1, (230, 240, 250)), (2, (10, 40, 210)), (3, (180, 220, 20))):
+        image[expected == label] = color
+    probability = np.where(expected == 1, .70, np.where(expected > 0, .35, 0)).astype(np.float32)
+    actual = ownership.ownership_mask(image, probability)
+    assert actual is not None and np.array_equal(actual, expected), 'Three hard layers must retain their literal labels.'
+    single = np.zeros_like(expected)
+    for x in (20, 85, 150):
+        single[24:56, x:x+24] = 1
+    solid = np.full_like(image, (45, 80, 110))
+    solid[single == 1] = (230, 240, 250)
+    assert np.array_equal(ownership.ownership_mask(solid, np.float32(single) * .9), single)
+    assert ownership.ownership_mask(image, np.minimum(probability, .699)) is None, 'Weak support cannot seed itself.'
+    assert ownership.ownership_mask(image, np.zeros_like(probability)) is None, 'Art without segmentation is Unknown.'
+    assert ownership.ownership_mask(image, np.full_like(probability, .9)) is None, 'Support over 70% is Unknown.'
+    assert ownership.ownership_mask(image[:, 14:], probability[:, 14:]) is None, 'Clipped layers are Unknown.'
+    assert ownership.ownership_mask(image[:, :140], probability[:, :140]) is None, 'Two glyphs are insufficient.'
+    noise = np.random.default_rng(52).integers(0, 256, image.shape, np.uint8)
+    assert ownership.ownership_mask(noise, probability) is None, 'Segmentation alone cannot turn noise into layers.'
+    four = expected.copy()
+    four[expected == 1] = 2
+    four[expected == 2] = 3
+    four[expected == 3] = 4
+    for x in (20, 85, 150):
+        four[27:53, x+3:x+21] = 1
+    too_many = np.full_like(image, (45, 80, 110))
+    for label, color in ((1, (255, 255, 255)), (2, (0, 0, 0)), (3, (0, 0, 255)), (4, (0, 255, 0))):
+        too_many[four == label] = color
+    assert ownership.ownership_mask(too_many, probability) is None, 'A fourth hard layer cannot be called halo.'
+    distance = cv2.distanceTransform(1 - single, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    halo = np.full_like(image, 40)
+    halo[single == 1] = 240
+    for step, value in ((1, 180), (2, 150), (3, 120), (4, 90), (5, 65)):
+        halo[(distance >= step) & (distance < step + 1)] = value
+    halo_expected = np.where((distance >= 1) & (distance < 6), 4, single).astype(np.uint8)
+    halo_probability = np.where(single != 0, .9, np.where(halo_expected == 4, .5, 0)).astype(np.float32)
+    recovered = ownership.ownership_mask(halo, halo_probability)
+    assert recovered is not None and np.array_equal(recovered, halo_expected), 'A decaying halo is label 4.'
+
+    frame_probability = np.float32(np.any(image != (45, 80, 110), axis=2)) * .9
+    detector = SimpleNamespace(frame_segmentation=(frame_probability, 220, 80))
+    region = dict(x=10, y=10, width=200, height=60, vertical=False, text='日本語')
+    protected = dict(x=200, y=20, width=5, height=10, text='Latin')
+    worker.classify_patch_need(image, [region])
+    original = image.copy()
+    used = worker.attach_ownership(image, [region, protected], [region], detector)
+    assert used == 15836 and region['letteringBounds'] == [3, 3, 214, 74]
+    assert region['maskKind'] == 'glyph' and region['text'] == '日本語'
+    mask = cv2.imdecode(np.frombuffer(base64.b64decode(region['ownership']['png']), np.uint8), cv2.IMREAD_UNCHANGED)
+    protected_expected = expected[3:77, 3:217].copy()
+    protected_expected[17:27, 197:202] = 5
+    assert mask.dtype == np.uint8 and np.array_equal(mask, protected_expected)
+    assert np.array_equal(original, image), 'Mask construction must not modify capture pixels.'
+    worker.attach_ownership(image, [region, protected], [region], detector)
+    assert detector.ownership_cache_hits == 1, 'A reused mask does not repeat layer extraction.'
+    assert 'styleSupport' not in region
+    with patch.object(ownership, 'ownership_mask', return_value=None), patch.object(ownership, 'ink_plane', return_value=(None, 'test')):
+        worker.attach_ownership(image, [region, protected], [region], detector, style_support=True)
+        support = region['styleSupport']
+        plane = cv2.imdecode(np.frombuffer(base64.b64decode(support['png']), np.uint8), cv2.IMREAD_UNCHANGED)
+        expected_support = np.uint8(frame_probability[3:77, 3:217] >= .35)
+        expected_support[17:27, 197:202] = 5
+        assert support['scale'] == 1 and np.array_equal(plane, expected_support)
+        assert 'ownership' not in region, 'Style support must survive rejected ownership.'
+        worker.attach_ownership(image, [region, protected], [region], detector, style_support=True)
+        assert region['styleSupport'] == support, 'Cached support must match the original plane.'
+        changed_probability = frame_probability.copy()
+        changed_probability[30:40, 50:60] = .9
+        detector.frame_segmentation = (changed_probability, 220, 80)
+        worker.attach_ownership(image, [region, protected], [region], detector, style_support=True)
+        assert region['styleSupport'] != support, 'Changed segmentation must not reuse stale support for the same crop.'
+        detector.frame_segmentation = (frame_probability, 220, 80)
+        region['sourceQuad'] = [[0, 0], [10, 2], [10, 10], [0, 10]]
+        worker.attach_ownership(image, [region, protected], [region], detector, style_support=True)
+        assert 'ownership' not in region and region.get('rotationDeg') == float(np.degrees(np.arctan2(2, 10)))
+    paper = image.copy()
+    paper[np.all(paper == (45, 80, 110), axis=2)] = 255
+    paper_region = dict(x=10, y=10, width=200, height=60, vertical=False, text='日本語')
+    worker.classify_patch_need(paper, [paper_region])
+    assert paper_region['needsPatch'] is False
+    paper_detector = SimpleNamespace(frame_segmentation=(np.float32(np.any(paper != 255, axis=2)) * .9, 220, 80))
+    worker.attach_ownership(paper, [paper_region], [paper_region], paper_detector)
+    assert paper_region['maskKind'] == 'glyph', 'Flat paper still needs fill geometry for style measurements.'
+    bad = dict(region, text='kept')
+    worker.attach_ownership(image, [bad], [bad], SimpleNamespace(frame_segmentation=(frame_probability, 219, 80)))
+    assert bad['text'] == 'kept' and bad['maskKind'] == 'rect' and 'ownership' not in bad
+    failed = dict(region, text='kept')
+    worker.attach_ownership(image, [failed], [failed], SimpleNamespace(frame_segmentation=None))
+    assert failed['text'] == 'kept' and failed['maskKind'] == 'rect' and 'ownership' not in failed
+    # A plane from a scoped pass covers only its columns; masks must match a full-frame plane's.
+    wide = cv2.copyMakeBorder(image, 0, 0, 100, 40, cv2.BORDER_REPLICATE)
+    fresh = lambda **box: dict(dict(x=110, y=10, width=200, height=60, vertical=False, text='日本語'), **box)
+    whole, scoped, outside = fresh(), fresh(), fresh(x=330, width=20)
+    worker.classify_patch_need(wide, [whole, scoped, outside])
+    worker.attach_ownership(wide, [whole], [whole], SimpleNamespace(frame_segmentation=(
+        cv2.copyMakeBorder(frame_probability, 0, 0, 100, 40, cv2.BORDER_CONSTANT, value=0), 360, 80)))
+    worker.attach_ownership(wide, [scoped], [scoped], SimpleNamespace(frame_segmentation=(frame_probability, 220, 80),
+                                                                  segmentation_span=(100, 320)))
+    assert scoped['maskKind'] == whole['maskKind'] == 'glyph' and scoped['ownership']['png'] == whole['ownership']['png'],         'An offset segmentation plane must give the same ownership mask'
+    worker.attach_ownership(wide, [outside], [outside], SimpleNamespace(frame_segmentation=(frame_probability, 220, 80),
+                                                                    segmentation_span=(100, 320)))
+    assert outside['ownershipReason'] == 'segmentation-outside' and 'ownership' not in outside
+
+    # A failed layer proof still transports bounded contrast ink independently of cleaning.
+    ink_image = np.full((100, 240, 3), 255, np.uint8)
+    ink_support = np.zeros((100, 240), np.float32)
+    for ix, color in zip((40, 100, 160), ((0, 0, 0), (0, 0, 255), (255, 0, 0))):
+        ink_image[30:70, ix:ix+20] = color
+        ink_support[30:70, ix:ix+20] = .9
+    ink_region = dict(x=25, y=20, width=170, height=60, text='test', letteringBounds=[20, 10, 180, 80])
+    ink_detector = SimpleNamespace(frame_segmentation=(ink_support, 240, 100))
+    with patch.object(ownership, 'ownership_mask', return_value=None):
+        worker.attach_ownership(ink_image, [ink_region], [ink_region], ink_detector)
+        first = ink_region['ownership']
+        assert first['kind'] == 'ink' and ink_region['ownershipReason'] == 'ownership:layers;ink:accepted'
+        worker.attach_ownership(ink_image, [ink_region], [ink_region], ink_detector)
+        assert ink_detector.ownership_cache_hits == 1 and ink_region['ownership'] == first
+
+    large_image = np.full((600, 600, 3), (45, 80, 110), np.uint8)
+    bounded = dict(x=50, y=50, width=400, height=300, text='kept', needsPatch=True,
+                   letteringBounds=[0, 0, 500, 400])
+    large_detector = SimpleNamespace(frame_segmentation=(np.zeros((600, 600), np.float32), 600, 600))
+    with patch.object(ownership, 'ownership_mask', wraps=ownership.ownership_mask) as measure:
+        used = worker.attach_ownership(large_image, [], [dict(bounded) for _ in range(7)], large_detector)
+        assert used == 1_000_000 and measure.call_count == 1, 'Five bounded masks share one crop computation; the sixth exceeds the frame budget.'
+        measure.reset_mock()
+        used = worker.attach_ownership(large_image, [], [dict(bounded, letteringBounds=[0, 0, 513, 512])], large_detector)
+        assert used == 65_792 and measure.call_count == 1, 'An oversized native region uses a bounded categorical plane.'
+        assert measure.call_args.args[0].shape == (256, 257, 3), 'Layer extraction must respect the decoded-pixel cap.'
+
+    # Both the smaller region with an oversized padded crop and the larger region
+    # must reach the same bounded glyph-mask path.
+    for side in (500, 520):
+        frame = np.full((800, 800, 3), 255, np.uint8)
+        plane = np.zeros((800, 800), np.float32)
+        for left in (200, 300, 400):
+            frame[200:240, left:left+40] = 0
+            plane[200:240, left:left+40] = .9
+        item = dict(x=100, y=100, width=side, height=side, text='日本語',
+                    letteringBounds=[100, 100, side, side])
+        worker.attach_ownership(frame, [item], [item],
+            SimpleNamespace(frame_segmentation=(plane, 800, 800)))
+        mask = cv2.imdecode(np.frombuffer(base64.b64decode(item['ownership']['png']), np.uint8), cv2.IMREAD_UNCHANGED)
+        assert item['maskKind'] == 'glyph' and item['ownership']['scale'] == 2
+        assert mask.shape == ((side + 1) // 2, (side + 1) // 2)
+        assert np.count_nonzero(mask == 1) == 1200
+        assert [int(mask[55, x]) for x in (55, 105, 155, 180)] == [1, 1, 1, 0]
+
+    events = []
+    detected = dict(x=10, y=10, width=200, height=60, vertical=False)
+    detector.detect = lambda _, ownership=False: [detected.copy()]
+    recognizer = SimpleNamespace(recognize=lambda _: ['日本語'])
+    with patch.object(worker, 'split_chart_regions', side_effect=lambda _, rows, **kw: rows), \
+            patch.object(worker, 'visual_regions', side_effect=lambda _, rows, **kw: rows), \
+            patch.object(worker, 'recognition_images', return_value=[image]):
+        final = worker.process_image(image, 'ja', None, detector, lambda: recognizer,
+            progress=True, emit=lambda event: events.append(json.loads(json.dumps(event))), ownership=True)
+        assert 'ownership' not in events[0]['detected'][0]
+        item = events[1]['recognized'][0]
+        assert item['index'] == 0 and item['text'] == '日本語' and item['vertical'] is False
+        assert item['letteringBounds'] == [3, 3, 214, 74]
+        assert 'ownership' not in final['regions'][0] and final['regions'][0]['maskKind'] == 'glyph'
+        assert sum('ownership' in row for event in events for rows in event.values() for row in rows) == 1
+        events.clear()
+        reused = worker.process_image(image, 'ja', [dict(detected, text='日本語')], detector, lambda: recognizer,
+            progress=True, emit=lambda event: events.append(json.loads(json.dumps(event))), ownership=True)
+        assert events[0]['detected'][0]['text'] == '日本語'
+        assert 'ownership' in events[0]['detected'][0] and 'ownership' not in reused['regions'][0], 'Reused text delivers ownership once, in its detected header.'
+        final_only = worker.process_image(image, 'ja', None, detector, lambda: recognizer, ownership=True)
+        assert final_only['regions'][0]['ownership'] == item['ownership'], 'Final-only clients still receive ownership.'
+        with patch.object(worker, 'attach_ownership', side_effect=AssertionError('Off mode computed ownership.')):
+            worker.process_image(image, 'ja', None, detector, lambda: recognizer, ownership=False)
+        for value in (None, 0, 1, 'true', [], {}):
+            try:
+                worker.process_image(image, 'ja', None, detector, lambda: recognizer, ownership=value)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError('Ownership flag must be boolean.')
+    check_ownership_frame_budget(image, expected, frame_probability)
+    check_ownership_large_title()
+    check_ownership_evidence_sampling()
+    check_ownership_many_regions()
+    from ownership_core_checks import run as check_eroded_core
+    check_eroded_core()
+    print('PASS: check-ownership recovers nested layers and halo, abstains on art/noise/clipping, bounds allocation, preserves OCR and sends each transient PNG once.')
+
+
+def check_ownership_many_regions():
+    from types import SimpleNamespace
+    import time
+    import cv2
+    import numpy as np
+    import worker
+
+    image = np.full((2160, 3840, 3), 220, np.uint8)
+    plane = np.zeros((540, 960), np.float32)
+    regions = []
+    for i in range(20):
+        x, y = 100 + (i % 5) * 700, 100 + (i // 5) * 500
+        cv2.putText(image, str(i), (x + 10, y + 40), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 0), 2)
+        plane[y//4:(y+60)//4, x//4:(x+80)//4] = .9
+        regions.append(dict(x=x, y=y, width=80, height=60, text=str(i)))
+    crop_calls = []
+    def forbidden_crop(*args):
+        crop_calls.append(args)
+        raise AssertionError('Per-region detector pass')
+    detector = SimpleNamespace(frame_segmentation=(plane, 3840, 2160),
+                               ownership_crop_segmentation=forbidden_crop)
+    worker.classify_patch_need(image, regions)
+    start = time.perf_counter()
+    worker.attach_ownership(image, regions, regions, detector)
+    elapsed = (time.perf_counter() - start) * 1000
+    assert not crop_calls, 'Ownership must reuse the shared frame plane.'
+    assert elapsed < 3000, f'20 cold ownership crops exceeded 3000 ms: {elapsed:.1f} ms'
+
+
+def check_ownership_evidence_sampling():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import cv2
+    import numpy as np
+    import ownership
+    import worker
+
+    # A tall, narrow evidence box can inflate into a huge native padded crop.
+    # The overlapping view makes this allocation test independent of host RAM.
+    ramp = np.arange(12501, dtype=np.uint8)
+    huge_frame = np.lib.stride_tricks.as_strided(ramp, (10000, 2500, 3), (1, 1, 0))
+    huge = dict(x=1, y=1, width=90, height=100, text='literal',
+                sourceEvidenceBounds=[0, 0, 100, 9000], letteringBounds=[1, 1, 90, 100])
+    protected_virtual = dict(x=33, y=33, width=1, height=1, text='Latin')
+    def virtual_layers(crop, probability):
+        assert crop.shape == (1251, 183, 3) and crop.size // 3 <= ownership.REGION_PIXELS
+        assert [int(crop[y, x, 0]) for y, x in ((0, 0), (1, 1), (2, 2))] == [0, 2, 18]
+        result = np.zeros(crop.shape[:2], np.uint8)
+        result[4, 4] = 1
+        return result
+    with patch.object(cv2, 'copyMakeBorder', side_effect=AssertionError('oversized native copy')), \
+            patch.object(worker, 'ownership_crop_key', return_value=b'virtual'), \
+            patch.object(ownership, 'ownership_mask', side_effect=virtual_layers):
+        used = worker.attach_ownership(huge_frame, [huge, protected_virtual], [huge],
+                                       SimpleNamespace(frame_segmentation=(np.zeros((1024, 256), np.float32), 2500, 10000)))
+    assert used == 156 and huge['text'] == 'literal' and huge['maskKind'] == 'glyph'
+    mask = cv2.imdecode(np.frombuffer(base64.b64decode(huge['ownership']['png']), np.uint8), cv2.IMREAD_UNCHANGED)
+    expected_virtual = np.zeros((13, 12), np.uint8)
+    expected_virtual[3, 3] = 1
+    expected_virtual[4, 4] = 5
+    assert huge['ownership']['scale'] == 8 and np.array_equal(mask, expected_virtual), \
+        'Virtual padding must preserve the native mask grid without allocating the padded crop.'
+
+    image = np.full((900, 1300, 3), (45, 80, 110), np.uint8)
+    region = dict(x=401, y=301, width=80, height=30, text='literal',
+                  sourceEvidenceBounds=[100, 51, 1001, 700], letteringBounds=[397, 297, 88, 38])
+    protected = dict(x=421, y=306, width=4, height=4, text='Latin')
+    def layers(crop, _probability, crossing=False):
+        result = np.zeros(crop.shape[:2], np.uint8)
+        result[153, 210] = 1
+        result[20, 20] = 2  # Disconnected support well outside the mask.
+        if crossing:
+            result[154, 198] = 3
+        return result
+    detector = SimpleNamespace(frame_segmentation=(np.zeros((900, 1300), np.float32), 1300, 900))
+    with patch.object(ownership, 'ownership_mask', side_effect=layers):
+        used = worker.attach_ownership(image, [region, protected], [region], detector)
+    assert used == 836
+    assert region['ownership']['scale'] == 2 and region['maskKind'] == 'glyph'
+    actual = cv2.imdecode(np.frombuffer(base64.b64decode(region['ownership']['png']), np.uint8), cv2.IMREAD_UNCHANGED)
+    expected = np.zeros((19, 44), np.uint8)
+    expected[4, 11] = 1
+    expected[4:7, 12:14] = 5
+    assert np.array_equal(actual, expected), 'The padded evidence grid and protected mask must align exactly at stride 2.'
+    assert ((857 - 1) // 2 + 1) * ((1207 - 1) // 2 + 1) == 259_116 < ownership.REGION_PIXELS
+
+    crossing = dict(region)
+    with patch.object(ownership, 'ownership_mask', side_effect=lambda crop, probability: layers(crop, probability, True)):
+        worker.attach_ownership(image, [crossing], [crossing], SimpleNamespace(frame_segmentation=(np.zeros((900, 1300), np.float32), 1300, 900)))
+    assert crossing['maskKind'] == 'rect' and 'ownership' not in crossing, 'Support just outside the mask edge stays Unknown.'
+    blocked = dict(region)
+    with patch.object(ownership, 'ownership_mask', side_effect=AssertionError('Frame budget was exceeded.')):
+        used = worker.attach_ownership(image, [blocked], [blocked], SimpleNamespace(frame_segmentation=(np.zeros((900, 1300), np.float32), 1300, 900)),
+                                       used=1_048_576 - 835)
+    assert used == 1_048_576 - 835 and blocked['maskKind'] == 'rect' and 'ownership' not in blocked
+
+
+def check_ownership_large_title():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import time
+    import cv2
+    import numpy as np
+    import ownership
+    import worker
+
+    image = np.full((2160, 3840, 3), (45, 80, 110), np.uint8)
+    probability = np.zeros((2160, 3840), np.float32)
+    expected = np.zeros((200, 800), np.uint8)
+    for x in (80, 320, 560):
+        expected[35:165, x-16:x+136] = 3
+        expected[43:157, x-8:x+128] = 2
+        expected[51:149, x:x+120] = 1
+    for label, color in ((1, (230, 240, 250)), (2, (10, 40, 210)), (3, (180, 220, 20))):
+        native = np.repeat(np.repeat(expected == label, 4, axis=0), 4, axis=1)
+        image[200:1000, 320:3520][native] = color
+        probability[200:1000, 320:3520][native] = .9
+    region = dict(x=400, y=280, width=3040, height=640, text='日本語',
+                  letteringBounds=[320, 200, 3200, 800])
+    protected = dict(x=3280, y=280, width=40, height=80, text='Latin')
+    expected[20:40, 740:750] = 5
+    detector = SimpleNamespace(frame_segmentation=(probability, 3840, 2160))
+    with patch.object(ownership, 'ownership_mask', wraps=ownership.ownership_mask) as measure:
+        started = time.perf_counter()
+        used = worker.attach_ownership(image, [region, protected], [region], detector)
+        cold_ms = (time.perf_counter() - started) * 1000
+        assert used == 160_000 and region['maskKind'] == 'glyph' and region['text'] == '日本語'
+        assert region['ownership']['scale'] == 4 and measure.call_args.args[0].shape == (208, 808, 3)
+        labels = cv2.imdecode(np.frombuffer(base64.b64decode(region['ownership']['png']), np.uint8), cv2.IMREAD_UNCHANGED)
+        assert np.array_equal(labels, expected), 'A 4K title must retain literal fill, two outline and protected labels, not rect.'
+        assert cold_ms < 3000, f'4K title mask must finish within 3000 ms; got {cold_ms:.1f} ms.'
+        payload = region['ownership'].copy()
+        measure.reset_mock()
+        started = time.perf_counter()
+        worker.attach_ownership(image, [region, protected], [region], detector)
+        reused_ms = (time.perf_counter() - started) * 1000
+        assert measure.call_count == 0 and region['ownership'] == payload and detector.ownership_cache_hits == 1
+        assert reused_ms < 300, f'Reused 4K title mask must finish within 300 ms; got {reused_ms:.1f} ms.'
+
+    # Exercise real annotation, visual grouping, patch bounds and progressive delivery. The
+    # 632px core preserves the existing 2M association budget; its padded mask is still >2.5M.
+    processed_detector = SimpleNamespace(frame_segmentation=(probability, 3840, 2160),
+        detect=lambda _, ownership=False: [dict(x=400, y=280, width=3040, height=632, vertical=False),
+                                          dict(x=3280, y=280, width=40, height=80, vertical=False)])
+    def recognize(crops):
+        assert len(crops) == 2, 'Real source preparation must retain the title and protected neighbour.'
+        return ['日本語', 'Latin']
+    events = []
+    started = time.perf_counter()
+    final = worker.process_image(image, 'ja', None, processed_detector, lambda: SimpleNamespace(recognize=recognize),
+        progress=True, emit=lambda event: events.append(json.loads(json.dumps(event))), ownership=True)
+    process_ms = (time.perf_counter() - started) * 1000
+    header = events[0]['detected'][0]
+    assert header['sourceEvidenceBounds'] == [400, 280, 3040, 632]
+    assert header['letteringBounds'] == [321, 201, 3198, 790] and 'ownership' not in header
+    delivered = events[1]['recognized'][0]
+    assert delivered['index'] == 0 and delivered['text'] == '日本語' and delivered['ownership']['scale'] == 4
+    assert delivered['letteringBounds'] == [321, 201, 3198, 790]
+    assert delivered['styleSupport']['scale'] == 4 and final['regions'][0]['styleSupport'] == delivered['styleSupport']
+    support = cv2.imdecode(np.frombuffer(base64.b64decode(delivered['styleSupport']['png']), np.uint8), cv2.IMREAD_UNCHANGED)
+    assert support.shape == (198, 800) and set(np.unique(support)) <= {0, 1, 5}
+    process_expected = np.zeros((198, 800), np.uint8)
+    for x in (80, 320, 560):
+        process_expected[35:165, x-16:x+136] = 3
+        process_expected[43:157, x-8:x+128] = 2
+        process_expected[51:149, x:x+120] = 1
+    process_expected[19:40, 739:750] = 5
+    process_labels = cv2.imdecode(np.frombuffer(base64.b64decode(delivered['ownership']['png']), np.uint8), cv2.IMREAD_UNCHANGED)
+    assert process_labels.size == 158_400 and np.array_equal(process_labels, process_expected), \
+        'Real 4K preparation must deliver exact glyph labels through odd native mask edges.'
+    assert final['regions'][0]['maskKind'] == 'glyph' and 'ownership' not in final['regions'][0]
+    assert process_ms < 3000, f'4K model-free full preparation must finish within 3000 ms; got {process_ms:.1f} ms.'
+    print(f'PASS: 4K title ownership 160000 decoded pixels, scale 4, literal glyph layers; {cold_ms:.1f} ms cold / {reused_ms:.1f} ms reused (3000 / 300 ms budgets).')
+    print(f'PASS: 4K process_image annotation/progressive delivery: native3198x790, decoded800x198=158400, scale4, literal glyph labels; {process_ms:.1f} ms / 3000 ms.')
+
+
+def check_refinement_reuse():
+    from types import SimpleNamespace
+    import numpy as np
+    import worker
+    image = np.full((1024, 1024, 3), 150, np.uint8)
+    image[:, ::5] = 255
+    regions = [dict(x=x, y=y, width=50, height=100, vertical=True)
+               for x, y in ((200, 200), (260, 400), (320, 600))]
+    calls = []
+    def blocks(outputs, inputs):
+        calls.append(next(iter(inputs.values())).copy())
+        return [np.array([[[94, 700, 80, 200, .9, 1]]], np.float32)]
+    detector = worker.Detector.__new__(worker.Detector)
+    detector.input_name = 'image'
+    detector.session = SimpleNamespace(run=blocks)
+    line_calls = []
+    def lines(outputs, inputs):
+        line_calls.append(next(iter(inputs.values())).copy())
+        return [np.zeros((1, 1, 1024, 1024), np.float32) for _ in outputs]
+    detector.line_session = SimpleNamespace(run=lines, get_inputs=lambda: [SimpleNamespace(name='image')])
+    assert detector.refine_regions(image, regions) == regions
+    assert len(calls) == 1, 'Focused recovery must reuse unchanged block pixels from its parent refinement.'
+    assert len(line_calls) == 2 and not np.array_equal(line_calls[0], line_calls[1]), \
+        'Focused line inference must still run on its distinct crop.'
+    image[500, 250] = 0
+    assert detector.refine_regions(image, regions) == regions and len(calls) == 2, \
+        'Refinement reuse must not survive into another frame.'
+    print('PASS: focused recovery reuses its unchanged block canvas; distinct line crops and later frames still run.')
+
+
+def check_ownership_frame_budget(tile, expected, probability):
+    from contextlib import redirect_stderr
+    from io import StringIO
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import time
+    import cv2
+    import numpy as np
+    import ownership
+    import worker
+
+    calls = []
+    def infer(outputs, _inputs):
+        calls.append(outputs)
+        return [np.array([[[512, 512, 100, 100, .9, 1]]], np.float32),
+                np.full((1, 1, 1024, 1024), .75, np.float32)]
+    detector = worker.Detector.__new__(worker.Detector)
+    detector.line_session = SimpleNamespace(run=infer, get_inputs=lambda: [SimpleNamespace(name='image')])
+    detector.session = SimpleNamespace(run=lambda *_: (_ for _ in ()).throw(AssertionError('Duplicate block inference.')))
+    detector.input_name = 'image'
+    with patch.object(detector, 'refine_regions', side_effect=lambda _, rows, **kw: rows), \
+            patch.object(worker, 'outlined_regions', return_value=[]), \
+            patch.object(worker, 'narrow_container_regions', return_value=[]):
+        regions = detector.detect(np.full((1024, 1024, 3), 255, np.uint8), ownership=True)
+    assert calls == [['blk', 'seg']], 'Ownership uses the same frame inference as block detection.'
+    assert len(regions) == 1 and detector.frame_segmentation[0].shape == (1024, 1024)
+    assert float(detector.frame_segmentation[0][700, 700]) == .75
+    detector.session = SimpleNamespace(run=lambda outputs, _: [np.array([[[512, 512, 100, 100, .9, 1]]], np.float32)])
+    with patch.object(detector, 'refine_regions', side_effect=lambda _, rows, **kw: rows), \
+            patch.object(worker, 'outlined_regions', return_value=[]), \
+            patch.object(worker, 'narrow_container_regions', return_value=[]):
+        detector.detect(np.full((1024, 1024, 3), 255, np.uint8))
+        assert calls == [['blk', 'seg']] and detector.frame_segmentation is None, 'Off mode does not request segmentation.'
+        detector.line_session.run = lambda *_: (_ for _ in ()).throw(RuntimeError('simulated head failure'))
+        assert len(detector.detect(np.full((1024, 1024, 3), 255, np.uint8), ownership=True)) == 1
+        assert detector.frame_segmentation is None, 'Unavailable segmentation must preserve block detection.'
+
+    page = np.tile(tile, (6, 5, 1))
+    page_probability = np.tile(probability, (6, 5))
+    boxes = []
+    for index in range(30):
+        x, y = index % 5 * 220, index // 5 * 80
+        crop = page[y:y+80, x:x+220]
+        crop[np.all(crop == (45, 80, 110), axis=2)] = (45 + index, 80, 110)
+        boxes.append(dict(x=x+10, y=y+10, width=200, height=60, vertical=False))
+    detector = SimpleNamespace(frame_segmentation=(page_probability, 1100, 480),
+                               ownership_detection_seconds=.025)
+    detector.detect = lambda _, ownership=False: [box.copy() for box in boxes]
+    recognizer = SimpleNamespace(recognize=lambda crops: ['日本語'] * len(crops))
+    events = []
+    log = StringIO()
+    with patch.object(worker, 'split_chart_regions', side_effect=lambda _, rows, **kw: rows), \
+            patch.object(worker, 'visual_regions', side_effect=lambda _, rows, **kw: rows), \
+            patch.object(worker, 'recognition_images', return_value=[tile]), \
+            patch.object(ownership, 'ownership_mask', wraps=ownership.ownership_mask) as measure, redirect_stderr(log):
+        started = time.perf_counter()
+        final = worker.process_image(page, 'ja', None, detector, lambda: recognizer,
+            progress=True, emit=events.append, ownership=True)
+        cold_ms = (time.perf_counter() - started) * 1000
+        assert cold_ms < 3000, f'30-balloon ownership must finish within 3000 ms; got {cold_ms:.1f} ms.'
+        assert measure.call_count == 30, 'Each distinct crop is measured once without per-region inference.'
+        delivered = [row for event in events for rows in event.values() for row in rows if 'ownership' in row]
+        assert len(delivered) == 30 and all('ownership' not in row for row in final['regions'])
+        for row in delivered:
+            mask = cv2.imdecode(np.frombuffer(base64.b64decode(row['ownership']['png']), np.uint8), cv2.IMREAD_UNCHANGED)
+            assert np.array_equal(mask, expected[3:77, 3:217]), 'All 30 masks retain literal fill/outline labels.'
+        measure.reset_mock()
+        events.clear()
+        started = time.perf_counter()
+        worker.process_image(page, 'ja', [dict(box, text='日本語') for box in boxes], detector, lambda: recognizer,
+            progress=True, emit=events.append, ownership=True)
+        reused_ms = (time.perf_counter() - started) * 1000
+        assert reused_ms < 300, f'30 reused ownership masks must finish within 300 ms; got {reused_ms:.1f} ms.'
+        assert measure.call_count == 0 and detector.ownership_cache_hits == 30
+        assert len(events) == 1 and sum('ownership' in row for row in events[0]['detected']) == 30
+        assert sum(entry[0] for entry in detector.ownership_cache.values()) == 475080
+        page[5, 5] = (44, 80, 110)
+        worker.process_image(page, 'ja', [dict(box, text='日本語') for box in boxes], detector, lambda: recognizer, ownership=True)
+        assert measure.call_count == 1 and detector.ownership_cache_hits == 29, 'Changed crop pixels invalidate only their mask.'
+    assert 'shared detection 25.0 ms, 30 regions, 30 cache hits' in log.getvalue()
+    print(f'PASS: 30-balloon ownership {cold_ms:.1f} ms cold / {reused_ms:.1f} ms reused; budgets 3000 / 300 ms; one shared detector inference, 30 cache hits.')
+
+
+def check_cleaning(existing_checks=True):
+    from cleaning_checks import run
+    run(existing_checks=existing_checks)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path)
     parser.add_argument("--image", type=Path)
     parser.add_argument("--language", default="", choices=("", "ja", "ko", "en", "th"))
     parser.add_argument("--device-self-check", action="store_true")
+    parser.add_argument("--unload-gpu-check", action="store_true")
+    parser.add_argument("--check-ownership", action="store_true")
+    parser.add_argument("--check-cleaning", action="store_true")
     args = parser.parse_args()
-    if args.device_self_check:
+    if args.check_cleaning:
+        check_cleaning()
+        return
+    if args.check_ownership:
+        check_ownership()
+        return
+    if args.unload_gpu_check:
+        if not args.model or not args.image:
+            parser.error("--unload-gpu-check requires --model and --image")
+        check_unload_gpu(args.model, args.image)
+        return
+    if args.device_self_check or (not args.model and not args.image):
         check_device_selection()
+        check_wide_detection()
+        check_refinement_reuse()
         check_mapping_validation()
         check_progress_protocol()
         check_passage_evidence()
         check_chart_split()
         check_line_parts()
+        check_page_candidate_lines()
+        check_title_accent_lines()
+        check_title_verification()
+        from check_lettering import check as check_lettering
+        check_lettering()
+        from check_colour_regions import check as check_colour_regions
+        check_colour_regions()
+        from check_colour_regions import check_title, check_siblings
+        check_title()
+        check_siblings()
         check_joined_crops()
         check_long_column_glyph_gap()
         check_open_balloon_independent()
+        check_independent_evidence()
+        check_missing_lobe_lettering()
         check_visual_blocks()
+        check_visual_neck_regressions()
         check_membership_matrix()
         check_paragraph_refinement()
         check_narrow_container()
@@ -1075,6 +2629,13 @@ def main():
         check_grouped_lobes()
         check_separate_balloons()
         check_stepped_lobes()
+        check_patch_outcomes()
+        check_inpaint_only()
+        check_cleaning(existing_checks=False)
+        check_warm_inpainting()
+        check_cancel_protocol()
+        check_unload_protocol()
+        check_ownership()
         check_inpainting()
         return
     if not args.model or not args.image:

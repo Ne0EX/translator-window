@@ -29,11 +29,42 @@ recorded in [the implementation measurements](../docs/implementation-plan.md).
 An optional `"progress":true` request emits one `{"detected":[...]}` geometry
 header, followed by `{"recognized":[{"index":0,"text":"..."}]}` chunks after
 each existing eight-crop Japanese recognition batch. The usual `regions`/`reused`
-final response remains unchanged. The app validates indices, geometry, and final
+final response retains geometry and text. The app validates indices, geometry, and final
 text agreement, and starts translating recognized blocks before the final reply.
 Cancellation drains the remaining reply before another request reuses the worker.
 Pages that may need the Windows vertical-column replacement wait for that final
 geometry so captions cannot appear over boxes that will be discarded.
+
+An optional `"ownership":true` adds an 8-bit grayscale PNG at `ownership.png` to
+recognized regions, including reused text in the detected header. Each mask is
+sent once: in `recognized` for fresh text, in `detected` for reused text, or in
+the final reply when progress is disabled. Progressive final regions keep their
+mask metadata; the app carries forward the already validated mask by region index.
+Its dimensions are `ceil(letteringBounds size / ownership.scale)`, where `scale`
+is the smallest positive integer that keeps both the decoded mask and the aligned,
+inflated source-evidence crop within 262,144 sampled pixels (an omitted scale means 1).
+Large source crops sample source pixels at that
+stride; the consumer expands categorical labels by nearest-neighbor coordinate
+reads, keeps original capture colours, and records at least that measurement stride.
+Scale and PNG dimensions are validated before decoding. Labels are outside (0), fill (1), inner/outer outlines
+(2/3), halo (4), and protected (5). When ownership is requested, the full-frame
+CPU detector returns `blk` and `seg` together. Each bounded source crop also runs
+the segmentation head for its own support, followed by Lab layer nesting. Encoded masks are reused by crop-pixel
+hash plus relative geometry/protected regions, within the same frame-pixel cache
+budget. Unknown masks retain OCR. The cleaning candidate is built independently
+from detector segmentation (`maskKind: seg`) and does not depend on Lab ownership.
+The worker cannot score a candidate against clean ground truth or identify all
+protected art, so it currently delivers a rectangular patch with `maskKind: rect`
+and `fallback: seg-unverified` when a seg candidate exists. Known protected region
+boxes remain excluded. The planes are transient and limited to 262,144 decoded pixels per
+region and 1,048,576 per frame. The stderr ownership timing includes shared-frame
+detector inference and layer/mask work, and reports cache hits. The model-free
+30-balloon check enforces 3000 ms cold and 300 ms reused budgets (excluding real
+model inference); a 4K title check also bounds scaled-mask work to 3000 ms cold /
+300 ms reused and C# decode plus native-coordinate reads to 300 ms.
+`python -B local-ocr/check.py --check-ownership`
+and the overlay harness's `--check-ownership` form the model-free T19 unit check;
+both also run under `check-all`.
 
 Japanese comic crops use the local manga-ocr recognizer with its published beam search settings; other languages use Windows OCR or local Tesseract on detected, padded crops. This avoids
 interpreting manga line art as hundreds of text regions. Normal desktop OCR remains
@@ -139,9 +170,11 @@ scroll fixture; OCR took 515 ms, including the detector and bridge.
 Run `powershell -File local-ocr/setup.ps1 -Cuda` for the tested NVIDIA configuration.
 It installs PyTorch 2.6.0+cu126 and ONNX Runtime GPU 1.23.2, replacing CPU ONNX Runtime.
 The default setup uses CPU inference and preserves an already-installed GPU runtime.
-Comic detection uses CPU by default to leave GPU memory for translation and manga
-recognition. Set `LOCAL_OCR_DETECTOR_DEVICE=cuda` to opt the detector into CUDA;
-session creation and inference fall back to CPU if CUDA fails. `LOCAL_OCR_DEVICE`
+Comic detection uses CUDA when available and releases its arena after every run, so it
+holds about 0.1 GB between pages (about 0.76 GB briefly while detecting). On the 6 GB
+laptop GPU this cut live OCR from 3.8 s to 1.9 s per screen with a 5.6 GB peak. Set
+`LOCAL_OCR_DETECTOR_DEVICE=cpu` to keep it on CPU; session creation and inference fall back
+to CPU if CUDA fails. `LOCAL_OCR_DEVICE`
 continues to control manga recognition. The worker uses no cloud inference,
 disables ONNX telemetry, and loads only local model assets. The Torch fallback
 also sets `local_files_only=True`.

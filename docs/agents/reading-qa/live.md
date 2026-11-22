@@ -49,13 +49,18 @@ page; positive numeric values scroll that many wheel notches. Tameshiyo used
 `小学館 - Comet` and left turns. Window titles, counts and URLs are run inputs,
 not permanent chapter definitions.
 
-The flow waits up to 40 seconds for a new JSON export with `phase: complete`, holds
-one second, then navigates. A `restored` export does not advance it. Two consecutive
-misses end the flow without an exception. It navigates after the final requested view
-too. Count accepted unique views and check chapter end; requesting 26 steps does not
+The flow waits up to 75 seconds on the first screen and 40 seconds thereafter for a
+new JSON export with `phase: complete` or `phase: verified-partial`, holds
+one second, then navigates when another requested view remains. A `restored` export does
+not advance it. Two consecutive misses end the flow without an exception. The final
+requested view remains visible without an extra navigation key or wheel event.
+Count accepted unique views and check chapter end; requesting 26 steps does not
 prove that 26 pages were translated.
 
-`record-read.ps1` accepts only `Out`, `Window` and `Flow`. It records the desktop to
+The offline regression checks are `tests/live-tail-check.ps1` and
+`python tests/composite-video-check.py`; they stub navigation and video rendering.
+
+`record-read.ps1` accepts only `Out`, `Window`, `Flow` and `Mode` (`Fast`, `Best quality` or `Custom`, selected in the settings window before Start; omit it to keep the saved mode). It records the desktop to
 `screen.mkv`, writes `ffmpeg.log`, and runs the driver into `recording/run/`. It asks
 for 30 fps; measure actual output rather than assuming that rate was sustained.
 The wrapper does not reliably propagate every driver/recorder failure. Inspect
@@ -109,22 +114,25 @@ $captureCrop = '960,180,1920,1908'
 The sample crop was used on the historical 3840×2160 maximized setup. Measure it for
 this run; it is not a resolution-independent constant. Frame extraction writes
 `judge/NN.png` (source | rendered) and `manifest.json`. It selects the first export
-in a navigation interval, without enforcing `phase: complete`. Check that choice;
-if it is restored, partial or from the wrong view, correct the evidence selection
-before grading and record the correction. Adjacent near-duplicates are marked
-`duplicate`; missing exports are `no-export`, not successful blank pages.
+with `phase: complete` in a navigation interval, falling back to the first
+`verified-partial` only when no complete source/render pair exists. The manifest
+records the selected `phase`; restored and unknown phases are never selected.
+Adjacent near-duplicates are marked `duplicate`; missing exports are `no-export`.
+Intervals with exports but no usable final pair are `no-final-export`.
+Keep partial and missing coverage visible when grading.
 
 `first_caption_s` is the first progressive/complete render after the action;
 `all_shown_s` is the first such event where nonzero region and translated counts
 match; `complete_s` is the completion event. They measure pipeline events, not correct
-translation or visible presentation. Report screen 00 separately as cold start and
-warm medians over the actual judged views. Account for goto/startup/final-scroll
+translation or visible presentation. The scorecard reports the first judged interval
+separately and subsequent judged-interval medians with their timing sample counts.
+These labels do not establish model cold/warm state. Account for goto/startup/final-scroll
 intervals and report missing coverage instead of silently dropping it.
 
-The generated scorecard labels its first **judged** row as cold start even when
-screen 00 is missing and that row follows a later navigation. It also includes that
-row in the warm median unless its ID is 00. Verify the real `started` interval and
-correct the reported attribution; do not repeat that label as a measured cold start.
+The scorecard lists scored, unscored, duplicate, missing and selected-phase counts.
+Timings include judgeable intervals even when their quality scores are absent;
+quality means use only scored intervals. If screen 00 is missing, the first judged
+interval keeps its actual ID and is excluded from subsequent-interval medians.
 
 The timing helpers use time-of-day and the timezone offset at analysis time.
 Cross-midnight runs or changed timezone/DST need timestamp verification. Resource
@@ -145,9 +153,28 @@ if ($LASTEXITCODE -ne 0) { throw 'Video composition failed' }
 
 The overlay is excluded from ordinary screen capture. The compositor helper overlays
 exported `.layer.png` images on `screen.mkv` from their export timestamps until the
-next **flow scroll**, then writes `video.mp4` at width 1080. Its default crop is the
+next **flow scroll**, holding the final exported layer until the recording ends even
+when an older driver log contains an extra final scroll, then writes `video.mp4` at width 1080. Its default crop is the
 whole recording. Capture-local and desktop crops may differ when the window is moved
 or when multiple displays are involved.
+
+For a progressive-video run, create a persistent `progress-request` alongside
+`request` in the app's `.cache/live-qa` directory after the driver's startup cleanup.
+Remove it to stop progressive exports. It writes settled layer PNGs and
+`progress-layers.jsonl` for progressive, complete and restored renders; ordinary
+`request` snapshot exports remain unchanged. The flag also enables the flicker
+trace without its usual event cap, retaining suspension and clear events throughout
+the run. Preserve the log, PNGs and trace with the recording. This extra rasterization
+can increase measured latency, so keep these
+runs separate from latency QA.
+
+When `progress-layers.jsonl` exists, the compositor orders layers by their logged
+UTC times and stops each at the next render, suspension, clear or driver scroll.
+It crossfades complete screen-plus-layer images so retained translucent captions
+keep their opacity, and labels the video "reveal timing from app log; fade
+reconstructed". The reconstruction omits stagger and text scale. Without the log,
+the existing snapshot-only composition is retained. FFmpeg must support
+`-/filter_complex` for the graph file used by long progressive recordings.
 
 The helper includes every layer file, including `phase: restored` records. Audit
 those intervals separately: the Senmanga October 22 tail displays a restored layer

@@ -1,0 +1,447 @@
+using System;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Text.Json;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using Translumo.Local;
+
+internal static partial class Program
+{
+    private static void CheckResidueRepair()
+    {
+        foreach (var ground in new[] { System.Drawing.Color.White, System.Drawing.Color.FromArgb(239, 205, 91) })
+        foreach (int noise in new[] { 0, 1, 4, 6, 8 })
+        {
+            // A connected low-contrast compression grid must not connect every glyph to the image boundary.
+            var source = Frame((x, y) => x % 6 == 0 || y % 6 == 0
+                ? System.Drawing.Color.FromArgb(ground.R - noise, ground.G - noise, ground.B - noise) : ground);
+            DrawLettering(source, System.Drawing.Color.FromArgb(38, 31, 24));
+            // A faint source halo is much wider than the old one-pixel cover dilation.
+            for (int y = 18; y < 28; y++) for (int x = 26; x < 48; x++)
+                if (source[(y * Width + x) * 4] == ground.B)
+                    Set(source, x, y, System.Drawing.Color.FromArgb(ground.R - 12, ground.G - 12, ground.B - 12));
+            // Faint artwork also crosses the box. It stays separate from the enclosed halo by a column of paper.
+            for (int y = 0; y < Height; y++)
+                Set(source, 24, y, System.Drawing.Color.FromArgb(ground.R - 6, ground.G - 6, ground.B - 6));
+            // A line crossing the text and its ring is protected art, not a glyph.
+            for (int x = 0; x < Width; x++) Set(source, x, 16, System.Drawing.Color.Black);
+            var reference = LetteringEraser.Erase(source, Width, Height, TextRegion, default);
+            Require(reference is { FlatBackground: true }, "Original flat paper must qualify independently of its cleaned output.");
+            Require(reference!.PaperNoise == noise, "The paper noise floor must follow its original supporting ring pixels.");
+            var patch = (byte[])source.Clone();
+            var bounds = new Rectangle(0, 0, Width, Height);
+            var protectedArea = new Rectangle(31, 18, 2, 10);
+            var repaired = LetteringEraser.RepairResidue(source, Width, TextRegion, bounds, patch, reference!,
+                preserveUnchanged: false, new[] { protectedArea }, default);
+            for (int y = 0; y < Height; y++) for (int x = 0; x < Width; x++)
+            {
+                int at = (y * Width + x) * 4;
+                if (!TextRegion.Contains(x, y) || protectedArea.Contains(x, y) || y == 16 || x == 24)
+                    Require(repaired.AsSpan(at, 4).SequenceEqual(source.AsSpan(at, 4)),
+                        "Residue repair must preserve outside pixels, neighbors and strong or faint crossing artwork.");
+            }
+            int halo = (20 * Width + 29) * 4;
+            Require(repaired[halo] == ground.B && repaired[halo + 1] == ground.G && repaired[halo + 2] == ground.R,
+                "A source-correlated faint halo must disappear from the actual paper output.");
+            Require(ReferenceEquals(repaired, LetteringEraser.RepairResidue(source, Width, TextRegion, bounds,
+                repaired, reference!, false, new[] { protectedArea }, default)), "A clean output must be unchanged by a second pass.");
+            Require(ReferenceEquals(patch, LetteringEraser.RepairResidue(source, Width, TextRegion, bounds,
+                patch, reference! with { FlatBackground = false }, false, Array.Empty<Rectangle>(), default)),
+                "Textured art without an independently qualified paper reference must never be flattened.");
+
+            // A neighboring display's footprint can extend beyond its OCR box. Its transparent exclusion must survive
+            // repair, including source-correlated pixels which otherwise look exactly like the local faint halo.
+            var neighborFootprint = new Rectangle(29, 18, 5, 10);
+            var permitted = Enumerable.Repeat(true, Width * Height).ToArray();
+            var plan = new SourceCoverPlan(SourceCoverClass.Plain, bounds, bounds, bounds, permitted,
+                (byte[])source.Clone(), Width * Height);
+            var excluded = plan.Excluding(new[] { (neighborFootprint, (SourceCoverPlan?)null) }, _ => { }, default)!
+                .CreatePatch();
+            Require(excluded[halo + 3] == 0 && !protectedArea.Contains(29, 20),
+                "The expanded neighbor fixture must exclude a pixel beyond its smaller OCR box.");
+            var sourceOnly = LetteringEraser.RepairResidue(source, Width, TextRegion, bounds, excluded, reference!,
+                false, new[] { protectedArea }, default);
+            Require(sourceOnly[halo + 3] == 255,
+                "Protecting only the OCR box would incorrectly make the excluded neighbor pixel opaque.");
+            var footprintProtected = LetteringEraser.RepairResidue(source, Width, TextRegion, bounds, excluded, reference!,
+                false, new[] { protectedArea, neighborFootprint }, default);
+            for (int y = neighborFootprint.Top; y < neighborFootprint.Bottom; y++)
+                for (int x = neighborFootprint.Left; x < neighborFootprint.Right; x++)
+                {
+                    int at = (y * Width + x) * 4;
+                    Require(footprintProtected.AsSpan(at, 4).SequenceEqual(excluded.AsSpan(at, 4)),
+                        "Residue repair must retain transparent exclusions across the full neighboring display footprint.");
+                }
+
+            var inpaint = (byte[])source.Clone();
+            int glyph = (20 * Width + 26) * 4;
+            for (int c = 0; c < 3; c++) inpaint[glyph + c] = (byte)((source[glyph + c] + (c == 0 ? ground.B : c == 1 ? ground.G : ground.R)) / 2);
+            var restored = LetteringEraser.RepairResidue(source, Width, TextRegion, bounds, inpaint, reference!,
+                true, Array.Empty<Rectangle>(), default);
+            Require(restored[glyph] == ground.B && restored[halo] == source[halo],
+                "Patch residue must clear changed source strokes while unchanged protected pixels remain intact.");
+        }
+    }
+
+    private static void CheckUnclaimedContainerInk()
+    {
+        bool Inside(int x, int y, int inset) => Math.Pow((x - 40d) / (14 - inset), 2)
+            + Math.Pow((y - 13d) / (11 - inset), 2) <= 1
+            || Math.Pow((x - 40d) / (27 - inset), 2) + Math.Pow((y - 31d) / (15 - inset), 2) <= 1;
+        var source = Frame((x, y) => Inside(x, y, 2) ? System.Drawing.Color.White
+            : Inside(x, y, 0) ? System.Drawing.Color.Black : System.Drawing.Color.Gray);
+        for (int y = 26; y < 34; y++) foreach (int x in new[] { 33, 34, 35, 44, 45, 46 })
+            Set(source, x, y, System.Drawing.Color.Black);
+        foreach (int top in new[] { 7, 12, 17 })
+            for (int y = top; y < top + 2; y++) for (int x = 39; x < 41; x++)
+                Set(source, x, y, System.Drawing.Color.Black);
+        var original = (byte[])source.Clone();
+        var text = new Rectangle(24, 23, 32, 14);
+        var punctuation = new Rectangle(38, 6, 5, 14);
+        foreach (bool claimed in new[] { false, true })
+        {
+            var plan = SourceCover.TryCreateBubble(source, Width, Height, text,
+                new Rectangle(0, 0, Width, Height), null,
+                claimed ? new[] { text, punctuation } : new[] { text }, _ => true, default);
+            Require(plan is not null && plan.Covers(34, 29), "Known lettering must retain its container cover.");
+            var result = plan!.Apply(source, Width, Height, Stride);
+            Require(result[(29 * Width + 34) * 4] == 255, "The lower lobe's lettering must be reconstructed.");
+            foreach (int top in new[] { 7, 12, 17 })
+                for (int y = top; y < top + 2; y++) for (int x = 39; x < 41; x++)
+                {
+                    int at = (y * Width + x) * 4;
+                    Require(claimed ? result[at] == 255 : result.AsSpan(at, 4).SequenceEqual(source.AsSpan(at, 4)),
+                        "A container must preserve unclaimed punctuation; independently claimed punctuation can be covered.");
+                }
+            Require(plan.CoversRow(37, 12, 8) == claimed,
+                "Preserved punctuation must also be excluded from caption placement space.");
+            for (int y = 0; y < Height; y++) for (int x = 0; x < Width; x++)
+                if (!Inside(x, y, 2))
+                {
+                    int at = (y * Width + x) * 4;
+                    Require(result.AsSpan(at, 4).SequenceEqual(source.AsSpan(at, 4)),
+                        "Container recovery must preserve its outline and surrounding artwork.");
+                }
+        }
+        var upperText = new Rectangle(38, 6, 5, 9);
+        var joined = SourceCover.TryCreateBubble(source, Width, Height, Rectangle.Union(text, upperText),
+            new Rectangle(0, 0, Width, Height), null, new[] { text, upperText }, _ => true, default);
+        Require(joined is not null && joined.Covers(39, 7) && joined.Covers(34, 29) && !joined.Covers(39, 17),
+            "A passage's union rectangle must not claim unknown ink in the gap between its actual source regions.");
+        Require(source.AsSpan().SequenceEqual(original), "Container qualification must not mutate the captured source.");
+        CheckSupportedContainerStems();
+        CheckUnclaimedFringeCompleteness();
+    }
+
+    private static void CheckUnclaimedFringeCompleteness()
+    {
+        foreach (int scale in new[] { 1, 2 })
+        foreach (bool transpose in new[] { false, true })
+        {
+            int width = 128 * scale, height = width;
+            var pixels = new byte[width * height * 4];
+            for (int at = 3; at < pixels.Length; at += 4) pixels[at] = 255;
+            Rectangle Area(int x, int y, int w, int h) => transpose
+                ? new Rectangle(y * scale, x * scale, h * scale, w * scale)
+                : new Rectangle(x * scale, y * scale, w * scale, h * scale);
+            void Fill(Rectangle area, byte shade)
+            {
+                for (int y = area.Top; y < area.Bottom; y++) for (int x = area.Left; x < area.Right; x++)
+                { int at = (y * width + x) * 4; pixels[at] = pixels[at + 1] = pixels[at + 2] = shade; }
+            }
+            Fill(Area(12, 12, 104, 104), 255);
+            foreach (int x in new[] { 36, 44, 52 }) Fill(Area(x, 40, 3, 16), 0);
+            Fill(Area(77, 60, 6, 3), 0);
+            var text = Area(32, 32, 48, 48);
+            // Keep the mark narrow at both scales; compact solid islands are a separate artwork rejection case.
+            var unclaimed = Area(82, 42, 2, 4);
+            Fill(unclaimed, 0);
+            var plan = SourceCover.TryCreateBubble(pixels, width, height, text,
+                new Rectangle(0, 0, width, height), null, new[] { text }, _ => true, default);
+            Require(plan is not null && plan.ContainsLettering(pixels, width, text, _ => { }, default, contour: true),
+                "Preserved punctuation beside fully covered lettering cannot invalidate that lettering's qualified container.");
+            Require(!plan!.CoversRow(unclaimed.Left, unclaimed.Top, unclaimed.Width),
+                "Unclaimed fringe ink remains excluded from caption placement even when the owner's lettering is complete.");
+            var result = plan.Apply(pixels, width, height, width * 4);
+            for (int y = unclaimed.Top; y < unclaimed.Bottom; y++) for (int x = unclaimed.Left; x < unclaimed.Right; x++)
+            {
+                int at = (y * width + x) * 4;
+                Require(result.AsSpan(at, 4).SequenceEqual(pixels.AsSpan(at, 4)),
+                    "Completeness must not authorize erasing unclaimed neighboring ink.");
+            }
+            var incomplete = plan.Excluding(new[] { (Area: Area(44, 40, 3, 16), Cover: (SourceCoverPlan?)null) },
+                _ => { }, default);
+            Require(incomplete is not null && !incomplete.ContainsLettering(pixels, width, text, _ => { }, default, contour: true),
+                "Missing a known glyph still makes the owner's container incomplete.");
+            var overhang = Area(80, 60, 3, 3);
+            Require(!text.IntersectsWith(overhang) && plan.CoversRow(overhang.Left, overhang.Top, overhang.Width),
+                "The connected glyph's overhang must start covered and lie wholly outside its detected text region.");
+            var clipped = plan.Excluding(new[] { (Area: overhang, Cover: (SourceCoverPlan?)null) }, _ => { }, default);
+            Require(clipped is not null && !clipped.ContainsLettering(pixels, width, text, _ => { }, default, contour: true),
+                "Missing only an external overhang still makes a glyph connected to owned lettering incomplete.");
+        }
+    }
+
+    private static void CheckSupportedContainerStems()
+    {
+        foreach (int scale in new[] { 1, 2 })
+        foreach (bool neck in new[] { false, true })
+        foreach (int glyph in new[] { 0, 1, 2, 3 })
+        {
+            int offset = scale == 1 ? 0 : 17, width = 160 * scale + offset, height = 180 * scale + offset;
+            var pixels = new byte[width * height * 4];
+            for (int i = 3; i < pixels.Length; i += 4) pixels[i] = 255;
+            Rectangle Area(int x, int y, int w, int h) => new(x * scale + offset, y * scale + offset, w * scale, h * scale);
+            void Fill(Rectangle area, byte shade)
+            {
+                for (int y = area.Top; y < area.Bottom; y++) for (int x = area.Left; x < area.Right; x++)
+                {
+                    int at = (y * width + x) * 4;
+                    pixels[at] = pixels[at + 1] = pixels[at + 2] = shade;
+                }
+            }
+            if (neck)
+            {
+                Fill(Area(40, 20, 60, 45), 255); Fill(Area(65, 65, 10, 10), 255); Fill(Area(20, 75, 100, 85), 255);
+            }
+            else Fill(Area(20, 20, 100, 140), 255);
+            if (glyph == 0)
+                foreach (int x in new[] { 60, 80 }) Fill(Area(x, 80, 3, 35), 0);
+            else if (glyph == 1)
+            {
+                Fill(Area(55, 80, 35, 35), 0); Fill(Area(58, 83, 29, 29), 255);
+            }
+            else if (glyph == 2) Fill(Area(65, 80, 4, 60), 0);
+            else { Fill(Area(60, 80, 3, 12), 0); Fill(Area(80, 45, 4, 12), 0); }
+            Fill(Area(60, 45, 4, 12), 0);
+            Fill(Area(90, 43, 1, 10), 0); Fill(Area(97, 43, 1, 10), 0); Fill(Area(90, 52, 8, 1), 0);
+            var text = Area(50, 78, 50, 45);
+            var search = new Rectangle(0, 0, width, height);
+            var plan = SourceCover.TryCreateBubble(pixels, width, height, text, search, null, new[] { text }, _ => true, default);
+            int knownX = glyph == 1 ? 56 : glyph == 2 ? 66 : 61;
+            Require(plan is not null && plan.Covers(knownX * scale + offset, 90 * scale + offset),
+                "Known strokes must remain covered in both simple and joined containers.");
+            Require(plan!.Covers(61 * scale + offset, 50 * scale + offset) == !neck,
+                $"A cropped stem needs matching stroke or collinear continuation evidence in its lobe, at scale {scale}, glyph {glyph}.");
+            Require(!plan.Covers(90 * scale + offset, 46 * scale + offset), "A hollow decoration is not a supported lettering stem.");
+            if (glyph == 3) Require(!plan.Covers(81 * scale + offset, 50 * scale + offset),
+                "A similarly near but off-axis fragment needs independent support beyond a single short stem.");
+            if (!neck)
+            {
+                var upper = Area(50, 25, 50, 15);
+                Fill(Area(80, 28, 3, 8), 0);
+                var gap = SourceCover.TryCreateBubble(pixels, width, height, Rectangle.Union(text, upper), search,
+                    null, new[] { text, upper }, _ => true, default);
+                Require(gap is not null && !gap.Covers(61 * scale + offset, 50 * scale + offset),
+                    "Even a matching stem in the gap between independently claimed regions must stay unclaimed.");
+                var neighbor = Area(50, 40, 50, 20);
+                Fill(Area(80, 45, 3, 12), 0); Fill(Area(60, 23, 4, 12), 0);
+                var pending = SourceCover.TryCreateBubble(pixels, width, height, text, search, null,
+                    new[] { text, neighbor }, _ => true, default);
+                Require(pending is not null && !pending.Covers(61 * scale + offset, 28 * scale + offset),
+                    "A neighboring passage's stems must not authorize erasure of its undetected extension before that passage is ready.");
+                if (glyph == 1)
+                {
+                    Fill(Area(20, 20, 100, 140), 255);
+                    Fill(Area(50, 80, 50, 50), 0); Fill(Area(60, 90, 30, 30), 255);
+                    Fill(Area(73, 95, 3, 15), 0); Fill(Area(60, 45, 4, 12), 0);
+                    var nested = SourceCover.TryCreateBubble(pixels, width, height, text, search, null,
+                        new[] { text }, _ => true, default);
+                    Require(nested is not null && !nested.Covers(61 * scale + offset, 50 * scale + offset),
+                        "One short stem inside a connected glyph must not count twice as independent recovery evidence.");
+                }
+            }
+        }
+        CheckSparseContainerStems();
+    }
+
+    private static void CheckSparseContainerStems()
+    {
+        foreach (int scale in new[] { 1, 2 })
+        {
+            int offset = scale == 1 ? 0 : 13, width = 220 * scale + offset, height = 460 * scale + offset;
+            var pixels = new byte[width * height * 4];
+            for (int i = 3; i < pixels.Length; i += 4) pixels[i] = 255;
+            Rectangle Area(int x, int y, int w, int h) => new(x * scale + offset, y * scale + offset, w * scale, h * scale);
+            void Fill(Rectangle area, byte shade)
+            {
+                for (int y = area.Top; y < area.Bottom; y++) for (int x = area.Left; x < area.Right; x++)
+                {
+                    int at = (y * width + x) * 4;
+                    pixels[at] = pixels[at + 1] = pixels[at + 2] = shade;
+                }
+            }
+            Fill(Area(40, 20, 120, 420), 255);
+            foreach (int x in new[] { 85, 115 }) foreach (int y in new[] { 285, 330, 375 })
+                Fill(Area(x, y, 3, 10), 0);
+            Fill(Area(100, 190, 3, 12), 0); Fill(Area(100, 60, 3, 12), 0); Fill(Area(105, 160, 1, 1), 0);
+            var text = Area(70, 270, 60, 120);
+            var plan = SourceCover.TryCreateBubble(pixels, width, height, text, new Rectangle(0, 0, width, height),
+                null, new[] { text }, _ => true, default);
+            Require(plan is not null, $"The sparse-lettering container must fit the existing qualification gates at scale {scale}.");
+            Require(plan!.Covers(101 * scale + offset, 195 * scale + offset),
+                "Sparse source lettering must support a cropped stem using its column scale, rather than individual stroke height.");
+            Require(!plan.Covers(101 * scale + offset, 65 * scale + offset),
+                "A matching but distant unrelated stem must remain beyond the source owner's bounded reach.");
+            Require(!plan.Covers(105 * scale + offset, 160 * scale + offset),
+                "Sparse stem recovery must not absorb compact unclaimed punctuation.");
+        }
+    }
+
+    private static void CheckEdgeLetteringAndArt()
+    {
+        var text = new Rectangle(23, 16, 34, 24);
+        byte[] source = Frame((x, y) => x < 14 || x >= 66 || y < 8 || y >= 42
+            ? System.Drawing.Color.Black : System.Drawing.Color.White);
+        DrawLettering(source, System.Drawing.Color.Black);
+        for (int y = 35; y <= 42; y++) for (int x = 30; x < 34; x++) Set(source, x, y, System.Drawing.Color.Black);
+        var plan = SourceCover.TryCreateBubble(source, Width, Height, text, new Rectangle(0, 0, Width, Height), null,
+            new[] { text }, _ => true, default);
+        Require(plan is not null && plan.Covers(31, 39) && !plan.Covers(31, 42),
+            "Lettering touching a container edge must be recovered up to, but never across, the contour.");
+        Require(SourceCover.TryCreateBubble(source, Width, Height, text, new Rectangle(0, 0, Width, Height), null,
+            new[] { text }, _ => false, default) is null, "An exhausted flood budget must stop qualification.");
+        int inspected = 0;
+        var open = SourceCover.TryCreateBubble(Frame((x, y) => System.Drawing.Color.White), Width, Height,
+            text, new Rectangle(0, 0, Width, Height), null, new[] { text }, n => { inspected += n; return true; },
+            default, sealGaps: true);
+        Require(open is null && inspected > 0 && inspected < Width * Height,
+            "An escaped flood must charge inspected pixels, not unused search space.");
+        var colored = (byte[])source.Clone();
+        for (int y = 12; y < 36; y++) Set(colored, 64, y, System.Drawing.Color.FromArgb(210, 225, 250));
+        var coloredPlan = SourceCover.TryCreateBubble(colored, Width, Height, text, new Rectangle(0, 0, Width, Height), null,
+            new[] { text }, _ => true, default);
+        Require(coloredPlan is null || !coloredPlan.Covers(64, 20),
+            "Narrow colored artwork outside lettering must not be flattened into white container paper.");
+        var clipped = coloredPlan?.Within(new Rectangle(14, 8, 48, 34), _ => { }, default);
+        Require(clipped is not null && clipped.ContainsLettering(colored, Width, text, _ => { }, default, contour: true),
+            "Artwork excluded from this lobe must not disqualify its lettering cover.");
+
+        bool Interior(int x, int y) => x > 10 && x < 70 && y > 4 && y < 44
+            && !(x <= 38 && y >= 8 + (x - 10) * 19.0 / 28 && y <= 20 + (x - 10) * 7.0 / 28);
+        var jagged = Frame((x, y) => Interior(x, y)
+            && Enumerable.Range(-1, 3).All(dx => Enumerable.Range(-1, 3).All(dy => Interior(x + dx, y + dy)))
+            || !Interior(x, y) ? System.Drawing.Color.White : System.Drawing.Color.Black);
+        for (int y = 14; y < 36; y++) for (int x = 50; x < 54; x++) Set(jagged, x, y, System.Drawing.Color.Black);
+        var jaggedText = new Rectangle(20, 10, 40, 28);
+        var jaggedPlan = SourceCover.TryCreateBubble(jagged, Width, Height, jaggedText, new Rectangle(0, 0, Width, Height),
+            null, new[] { jaggedText }, _ => true, default);
+        Require(jaggedPlan is not null && jaggedPlan.Covers(51, 18) && !jaggedPlan.Covers(39, 27)
+            && jaggedPlan.ContainsLettering(jagged, Width, jaggedText, _ => { }, default, contour: true),
+            "Recovering edge lettering must retain an inward outline tip between two paper spans.");
+
+        var shortText = new Rectangle(23, 10, 34, 16);
+        var lowerArt = Frame((x, y) => x < 14 || x >= 66 || y < 6 || y >= 44
+            || x >= 30 && x < 34 && (y >= 35 || y >= 13 && y < 22)
+            ? System.Drawing.Color.Black : System.Drawing.Color.White);
+        var shortPlan = SourceCover.TryCreateBubble(lowerArt, Width, Height, shortText,
+            new Rectangle(0, 0, Width, Height), null, new[] { shortText }, _ => true, default);
+        Require(shortPlan is not null && shortPlan.Covers(31, 17) && !shortPlan.Covers(31, 37),
+            "Lettering recovery must not extend its source-width strip into dark art below the text fringe.");
+
+        var clippedText = new Rectangle(28, 8, 20, 26);
+        var clippedGlyph = Frame((x, y) => x < 10 || x >= 70 || y < 4 || y >= 44
+            ? System.Drawing.Color.FromArgb(25, 26, 26)
+            : x >= 33 && (x < 39 && y >= 29 || x < 35 && y >= 12 && y < 22)
+                ? System.Drawing.Color.FromArgb(130, 124, 80) : System.Drawing.Color.White);
+        Set(clippedGlyph, 35, 41, System.Drawing.Color.FromArgb(255, 255, 100));
+        var edgePlan = SourceCover.TryCreateBubble(clippedGlyph, Width, Height, clippedText,
+            new Rectangle(0, 0, Width, Height), null, new[] { clippedText }, _ => true, default);
+        Require(edgePlan is not null && edgePlan.Covers(34, 42) && !edgePlan.Covers(35, 41) && !edgePlan.Covers(34, 44)
+            && edgePlan.ContainsLettering(clippedGlyph, Width, clippedText, _ => { }, default, contour: true),
+            $"A clipped glyph keeps its tinted core, bright decoration and the captured content boundary distinct: {edgePlan?.FootprintBounds}; ink={edgePlan?.Covers(34, 42)}, decoration={edgePlan?.Covers(35, 41)}, boundary={edgePlan?.Covers(34, 44)}, complete={edgePlan?.ContainsLettering(clippedGlyph, Width, clippedText, _ => { }, default, contour: true)}.");
+        var localBalloon = (byte[])clippedGlyph.Clone();
+        for (int y = 0; y < Height; y++) for (int x = 0; x < Width; x++)
+            if (x < 9 || x >= 71 || y >= 45) Set(localBalloon, x, y, System.Drawing.Color.White);
+        var localPlan = SourceCover.TryCreateBubble(localBalloon, Width, Height, clippedText,
+            new Rectangle(0, 0, Width, Height), null, new[] { clippedText }, _ => true, default);
+        Require(localPlan is not null && !localPlan.Covers(34, 42),
+            "A fully visible balloon near the capture bottom must keep its attached outline/art below the lettering fringe.");
+
+        const int width = 180, height = 200;
+        var pixels = new byte[width * height * 4];
+        for (int y = 0; y < height; y++) for (int x = 0; x < width; x++)
+        {
+            bool glyph = x >= 50 && x < 90 && y >= 45 && y < 125 && y % 24 < 8;
+            bool art = x >= 112 && x < 120 && y >= 128;
+            int at = (y * width + x) * 4;
+            pixels[at] = pixels[at + 1] = pixels[at + 2] = glyph || art ? (byte)255 : (byte)24;
+            pixels[at + 3] = 255;
+        }
+        var erased = LetteringEraser.Erase(pixels, width, height, new Rectangle(40, 35, 90, 110), default);
+        Require(erased is { FlatBackground: true }, "Flat paper with a small art intrusion must remain reconstructible.");
+        int Pixel(int x, int y) => ((y - erased!.Bounds.Y) * erased.Bounds.Width + x - erased.Bounds.X) * 4;
+        Require(erased!.Patch[Pixel(115, 136)] == 255 && erased.Patch[Pixel(60, 50)] == 24,
+            "A flat rebuild must erase glyphs and preserve edge-connected art inside the text rectangle.");
+    }
+
+    // Private saved pixels stay outside the repository; the manifest carries independent ink/art samples.
+    private static void CheckSavedCovers(string manifest)
+    {
+        using var document = JsonDocument.Parse(File.ReadAllText(manifest));
+        foreach (var item in document.RootElement.EnumerateArray())
+        {
+            string name = item.GetProperty("id").GetString()!;
+            string path = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(manifest)!, item.GetProperty("image").GetString()!));
+            var bitmap = new FormatConvertedBitmap(new BitmapImage(new Uri(path)), PixelFormats.Bgra32, null, 0);
+            int width = bitmap.PixelWidth, height = bitmap.PixelHeight;
+            var pixels = new byte[width * height * 4]; bitmap.CopyPixels(pixels, width * 4, 0);
+            int[] r = item.GetProperty("region").EnumerateArray().Select(n => n.GetInt32()).ToArray();
+            var region = new Rectangle(r[0], r[1], r[2], r[3]);
+            var area = new Rectangle(0, 0, width, height);
+            var mask = Rectangle.Intersect(area, Rectangle.Inflate(region, 6, 6));
+            var footprint = SourceCover.TryCreate(pixels, width, height, width * 4, region, mask);
+            var search = Rectangle.Intersect(area, Rectangle.Inflate(region, Math.Max(96, Math.Max(region.Width, region.Height)), Math.Max(96, region.Height)));
+            if (item.TryGetProperty("search", out var searchBox))
+            {
+                var s = searchBox.EnumerateArray().Select(n => n.GetInt32()).ToArray();
+                search = new Rectangle(s[0], s[1], s[2], s[3]);
+            }
+            var container = SourceCover.TryCreateBubble(pixels, width, height, region, search, footprint, new[] { region }, _ => true, default);
+            var contour = container;
+            if (container is not null && footprint is not null) container = container.IncludeFootprint(footprint, region, _ => { }, default);
+            var erased = LetteringEraser.Erase(pixels, width, height, region, default);
+            var styles = new SourceStyleCache(); styles.BeginFrame(pixels);
+            var style = styles.Get(pixels, width, height, region, default);
+            Console.WriteLine($"{name}: footprint={footprint?.FootprintBounds}, container={container?.FootprintBounds}, complete={container?.ContainsLettering(pixels, width, region, _ => { }, default, true)}, eraser-flat={erased?.FlatBackground}, ink={style.Foreground}");
+            byte[] result = (byte[])pixels.Clone();
+            string kind = item.GetProperty("kind").GetString()!;
+            Require(kind is "container" or "eraser" or "polarity", name + ": unknown saved-pixel check kind.");
+            if (kind == "container")
+            {
+                Require(container is not null && container.ContainsLettering(pixels, width, region, _ => { }, default, true),
+                    name + ": a bounded container must cover its lettering.");
+                result = container!.Apply(pixels, width, height, width * 4);
+            }
+            else if (kind == "eraser")
+            {
+                Require(erased is { FlatBackground: true }, name + ": flat paper must use the eraser.");
+                for (int y = 0; y < erased!.Bounds.Height; y++)
+                    erased.Patch.AsSpan(y * erased.Bounds.Width * 4, erased.Bounds.Width * 4)
+                        .CopyTo(result.AsSpan(((y + erased.Bounds.Y) * width + erased.Bounds.X) * 4));
+            }
+            if (item.TryGetProperty("darkFill", out var dark))
+                Require(style.Foreground is { } fill && (dark.GetBoolean() ? fill.R < 64 : fill.R > 224), name + ": glyph fill polarity.");
+            if (item.TryGetProperty("samples", out var samples))
+                foreach (var sample in samples.EnumerateArray())
+                {
+                    var values = sample.EnumerateArray().Select(n => n.GetInt32()).ToArray();
+                    int at = (values[1] * width + values[0]) * 4;
+                    Require(Enumerable.Range(0, 3).All(c => Math.Abs(result[at + c] - values[4 - c]) <= 8), name + ": reconstructed ink at " + values[0] + "," + values[1]);
+                }
+            if (item.TryGetProperty("preserve", out var preserve))
+                foreach (var point in preserve.EnumerateArray())
+                {
+                    var xy = point.EnumerateArray().Select(n => n.GetInt32()).ToArray();
+                    int at = (xy[1] * width + xy[0]) * 4;
+                    Require(result.AsSpan(at, 4).SequenceEqual(pixels.AsSpan(at, 4)), name + ": preserved art at " + xy[0] + "," + xy[1]
+                        + $" (contour={contour?.Covers(xy[0], xy[1])}, footprint={footprint?.Covers(xy[0], xy[1])})");
+                }
+            var encoder = new PngBitmapEncoder();
+            encoder.Frames.Add(BitmapFrame.Create(BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, result, width * 4)));
+            using var output = File.Create(Path.Combine(Path.GetDirectoryName(manifest)!, name + ".after.png")); encoder.Save(output);
+        }
+    }
+}

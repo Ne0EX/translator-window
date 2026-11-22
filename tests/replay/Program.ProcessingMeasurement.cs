@@ -30,7 +30,7 @@ internal static partial class Program
             machine = Environment.MachineName, replayProcessId = Environment.ProcessId,
             stopwatchFrequency = Stopwatch.Frequency, stopwatchHighResolution = Stopwatch.IsHighResolution
         }, root) { IsSequence = sequence, SampleCount = sequence ? 0 : 1 };
-        var files = new[] { manifest, ".venv/Scripts/python.exe", ".venv/pyvenv.cfg", "local-ocr/worker.py", "local-ocr/manga_recognizer.py", "local-ocr/onnx_recognizer.py", "local-model/worker.py", "local-model/native_server.py", ".tools/llama-server/llama-server.exe" }
+        var files = new[] { manifest, ".venv/Scripts/python.exe", ".venv/pyvenv.cfg", "local-ocr/worker.py", "local-ocr/ownership.py", "local-ocr/manga_recognizer.py", "local-ocr/onnx_recognizer.py", "local-model/worker.py", "local-model/native_server.py", ".tools/llama-server/llama-server.exe" }
             .Select(path => Path.GetFullPath(Path.Combine(root, path))).ToList();
         foreach (string folder in new[] { "models/comic-text-detector", "models/manga-ocr", "models/hy-mt2" })
         {
@@ -59,7 +59,12 @@ internal static partial class Program
         public bool TranslationOwnersObserved { get; set; }
         public bool NativeChildObserved { get; set; }
         public ProcessingMeasurement(object identity, string root) { this.identity = identity; this.root = root; }
-        public void Record(string stage, object? data = null) => events.Enqueue(new { stage, trial = Trial, elapsedTicks = clock.ElapsedTicks, elapsedMilliseconds = clock.Elapsed.TotalMilliseconds, observedUtc = DateTimeOffset.UtcNow, data });
+        public void Record(string stage, object? data = null)
+        {
+            var entry = new { stage, trial = Trial, elapsedTicks = clock.ElapsedTicks, elapsedMilliseconds = clock.Elapsed.TotalMilliseconds, observedUtc = DateTimeOffset.UtcNow, data };
+            events.Enqueue(entry);
+            if (_progressiveProcessing) Console.WriteLine("TIMING " + JsonSerializer.Serialize(entry));
+        }
         public void Begin(string stage) { active[stage] = clock.ElapsedTicks; Record(stage + "-start"); }
         public void End(string stage, bool succeeded)
         {
@@ -121,7 +126,7 @@ internal static partial class Program
                 unmeasured = new { detectionOnlyMilliseconds = (double?)null, quieting = (double?)null, liveCapture = (double?)null, comparison = (double?)null, scrollVerification = (double?)null, navigationEndToFirstCaption = (double?)null, livePublication = (double?)null, compositorPresentation = (double?)null },
                 limitations = new[] {
                     IsSequence ? "Ordered offline sequence with shared worker wrappers; PID continuity/cache hits are only evidenced where exposed. Renderer window is fresh each trial; no live caption restoration or live-navigation budget evidence." : "Fresh replay process/worker instances; OCR remains resident during translation. No warm/cache/live-navigation evidence.",
-                    "OCR call includes worker/model initialization, transport, detection and recognition. Public progress starts after recognized text; it does not expose detection-only completion.",
+                    "OCR call includes worker/model initialization, transport, detection and recognition. Optional inpainting is timed separately after translation; older reports included it in OCR. Recognition progress does not expose detection-only completion.",
                     "Translation callback times are region arrivals after shared/concurrent jobs, not isolated per-region inference duration. Callback inventory overhead remains in the translation call and is reported separately.",
                     "WPF render/layout completion is measured; replay-call also includes renderer setup, snapshot generation and assertions. Neither is live publication or compositor visibility.",
                     "Configured asset hashing warms OS file caches and precedes processing-start. Processing duration excludes diagnostic file exports and final quality Verify; it includes inventory/setup and replay-internal assertions. Event/report clock continues through diagnostics.",

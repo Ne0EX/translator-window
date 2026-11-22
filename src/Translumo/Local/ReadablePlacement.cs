@@ -1,19 +1,16 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using System.Drawing;
 using System.Windows.Media;
 using Color = System.Windows.Media.Color;
-using System.Windows.Media.Imaging;
 
 namespace Translumo.Local;
 
-// Pixel measurements behind caption treatment choice: what a box would cover, where the page ends, whether the
-// source sits in a drawn rectangular frame, and the frosted "glass" backing for text over busy art.
+// Pixel measurements for caption placement and qualification of drawn frames.
 // All rectangles are capture-local; pixels are Bgra32 with stride width * 4.
 internal static class ReadablePlacement
 {
-    internal const double GlassTint = 0.78;
-
     static int Luma(byte[] pixels, int at) => (pixels[at + 2] * 299 + pixels[at + 1] * 587 + pixels[at] * 114) / 1000;
 
     // Fraction of sampled pixels in area (minus exclude) that carry drawing: a strong local gradient or solid ink.
@@ -38,13 +35,18 @@ internal static class ReadablePlacement
     // browser background), not page area; captions never grow into them. A toolbar or bookmark strip crossing the top
     // must not hide the margin, so 90% of the column suffices. Sampled every 4 columns and 8 rows.
     internal static bool[] OffPageColumns(byte[] pixels, int width, int height)
+        => OffPageColumns(pixels, width, height, new Rectangle(0, 0, width, height));
+
+    internal static bool[] OffPageColumns(byte[] pixels, int width, int height, Rectangle sample)
     {
         var result = new bool[(width + 3) / 4];
-        var values = new int[(height + 7) / 8];
-        for (int x = 0; x < width; x += 4)
+        sample.Intersect(new Rectangle(0, 0, width, height));
+        if (sample.Width <= 0 || sample.Height <= 0) return result;
+        var values = new int[(sample.Height + 7) / 8];
+        for (int x = (sample.Left + 3) / 4 * 4; x < sample.Right; x += 4)
         {
             int count = 0;
-            for (int y = 0; y < height; y += 8) values[count++] = Luma(pixels, (y * width + x) * 4);
+            for (int y = sample.Top; y < sample.Bottom; y += 8) values[count++] = Luma(pixels, (y * width + x) * 4);
             Array.Sort(values, 0, count);
             int median = values[count / 2], near = 0;
             for (int i = 0; i < count; i++) if (Math.Abs(values[i] - median) <= 6) near++;
@@ -58,6 +60,56 @@ internal static class ReadablePlacement
         for (int x = Math.Max(0, area.Left); x < area.Right && x / 4 < offPage.Length; x += 4)
             if (offPage[x / 4]) return true;
         return false;
+    }
+
+    internal static bool GrowsOffPage(bool[] offPage, Rectangle source, Rectangle caption)
+    {
+        int sourceFirst = Math.Max(0, source.Left) / 4;
+        int sourceEnd = Math.Min(offPage.Length, (Math.Max(0, source.Right) + 3) / 4);
+        bool onPage = false;
+        for (int x = sourceFirst; x < sourceEnd; x++) onPage |= !offPage[x];
+        if (!onPage) return false;
+        int captionFirst = Math.Max(0, caption.Left) / 4;
+        int captionEnd = Math.Min(offPage.Length, (Math.Max(0, caption.Right) + 3) / 4);
+        for (int x = captionFirst; x < captionEnd; x++)
+            if ((x < sourceFirst || x >= sourceEnd) && offPage[x]) return true;
+        return false;
+    }
+
+    internal static Rectangle PageArea(byte[] pixels, int width, int height, Rectangle source)
+    {
+        // A gutter has ruled edges on both sides; a panel's white interior margin has only one.
+        int top = Math.Max(0, source.Top - 32), bottom = Math.Min(height, source.Bottom + 32);
+        int left = 0, right = width, start = -1;
+        for (int x = 0; x < width + 4; x += 4)
+        {
+            bool blank = x < width;
+            for (int y = top; blank && y < bottom; y += 2)
+            {
+                int at = (y * width + x) * 4;
+                blank = Math.Min(pixels[at], Math.Min(pixels[at + 1], pixels[at + 2])) >= 248;
+            }
+            if (blank) { if (start < 0) start = x; continue; }
+            if (start >= 0 && x - start >= 12 && Rule(start - 8, start) && Rule(x, x + 8))
+            {
+                if (x <= source.Left) left = x;
+                if (start >= source.Right) right = Math.Min(right, start);
+            }
+            start = -1;
+        }
+        return Rectangle.FromLTRB(left, 0, right, height);
+
+        bool Rule(int from, int to)
+        {
+            for (int x = Math.Max(0, from); x < Math.Min(width, to); x++)
+            {
+                int dark = 0, samples = 0;
+                for (int y = top; y < bottom; y += 2)
+                { samples++; if (Luma(pixels, (y * width + x) * 4) < 128) dark++; }
+                if (samples >= 40 && dark >= samples * .95) return true;
+            }
+            return false;
+        }
     }
 
     // A rectangular caption frame: every side of the interior is bordered by a rule darker than the paper. Returns the
@@ -74,13 +126,14 @@ internal static class ReadablePlacement
         int side = 0;
         foreach (var (dx, dy, horizontal) in new[] { (0, -1, true), (0, 1, true), (-1, 0, false), (1, 0, false) })
         {
-            int length = horizontal ? interior.Width : interior.Height, dark = 0, samples = 0, deepest = 0;
-            var edges = new List<int>();
+            int length = horizontal ? interior.Width : interior.Height, samples = 0;
+            var runs = new List<(int Edge, int Thickness, long R, long G, long B)>();
             for (int step = length / 10; step < length - length / 10; step += Math.Max(1, length / 40))
             {
                 int x = horizontal ? interior.Left + step : dx < 0 ? interior.Left - 1 : interior.Right;
                 int y = horizontal ? dy < 0 ? interior.Top - 1 : interior.Bottom : interior.Top + step;
                 int run = 0, last = 0;
+                long red = 0, green = 0, blue = 0;
                 for (int offset = -5; offset < reach; offset++)
                 {
                     int px = x + dx * offset, py = y + dy * offset;
@@ -89,23 +142,64 @@ internal static class ReadablePlacement
                     if (Luma(pixels, at) < 200)
                     {
                         run++; last = offset;
-                        r += pixels[at + 2]; g += pixels[at + 1]; b += pixels[at]; inked++;
+                        red += pixels[at + 2]; green += pixels[at + 1]; blue += pixels[at];
                     }
                     else if (run > 0) break;
                 }
                 samples++;
-                if (run is > 0 and <= 6) { dark++; edges.Add(last); }
-                deepest = Math.Max(deepest, run);
+                if (run is > 0 and <= 6) runs.Add((last, run, red, green, blue));
             }
-            if (samples == 0 || dark < samples * 0.85) return null;
-            thickness = Math.Max(thickness, Math.Min(deepest, 6));
-            edges.Sort();
-            outer[side++] = edges[edges.Count / 2];
+            if (samples == 0 || runs.Count < samples * 0.85) return null;
+            runs.Sort((a, b) => a.Edge.CompareTo(b.Edge));
+            int edge = runs[runs.Count / 2].Edge;
+            // Glyph runs inside the frame do not end on its outer edge and must not thicken or colour its rule.
+            foreach (var run in runs)
+                if (run.Edge == edge)
+                {
+                    thickness = Math.Max(thickness, run.Thickness);
+                    r += run.R; g += run.G; b += run.B; inked += run.Thickness;
+                }
+            outer[side++] = edge;
         }
         var bounds = Rectangle.FromLTRB(interior.Left - 1 - outer[2], interior.Top - 1 - outer[0],
             interior.Right + outer[3] + 1, interior.Bottom + outer[1] + 1);
         return inked == 0 ? null : (Math.Clamp(thickness, 1, 6),
             Color.FromRgb((byte)(r / inked), (byte)(g / inked), (byte)(b / inked)), bounds);
+    }
+
+    internal static bool IsGenuineFrame(byte[] pixels, int width, int height,
+        (int Thickness, Color Color, Rectangle Outer) rule, Rectangle lettering, IReadOnlyList<Rectangle> others,
+        Rectangle? letteringFootprint = null)
+    {
+        var outer = rule.Outer;
+        int thickness = rule.Thickness;
+        var interior = Rectangle.Inflate(outer, -thickness, -thickness);
+        if (!new Rectangle(0, 0, width, height).Contains(outer) || thickness <= 0
+            || interior.Width <= 0 || interior.Height <= 0 || !interior.Contains(lettering)) return false;
+        foreach (var other in others) if (interior.IntersectsWith(other)) return false;
+        bool Coherent(Rectangle area)
+        {
+            int matches = 0;
+            for (int y = area.Top; y < area.Bottom; y++)
+                for (int x = area.Left; x < area.Right; x++)
+                {
+                    int at = (y * width + x) * 4;
+                    if (Math.Abs(pixels[at] - rule.Color.B) <= 40 && Math.Abs(pixels[at + 1] - rule.Color.G) <= 40
+                        && Math.Abs(pixels[at + 2] - rule.Color.R) <= 40) matches++;
+                }
+            return matches >= (long)area.Width * area.Height * .85;
+        }
+        foreach (int x in new[] { outer.Left, outer.Right - thickness })
+            foreach (int y in new[] { outer.Top, outer.Bottom - thickness })
+                if (!Coherent(new Rectangle(x, y, thickness, thickness))) return false;
+        foreach (var side in new[] {
+                     new Rectangle(outer.Left, outer.Top, outer.Width, thickness),
+                     new Rectangle(outer.Left, outer.Bottom - thickness, outer.Width, thickness),
+                     new Rectangle(outer.Left, outer.Top, thickness, outer.Height),
+                     new Rectangle(outer.Right - thickness, outer.Top, thickness, outer.Height) })
+            if (!Coherent(side)) return false;
+        // The existing cover footprint includes source strokes just beyond the OCR box.
+        return Detail(pixels, width, height, Rectangle.Inflate(interior, -3, -3), letteringFootprint ?? lettering) <= .08;
     }
 
     // Lettering set on even pale paper inside drawn lines: a speech balloon (also one whose contour flood failed at a
@@ -204,32 +298,70 @@ internal static class ReadablePlacement
     // A drawn rule (panel border, frame line) running through an area: a thin line darker than the pixels 3 px to both
     // sides of it, present along at least 60% of the area's width or height. Lettering strokes are short; dark fills
     // are not thin. Text laid across a rule cannot be read, so captions never take an area this returns true for.
+    private static int RequiredRulePixels(int length) => Math.Max(40, length * 6 / 10);
+
+    private static bool ThinRulePixel(byte[] pixels, int at, int step)
+    {
+        int value = Luma(pixels, at);
+        return value < 200 && Luma(pixels, at - step) - value > 40 && Luma(pixels, at + step) - value > 40;
+    }
+
     internal static bool RuleThrough(byte[] pixels, int width, int height, Rectangle area)
     {
         area.Intersect(new Rectangle(3, 3, width - 6, height - 6));
         if (area.Width < 8 || area.Height < 8) return false;
-        int needX = Math.Max(40, area.Width * 6 / 10), needY = Math.Max(40, area.Height * 6 / 10);
+        int needX = RequiredRulePixels(area.Width), needY = RequiredRulePixels(area.Height);
         if (area.Width < needX && area.Height < needY) return false;
-        bool Thin(int at, int step)
-        {
-            int value = Luma(pixels, at);
-            return value < 200 && Luma(pixels, at - step) - value > 40 && Luma(pixels, at + step) - value > 40;
-        }
         if (area.Height >= needY)
             for (int x = area.Left; x < area.Right; x++)
             {
                 int count = 0;
-                for (int y = area.Top; y < area.Bottom; y++) if (Thin((y * width + x) * 4, 12)) count++;
-                if (count >= needY) return true;
+                for (int y = area.Top; y < area.Bottom && count + area.Bottom - y >= needY; y++)
+                    if (ThinRulePixel(pixels, (y * width + x) * 4, 12) && ++count >= needY) return true;
             }
         if (area.Width >= needX)
             for (int y = area.Top; y < area.Bottom; y++)
             {
                 int count = 0;
-                for (int x = area.Left; x < area.Right; x++) if (Thin((y * width + x) * 4, width * 12)) count++;
-                if (count >= needX) return true;
+                for (int x = area.Left; x < area.Right && count + area.Right - x >= needX; x++)
+                    if (ThinRulePixel(pixels, (y * width + x) * 4, width * 12) && ++count >= needX) return true;
             }
         return false;
+    }
+
+    internal static bool SourceBridgesRule(byte[] pixels, int width, int height, Rectangle source, Rectangle caption,
+        Action<int> sampleRow, CancellationToken token)
+    {
+        // Integer caption placement can round either center by one pixel; this proof admits no deliberate shift.
+        if (source.Width <= 0 || source.Height <= 0 || caption.Left < 0 || caption.Top < 0
+            || caption.Right > width || caption.Bottom > height
+            || Math.Abs(caption.Left + caption.Width / 2d - source.Left - source.Width / 2d) > 1
+            || Math.Abs(caption.Top + caption.Height / 2d - source.Top - source.Height / 2d) > 1) return false;
+        bool Bridges(bool rows)
+        {
+            int before = rows ? caption.Left : caption.Top, first = rows ? source.Left : source.Top;
+            int second = rows ? source.Right : source.Bottom, after = rows ? caption.Right : caption.Bottom;
+            int needBefore = RequiredRulePixels(first - before), needAfter = RequiredRulePixels(after - second);
+            if (first - before < needBefore || after - second < needAfter) return false;
+            int start = Math.Max(3, rows ? source.Top : source.Left);
+            int stop = Math.Min((rows ? height : width) - 3, rows ? source.Bottom : source.Right);
+            for (int along = start; along < stop; along++)
+            {
+                token.ThrowIfCancellationRequested();
+                sampleRow(checked(3 * (first - before + after - second)));
+                int countBefore = 0, countAfter = 0;
+                for (int at = before; at < first; at++)
+                    if (ThinRulePixel(pixels, (rows ? along * width + at : at * width + along) * 4,
+                        rows ? width * 12 : 12)) countBefore++;
+                if (countBefore < needBefore) continue;
+                for (int at = second; at < after; at++)
+                    if (ThinRulePixel(pixels, (rows ? along * width + at : at * width + along) * 4,
+                        rows ? width * 12 : 12)) countAfter++;
+                if (countAfter >= needAfter) return true;
+            }
+            return false;
+        }
+        return Bridges(true) || Bridges(false);
     }
 
     // Mean luminance and blockwise unevenness of an area. Block means (4x4) ignore fine screentone dots that read as
@@ -253,54 +385,6 @@ internal static class ReadablePlacement
         return (average, Math.Sqrt(Math.Max(0, squares / blocks - average * average)));
     }
 
-    // Frosted glass: the art under the caption, heavily blurred and washed with paper (or ink on dark art), so
-    // the text reads while the picture still shows through. Built from capture pixels: the overlay window cannot
-    // blur what lies beneath it.
-    internal static BitmapSource Glass(byte[] pixels, int width, int height, Rectangle area, bool dark)
-    {
-        area.Intersect(new Rectangle(0, 0, width, height));
-        int w = Math.Max(1, area.Width), h = Math.Max(1, area.Height);
-        var plane = new float[3][];
-        for (int channel = 0; channel < 3; channel++)
-        {
-            plane[channel] = new float[w * h];
-            for (int y = 0; y < h; y++)
-                for (int x = 0; x < w; x++)
-                    plane[channel][y * w + x] = pixels[((area.Top + y) * width + area.Left + x) * 4 + channel];
-            for (int pass = 0; pass < 2; pass++) BoxBlur(plane[channel], w, h, 10);
-        }
-        byte tint = dark ? (byte)24 : (byte)255;
-        var output = new byte[w * h * 4];
-        for (int i = 0; i < w * h; i++)
-        {
-            for (int channel = 0; channel < 3; channel++)
-                output[i * 4 + channel] = (byte)Math.Clamp(tint * GlassTint + plane[channel][i] * (1 - GlassTint), 0, 255);
-            output[i * 4 + 3] = 255;
-        }
-        var image = BitmapSource.Create(w, h, 96, 96, PixelFormats.Bgra32, null, output, w * 4);
-        image.Freeze();
-        return image;
-    }
-
-    static void BoxBlur(float[] plane, int w, int h, int radius)
-    {
-        var line = new float[Math.Max(w, h)];
-        for (int y = 0; y < h; y++) Blur1D(plane, y * w, 1, w, radius, line);
-        for (int x = 0; x < w; x++) Blur1D(plane, x, w, h, radius, line);
-    }
-
-    static void Blur1D(float[] plane, int start, int stride, int count, int radius, float[] line)
-    {
-        double sum = 0;
-        for (int i = -radius; i <= radius; i++) sum += plane[start + Math.Clamp(i, 0, count - 1) * stride];
-        for (int i = 0; i < count; i++)
-        {
-            line[i] = (float)(sum / (radius * 2 + 1));
-            sum += plane[start + Math.Min(i + radius + 1, count - 1) * stride] - plane[start + Math.Max(i - radius, 0) * stride];
-        }
-        for (int i = 0; i < count; i++) plane[start + i * stride] = line[i];
-    }
-
     // The reader's rule: the Thai's centre sits on the source's centre. Each source diagonal of offset costs 2, so a box
     // or fit 300 px off a column costs more than most art a centred box hides.
     internal static double OffCentre(Rectangle caption, Rectangle source)
@@ -308,17 +392,10 @@ internal static class ReadablePlacement
             + Math.Pow(caption.Top + caption.Height / 2d - source.Top - source.Height / 2d, 2))
            / Math.Max(1, Math.Sqrt((double)source.Width * source.Width + (double)source.Height * source.Height));
 
-    // Bare Thai over art (user decision): fill and outline chosen from the ground under the text itself by WCAG contrast,
-    // against its typical patch and its worst tenth (8 px blocks, so thin lines and tone dots do not count as ground).
-    // White ink is for near-black ground only; everywhere else the scanlators' black on a white stroke (user choice:
-    // it reads on light, mixed and striped art alike). A worst patch below 4.5:1 thickens the outline. Contrast is the
-    // chosen fill's worse ratio. Pixels are Bgra32.
-    internal static (Color Fill, Color Outline, bool Heavy, double Contrast) BareInk(byte[] pixels, int width, int height,
-        Rectangle text)
+    // The 9ae087f contrast floor: median linear luminance in 8 px blocks ignores thin lines and tone dots.
+    internal static bool NearBlackGround(byte[] pixels, int width, int height, Rectangle text)
     {
         static double Linear(int channel) { double c = channel / 255d; return c <= .04045 ? c / 12.92 : Math.Pow((c + .055) / 1.055, 2.4); }
-        static double Luminance(Color c) => .2126 * Linear(c.R) + .7152 * Linear(c.G) + .0722 * Linear(c.B);
-        static double Ratio(double a, double b) => (Math.Max(a, b) + .05) / (Math.Min(a, b) + .05);
         text.Intersect(new Rectangle(0, 0, width, height));
         var blocks = new List<double>();
         for (int y = text.Top; y < text.Bottom; y += 8)
@@ -333,41 +410,125 @@ internal static class ReadablePlacement
                     }
                 blocks.Add(sum / count);
             }
-        if (blocks.Count == 0) blocks.Add(1);
+        if (blocks.Count == 0) return false;
         blocks.Sort();
-        double typical = blocks[blocks.Count / 2], darkest = blocks[blocks.Count / 10], lightest = blocks[blocks.Count - 1 - blocks.Count / 10];
-        var ink = Color.FromRgb(20, 20, 20);
-        double white = Math.Min(Ratio(1, typical), Ratio(1, lightest)), dark = Math.Min(Ratio(Luminance(ink), typical), Ratio(Luminance(ink), darkest));
-        double best = Math.Max(white, dark);
-        return typical < .05 && white > dark && best >= 2 ? (Colors.White, Colors.Black, best < 4.5, white) : (ink, Colors.White, best < 4.5, dark);
+        return blocks[blocks.Count / 2] < .05;
+    }
+
+    // A site dialog's backdrop dims the whole page by one factor: paper turns dark grey while ink stays black. Returns
+    // that brightness factor (> 1) when the paper around dark-on-light lettering is neutral grey below 200, else 1.
+    // Placement geometry then runs on brightened pixels so every paper and rule threshold sees an ordinary page.
+    // Dark-on-light needs ink well below its paper; a coloured or genuinely dark background (covers, night scenes,
+    // light-on-dark lettering) never qualifies.
+    internal static double DimFactor(byte[] pixels, int width, int height, IReadOnlyList<Rectangle> sources)
+    {
+        var levels = new List<int>();
+        foreach (var own in sources)
+        {
+            var ring = Rectangle.Intersect(Rectangle.Inflate(own, 8, 8), new Rectangle(0, 0, width, height));
+            var inside = Rectangle.Intersect(own, ring);
+            if (inside.Width <= 0 || inside.Height <= 0) continue;
+            var paper = new List<int>(); int tinted = 0;
+            for (int y = ring.Top; y < ring.Bottom; y += 2)
+                for (int x = ring.Left; x < ring.Right; x += 2)
+                {
+                    if (own.Contains(x, y)) continue;
+                    int at = (y * width + x) * 4;
+                    int high = Math.Max(pixels[at], Math.Max(pixels[at + 1], pixels[at + 2]));
+                    int low = Math.Min(pixels[at], Math.Min(pixels[at + 1], pixels[at + 2]));
+                    if (high - low > 12) tinted++;
+                    paper.Add(high);
+                }
+            if (paper.Count < 8 || tinted > paper.Count / 4) continue;
+            paper.Sort();
+            int level = paper[paper.Count / 2];
+            var ink = new List<int>();
+            for (int y = inside.Top; y < inside.Bottom; y += 2)
+                for (int x = inside.Left; x < inside.Right; x += 2)
+                    ink.Add(Luma(pixels, (y * width + x) * 4));
+            ink.Sort();
+            if (ink[ink.Count / 20] <= level / 2) levels.Add(level);
+        }
+        if (levels.Count < 2) return 1;
+        levels.Sort();
+        int median = levels[levels.Count / 2];
+        return median is >= 16 and < 200 ? 255.0 / median : 1;
+    }
+
+    // Nothing on a dimmed page is brighter than its dimmed paper: a markedly brighter pixel is interface drawn above the
+    // backdrop (the dialog itself), not page. It becomes mid grey, so placement treats it as art rather than paper.
+    internal static byte[] Brightened(byte[] pixels, double factor)
+    {
+        if (factor <= 1) return pixels;
+        int above = (int)Math.Round(255 / factor * 1.25) + 8;
+        var lookup = new byte[256];
+        for (int v = 0; v < 256; v++) lookup[v] = (byte)Math.Min(255, (int)Math.Round(v * factor));
+        var result = new byte[pixels.Length];
+        for (int at = 0; at < pixels.Length; at += 4)
+        {
+            if (Math.Max(pixels[at], Math.Max(pixels[at + 1], pixels[at + 2])) > above)
+                result[at] = result[at + 1] = result[at + 2] = 128;
+            else
+            {
+                result[at] = lookup[pixels[at]]; result[at + 1] = lookup[pixels[at + 1]]; result[at + 2] = lookup[pixels[at + 2]];
+            }
+            result[at + 3] = pixels[at + 3];
+        }
+        return result;
+    }
+
+    internal static Color Brightened(Color color, double factor) => factor <= 1 ? color : Color.FromArgb(color.A,
+        (byte)Math.Min(255, (int)Math.Round(color.R * factor)), (byte)Math.Min(255, (int)Math.Round(color.G * factor)),
+        (byte)Math.Min(255, (int)Math.Round(color.B * factor)));
+
+    static void CheckDimFactor()
+    {
+        // Two lettered balloons on a page, then the same page dimmed by a dialog backdrop, then a coloured cover.
+        const int w = 200, h = 100;
+        byte[] Page(byte paperR, byte paperG, byte paperB)
+        {
+            var px = new byte[w * h * 4];
+            for (int at = 0; at < px.Length; at += 4) { px[at] = paperB; px[at + 1] = paperG; px[at + 2] = paperR; px[at + 3] = 255; }
+            foreach (int left in new[] { 30, 130 })
+                for (int y = 30; y < 70; y++) for (int x = left; x < left + 20; x++)
+                    if (y % 6 < 3) { int at = (y * w + x) * 4; px[at] = px[at + 1] = px[at + 2] = 0; }
+            return px;
+        }
+        var lettering = new[] { new Rectangle(30, 30, 20, 40), new Rectangle(130, 30, 20, 40) };
+        Require(DimFactor(Page(255, 255, 255), w, h, lettering) == 1, "An ordinary white page is not dimmed.");
+        double factor = DimFactor(Page(31, 31, 31), w, h, lettering);
+        Require(Math.Abs(factor - 255.0 / 31) < 1e-9, "A dialog backdrop's grey paper under black ink is a dimmed page.");
+        Require(Brightened(Page(31, 31, 31), factor)[0] == 255 && Brightened(Page(31, 31, 31), factor)[(30 * w + 30) * 4] == 0,
+            "Brightening restores white paper and keeps black ink.");
+        var dialog = Page(31, 31, 31); dialog[0] = dialog[1] = dialog[2] = 255;
+        Require(Brightened(dialog, factor)[0] == 128, "A dialog brighter than the dimmed paper is not page paper.");
+        Require(DimFactor(Page(170, 30, 70), w, h, lettering) == 1, "A coloured cover is not a dimmed page.");
+        Require(DimFactor(Page(31, 31, 31), w, h, new[] { lettering[0] }) == 1, "One region is not enough evidence.");
     }
 
     internal static void SelfCheck()
     {
-        byte[] Ground(int size, Func<int, int, byte> shade)
-        {
-            var ground = new byte[size * size * 4];
-            for (int y = 0; y < size; y++)
-                for (int x = 0; x < size; x++) { int at = (y * size + x) * 4; ground[at] = ground[at + 1] = ground[at + 2] = shade(x, y); ground[at + 3] = 255; }
-            return ground;
-        }
-        var whole = new Rectangle(0, 0, 64, 64);
-        Require(BareInk(Ground(64, (_, _) => 240), 64, 64, whole) is { Fill.R: 20, Heavy: false }, "Light, even ground takes dark ink.");
-        Require(BareInk(Ground(64, (_, _) => 30), 64, 64, whole) is { Fill.R: 255, Heavy: false }, "Dark ground takes white ink.");
-        // A white smudge over light-grey art: the old mean/unevenness rule chose white here and the text vanished.
-        Require(BareInk(Ground(64, (x, _) => (byte)(x < 32 ? 255 : 190)), 64, 64, whole) is { Fill.R: 20, Contrast: > 4.5 },
-            "White smudges on light art take dark ink.");
-        Require(BareInk(Ground(64, (x, y) => (byte)(x % 3 == 0 ? 0 : 235)), 64, 64, whole).Fill.R == 20, "Thin dark lines do not darken the ground.");
-        Require(BareInk(Ground(64, (x, _) => (byte)(x < 32 ? 255 : 0)), 64, 64, whole) is { Fill.R: 20, Outline.R: 255, Heavy: true },
-            "Ground half white, half black takes black ink on a thick white stroke.");
-        // Blinds: dark slats on light ground (sen 8 怖すぎて) once took white ink; the reader wants black on a white stroke.
-        Require(BareInk(Ground(64, (_, y) => (byte)(y % 16 < 7 ? 25 : 215)), 64, 64, whole) is { Fill.R: 20, Outline.R: 255 },
-            "Striped light and dark ground takes black ink on a white stroke.");
-        Require(BareInk(Ground(64, (x, _) => (byte)(x < 32 ? 255 : 0)), 64, 64, new Rectangle(0, 0, 30, 64)).Fill.R == 20,
-            "Only the ground under the text counts.");
+        CheckDimFactor();
         const int width = 120, height = 120;
         var page = new byte[width * height * 4];
         Array.Fill(page, (byte)255);
+        Require(PageArea(page, width, height, new Rectangle(20, 20, 20, 60)).Width == width,
+            "White page paper without a separating gutter must remain usable.");
+        var spread = (byte[])page.Clone();
+        for (int y = 0; y < height; y++) for (int x = 0; x < width; x++)
+            if (x < 48 || x >= 64)
+                for (int c = 0; c < 3; c++) spread[(y * width + x) * 4 + c] = x is 47 or 64 ? (byte)0 : (byte)220;
+        Require(PageArea(spread, width, height, new Rectangle(28, 32, 16, 50)).Right == 48
+            && PageArea(spread, width, height, new Rectangle(72, 32, 16, 50)).Left == 64,
+            "Captions on either page of a spread must stop at the white gutter.");
+        var panel = (byte[])page.Clone();
+        for (int y = 0; y < height; y++)
+            foreach (int x in new[] { 8, 9, 110, 111 })
+                for (int c = 0; c < 3; c++) panel[(y * width + x) * 4 + c] = 0;
+        for (int y = 36; y < 84; y += 16) for (int x = 56; x < 64; x++)
+            for (int c = 0; c < 3; c++) panel[(y * width + x) * 4 + c] = 0;
+        Require(PageArea(panel, width, height, new Rectangle(56, 32, 8, 56)) == new Rectangle(0, 0, width, height),
+            "White margins inside a ruled panel are usable paper, not gutters beside its lettering.");
         void Ink(int x, int y) { int at = (y * width + x) * 4; page[at] = page[at + 1] = page[at + 2] = 0; }
         for (int x = 20; x <= 60; x++) { Ink(x, 20); Ink(x, 21); Ink(x, 100); Ink(x, 101); }
         for (int y = 20; y <= 101; y++) { Ink(20, y); Ink(21, y); Ink(59, y); Ink(60, y); }
@@ -381,9 +542,66 @@ internal static class ReadablePlacement
             "Cover bounds that already include the rule still find the frame.");
         Require(RectangleFrame(page, width, height, Rectangle.FromLTRB(34, 40, 46, 80), 24)?.Outer == Rectangle.FromLTRB(20, 20, 61, 102),
             "A note frame a little away from its lettering is found within reach.");
+        var lettering = Rectangle.FromLTRB(34, 40, 46, 80);
+        Require(IsGenuineFrame(page, width, height, frame!.Value, lettering, Array.Empty<Rectangle>()),
+            "A closed two-pixel frame on paper is genuine.");
+        Require(!IsGenuineFrame(page, width, height, frame.Value, lettering, new[] { new Rectangle(48, 35, 6, 8) }),
+            "A frame containing another region cannot be redrawn for this caption.");
+        Require(!IsGenuineFrame(page, width, height, frame.Value, new Rectangle(20, 40, 10, 20), Array.Empty<Rectangle>()),
+            "Lettering must be clear of the frame's rule.");
+        var closed = (byte[])page.Clone();
+        for (int y = 20; y < 22; y++) for (int x = 20; x < 22; x++)
+        { int at = (y * width + x) * 4; page[at] = page[at + 1] = page[at + 2] = 255; }
+        Require(!IsGenuineFrame(page, width, height, frame.Value, lettering, Array.Empty<Rectangle>()),
+            "Separate rules without all four corners are not a frame.");
+        page = (byte[])closed.Clone();
+        for (int y = 24; y < 98; y += 4) for (int x = 24; x < 57; x += 4) Ink(x, y);
+        Require(!IsGenuineFrame(page, width, height, frame.Value, lettering, Array.Empty<Rectangle>()),
+            "A textured interior is not a narration frame.");
+        const int labelWidth = 120, labelHeight = 200;
+        var label = new byte[labelWidth * labelHeight * 4];
+        for (int y = 0; y < labelHeight; y++) for (int x = 0; x < labelWidth; x++)
+        {
+            bool inside = x is >= 20 and < 70 && y is >= 20 and < 180;
+            bool rule = inside && (x < 23 || x >= 67 || y < 23 || y >= 177);
+            bool glyph = x is >= 28 and < 62 && y is >= 36 and < 164 && (y - 36) % 22 < 4;
+            int at = (y * labelWidth + x) * 4;
+            label[at] = label[at + 1] = label[at + 2] = rule || glyph ? (byte)0 : (byte)240;
+            label[at + 3] = 255;
+        }
+        var labelBounds = new Rectangle(32, 34, 26, 130);
+        var labelFootprint = Rectangle.Inflate(labelBounds, 6, 6);
+        var labelFrame = RectangleFrame(label, labelWidth, labelHeight, Rectangle.Inflate(labelBounds, 3, 3), 65);
+        Require(labelFrame is { Thickness: 3 } && IsGenuineFrame(label, labelWidth, labelHeight,
+                labelFrame.Value, labelBounds, Array.Empty<Rectangle>(), labelFootprint),
+            $"Source glyph runs must not thicken a three-pixel label frame or disqualify it: {labelFrame}.");
+        for (int y = 26; y < 174; y += 4) for (int x = 26; x < 64; x += 4)
+        { int at = (y * labelWidth + x) * 4; label[at] = label[at + 1] = label[at + 2] = 0; }
+        Require(!IsGenuineFrame(label, labelWidth, labelHeight, labelFrame!.Value, labelBounds, Array.Empty<Rectangle>(), labelFootprint),
+            "A coherent three-pixel rule over detailed art must still fail frame qualification.");
+        page = (byte[])closed.Clone();
+        for (int y = 40; y < 65; y++) for (int x = 20; x < 22; x++)
+        { int at = (y * width + x) * 4; page[at] = 255; }
+        Require(!IsGenuineFrame(page, width, height, frame.Value, lettering, Array.Empty<Rectangle>()),
+            "Each side must keep the rule's colour along its run.");
+        page = closed;
         Require(RuleThrough(page, width, height, Rectangle.FromLTRB(10, 30, 40, 95)),
             "A frame's side rule runs through an area that spans it.");
         Require(!RuleThrough(page, width, height, Rectangle.FromLTRB(24, 30, 56, 95)), "The frame's interior has no rule.");
+        foreach (bool vertical in new[] { false, true })
+        foreach (int ink in new[] { 47, 48, 49 })
+        {
+            var threshold = new byte[120 * 120 * 4];
+            Array.Fill(threshold, (byte)255);
+            // Put the rule at the end of the scan: early rejection must still allow exactly 60% late ink.
+            for (int at = 100 - ink; at < 100; at++)
+            {
+                int offset = (vertical ? at * 120 + 60 : 60 * 120 + at) * 4;
+                threshold[offset] = threshold[offset + 1] = threshold[offset + 2] = 0;
+            }
+            Require(RuleThrough(threshold, 120, 120, new Rectangle(20, 20, 80, 80)) == (ink >= 48),
+                "Rule scanning must preserve the exact horizontal/vertical threshold after early termination.");
+        }
         Require(RectangleFrame(page, width, height, Rectangle.FromLTRB(70, 22, 110, 100)) is null,
             "Open paper has no frame.");
         Require(Detail(page, width, height, Rectangle.FromLTRB(70, 22, 110, 100), Rectangle.Empty) == 0,
@@ -394,6 +612,21 @@ internal static class ReadablePlacement
         var gray = new byte[width * height * 4];
         Array.Fill(gray, (byte)200);
         Require(OffPageColumns(gray, width, height)[100 / 4], "A flat gray column through the capture is viewer chrome.");
+        var edge = new bool[400];
+        for (int x = 0; x * 4 < 1333; x++) edge[x] = true;
+        var onPage = new Rectangle(1368, 199, 44, 542);
+        var centered = new Rectangle(1330, 350, 120, 240);
+        Require(GrowsOffPage(edge, onPage, centered), "On-page body captions must not expand into viewer chrome.");
+        var shifted = SubtitleLayout.Place(onPage, centered.Size, new Rectangle(1320, 0, 140, 958),
+            Array.Empty<Rectangle>(), false, 6, candidate => !GrowsOffPage(edge, onPage, candidate));
+        Require(shifted is { X: 1336 }, "The nearest clear placement remains near the source.");
+        var touching = new Rectangle(1328, 199, 16, 60);
+        Require(!GrowsOffPage(edge, touching, touching)
+            && GrowsOffPage(edge, touching, new Rectangle(1324, 199, 20, 60)),
+            "Source lettering may touch chrome without permitting extra growth into it.");
+        Require(!GrowsOffPage(edge, new Rectangle(800, 199, 80, 60), new Rectangle(794, 199, 92, 60))
+            && !GrowsOffPage(edge, onPage, new Rectangle(1360, 199, 60, 60)),
+            "Chrome-local captions and clear page fits retain their existing placement.");
         Require(Underlay(gray, width, height, new Rectangle(0, 0, 40, 40)).Unevenness < 1, "Flat gray is even.");
         var balloon = new byte[width * height * 4];
         Array.Fill(balloon, (byte)255);
@@ -431,9 +664,10 @@ internal static class ReadablePlacement
             { int at = (y * width + x) * 4; sky[at] = sky[at + 1] = sky[at + 2] = (byte)(255 - Math.Abs(x - 60) * 2 / 3); sky[at + 3] = 255; }
         Require(!OnPaper(sky, width, height, Rectangle.FromLTRB(52, 40, 68, 80), out _, out _), "A soft gradient sky has no drawn edge: not paper in lines.");
 
-        static void Require(bool condition, string message)
-        {
-            if (!condition) throw new InvalidOperationException(message);
-        }
+    }
+
+    static void Require(bool condition, string message)
+    {
+        if (!condition) throw new InvalidOperationException(message);
     }
 }

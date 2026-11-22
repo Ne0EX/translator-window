@@ -14,7 +14,7 @@ using Translumo.Local;
 using Drawing = System.Drawing;
 using Forms = System.Windows.Forms;
 
-internal static class Program
+internal static partial class Program
 {
     // Outlined lettering whose pale halo meets pale art at the box edge: the halo and the glyph it holds are kept as art,
     // so the eraser rebuilds the whole box instead of leaving that glyph beside the Thai.
@@ -48,6 +48,212 @@ internal static class Program
         Require(LetteringEraser.Erase(page, width, height, new Drawing.Rectangle(25, 25, 70, 70), System.Threading.CancellationToken.None)
             is null, "A box over a light balloon interior must not rebuild it from the dark ring.");
         Console.WriteLine("PASS: haloed lettering over dark art is erased; a light balloon interior is not.");
+        Paint(0, 0, width, height, 255);
+        for (int y = 0; y < height; y += 2) Paint(0, y, width, y + 1, 238);
+        for (int x = 35; x < 85; x += 20) Paint(x, 45, x + 10, 75, 0);
+        Require(LetteringEraser.Erase(page, width, height, new Drawing.Rectangle(30, 40, 60, 40), default)
+            is { FlatBackground: false }, "Pale texture must not qualify as flat paper after edge smoothing.");
+    }
+
+    private static void CheckCoverPolicy()
+    {
+        var fallback = (Bounds: new Drawing.Rectangle(100, 100, 40, 120), Complete: true);
+        var notNeeded = new PatchState.NotNeeded();
+        var pending = new PatchState.Pending();
+        var delivered = new PatchState.Delivered("k");
+        foreach (var (patch, art, eraser, paperMask, expected) in new (PatchState, bool, EraserVerdict, bool, ResolvedCover)[] {
+                     (notNeeded, false, EraserVerdict.Textured, false, new ResolvedCover.Erased("eraser")),
+                     (notNeeded, false, EraserVerdict.None, true, new ResolvedCover.Erased("paper-mask")),
+                     (notNeeded, false, EraserVerdict.None, false, new ResolvedCover.None("no-cover")),
+                     (pending, false, EraserVerdict.Textured, false, new ResolvedCover.Erased("eraser")),
+                     (pending, false, EraserVerdict.None, false, new ResolvedCover.None("pending")),
+                     (delivered, true, EraserVerdict.Textured, false, new ResolvedCover.Inpainted()),
+                     (delivered, true, EraserVerdict.Flat, false, new ResolvedCover.Erased("eraser")),
+                     (delivered, false, EraserVerdict.Textured, false,
+                         new ResolvedCover.FallbackSquare(new(100, 100, 40, 120), PatchFailure.ArtUnavailable, true)),
+                     (delivered, false, EraserVerdict.Flat, false, new ResolvedCover.Erased("eraser")),
+                     (new PatchState.Missing(PatchFailure.Disabled), false, EraserVerdict.Textured, true,
+                         new ResolvedCover.FallbackSquare(new(100, 100, 40, 120), PatchFailure.Disabled, true)),
+                     (new PatchState.Missing(PatchFailure.Disabled), false, EraserVerdict.Flat, false, new ResolvedCover.Erased("eraser")),
+                     (new PatchState.Missing(PatchFailure.LoadFailed), false, EraserVerdict.None, false,
+                         new ResolvedCover.FallbackSquare(new(100, 100, 40, 120), PatchFailure.LoadFailed, true)) })
+        {
+            var decided = CoverPolicy.Decide(patch, art, eraser, paperMask, fallback);
+            Require(decided == expected, $"Cover for {patch} art={art} eraser={eraser} paperMask={paperMask}: expected {expected}, got {decided}.");
+        }
+        foreach (var patch in new PatchState[] { notNeeded, pending })
+            foreach (var eraser in Enum.GetValues<EraserVerdict>())
+                foreach (bool paperMask in new[] { false, true })
+                    Require(CoverPolicy.Decide(patch, false, eraser, paperMask, fallback) is not ResolvedCover.FallbackSquare,
+                        $"Only a missing patch may fall back to the white square ({patch}, {eraser}).");
+        Require(new ResolvedCover.FallbackSquare(Drawing.Rectangle.Empty, PatchFailure.WeightsMissing, true) is { Kind: "fallback-square", Cause: "weights-missing" }
+            && new ResolvedCover.None("pending").Kind == "none" && new ResolvedCover.Inpainted().Kind == "inpainted",
+            "The cover kind and reason are derived from the decided variant.");
+        Require(new ResolvedCover[] { new ResolvedCover.Inpainted(), new ResolvedCover.Inpainted(false) }
+                .MaxBy(CoverPolicy.Severity) is ResolvedCover.Inpainted { Complete: false },
+            "A complete art part cannot hide another part clipped into its source core.");
+
+        var capture = new Drawing.Rectangle(0, 0, 1000, 800);
+        foreach (var (lettering, core, neighbours, bounds, complete) in new (Drawing.Rectangle, Drawing.Rectangle, Drawing.Rectangle[], Drawing.Rectangle, bool)[] {
+                     (new(95, 95, 50, 130), new(100, 100, 40, 120), Array.Empty<Drawing.Rectangle>(), new(95, 95, 50, 130), true),
+                     (new(-5, 10, 40, 40), new(0, 15, 30, 30), Array.Empty<Drawing.Rectangle>(), new(0, 10, 35, 40), true),
+                     (new(95, 95, 50, 130), new(100, 100, 40, 120), new Drawing.Rectangle[] { new(142, 90, 30, 40) }, new(95, 95, 47, 130), true),
+                     (new(95, 95, 50, 130), new(100, 100, 40, 120), new Drawing.Rectangle[] { new(135, 90, 30, 40) }, new(95, 95, 40, 130), false) })
+        {
+            var fitted = CoverPolicy.Fallback(lettering, core, capture, neighbours);
+            Require(fitted == (bounds, complete) && !neighbours.Any(fitted.Bounds.IntersectsWith),
+                $"The fallback for {lettering} beside [{string.Join(",", neighbours)}] must be {bounds} complete={complete}, got {fitted}.");
+        }
+        Console.WriteLine("PASS: one cover decision per part; the fallback fits the lettering, the capture and its neighbours.");
+    }
+
+    // A region the worker said needs a patch: Fast mode (patch missing) hides it with exactly one white square over art,
+    // keeps the eraser while the patch is pending or the ground is flat, and never reuses a cleared session's art.
+    private static void CheckCoverDecisions()
+    {
+        const int width = 600, height = 300;
+        var core = new Drawing.Rectangle(280, 90, 40, 120);
+        var lettering = new Drawing.Rectangle(275, 85, 50, 130);
+        byte[] Page(bool flat)
+        {
+            var pixels = new byte[width * height * 4];
+            for (int y = 0; y < height; y++)
+                for (int x = 0; x < width; x++)
+                {
+                    // Art: a steep vertical gradient the eraser rebuilds but cannot call flat; or one flat grey panel.
+                    bool art = x is >= 200 and < 400 && y is >= 40 and < 260;
+                    // A drawn line through the box keeps the lettering from qualifying as print on its own ground.
+                    bool ink = x is >= 288 and < 312 && y is >= 96 and < 200 && (y - 96) % 22 < 4 || art && x is >= 283 and < 285;
+                    byte shade = ink ? (byte)0 : !art ? (byte)255 : flat ? (byte)60 : (byte)(40 + (y - 40) * 4 / 5);
+                    int at = (y * width + x) * 4;
+                    pixels[at] = pixels[at + 1] = pixels[at + 2] = shade;
+                    pixels[at + 3] = 255;
+                }
+            return pixels;
+        }
+        BitmapSource Frame(byte[] pixels)
+        {
+            var frame = new WriteableBitmap(width, height, 96, 96, PixelFormats.Bgra32, null);
+            frame.WritePixels(new Int32Rect(0, 0, width, height), pixels, width * 4, 0);
+            frame.Freeze();
+            return frame;
+        }
+        TextRegion Region(PatchState patch) => new("本文", core, TextCompleteness: SourceCompleteness.Complete,
+            MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed)
+        {
+            Cover = RegionCover.Single(new CoverPart(new(0, 0, 40, 120), new(-5, -5, 50, 130), patch))
+        };
+        var textured = Page(flat: false);
+        Require(LetteringEraser.Erase(textured, width, height, core, System.Threading.CancellationToken.None) is { FlatBackground: false },
+            "The fixture's art must be erasable but not flat ground.");
+        var overlay = new SubtitleOverlay();
+        try
+        {
+            void RenderComplete(BitmapSource frame, TextRegion[] regions, string[] translations, bool allowMissing = false)
+            {
+                new System.Windows.Interop.WindowInteropHelper(overlay).EnsureHandle();
+                var profile = CaptionStyles.ResolveInstalled(new CaptionStyleOptions(CaptionRole.Auto));
+                var evidence = overlay.PrepareStyleEvidenceAsync(frame, regions, profile.AutoStyling, default).GetAwaiter().GetResult();
+                var targets = SubtitleOverlay.CaptionTargets(regions, translations, null);
+                var prepared = overlay.PrepareCaptionStylesAsync(frame, regions, targets, evidence, profile, default).GetAwaiter().GetResult();
+                overlay.RenderPrepared(new Drawing.Rectangle(0, 0, width, height), regions, translations,
+                    SubtitleStyle.Overwrite, evidence, 6, frame, japaneseToThai: true,
+                    allowMissingTranslations: allowMissing, captionStyle: profile, preparedCaptions: prepared);
+            }
+            (CaptionOutcome Outcome, Border[] Fallbacks) Render(BitmapSource frame, PatchState patch)
+            {
+                RenderComplete(frame, new[] { Region(patch) }, new[] { "ข้อความ" });
+                return (overlay.Outcomes.Single(), ((Canvas)overlay.Content).Children.OfType<Border>()
+                    .Where(border => border.Uid == "cover-fallback").ToArray());
+            }
+            var frame = Frame(textured);
+            var pendingCover = Render(frame, new PatchState.Pending());
+            Require(pendingCover.Outcome is { CoverKind: "erased", CoverReason: "eraser" } && pendingCover.Fallbacks.Length == 0,
+                $"A pending patch keeps the eraser's cover and no white square (got {pendingCover.Outcome}).");
+            var missing = Render(frame, new PatchState.Missing(PatchFailure.Disabled));
+            Require(missing.Outcome is { CoverKind: "fallback-square", CoverReason: "disabled", CoverComplete: true }
+                && missing.Fallbacks.Length == 1 && ReferenceEquals(missing.Fallbacks[0].Background, Brushes.White)
+                && missing.Fallbacks[0].Child is null,
+                $"A missing patch over art, after a pending render of the same frame, is one white fallback square (got {missing.Outcome}, {missing.Fallbacks.Length}).");
+            var desktop = Forms.SystemInformation.VirtualScreen;
+            var device = PresentationSource.FromVisual(overlay)!.CompositionTarget!.TransformFromDevice;
+            var square = missing.Fallbacks[0];
+            var drawn = new Drawing.Rectangle((int)Math.Round(Canvas.GetLeft(square) / device.M11) + desktop.X,
+                (int)Math.Round(Canvas.GetTop(square) / device.M22) + desktop.Y,
+                (int)Math.Round(square.Width / device.M11), (int)Math.Round(square.Height / device.M22));
+            Require(drawn == lettering, $"The fallback square covers the lettering outline and no more (got {drawn}).");
+            void CheckFallbackCenter()
+            {
+                var borders = ((Canvas)overlay.Content).Children.OfType<Border>().ToArray();
+                var cover = borders.Single(border => border.Uid == "cover-fallback");
+                var caption = borders.Single(border => Equals(border.Tag, 0) && border.Child is TextBlock);
+                Require(Math.Abs(Canvas.GetLeft(caption) + caption.Width / 2 - Canvas.GetLeft(cover) - cover.Width / 2) <= device.M11
+                    && Math.Abs(Canvas.GetTop(caption) + caption.Height / 2 - Canvas.GetTop(cover) - cover.Height / 2) <= device.M22,
+                    $"A fallback cover and its transparent caption must share one centre: caption={Canvas.GetLeft(caption)},{Canvas.GetTop(caption)},{caption.Width},{caption.Height}; cover={Canvas.GetLeft(cover)},{Canvas.GetTop(cover)},{cover.Width},{cover.Height}.");
+            }
+            CheckFallbackCenter();
+            RenderComplete(frame, new[] {
+                    Region(new PatchState.Missing(PatchFailure.Disabled)) with {
+                        Cover = RegionCover.Single(new CoverPart(new(0, 0, 40, 120), new(-5, -5, 80, 130),
+                            new PatchState.Missing(PatchFailure.Disabled))) },
+                    new TextRegion("pending", new Drawing.Rectangle(330, 90, 20, 120)) }, new[] { "ดี", "" },
+                allowMissing: true);
+            CheckFallbackCenter();
+
+            RenderComplete(frame, new[] {
+                    Region(new PatchState.Missing(PatchFailure.Disabled)) with {
+                        Bounds = new Drawing.Rectangle(280, 90, 60, 120),
+                        Cover = new RegionCover(new[] {
+                            new CoverPart(new(0, 0, 40, 120), new(-5, -5, 50, 130), new PatchState.Missing(PatchFailure.Disabled)),
+                            new CoverPart(new(40, 0, 20, 120), new(35, -5, 30, 130), new PatchState.Missing(PatchFailure.Disabled)) }) } },
+                new[] { "ดี" });
+            CheckFallbackCenter();
+
+            var flat = Render(Frame(Page(flat: true)), new PatchState.Missing(PatchFailure.Disabled));
+            Require(flat.Outcome.CoverKind == "erased" && flat.Fallbacks.Length == 0,
+                $"Flat dark ground the eraser rebuilds is erased, not a fallback square (got {flat.Outcome}).");
+
+            var partial = Page(flat: false);
+            for (int y = 60; y < 240; y++) for (int x = 240; x < 300; x++)
+            {
+                int at = (y * width + x) * 4;
+                byte shade = x is >= 288 and < 294 && y is >= 100 and < 200 && y % 24 < 12 ? (byte)0 : (byte)255;
+                partial[at] = partial[at + 1] = partial[at + 2] = shade;
+            }
+            var partialPaper = Render(Frame(partial), new PatchState.Missing(PatchFailure.Disabled));
+            Require(partialPaper.Outcome.CoverKind == "fallback-square" && partialPaper.Fallbacks.Length == 1,
+                $"Paper behind only part of the source cannot suppress the missing-patch fallback (got {partialPaper.Outcome}).");
+
+            using var page = new Drawing.Bitmap(width, height, Drawing.Imaging.PixelFormat.Format32bppArgb);
+            var data = page.LockBits(new Drawing.Rectangle(0, 0, width, height), Drawing.Imaging.ImageLockMode.WriteOnly,
+                Drawing.Imaging.PixelFormat.Format32bppArgb);
+            for (int row = 0; row < height; row++) Marshal.Copy(textured, row * width * 4, IntPtr.Add(data.Scan0, row * data.Stride), width * 4);
+            page.UnlockBits(data);
+            using var art = new Drawing.Bitmap(lettering.Width, lettering.Height, Drawing.Imaging.PixelFormat.Format32bppArgb);
+            using (var paint = Drawing.Graphics.FromImage(art)) paint.Clear(Drawing.Color.FromArgb(10, 200, 30));
+            using var png = new MemoryStream();
+            art.Save(png, Drawing.Imaging.ImageFormat.Png);
+            using var payload = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(
+                new { x = lettering.X, y = lettering.Y, png = Convert.ToBase64String(png.ToArray()) }));
+            InpaintedArt.Clear();
+            var delivered = InpaintedArt.Accept(page, lettering, payload.RootElement);
+            var best = Render(Frame(textured), delivered);
+            Require(best.Outcome.CoverKind == "inpainted" && best.Fallbacks.Length == 0,
+                $"Delivered art for these pixels is the cover (got {delivered}, {best.Outcome}).");
+            RenderComplete(Frame(textured), new[] { Region(delivered),
+                    new TextRegion("pending", new Drawing.Rectangle(323, 90, 20, 120)) }, new[] { "ดี", "" },
+                allowMissing: true);
+            Require(overlay.Outcomes[0] is { CoverKind: "inpainted", CoverComplete: true },
+                $"A protected neighbour touching only the art patch margin must not discard the whole validated patch (got {overlay.Outcomes[0]}).");
+            // A session ends with the overlay cleared; the next one starts with no inpainted art.
+            overlay.Clear();
+            InpaintedArt.Clear();
+            var after = Render(Frame(textured), delivered);
+            Require(after.Outcome is { CoverKind: "fallback-square", CoverReason: "art-unavailable" } && after.Fallbacks.Length == 1,
+                $"A cleared session's art is never reused on the same pixels (got {after.Outcome}).");
+        }
+        finally { overlay.Close(); InpaintedArt.Clear(); }
+        Console.WriteLine("PASS: missing patches fall back to one fitted white square; pending, flat ground and cleared art do not reuse or invent covers.");
     }
 
     private static void CheckThaiWrapping()
@@ -194,14 +400,14 @@ internal static class Program
                 budgetOverlay.Render(new Drawing.Rectangle(0, 0, 100, 100), tooManyRegions,
                     Enumerable.Repeat("caption", tooManyRegions.Length).ToArray(), SubtitleStyle.Overlay);
             }
-            catch (SubtitleLayoutException) { regionBudgetObserved = true; }
+            catch (SubtitleLayoutException failure) { regionBudgetObserved = failure.Limit == "caption-regions" && failure.RegionIndex is null; }
             try
             {
                 budgetOverlay.Render(new Drawing.Rectangle(0, 0, 100, 100),
-                    new[] { new TextRegion("source", new Drawing.Rectangle(0, 0, 10, 10), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) },
-                    new[] { new string('x', 1_025) }, SubtitleStyle.Overlay);
+                    tooManyRegions.Take(2).ToArray(),
+                    new[] { new string('x', 750), new string('x', 750) }, SubtitleStyle.Overlay);
             }
-            catch (SubtitleLayoutException) { textBudgetObserved = true; }
+            catch (SubtitleLayoutException failure) { textBudgetObserved = failure.Limit == "text-layout-work" && failure.RegionIndex is null; }
             Require(regionBudgetObserved && textBudgetObserved,
                 "Caption rendering must reject aggregate region and text work beyond its UI-thread budget.");
         }
@@ -311,14 +517,248 @@ internal static class Program
         finally { overlay.Close(); controls.Close(); }
     }
 
+    private static void CheckCaptionReveal()
+    {
+        const int width = 700, height = 400;
+        var desktop = Forms.SystemInformation.VirtualScreen;
+        var capture = new Drawing.Rectangle(desktop.X, desktop.Y, width, height);
+        var regions = new[] { (60, 220), (60, 30), (500, 30), (280, 30), (500, 220) }
+            .Select(position => new TextRegion("source", new Drawing.Rectangle(position.Item1, position.Item2, 130, 60),
+                TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation,
+                MembershipConfidence: PassageMembershipConfidence.Confirmed)).ToArray();
+        var pixels = Enumerable.Repeat((byte)255, width * height * 4).ToArray();
+        foreach (var region in regions)
+            for (int y = region.Bounds.Y + 10; y < region.Bounds.Bottom - 10; y++)
+                for (int x = region.Bounds.X + 55; x < region.Bounds.X + 60; x++)
+                {
+                    int at = (y * width + x) * 4;
+                    pixels[at] = pixels[at + 1] = pixels[at + 2] = 0;
+                }
+        var source = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, pixels, width * 4);
+        source.Freeze();
+        var overlay = new SubtitleOverlay { Opacity = 0 };
+        var animationSetting = SubtitleOverlay.ClientAreaAnimation;
+        var clock = SubtitleOverlay.RevealTickCount;
+        long now = 1000;
+        var translations = new[] { "", "", "First", "", "" };
+        SubtitleOverlay.ClientAreaAnimation = () => true;
+        SubtitleOverlay.RevealTickCount = () => now;
+        Border[] Borders(int index) => ((Canvas)overlay.Content).Children.OfType<Border>()
+            .Where(border => Equals(border.Tag, index)).ToArray();
+        bool Animated(Border border) => border.HasAnimatedProperties;
+        void Render(bool reveal = true, BitmapSource? frame = null) => overlay.Render(capture, regions, translations,
+            SubtitleStyle.Overwrite, frame: frame, allowMissingTranslations: true, reveal: reveal);
+        byte[] Layer(bool settled)
+        {
+            overlay.UpdateLayout();
+            var scale = PresentationSource.FromVisual(overlay)!.CompositionTarget!.TransformFromDevice;
+            var bitmap = new RenderTargetBitmap(width, height, 96 / scale.M11, 96 / scale.M22, PixelFormats.Pbgra32);
+            if (settled) overlay.RenderSettledLayer(bitmap); else bitmap.Render((Canvas)overlay.Content);
+            var result = new byte[width * height * 4];
+            bitmap.CopyPixels(result, width * 4, 0);
+            return result;
+        }
+        try
+        {
+            Render(frame: source);
+            Require(overlay.NewCaptions.Select(caption => caption.Index).SequenceEqual(new[] { 2 })
+                && overlay.LastRevealDurationMs == 200 && Borders(2).Length >= 2 && Borders(2).All(Animated),
+                "A first caption reveals its text and source cover together.");
+            overlay.ConfirmRender();
+            now += 250;
+            translations[3] = "Second";
+            Render(frame: source);
+            Require(overlay.NewCaptions.Select(caption => caption.Index).SequenceEqual(new[] { 3 })
+                && Borders(2).All(border => !Animated(border)) && Borders(3).All(Animated),
+                "Adding one caption must not replay the caption already shown on the same frame.");
+            var cached = Borders(3).Single(border => border.Child is TextBlock);
+            now += 100;
+            Render(frame: source);
+            Require(overlay.NewCaptions.Count == 0 && Borders(3).All(Animated)
+                && ReferenceEquals(cached, Borders(3).Single(border => border.Child is TextBlock)),
+                "A cached caption keeps its reveal in progress without becoming new again.");
+            now += 25;
+            Render();
+            Require(overlay.NewCaptions.Count == 0 && Borders(3).All(Animated)
+                && !ReferenceEquals(cached, Borders(3).Single(border => border.Child is TextBlock)),
+                "Rebuilt Borders continue the same caption reveal.");
+            now += 75;
+            Render();
+            Require(Borders(3).All(border => !Animated(border)),
+                "A continued reveal ends 200 ms after its original start, not after the last render.");
+
+            overlay.Clear();
+            now = 2000;
+            translations = new[] { "Lower left", "Upper left", "Upper right", "Upper middle", "Lower right" };
+            Render();
+            Require(overlay.NewCaptions.Select(caption => caption.Index).SequenceEqual(new[] { 2, 3, 1, 4, 0 }),
+                "A batch reveals in capture-height bands, then right-to-left within each band.");
+            foreach (var caption in overlay.NewCaptions)
+            {
+                var expected = regions[caption.Index].Bounds;
+                expected.Offset(capture.Location);
+                Require(caption.Bounds == expected, "Reveal evidence must identify source bounds in desktop pixels.");
+            }
+            var children = ((Canvas)overlay.Content).Children.OfType<Border>().ToArray();
+            Require(children.Where(border => border.Child is null).All(border => Animated(border) && border.RenderTransform.Value.IsIdentity)
+                && children.Where(border => border.Child is TextBlock).All(border => Animated(border)
+                    && border.RenderTransform is ScaleTransform { HasAnimatedProperties: true }
+                    && border.RenderTransformOrigin == new Point(.5, .5)),
+                "Only text scales around its centre; the source cover fades at its full bounds.");
+            now += 100;
+            Render();
+            var settled = Layer(settled: true);
+            Require(children.Length > 0 && ((Canvas)overlay.Content).Children.OfType<Border>().All(Animated),
+                "A settled evidence export must resume the captions' running reveals.");
+            Render(reveal: false);
+            Require(settled.SequenceEqual(Layer(settled: false)),
+                "Settled evidence pixels must equal a render with no reveal, including staggered and resumed captions.");
+            Require(((Canvas)overlay.Content).Children.OfType<Border>().All(border => !Animated(border)),
+                "A non-reveal render settles animations that were already running.");
+
+            overlay.Clear();
+            now = 3000;
+            Render();
+            foreach (var (elapsed, active) in new[] { (200, new[] { 0, 1, 3, 4 }), (250, new[] { 0, 1, 4 }),
+                         (300, new[] { 0, 4 }), (350, Array.Empty<int>()) })
+            {
+                now = 3000 + elapsed;
+                Render();
+                Require(Enumerable.Range(0, regions.Length).All(index => Borders(index).All(border => Animated(border) == active.Contains(index))),
+                    $"Cover and text must share the 50 ms stagger, capped at 150 ms ({elapsed} ms).");
+            }
+            translations[2] = "Changed";
+            Render();
+            Require(overlay.NewCaptions.Select(caption => caption.Index).SequenceEqual(new[] { 2 })
+                && Borders(2).Where(border => border.Child is null).All(border => !Animated(border))
+                && Borders(2).Where(border => border.Child is TextBlock).All(Animated),
+                "A changed caption is new text, but its existing source cover must not fade again.");
+
+            regions = regions.Select(region => region with { Bounds = new Drawing.Rectangle(region.Bounds.X,
+                region.Bounds.Y + 20, region.Bounds.Width, region.Bounds.Height) }).ToArray();
+            Render(reveal: false);
+            Require(overlay.LastRevealDurationMs == 0 && ((Canvas)overlay.Content).Children.OfType<Border>().All(border => !Animated(border)),
+                "Shifted restored or provisional captions appear settled.");
+            Render();
+            Require(overlay.NewCaptions.Count == 0 && ((Canvas)overlay.Content).Children.OfType<Border>().All(border => !Animated(border)),
+                "A restored render seeds the shown captions for subsequent progressive renders.");
+
+            overlay.Clear();
+            SubtitleOverlay.ClientAreaAnimation = () => false;
+            Render();
+            Require(overlay.LastRevealDurationMs == 0
+                && ((Canvas)overlay.Content).Children.OfType<Border>().All(border => !Animated(border)),
+                "Windows reduced motion disables caption reveals.");
+            SubtitleOverlay.ClientAreaAnimation = () => true;
+            Render();
+            Require(overlay.NewCaptions.Count == 0 && ((Canvas)overlay.Content).Children.OfType<Border>().All(border => !Animated(border)),
+                "Enabling animation does not replay captions already shown with reduced motion.");
+
+            overlay.Clear();
+            translations = new[] { "", "", "First", "", "" };
+            Render(reveal: false);
+            overlay.ConfirmRender();
+            translations = new[] { "", "", "", "Second", "" };
+            Render();
+            overlay.RestorePrevious();
+            Require(Borders(2).Length >= 2 && Borders(3).Length == 0,
+                "Rollback restores the previously accepted caption visuals.");
+            now += 400;
+            translations[2] = "First";
+            Render();
+            Require(overlay.NewCaptions.Select(caption => caption.Index).SequenceEqual(new[] { 3 })
+                && Borders(2).All(border => !Animated(border)) && Borders(3).All(Animated),
+                "Rollback must also restore shown-caption identity, so rejected captions remain new.");
+            overlay.Clear();
+            Render();
+            Require(overlay.NewCaptions.Count == 2 && Borders(2).All(Animated) && Borders(3).All(Animated),
+                "After a real clear, the same captions emerge again.");
+            Console.WriteLine("PASS: new captions emerge once, continue across renders, respect reduced motion and rollback, and export settled pixels.");
+        }
+        finally
+        {
+            overlay.Close();
+            SubtitleOverlay.ClientAreaAnimation = animationSetting;
+            SubtitleOverlay.RevealTickCount = clock;
+        }
+    }
+
     [STAThread]
     private static void Main(string[] args)
     {
+        try { Run(args); }
+        catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }
+    }
+
+    private static void Run(string[] args)
+    {
         SetProcessDpiAwarenessContext(new nint(-4));
+        ThaiFontChecks.Run();
+        if (args.Contains("--check-delivered-background")) { CheckDeliveredBackground(); return; }
+        if (args.Contains("--check-paint-ownership")) { CheckPaintedTextOwnership(); return; }
+        if (args.Contains("--check-source-bridged-rules")) { CheckSourceBridgedRules(); CheckHeadingPanel(); return; }
+        if (args.Contains("--check-budget-recovery"))
+        {
+            try { CheckBudgetRecovery(); CheckBackgroundBudget(); CheckUnsafeMarginFallback(); }
+            catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }
+            return;
+        }
+        if (args.Contains("--check-style-geometry"))
+        {
+            try { CheckStyleGeometry(); }
+            catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }
+            return;
+        }
+        if (args.Contains("--check-margin-emphasis"))
+        {
+            var marginApp = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+            try { CheckDenseMarginFallback(emphasisOnly: true); }
+            catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }
+            finally { marginApp.Shutdown(); }
+            return;
+        }
+        if (args.Contains("--check-vertical-index"))
+        {
+            try { CheckVerticalIndex(); }
+            catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }
+            return;
+        }
+        if (args.Contains("--check-u67-paint")) { CheckLayeredReadability(); CheckPreparedRoleCues(bandOnly: true); return; }
+        if (args.Contains("--check-fonts")) return;
+        if (args.Contains("--check-index-protection")) { CheckIndexProtection(); return; }
+        CheckLatin();
+        if (args.Contains("--check-latin")) return;
+        CheckBandGeometry();
+        if (args.Contains("--check-band-geometry")) return;
+        CheckDisplayRender();
+        if (args.Contains("--check-display-render")) return;
+        CheckSourceContextHeadings();
+        CheckSparseRoleReference();
+        CheckPreparedBodyReference();
+        if (args.Contains("--check-source-headings")) return;
+        CheckCleaningBridge();
+        if (args.Contains("--check-cleaning-bridge")) return;
+        CheckGeometryRoleIsolation();
+        CheckStyleGeometry();
+        if (args.Contains("--check-geometry-roles")) return;
+        CheckIndexProtection();
+        CheckLayers();
+        if (args.Contains("--check-layers")) return;
+        CheckOwnership();
+        if (args.Contains("--check-ownership")) return;
+        CheckPreparedRoleCues();
+        if (args.Contains("--check-role-cues")) return;
+        CheckLayeredReadability();
         CheckVisibilityCommit();
+        CheckCaptionReveal();
         CheckLargeMaskGradient();
         CheckThaiWrapping();
         CheckErasedHalo();
+        CheckCoverPolicy();
+        CheckProtectedPatchClipping();
+        CheckDeliveredBackground();
+        CheckSourceBridgedRules();
+        CheckRound2();
         SubtitleLayout.SelfCheck();
         ReadablePlacement.SelfCheck();
         InpaintedArt.SelfCheck();
@@ -327,10 +767,13 @@ internal static class Program
         if (args.Contains("--vertical"))
         {
             var verticalApp = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
-            try { CheckReadableVerticalCaption(); CheckVerticalIndex(); CheckForcedLabels(); }
+            try { CheckReadableVerticalCaption(); CheckVerticalIndex(); CheckForcedLabels(); CheckCoverDecisions(); }
             finally { verticalApp.Shutdown(); }
             return;
         }
+        CheckBackgroundBudget();
+        CheckBudgetRecovery();
+        CheckUnsafeMarginFallback();
         if (!args.Contains("--visual")) return;
         if (args.Contains("--margin-preview"))
         {
@@ -343,7 +786,6 @@ internal static class Program
         CheckColoredOverwrite();
         CheckGradientOverwrite();
         CheckTexturedOverwrite();
-        CheckUnsafeMarginFallback();
         CheckDenseMarginFallback();
         CheckReadableVerticalCaption();
         CheckVerticalIndex();
@@ -633,18 +1075,12 @@ internal static class Program
 
                 bool Rejects(BitmapSource candidateFrame)
                 {
-                    try
-                    {
-                        protectedOverlay.Render(new Drawing.Rectangle(0, 0, width, height),
+                    protectedOverlay.Render(new Drawing.Rectangle(0, 0, width, height),
                             new[] { new TextRegion("縦書き", new Drawing.Rectangle(280, 90, 40, 120), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) },
                             new[] { "นี่คือคำแปลยาวที่ต้องวางนอกกรอบข้อความเดิมบนหน้าการ์ตูน" },
                             SubtitleStyle.Overwrite, 6, candidateFrame, japaneseToThai: true);
-                        return false;
-                    }
-                    catch (SubtitleLayoutException)
-                    {
-                        return ((Canvas)protectedOverlay.Content).Children.Count == 0;
-                    }
+                    return protectedOverlay.Outcomes.Single().Placement == "layout-failed"
+                        && ((Canvas)protectedOverlay.Content).Children.Count == 0;
                 }
             }
             finally { protectedOverlay.Close(); }
@@ -674,22 +1110,63 @@ internal static class Program
             var paddedOverlay = new SubtitleOverlay();
             try
             {
-                bool protectedPadding = false;
-                try
-                {
-                    paddedOverlay.Render(new Drawing.Rectangle(0, 0, width, height),
+                paddedOverlay.Render(new Drawing.Rectangle(0, 0, width, height),
                         new[] { new TextRegion("横書き", new Drawing.Rectangle(220, 120, 160, 30), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) },
                         new[] { "นี่คือคำแปลยาวสำหรับกรอบข้อความแนวนอนบนหน้าการ์ตูน" },
                         SubtitleStyle.Overwrite, 6, paddedArtworkFrame, japaneseToThai: true);
-                }
-                catch (SubtitleLayoutException) { protectedPadding = true; }
-                Require(protectedPadding && ((Canvas)paddedOverlay.Content).Children.Count == 0,
+                Require(paddedOverlay.Outcomes.Single().Placement == "layout-failed" && ((Canvas)paddedOverlay.Content).Children.Count == 0,
                     "Cover padding must not authorize captions across one-pixel artwork outside the source footprint.");
             }
             finally { paddedOverlay.Close(); }
         }
         finally { overlay.Close(); }
         Console.WriteLine("Colored manga overwrite rendering passed.");
+    }
+
+    private static void CheckLayeredReadability()
+    {
+        const int width = 600, height = 300;
+        var overlay = new SubtitleOverlay();
+        try
+        {
+            foreach (var (ground, role, initial, expected) in new[] {
+                (Colors.Black, CaptionRole.Dialogue, Colors.Black, Colors.White),
+                (Colors.White, CaptionRole.Emphasis, Colors.White, Colors.Black) })
+            {
+                var pixels = new byte[width * height * 4];
+                for (int at = 0; at < pixels.Length; at += 4)
+                { pixels[at] = ground.B; pixels[at + 1] = ground.G; pixels[at + 2] = ground.R; pixels[at + 3] = 255; }
+                var frame = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, pixels, width * 4);
+                frame.Freeze();
+                var regions = new[] { new TextRegion("見出し", new Drawing.Rectangle(250, 110, 100, 60),
+                    TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation,
+                    MembershipConfidence: PassageMembershipConfidence.Confirmed) };
+                var targets = new[] { "คำแปล" };
+                var evidence = new SourceStyleEvidence?[] { new(Role: LetteringRole.Title) };
+                var selected = CaptionStyles.Resolve(new CaptionStyleOptions(role), new[] { "Leelawadee UI" })
+                    with { AutoStyling = true, Foreground = initial };
+                var resolved = CaptionStyles.FromSource(selected, evidence[0]);
+                var prepared = new PreparedCaptionStyles(evidence, new[] { resolved }, new[] { "body" },
+                    new[] { CaptionHierarchy.Body }, targets);
+                overlay.RenderPrepared(new Drawing.Rectangle(0, 0, width, height), regions, targets,
+                    SubtitleStyle.Overwrite, evidence, 6, frame, japaneseToThai: true,
+                    captionStyle: selected, preparedCaptions: prepared);
+                overlay.UpdateLayout();
+                var caption = ((Canvas)overlay.Content).Children.OfType<Border>()
+                    .Where(border => border.Child is OutlinedTextBlock).Select(border => (OutlinedTextBlock)border.Child).Single();
+                var layers = Enumerable.Range(0, VisualTreeHelper.GetChildrenCount(caption))
+                    .Select(index => VisualTreeHelper.GetChild(caption, index)).OfType<ContainerVisual>().Single();
+                var fills = Enumerable.Range(0, VisualTreeHelper.GetChildrenCount(layers))
+                    .Select(index => VisualTreeHelper.GetChild(layers, index)).OfType<DrawingVisual>()
+                    .SelectMany(visual => visual.Drawing.Children.OfType<GeometryDrawing>())
+                    .Select(drawing => drawing.Brush).OfType<SolidColorBrush>();
+                Require(caption.Foreground is SolidColorBrush actual && actual.Color == expected
+                    && caption.Paint is { Start: var painted } && painted == expected
+                    && fills.Any(fill => fill.Color == expected),
+                    $"Layered {role} on {ground} must paint literal {expected}: foreground={caption.Foreground}, paint={caption.Paint?.Start}, drawn={string.Join(',', fills.Select(fill => fill.Color))}.");
+            }
+        }
+        finally { overlay.Close(); }
     }
 
     private static void CheckLargeMaskGradient()
@@ -822,18 +1299,14 @@ internal static class Program
         var overlay = new SubtitleOverlay();
         try
         {
-            bool failed = false;
-            try
-            {
                 overlay.Render(new Drawing.Rectangle(0, 0, width, height),
                     new[] {
                         new TextRegion("縦書き", new Drawing.Rectangle(280, 90, 40, 120), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed),
                         new TextRegion("本文", new Drawing.Rectangle(340, 90, 40, 120), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed)
                     },
                     new[] { "นี่คือคำแปล", "ข้อความ" }, SubtitleStyle.Overwrite, 6, frame);
-            }
-            catch (SubtitleLayoutException) { failed = true; }
-            Require(failed && ((Canvas)overlay.Content).Children.Count == 0,
+            Require(overlay.Outcomes.Count == 2 && overlay.Outcomes.All(outcome => outcome.Placement == "layout-failed")
+                && ((Canvas)overlay.Content).Children.Count == 0,
                 "Detailed artwork without a qualified readable container must remain visible.");
         }
         finally { overlay.Close(); }
@@ -863,23 +1336,18 @@ internal static class Program
         var overlay = new SubtitleOverlay();
         try
         {
-            bool failed = false;
-            try
-            {
-                overlay.Render(new Drawing.Rectangle(0, 0, width, height),
+            overlay.Render(new Drawing.Rectangle(0, 0, width, height),
                     new[] { new TextRegion("本文", new Drawing.Rectangle(290, 60, 20, 20), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) },
                     new[] { string.Join(" ", Enumerable.Repeat("สวัสดี", 40)) },
                     SubtitleStyle.Overwrite, 6, frame, japaneseToThai: true);
-            }
-            catch (SubtitleLayoutException) { failed = true; }
-            Require(failed && ((Canvas)overlay.Content).Children.Count == 0,
+            Require(overlay.Outcomes.Single().Placement == "layout-failed" && ((Canvas)overlay.Content).Children.Count == 0,
                 "A thin connector missed by the coarse margin scan must keep the margin source visible.");
         }
         finally { overlay.Close(); }
         Console.WriteLine("Unsafe margin connector fallback passed.");
     }
 
-    private static void CheckDenseMarginFallback()
+    private static void CheckDenseMarginFallback(bool emphasisOnly = false)
     {
         const int width = 1000, height = 700;
         var pixels = new byte[width * height * 4];
@@ -936,6 +1404,38 @@ internal static class Program
                 "Untranslated manga text must remain visible over the live page.");
             overlay.Render(capture, regions, translations, SubtitleStyle.Overwrite, 6, frame, japaneseToThai: true);
             Pump(Application.Current);
+            if (emphasisOnly)
+            {
+                var localVisuals = ((Canvas)overlay.Content).Children.OfType<Border>().ToArray();
+                var initialOverflowTags = localVisuals.Where(border => border.Uid == "association-badge").Select(border => (int)border.Tag).ToHashSet();
+                int localIndex = (int)localVisuals.First(border => border.Child is TextBlock && !initialOverflowTags.Contains((int)border.Tag)
+                    && (int)border.Tag != 0).Tag;
+                var profile = CaptionStyles.ResolveInstalled(new CaptionStyleOptions());
+                var evidence = new SourceStyleEvidence?[regions.Count];
+                var mapped = new System.Collections.Generic.IReadOnlyList<EmphasisSpan>?[regions.Count];
+                const string word = "\u0e2a\u0e27\u0e31\u0e2a\u0e14\u0e35";
+                mapped[localIndex] = new[] { new EmphasisSpan("original", word, 0, Colors.DeepPink) };
+                var prepared = new PreparedCaptionStyles(evidence, Enumerable.Repeat(profile, regions.Count).ToArray(),
+                    Enumerable.Repeat("body", regions.Count).ToArray(), Enumerable.Repeat(CaptionHierarchy.Body, regions.Count).ToArray(),
+                    translations.ToArray()) { Emphasis = mapped };
+                overlay.RenderPrepared(capture, regions, translations, SubtitleStyle.Overwrite, evidence, 6, frame,
+                    japaneseToThai: true, captionStyle: profile, preparedCaptions: prepared, schedulePreparation: false);
+                var mixed = ((Canvas)overlay.Content).Children.OfType<Border>().ToArray();
+                Require(mixed.Any(border => border.Uid == "association-badge"),
+                    "The accent regression must exercise the successful margin fallback path.");
+                var localText = (TextBlock)mixed.Single(border => Equals(border.Tag, localIndex) && border.Child is TextBlock).Child;
+                Require(localText.TextEffects?.Any(effect => effect.Foreground is SolidColorBrush brush && brush.Color == Colors.DeepPink) == true,
+                    "A mapped local accent must survive when another caption uses a margin.");
+                // The live styled-margin failure recorded the right coordinates while arranging every border at (0,0).
+                var painted = profile with { Paint = new CaptionPaint(Colors.Black, null, null, 0, null, null, null, null, null) };
+                prepared = prepared with { Profiles = Enumerable.Repeat(painted, regions.Count).ToArray(),
+                    LayoutProfiles = Enumerable.Repeat(profile, regions.Count).ToArray() };
+                overlay.RenderPrepared(capture, regions, translations, SubtitleStyle.Overwrite, evidence, 6, frame,
+                    japaneseToThai: true, captionStyle: profile, preparedCaptions: prepared, schedulePreparation: false);
+                overlay.ValidateCaptionBounds();
+                Console.WriteLine("PASS mixed local and margin mapped accent.");
+                return;
+            }
             var marginsField = typeof(SubtitleOverlay).GetField("plainMargins",
                 System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
             var cachedMargins = (Drawing.Rectangle[]?)marginsField.GetValue(overlay);
@@ -1313,16 +1813,11 @@ internal static class Program
                 var tinyPixels = Enumerable.Repeat((byte)255, 100 * 60 * 4).ToArray();
                 tinyFrame.WritePixels(new Int32Rect(0, 0, 100, 60), tinyPixels, 100 * 4, 0);
                 tinyFrame.Freeze();
-                bool failed = false;
-                try
-                {
-                    impossibleOverlay.Render(new Drawing.Rectangle(0, 0, 100, 60),
+                impossibleOverlay.Render(new Drawing.Rectangle(0, 0, 100, 60),
                         new[] { new TextRegion("tiny", new Drawing.Rectangle(45, 25, 10, 10), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) },
                         new[] { string.Concat(Enumerable.Repeat("\u0e21\u0e2b\u0e32\u0e27\u0e34\u0e17\u0e22\u0e32\u0e25\u0e31\u0e22", 20)) },
                         SubtitleStyle.Overwrite, 6, tinyFrame, japaneseToThai: true);
-                }
-                catch (SubtitleLayoutException) { failed = true; }
-                Require(failed && ((Canvas)impossibleOverlay.Content).Children.Count == 0,
+                Require(impossibleOverlay.Outcomes.Single().Placement == "layout-failed" && ((Canvas)impossibleOverlay.Content).Children.Count == 0,
                     "An impossible Thai caption must leave source visible instead of bypassing the 12-DIP floor.");
             }
             finally { impossibleOverlay.Close(); }
@@ -1334,15 +1829,10 @@ internal static class Program
                 var lowPixels = Enumerable.Repeat((byte)255, 100 * 28 * 4).ToArray();
                 lowFrame.WritePixels(new Int32Rect(0, 0, 100, 28), lowPixels, 100 * 4, 0);
                 lowFrame.Freeze();
-                bool failed = false;
-                try
-                {
-                    universalFloorOverlay.Render(new Drawing.Rectangle(0, 0, 100, 28),
+                universalFloorOverlay.Render(new Drawing.Rectangle(0, 0, 100, 28),
                         new[] { new TextRegion("thai", new Drawing.Rectangle(30, 9, 40, 10), TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed) },
                         new[] { "\u0e02\u0e2d\u0e1a\u0e04\u0e38\u0e13" }, SubtitleStyle.Overwrite, 0, lowFrame);
-                }
-                catch (SubtitleLayoutException) { failed = true; }
-                Require(failed && ((Canvas)universalFloorOverlay.Content).Children.Count == 0,
+                Require(universalFloorOverlay.Outcomes.Single().Placement == "layout-failed" && ((Canvas)universalFloorOverlay.Content).Children.Count == 0,
                     "Every Thai caption must use the 12-DIP floor even outside Japanese-to-Thai mode.");
             }
             finally { universalFloorOverlay.Close(); }
@@ -1407,6 +1897,65 @@ internal static class Program
                 && children.Any(border => border.Tag is 4 && border.Child is TextBlock text
                     && text.Text.Contains("แปลไม่สำเร็จ")),
                 "A dense vertical contents page must keep every heading covered and readable in two page columns.");
+            // Optional style measurements cannot invent the geometry of a blank source image.
+            var sourceRegions = (TextRegion[])regions.Clone();
+            sourceRegions[0] = sourceRegions[0] with { Bounds = new Drawing.Rectangle(840, 80, 48, 100) };
+            for (int index = 0; index < sourceRegions.Length; index++)
+            {
+                var bounds = sourceRegions[index].Bounds;
+                int glyphHeight = index == 0 ? 40 : 20;
+                for (int glyph = 0; glyph < (index == 0 ? 2 : 6); glyph++)
+                    for (int y = bounds.Top + 4 + glyph * (glyphHeight + 6);
+                        y < bounds.Top + 4 + glyph * (glyphHeight + 6) + glyphHeight; y++)
+                        for (int x = bounds.Left + 4; x < bounds.Left + 16; x++)
+                        {
+                            int at = (y * width + x) * 4;
+                            pixels[at] = pixels[at + 1] = pixels[at + 2] = 0;
+                        }
+            }
+            var sourceFrame = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, pixels, width * 4);
+            sourceFrame.Freeze();
+            var measured = sourceRegions.Select((region, index) =>
+                SourceStyleCache.MeasureRegionGeometry(pixels, width, height, region.Bounds, region.Bounds).Evidence
+                    with { Weight = index == 0 ? .2 : .1 }).ToArray();
+            Require(measured[0].LetterHeight == 40 && measured.Skip(1).All(value => value.LetterHeight == 20),
+                "The vertical-index source raster itself supplies a 40px title and eighteen 20px body columns.");
+            var page = SourceStyleCache.ForPage(measured, sourceRegions, new bool[regions.Length], new bool[regions.Length], height);
+            Require(page[0] is { Role: LetteringRole.Title, RoleCue: "double-body-scale", Weight: 2, WeightIsRelative: true }
+                && page.Skip(1).All(value => value is { Role: LetteringRole.Body, RoleCue: "body-scale", Weight: 1, WeightIsRelative: true }),
+                "Actual 40/20px source geometry qualifies Title/body roles and normalizes optional .2/.1 weights to 2/1.");
+            var prepared = sourceRegions.Select((_, index) => (SourceStyleEvidence?)new SourceStyleEvidence(
+                LetterHeight: index == 0 ? 10 : 80, Weight: index == 0 ? .2 : .1, GlyphOwnership: true)).ToArray();
+            string Geometry() => string.Join("|", ((Canvas)overlay.Content).Children.OfType<Border>()
+                .Select(border => $"{border.Tag}:{border.Uid}:{Canvas.GetLeft(border)},{Canvas.GetTop(border)},{border.Width},{border.Height}:" +
+                    (border.Child is TextBlock text ? $"{text.FontSize}:{text.Text}:{text.TextWrapping}:{text.RenderTransform.Value}" : "cover")));
+            var profile = CaptionStyles.ResolveInstalled(new CaptionStyleOptions()) with { AutoStyling = false };
+            var plain = overlay.PrepareCaptionStylesAsync(sourceFrame, sourceRegions, translations, prepared, profile,
+                default).GetAwaiter().GetResult();
+            overlay.RenderPrepared(new Drawing.Rectangle(0, 0, width, height), sourceRegions, translations,
+                SubtitleStyle.Overwrite, prepared, 6, sourceFrame, japaneseToThai: true, captionStyle: profile,
+                preparedCaptions: plain, schedulePreparation: false);
+            string plainGeometry = Geometry();
+            profile = profile with { AutoStyling = true };
+            var preparedCaptions = overlay.PrepareCaptionStylesAsync(sourceFrame, sourceRegions, translations, prepared, profile,
+                default).GetAwaiter().GetResult();
+            overlay.RenderPrepared(new Drawing.Rectangle(0, 0, width, height), sourceRegions, translations,
+                SubtitleStyle.Overwrite, prepared, 6, sourceFrame, japaneseToThai: true, captionStyle: profile,
+                preparedCaptions: preparedCaptions, schedulePreparation: false);
+            Require(overlay.Outcomes.All(outcome => outcome.Cover == "specialized-index" && outcome.MaskKind == "glyph")
+                && overlay.Outcomes[0].MeasuredStyle is { LetterHeight: 40, Role: LetteringRole.Title,
+                    RoleCue: "double-body-scale", Weight: .2, WeightIsRelative: false }
+                && preparedCaptions.Hierarchies.Skip(1).All(value => value == CaptionHierarchy.Body)
+                && overlay.Outcomes.Skip(1).All(outcome => outcome.MeasuredStyle is
+                    { LetterHeight: null, Role: null, Weight: .1, WeightIsRelative: false })
+                && Geometry() == plainGeometry,
+                "The specialized index publishes the real source Title, retains body placement without fabricated body measurements, and keeps style-on/off geometry identical despite adversarial optional heights.");
+            preparedCaptions = preparedCaptions with { Profiles = preparedCaptions.Profiles.Select(value => value with {
+                Paint = new CaptionPaint(Colors.Black, null, null, 0, null, null, null, null, null) }).ToArray() };
+            overlay.RenderPrepared(new Drawing.Rectangle(0, 0, width, height), sourceRegions, translations,
+                SubtitleStyle.Overwrite, prepared, 6, sourceFrame, japaneseToThai: true, captionStyle: profile,
+                preparedCaptions: preparedCaptions, schedulePreparation: false);
+            overlay.ValidateCaptionBounds();
         }
         finally { overlay.Close(); }
         Console.WriteLine("Dense vertical index layout passed.");

@@ -6,6 +6,27 @@ Run the deterministic plain/gradient/fallback and preset checks:
 .\.tools\dotnet\dotnet.exe run --project tests\color-style\ColorStyleCheck.csproj -c Release
 ```
 
+`--check-measure` runs the T19 ownership-based measurement gates, scalar-cache and
+source-role checks, and the existing `CheckSourceStyleEvidence` controls. It uses
+handmade masks and WPF Japanese glyphs with known paint, including two outlines,
+glow plus shadow, and all four terminal shapes. Yu Gothic, Yu Mincho and Meiryo
+also cover two/three-stop gradients, two outlines, WPF blur, gradient ground and
+textured-ground abstention, with system-family substitution rejected. These checks run by default
+under `check-all`. Builds on the 14 GB host use `-p:UseSharedCompilation=false`;
+run one heavy process at a time and finish with `dotnet build-server shutdown`.
+
+`--saved-covers <manifest.json>` runs the same cover, eraser and source-style code
+against private saved PNG crops without models. Each manifest entry supplies
+`id`, `image` (relative to the manifest), `region: [x,y,w,h]`, and `kind`
+(`container`, `eraser`, or `polarity`). Optional `samples: [[x,y,r,g,b], ...]`
+checks reconstructed pixels within 8 levels, `preserve: [[x,y], ...]` requires
+exact source pixels, and `darkFill` checks glyph-fill polarity. Container cases
+must cover their lettering; eraser cases must qualify as flat. Outputs are
+`<id>.after.png` beside the manifest; keep private crops and annotations outside
+the repository. Default synthetic checks cover edge-attached letters, concave
+outline tips, flood-budget exhaustion, colored strokes beside lettering, and art
+intruding into a flat text band.
+
 The optional SRC01 probe uses a local BMP decoded from the ignored reader-supplied
 original. It does not copy the source into the repository:
 
@@ -25,8 +46,20 @@ dwebp.exe .cache\planning\0.2.0\color-original.webp -bmp -o .cache\planning\0.2.
 | Decorated gradient, glow over artwork, faces, hair, or textured background | Source-visible readable caption fallback |
 
 Qualification is CPU only and cancellable. A cover changes only the inferred
-source-text footprint inside the caller's permitted area. Typeface choices use
-installed Windows Thai fonts; the application bundles no font.
+source-text footprint inside the caller's permitted area. T19 bundles six Thai
+font families; `--check-fonts` verifies their files, coverage and bundle resolution.
+
+`--check-descriptors` checks contour taper and interior stroke pressure/roughness
+on fixed Latin and Japanese controls before Thai vector export. Positive controls,
+serif/cut negatives, insufficient-support cases and timing/allocation guards are
+independent of the bundled-family rankings. `--write-face-vectors <manifest.json>`
+first runs those descriptor controls, then regenerates the twelve vectors from
+the six fixed probes at 48/96px; rebuild after export so `--check-match` reads the
+new manifest. Matching retains contrast/rounded priors and reports every bundled
+pointed/brush value without ranking. Yu Mincho must match Trirong; Yu Gothic Bold
+must abstain to the Kanit Bold role default while its margin is below .08; a freshly
+rendered, measured Kanit Bold exemplar must match without abstention. Confidence
+floors, noise abstention, overrides and real top-two fit checks remain binding.
 
 Outlined white narration on a neutral dark gradient can qualify after paired
 background samples agree across at least 75% of its height, using the available

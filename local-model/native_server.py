@@ -3,6 +3,7 @@
 from collections import deque
 import concurrent.futures
 import json
+import math
 import os
 from pathlib import Path
 import secrets
@@ -32,6 +33,7 @@ class NativeServer:
         self.process = None
         self.stderr_lines = deque(maxlen=100)
         self.stderr_thread = None
+        self.job_timings = {}
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     @staticmethod
@@ -157,7 +159,8 @@ class NativeServer:
         except (OSError, urllib.error.URLError, json.JSONDecodeError) as error:
             raise NativeServerError(f'Native complete-prompt tokenization failed: {error}') from error
 
-    def _complete(self, key, prompt, max_tokens, grammar=None, repeat_penalty=1.05):
+    def _complete(self, key, prompt, max_tokens, grammar=None, repeat_penalty=1.05, timing=None):
+        started = time.perf_counter()
         response = self._request('/v1/chat/completions', {
             'messages': [{'role': 'user', 'content': prompt}],
             'temperature': 0, 'top_p': 0.6, 'top_k': 20,
@@ -165,11 +168,26 @@ class NativeServer:
             'cache_prompt': False, 'stream': False,
             'grammar': grammar or '',
         })
+        if timing is not None:
+            timing['httpMs'] += (time.perf_counter() - started) * 1000
+            timing['attempts'] += 1
+            observed = response.get('timings', {})
+            for source, target in (('prompt_ms', 'promptMs'), ('predicted_ms', 'predictedMs')):
+                value = observed.get(source) if isinstance(observed, dict) else None
+                if (isinstance(value, (int, float)) and not isinstance(value, bool)
+                        and 0 <= value <= 180_000 and math.isfinite(value)
+                        and timing[target] is not None):
+                    timing[target] += value
+                else:
+                    timing[target] = None
+            if (timing['promptMs'] is not None and timing['predictedMs'] is not None
+                    and timing['promptMs'] + timing['predictedMs'] > timing['attempts'] * 180_000):
+                timing['promptMs'] = timing['predictedMs'] = None
         try:
             choice = response['choices'][0]
             if choice.get('finish_reason') == 'length' and repeat_penalty < RETRY_REPEAT_PENALTY:
                 # A greedy decode that hits the cap is almost always looping; one stricter retry ends most loops.
-                return self._complete(key, prompt, max_tokens, grammar, RETRY_REPEAT_PENALTY)
+                return self._complete(key, prompt, max_tokens, grammar, RETRY_REPEAT_PENALTY, timing)
             if choice.get('finish_reason') != 'stop':
                 raise ValueError('Translation reached its output limit; select a smaller text region.')
             translated = choice['message']['content'].strip()
@@ -180,8 +198,16 @@ class NativeServer:
         return key, translated
 
     def complete_many(self, jobs, grammar=None, strict_completion=False):
+        self.job_timings = {}
+        def complete(job, queued_at):
+            timing = {'queueMs': (time.perf_counter() - queued_at) * 1000, 'httpMs': 0,
+                      'promptMs': 0, 'predictedMs': 0, 'attempts': 0}
+            try:
+                return self._complete(*job, grammar=grammar, timing=timing)
+            finally:
+                self.job_timings[job[0]] = timing
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=self.parallelism)
-        futures = [executor.submit(self._complete, *job, grammar=grammar) for job in jobs]
+        futures = [executor.submit(complete, job, time.perf_counter()) for job in jobs]
         failed = False
         try:
             for future in concurrent.futures.as_completed(futures):

@@ -11,10 +11,10 @@ function Out([string]$project) { if ($OutRoot) { "--property:OutDir=$(Join-Path 
 # dotnet run ignores a redirected OutDir when choosing what to launch; build there and launch that assembly instead.
 function Run([string]$project, [string]$name, [string[]]$arguments, [switch]$NoBuild) {
     if (-not $OutRoot) {
-        if ($NoBuild) { & $Dotnet run --project $project -c Release --no-build -- @arguments } else { & $Dotnet run --project $project -c Release -- @arguments }
+        if ($NoBuild) { & $Dotnet run --project $project -c Release --no-build -- @arguments } else { & $Dotnet run --project $project -c Release -p:UseSharedCompilation=false -- @arguments }
         return
     }
-    if (-not $NoBuild) { & $Dotnet build $project -c Release --nologo -v q (Out $name); if ($LASTEXITCODE -ne 0) { return } }
+    if (-not $NoBuild) { & $Dotnet build $project -c Release --nologo -v q -p:UseSharedCompilation=false (Out $name); if ($LASTEXITCODE -ne 0) { return } }
     & $Dotnet (Join-Path (Join-Path $OutRoot $name) ([IO.Path]::GetFileNameWithoutExtension($project) + ".dll")) @arguments
 }
 function Step([string]$name, [scriptblock]$body) {
@@ -25,10 +25,14 @@ function Step([string]$name, [scriptblock]$body) {
     $results[$name] = if ($LASTEXITCODE -eq 0) { "pass" } else { "FAIL ($LASTEXITCODE) see $log" }
     Write-Host ("{0,-22} {1} {2:n1}s" -f $name, $results[$name], $watch.Elapsed.TotalSeconds)
 }
-Step build { & $Dotnet build src/Translumo/Translumo.csproj -c Release --nologo (Out app) }
+Step build { & $Dotnet build src/Translumo/Translumo.csproj -c Release --nologo -p:UseSharedCompilation=false (Out app) }
 Step overlay { Run tests/overlay/OverlayCheck.csproj overlay @() }
 Step overlay-vertical { Run tests/overlay/OverlayCheck.csproj overlay @("--vertical") -NoBuild }
+Step overlay-margin-emphasis { Run tests/overlay/OverlayCheck.csproj overlay @("--check-margin-emphasis") -NoBuild }
+Step overlay-vertical-index { Run tests/overlay/OverlayCheck.csproj overlay @("--check-vertical-index") -NoBuild }
 Step layout-hold { Run tests/layout-hold/LayoutHoldCheck.csproj layout-hold @() }
+Step model-warmup { Run tests/layout-hold/LayoutHoldCheck.csproj layout-hold @("--model-warmup-only") -NoBuild }
+Step live-driver { & powershell -NoProfile -ExecutionPolicy Bypass -File tests/live-tail-check.ps1 }
 Step replay { Run tests/replay/ReplayCheck.csproj replay @() }
 Step replay-perf { Run tests/replay/ReplayCheck.csproj replay @("--performance-self-check") -NoBuild }
 Step replay-canonical { Run tests/replay/ReplayCheck.csproj replay @("--canonical-distribution-only") -NoBuild }
@@ -38,8 +42,19 @@ Step scroll-alignment { Run tests/scroll-alignment/ScrollAlignmentCheck.csproj s
 Step reading-scope { Run tests/reading-scope/ReadingScopeCheck.csproj reading-scope @() }
 Step bridge { Run local-model/check/BridgeCheck.csproj bridge @($Python) }
 if (-not $SkipPython) {
+    Step read-scorecard { & $Python -B tests/check-read-scorecard.py }
     Step model-contract { & $Python -B local-model/check.py }
     Step ocr-contract { & $Python -B local-ocr/check.py --device-self-check }
+    Step unreadable { Run tests/unreadable/UnreadableCheck.csproj unreadable @() }
     Step evaluation { & $Python tests/replay/check-evaluation.py --self-check }
+    Step style-evaluation {
+        & $Python -B tests/style-eval.py --self-check
+        if ($LASTEXITCODE -ne 0) { return }
+        & $Python -B tests/style-metrics.py --self-check
+        if ($LASTEXITCODE -ne 0) { return }
+        & $Python -B tests/placement-metrics.py --self-check
+        if ($LASTEXITCODE -ne 0) { return }
+        & $Python -B tests/style-sheets.py --self-check
+    }
 }
 if ($results.Values | Where-Object { $_ -ne "pass" }) { exit 1 }

@@ -1,0 +1,759 @@
+{
+  "schemaVersion": 1,
+  "source": {
+    "repository": "https://github.com/google/fonts",
+    "commit": "e7db6ca603fd4862010383ff17ffd6cc4ffac1c0"
+  },
+  "measurementStatus": "Measured by T19 check-match: WPF 48/96px, six fixed probes",
+  "faces": [
+    {
+      "family": "Chakra Petch",
+      "file": "ChakraPetch/ChakraPetch-Bold.ttf",
+      "byteLength": 78384,
+      "sha256": "65fbf76d95651697275e19db4d717c0e95a789ddd3476478b05292104db278a0",
+      "weight": 700,
+      "style": "Normal",
+      "measuredVector": {
+        "weight": 0.25454675171796587,
+        "contrast": 0.41042257319727016,
+        "rounded": 0.24876349277084572,
+        "pointed": 0,
+        "square": 0.5846222849409123,
+        "brush": 0.11551233338905594,
+        "slant": 0.03387309588435742,
+        "width": 0.5394268565851448,
+        "irregularity": 0.3734123900165957
+      },
+      "allowedRoles": [
+        "Display",
+        "Title",
+        "Banner",
+        "Heading",
+        "Credit"
+      ],
+      "minimumPixelSize": 18,
+      "markHeightPerEm": 1.5360277493794758,
+      "strokeEm": 0.19955790453795383
+    },
+    {
+      "family": "Chakra Petch",
+      "file": "ChakraPetch/ChakraPetch-Regular.ttf",
+      "byteLength": 78488,
+      "sha256": "98fcd638baa5c81ff0316b7538ce330ee3b23b1302726de3526d5933a8ecf986",
+      "weight": 400,
+      "style": "Normal",
+      "measuredVector": {
+        "weight": 0.17403675926626538,
+        "contrast": 0.37972283820768254,
+        "rounded": 0.3150649459472989,
+        "pointed": 0,
+        "square": 0.5656570735002108,
+        "brush": 0.08028151354034123,
+        "slant": 0.03625258536895833,
+        "width": 0.5110234286805936,
+        "irregularity": 0.35996364084261534
+      },
+      "allowedRoles": [
+        "Display",
+        "Title",
+        "Banner",
+        "Heading",
+        "Credit"
+      ],
+      "minimumPixelSize": 18,
+      "markHeightPerEm": 1.5019999345143635,
+      "strokeEm": 0.1172086710563652
+    },
+    {
+      "family": "Chakra Petch",
+      "file": "ChakraPetch/ChakraPetch-Light.ttf",
+      "byteLength": 78936,
+      "sha256": "13a106a367b903fb509ed11e7c921589a0d42c22540510d3ca8f6c7343bef76b",
+      "weight": 300,
+      "style": "Normal",
+      "measuredVector": {
+        "weight": 0.14522422517740186,
+        "contrast": 0.32569754893771463,
+        "rounded": 0.14318322608763784,
+        "pointed": 0,
+        "square": 0.6233750594803983,
+        "brush": 0.0729582773680144,
+        "slant": 0.037896686808514476,
+        "width": 0.5023545272880827,
+        "irregularity": 0.35652202165210906
+      },
+      "allowedRoles": [
+        "Display",
+        "Title",
+        "Banner",
+        "Heading",
+        "Credit"
+      ],
+      "minimumPixelSize": 11,
+      "markHeightPerEm": 1.4879999160766602,
+      "strokeEm": 0.09133139402640891
+    },
+    {
+      "family": "Fahkwang",
+      "file": "Fahkwang/Fahkwang-Bold.ttf",
+      "byteLength": 87808,
+      "sha256": "f44512b78dae665290e0bcbc0b5198462694c894d3300019b69a30d87341f042",
+      "weight": 700,
+      "style": "Normal",
+      "measuredVector": {
+        "weight": 0.18655104262002267,
+        "contrast": 0.7127416117033869,
+        "rounded": 0.22545787545787543,
+        "pointed": 0.0125,
+        "square": 0.4487026862026862,
+        "brush": 0.24527823400686757,
+        "slant": 0.08641121319738436,
+        "width": 0.6034123988005345,
+        "irregularity": 0.6615533602816143
+      },
+      "allowedRoles": [
+        "Title",
+        "Banner",
+        "Heading"
+      ],
+      "minimumPixelSize": 24,
+      "markHeightPerEm": 1.508000135421753,
+      "strokeEm": 0.14588399313498504
+    },
+    {
+      "family": "Fahkwang",
+      "file": "Fahkwang/Fahkwang-Regular.ttf",
+      "byteLength": 88168,
+      "sha256": "ce596ef9da1e40d894a1f6dbaca54aab3c699763e2715a649a8146e6ef32fb2b",
+      "weight": 400,
+      "style": "Normal",
+      "measuredVector": {
+        "weight": 0.13950548886051736,
+        "contrast": 0.6275047798911504,
+        "rounded": 0.22882844823003776,
+        "pointed": 0,
+        "square": 0.517608032561866,
+        "brush": 0.15984063487816577,
+        "slant": 0.04163244233571013,
+        "width": 0.5795836391368884,
+        "irregularity": 0.57533980280837
+      },
+      "allowedRoles": [
+        "Title",
+        "Banner",
+        "Heading"
+      ],
+      "minimumPixelSize": 24,
+      "markHeightPerEm": 1.4500000476837158,
+      "strokeEm": 0.09801805932888082
+    },
+    {
+      "family": "Fahkwang",
+      "file": "Fahkwang/Fahkwang-Light.ttf",
+      "byteLength": 88404,
+      "sha256": "2ac5586f842987801e5f4a391e6cf0c9d2f26e53b8a3bc2442a7640127fda02b",
+      "weight": 300,
+      "style": "Normal",
+      "measuredVector": {
+        "weight": 0.12307194653972224,
+        "contrast": 0.5730080888491056,
+        "rounded": 0.1905277978194645,
+        "pointed": 0,
+        "square": 0.5313202615285949,
+        "brush": 0.1639038458425703,
+        "slant": 0.023724623920599774,
+        "width": 0.571771522194678,
+        "irregularity": 0.5106972009698446
+      },
+      "allowedRoles": [
+        "Title",
+        "Banner",
+        "Heading"
+      ],
+      "minimumPixelSize": 13,
+      "markHeightPerEm": 1.4310000737508137,
+      "strokeEm": 0.0820290197525593
+    },
+    {
+      "family": "Kanit",
+      "file": "Kanit/Kanit-Black.ttf",
+      "byteLength": 176856,
+      "sha256": "5d290c2cc9926764bd782aa6abc47a8f55bd64641d0afb56e115ee522698ee7e",
+      "weight": 900,
+      "style": "Normal",
+      "measuredVector": {
+        "weight": 0.47359257685598233,
+        "contrast": 0.4535843942706523,
+        "rounded": 0.2761054421768708,
+        "pointed": 0,
+        "square": 0.4255952380952381,
+        "brush": 0.09588472775640028,
+        "slant": 0.07004912250433493,
+        "width": 0.5338183367892144,
+        "irregularity": 0.3980138964336586
+      },
+      "allowedRoles": [
+        "Display",
+        "Title",
+        "Banner",
+        "Heading",
+        "Credit"
+      ],
+      "minimumPixelSize": 18,
+      "markHeightPerEm": 1.349999986588955,
+      "strokeEm": 0.3319427239434838
+    },
+    {
+      "family": "Kanit",
+      "file": "Kanit/Kanit-Bold.ttf",
+      "byteLength": 176136,
+      "sha256": "5dec5b080dab13de9d2295437c0ff3ec05c9e75587dfc31358c005eb4efa5e70",
+      "weight": 700,
+      "style": "Normal",
+      "measuredVector": {
+        "weight": 0.4036275231344601,
+        "contrast": 0.42618564625835825,
+        "rounded": 0.322433293304065,
+        "pointed": 0,
+        "square": 0.4074280458794201,
+        "brush": 0.0741927792974639,
+        "slant": 0.015701272367825137,
+        "width": 0.5203177424709245,
+        "irregularity": 0.3372149750436163
+      },
+      "allowedRoles": [
+        "Display",
+        "Title",
+        "Banner",
+        "Heading",
+        "Credit"
+      ],
+      "minimumPixelSize": 18,
+      "markHeightPerEm": 1.3160000642140706,
+      "strokeEm": 0.32549490567642825
+    },
+    {
+      "family": "Kanit",
+      "file": "Kanit/Kanit-Regular.ttf",
+      "byteLength": 173148,
+      "sha256": "27170c049660b2f962d3ed28441fd20f4c743503ca031fec9c2b4542d6c52736",
+      "weight": 400,
+      "style": "Normal",
+      "measuredVector": {
+        "weight": 0.2712172773167548,
+        "contrast": 0.39258199427965884,
+        "rounded": 0.24507203534901567,
+        "pointed": 0,
+        "square": 0.5334700436468937,
+        "brush": 0.07218693964870511,
+        "slant": 0.02500856480276178,
+        "width": 0.5062124877015434,
+        "irregularity": 0.3296924312659509
+      },
+      "allowedRoles": [
+        "Display",
+        "Title",
+        "Banner",
+        "Heading",
+        "Credit"
+      ],
+      "minimumPixelSize": 18,
+      "markHeightPerEm": 1.2670001188913982,
+      "strokeEm": 0.2089301337836864
+    },
+    {
+      "family": "Kanit",
+      "file": "Kanit/Kanit-Light.ttf",
+      "byteLength": 171384,
+      "sha256": "7c04b0be6011782fcc4c032f4033ef6f6ba1fef99b135ba1ee68b800c53017ec",
+      "weight": 300,
+      "style": "Normal",
+      "measuredVector": {
+        "weight": 0.23208873861905854,
+        "contrast": 0.2975174894280609,
+        "rounded": 0.22630126816692975,
+        "pointed": 0,
+        "square": 0.5656899485309265,
+        "brush": 0.07092859296373225,
+        "slant": 0.031168886683028998,
+        "width": 0.5007408248413235,
+        "irregularity": 0.31726705824477325
+      },
+      "allowedRoles": [
+        "Display",
+        "Title",
+        "Banner",
+        "Heading",
+        "Credit"
+      ],
+      "minimumPixelSize": 7,
+      "markHeightPerEm": 1.2629999319712322,
+      "strokeEm": 0.1593970905971275
+    },
+    {
+      "family": "Kanit",
+      "file": "Kanit/Kanit-ExtraLight.ttf",
+      "byteLength": 164140,
+      "sha256": "f90e440b41170f2f75f2930d3273dbe9ed7a5ac49f7dbdc375ba5f8d2e224745",
+      "weight": 275,
+      "style": "Normal",
+      "measuredVector": {
+        "weight": 0.14583763897872173,
+        "contrast": 0.3559908578633917,
+        "rounded": 0.2166491426359847,
+        "pointed": 0,
+        "square": 0.3947042047661242,
+        "brush": 0.07990133580272515,
+        "slant": 0.042572552279041526,
+        "width": 0.4928032853167105,
+        "irregularity": 0.42900223870722587
+      },
+      "allowedRoles": [
+        "Display",
+        "Title",
+        "Banner",
+        "Heading",
+        "Credit"
+      ],
+      "minimumPixelSize": 11,
+      "markHeightPerEm": 1.2420000235239665,
+      "strokeEm": 0.09370227834875217
+    },
+    {
+      "family": "Kanit",
+      "file": "Kanit/Kanit-Thin.ttf",
+      "byteLength": 160460,
+      "sha256": "740d8a4d92ddae394d13a3caea845c048b6d62b58f9fb92ed4ac0118ed38c083",
+      "weight": 250,
+      "style": "Normal",
+      "measuredVector": {
+        "weight": 0.10844901151758446,
+        "contrast": 0.41989212565324485,
+        "rounded": 0.01285001607691825,
+        "pointed": 0,
+        "square": 0.234786361453603,
+        "brush": 0.07392190827863182,
+        "slant": 0.048105909978374294,
+        "width": 0.48406460352770697,
+        "irregularity": 0.4776111441974844
+      },
+      "allowedRoles": [
+        "Display",
+        "Title",
+        "Banner",
+        "Heading",
+        "Credit"
+      ],
+      "minimumPixelSize": 21,
+      "markHeightPerEm": 1.2269999980926514,
+      "strokeEm": 0.04919524379615758
+    },
+    {
+      "family": "Mitr",
+      "file": "Mitr/Mitr-SemiBold.ttf",
+      "byteLength": 225796,
+      "sha256": "257e8612923ed13838b2f0a0f9b25527aa83513c657df049a5ee608e6d4a059d",
+      "weight": 600,
+      "style": "Normal",
+      "measuredVector": {
+        "weight": 0.3966855224273411,
+        "contrast": 0.4165531251599702,
+        "rounded": 0.5175118864562143,
+        "pointed": 0,
+        "square": 0.2648428832488707,
+        "brush": 0.06677831381959665,
+        "slant": 0.05649881819887567,
+        "width": 0.5476963865477448,
+        "irregularity": 0.4804442740445531
+      },
+      "allowedRoles": [
+        "Display",
+        "Title",
+        "Banner",
+        "Heading",
+        "Credit"
+      ],
+      "minimumPixelSize": 18,
+      "markHeightPerEm": 1.377000093460083,
+      "strokeEm": 0.2980177917015035
+    },
+    {
+      "family": "Mitr",
+      "file": "Mitr/Mitr-Regular.ttf",
+      "byteLength": 222416,
+      "sha256": "3763923ca8d860f9c06f483f663cd3d8d94e9ed8c2f35a7ce35bb6b13e1219fd",
+      "weight": 400,
+      "style": "Normal",
+      "measuredVector": {
+        "weight": 0.29631619520157354,
+        "contrast": 0.36762106258549493,
+        "rounded": 0.4820388914598473,
+        "pointed": 0,
+        "square": 0.29930357346185515,
+        "brush": 0.07468687138992405,
+        "slant": 0.038569806859092406,
+        "width": 0.5469078282807815,
+        "irregularity": 0.3435085072845262
+      },
+      "allowedRoles": [
+        "Display",
+        "Title",
+        "Banner",
+        "Heading",
+        "Credit"
+      ],
+      "minimumPixelSize": 18,
+      "markHeightPerEm": 1.3310000896453857,
+      "strokeEm": 0.19879428519947365
+    },
+    {
+      "family": "Mitr",
+      "file": "Mitr/Mitr-Light.ttf",
+      "byteLength": 211080,
+      "sha256": "0ddb2f43bc071cd1546d1abdb0447c4a411e06450e69d97c838c2725fc8064a6",
+      "weight": 300,
+      "style": "Normal",
+      "measuredVector": {
+        "weight": 0.2259673663435743,
+        "contrast": 0.35721304844998913,
+        "rounded": 0.5201169376438618,
+        "pointed": 0.005208333333333333,
+        "square": 0.2846177820178428,
+        "brush": 0.06919780332566254,
+        "slant": 0.038654341494655575,
+        "width": 0.5467426389864776,
+        "irregularity": 0.3285862807602939
+      },
+      "allowedRoles": [
+        "Display",
+        "Title",
+        "Banner",
+        "Heading",
+        "Credit"
+      ],
+      "minimumPixelSize": 7,
+      "markHeightPerEm": 1.305999994277954,
+      "strokeEm": 0.1482086012595532
+    },
+    {
+      "family": "Mitr",
+      "file": "Mitr/Mitr-ExtraLight.ttf",
+      "byteLength": 200760,
+      "sha256": "dc3e6a03603bb0db3dc6833042e218a917d211d52d93bca426aa606f129d4488",
+      "weight": 275,
+      "style": "Normal",
+      "measuredVector": {
+        "weight": 0.14268824770845054,
+        "contrast": 0.3320124858000278,
+        "rounded": 0.4484594689927184,
+        "pointed": 0.03333333333333334,
+        "square": 0.07723345882965982,
+        "brush": 0.06231760007358992,
+        "slant": 0.05054571431096704,
+        "width": 0.5482765062788936,
+        "irregularity": 0.35392078369573904
+      },
+      "allowedRoles": [
+        "Display",
+        "Title",
+        "Banner",
+        "Heading",
+        "Credit"
+      ],
+      "minimumPixelSize": 12,
+      "markHeightPerEm": 1.3050000667572021,
+      "strokeEm": 0.08976103982705427
+    },
+    {
+      "family": "Sriracha",
+      "file": "Sriracha/Sriracha-Regular.ttf",
+      "byteLength": 319896,
+      "sha256": "c3128c30cb21e8724b792586c87059d1b5eceae10d9957ba2ab26c80bbed3669",
+      "weight": 400,
+      "style": "Normal",
+      "measuredVector": {
+        "weight": 0.22537233916373614,
+        "contrast": 0.3927541502609091,
+        "rounded": 0.634387878899157,
+        "pointed": 0.022727272727272728,
+        "square": 0.09501190075124914,
+        "brush": 0.09602451437913208,
+        "slant": 0.655110009329713,
+        "width": 0.5145154032519995,
+        "irregularity": 0.38823047944902206
+      },
+      "allowedRoles": [
+        "Title",
+        "Banner",
+        "Heading"
+      ],
+      "minimumPixelSize": 24,
+      "markHeightPerEm": 1.627000012435019,
+      "strokeEm": 0.1957747051873774
+    },
+    {
+      "family": "Trirong",
+      "file": "Trirong/Trirong-Bold.ttf",
+      "byteLength": 201896,
+      "sha256": "5f763f2ab302d0d81f8e0435db073bfb50a447d52dc1a060594f3dc3420ba8ae",
+      "weight": 700,
+      "style": "Normal",
+      "measuredVector": {
+        "weight": 0.1879146995387251,
+        "contrast": 0.7127424173450226,
+        "rounded": 0.23024992684083595,
+        "pointed": 0,
+        "square": 0.3837098003007094,
+        "brush": 0.2414081757141597,
+        "slant": 0.05820606721076067,
+        "width": 0.550740290283774,
+        "irregularity": 0.6411818062026692
+      },
+      "allowedRoles": [
+        "Display",
+        "Title",
+        "Banner",
+        "Heading",
+        "Credit"
+      ],
+      "minimumPixelSize": 18,
+      "markHeightPerEm": 1.4930000305175781,
+      "strokeEm": 0.15605802768739213
+    },
+    {
+      "family": "Trirong",
+      "file": "Trirong/Trirong-Regular.ttf",
+      "byteLength": 197960,
+      "sha256": "3cd19b35a24df5fcf12c1f917324cf821d5aa582f7ea36fb0d2a91ba5e8ccd05",
+      "weight": 400,
+      "style": "Normal",
+      "measuredVector": {
+        "weight": 0.14097991204256172,
+        "contrast": 0.6057509419788651,
+        "rounded": 0.19984915547415547,
+        "pointed": 0,
+        "square": 0.3796275021275021,
+        "brush": 0.15616168903571967,
+        "slant": 0.029982834115343023,
+        "width": 0.5115740668183777,
+        "irregularity": 0.5720938009706648
+      },
+      "allowedRoles": [
+        "Display",
+        "Title",
+        "Banner",
+        "Heading",
+        "Credit"
+      ],
+      "minimumPixelSize": 18,
+      "markHeightPerEm": 1.4529998302459717,
+      "strokeEm": 0.10422899408276175
+    },
+    {
+      "family": "Trirong",
+      "file": "Trirong/Trirong-Light.ttf",
+      "byteLength": 202376,
+      "sha256": "4302056ccc54744ae2d9b80f34b6377c6858cb95cd534ce2531fb13a4a780793",
+      "weight": 300,
+      "style": "Normal",
+      "measuredVector": {
+        "weight": 0.11484356078427133,
+        "contrast": 0.5506758489432637,
+        "rounded": 0.10071980488647157,
+        "pointed": 0,
+        "square": 0.3686646686646686,
+        "brush": 0.13415091916601513,
+        "slant": 0.023397305749322802,
+        "width": 0.49897674543565324,
+        "irregularity": 0.5194172329940663
+      },
+      "allowedRoles": [
+        "Display",
+        "Title",
+        "Banner",
+        "Heading",
+        "Credit"
+      ],
+      "minimumPixelSize": 12,
+      "markHeightPerEm": 1.441999912261963,
+      "strokeEm": 0.08349911268750776
+    },
+    {
+      "family": "Trirong",
+      "file": "Trirong/Trirong-ExtraLight.ttf",
+      "byteLength": 194128,
+      "sha256": "b8795c42c38837fcb9b265ea467cc49974c113f64933f34c092e3e19a56ac947",
+      "weight": 275,
+      "style": "Normal",
+      "measuredVector": {
+        "weight": 0.10585263418113551,
+        "contrast": 0.5185803215688837,
+        "rounded": 0.1045333139083139,
+        "pointed": 0,
+        "square": 0.24322644947644945,
+        "brush": 0.12843293403580616,
+        "slant": 0.022220959438789153,
+        "width": 0.4856215043200806,
+        "irregularity": 0.4645394836464573
+      },
+      "allowedRoles": [
+        "Display",
+        "Title",
+        "Banner",
+        "Heading",
+        "Credit"
+      ],
+      "minimumPixelSize": 16,
+      "markHeightPerEm": 1.4170000553131104,
+      "strokeEm": 0.06469129644164884
+    }
+  ],
+  "notices": [
+    {
+      "file": "ChakraPetch/OFL.txt",
+      "byteLength": 4396,
+      "sha256": "13831d02389d917d22fcfa6c79f98f8acbf61d230add0e73a4d4dc5f3bfb9e56"
+    },
+    {
+      "file": "Fahkwang/OFL.txt",
+      "byteLength": 4390,
+      "sha256": "f2c0dfa02d6f5c444b4babd7bc0b43be77ea85706e8524342516bc41e43c2f01"
+    },
+    {
+      "file": "Kanit/OFL.txt",
+      "byteLength": 4383,
+      "sha256": "eb998cc5a685b240cdb46a0b5747e70334c8c57bbd7b1f6b044d75719358df67"
+    },
+    {
+      "file": "Mitr/OFL.txt",
+      "byteLength": 4382,
+      "sha256": "427ae4ac208b3cb1930bc2398141bed5880f0c057af4d2fc91b2f7ba8dcffb7d"
+    },
+    {
+      "file": "Sriracha/OFL.txt",
+      "byteLength": 4436,
+      "sha256": "1f00d1f970b4ea469b6936e599b599bb217edaab792e586658ef2e71cf438685"
+    },
+    {
+      "file": "Trirong/OFL.txt",
+      "byteLength": 4452,
+      "sha256": "1d08c63944e639bbfe8a1b81e3c6a63836806c126b3573b9cda0db83fd27ffe9"
+    }
+  ],
+  "bodyWeight": 0.21441438488982753,
+  "vectorMeasurement": {
+    "method": "SourceStyleMeasurements-v7-contour-taper-interior-strokes",
+    "sizes": [
+      48,
+      96
+    ],
+    "aggregation": "mean of bounded crops within each probe/size, then equal mean of the twelve probe/size cases; unknown channels stay unknown",
+    "probes": [
+      "\u0E01\u0E02\u0E03\u0E04\u0E05\u0E06\u0E07\u0E08\u0E09\u0E0A\u0E0B\u0E0C\u0E0D\u0E0E\u0E0F\u0E10\u0E11\u0E12\u0E13\u0E14\u0E15\u0E16\u0E17\u0E18\u0E19\u0E1A\u0E1B\u0E1C\u0E1D\u0E1E\u0E1F\u0E20\u0E21\u0E22\u0E23\u0E25\u0E27\u0E28\u0E29\u0E2A\u0E2B\u0E2C\u0E2D\u0E2E",
+      "\u0E2D\u0E30\u0E2D\u0E32\u0E2D\u0E34\u0E2D\u0E35\u0E2D\u0E36\u0E2D\u0E37\u0E2D\u0E38\u0E2D\u0E39\u0E40\u0E2D\u0E41\u0E2D\u0E42\u0E2D\u0E43\u0E2D\u0E44\u0E2D\u0E2D\u0E33\u0E24\u0E26\u0E45",
+      "\u0E01\u0E47\u0E01\u0E48\u0E33 \u0E01\u0E34\u0E49 \u0E01\u0E35\u0E4A \u0E01\u0E36\u0E4B \u0E01\u0E37\u0E4B \u0E01\u0E38\u0E48 \u0E01\u0E39\u0E49 \u0E01\u0E31\u0E4B \u0E01\u0E4C",
+      "\u0E46\u0E2F \u0E48 \u0E49 \u0E4A \u0E4B \u0E4C \u0E4D \u0E4E \u0E3F .,!?:;\u2026\u201C\u201D\u2018\u2019()-~",
+      "\u0E50\u0E51\u0E52\u0E53\u0E54\u0E55\u0E56\u0E57\u0E58\u0E59 0123456789",
+      "Ryu Hidari ABCabc"
+    ],
+    "contrast": "clamp(1 - 1 / max(1, p90/p10), 0, 1)",
+    "terminals": "rounded/square retain supported local cap incidence; categorical rendering terminals are unchanged; independent coordinates need not sum to one",
+    "pointed": "fraction of at least 8 supported same-component end contours with acute converging edges and local-normal taper over 2 stroke widths; flares and cuts are rejected; insufficient support remains unknown",
+    "brush": "interior width residual after a shared direction-contrast model with per-chain baselines, combined with fixed-scale edge roughness; excludes 2-width true terminals; both components must be observed",
+    "irregularity": "clamp(stroke-width CV \u002B grouped glyph-height CV \u002B grouped baseline CV, 0, 1)"
+  },
+  "lineWeightCalibration": {
+    "method": "Production stroke/ink-height multiplied by Japanese max-glyph ink-height/em; nearest Japanese class median with support and distance margin; bundled Thai output uses that weight label",
+    "reproduce": "tests/color-style --calibrate-line-weight",
+    "sizesDip": [
+      16,
+      24,
+      32,
+      48,
+      64,
+      96
+    ],
+    "dpi": [
+      96,
+      144,
+      192
+    ],
+    "acceptance": "Production ownership, budget and strokeWidth > 2 checks; known render em; at least two accepted three-glyph crops per face/size/DPI",
+    "japaneseInkHeightPerEm": 0.917724609375,
+    "nearestMargin": 0.0036657225347251424,
+    "marginBasis": "Half the smallest gap between observed class support ranges; also bounds extrapolation beyond each support",
+    "japaneseClasses": [
+      {
+        "weight": 300,
+        "center": 0.034722222222222224,
+        "minimum": 0.034722222222222224,
+        "maximum": 0.034722222222222224,
+        "acceptedSamples": 1
+      },
+      {
+        "weight": 400,
+        "center": 0.0546875,
+        "minimum": 0.04861111111111111,
+        "maximum": 0.055168554930549715,
+        "acceptedSamples": 3
+      },
+      {
+        "weight": 700,
+        "center": 0.09126483072035382,
+        "minimum": 0.0625,
+        "maximum": 0.09722222222222222,
+        "acceptedSamples": 16
+      }
+    ],
+    "crossScriptNote": "Thai Regular medians differ by family (Kanit 0.0883883, Trirong 0.0480); pooled Thai ranges cannot identify Japanese labels. Japanese source classes map to the bundled Light/Regular/Bold labels."
+  },
+  "weightCalibration": {
+    "light": 0.034851754013111275,
+    "regular": 0.05368931307882561,
+    "bold": 0.08777362747428522,
+    "thinBelow": 0.02788140321048902,
+    "lightRegular": 0.04325698478345605,
+    "regularBold": 0.06864769308236882,
+    "blackAbove": 0.10971703434285651,
+    "crossScriptFactor": 2.957009395793175,
+    "japaneseProbe": "\u6625\u590F\u79CB\u51AC\u5C71\u5DDD\u8349\u6728\u5929\u5730\u81EA\u7136",
+    "sizes": [
+      24,
+      48,
+      96
+    ],
+    "japanese": [
+      {
+        "family": "Yu Gothic UI",
+        "weight": 300,
+        "strokeEm": 0.03159247459882355
+      },
+      {
+        "family": "Yu Gothic UI",
+        "weight": 400,
+        "strokeEm": 0.06083772757667481
+      },
+      {
+        "family": "Yu Gothic UI",
+        "weight": 700,
+        "strokeEm": 0.11007570897119823
+      },
+      {
+        "family": "Yu Mincho",
+        "weight": 300,
+        "strokeEm": 0.03811103342739901
+      },
+      {
+        "family": "Yu Mincho",
+        "weight": 400,
+        "strokeEm": 0.0465408985809764
+      },
+      {
+        "family": "Yu Mincho",
+        "weight": 600,
+        "strokeEm": 0.0654715459773722
+      }
+    ],
+    "pairs": "Kanit/Yu Gothic UI 300,400,700; Trirong/Yu Mincho 300,400"
+  }
+}

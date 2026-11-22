@@ -59,6 +59,14 @@ var shiftedProofs = ScrollAlignment.ShiftOcrProofs(previous, scrolled, new[] { r
 if (ScrollAlignment.ValidateOcrProofs(scrolled, retained, shiftedProofs).Length != 1)
     throw new InvalidOperationException("Unchanged padded OCR input did not retain its recognition proof.");
 
+// A matching fragment cannot prove the missing text outside its original OCR crop.
+var cutAtLeft = region with { Bounds = new Rectangle(8, 120, 100, 50) };
+var cutEvidence = region with { SourceEvidenceBounds = new Rectangle(8, 110, 330, 70) };
+foreach (var fragment in new[] { cutAtLeft, cutEvidence })
+    if (!ScrollAlignment.TryMatchRegionsAfterShift(previous, scrolled, new[] { region, fragment }, detected,
+            out _, out var safeIndices) || !safeIndices.SequenceEqual(new[] { 0 }))
+        throw new InvalidOperationException("An edge-cut OCR fragment was restored beside a safe caption.");
+
 using var changedPadding = (Bitmap)scrolled.Clone();
 changedPadding.SetPixel(region.Bounds.Right + 4, region.Bounds.Top + offset + 5, Color.Red);
 if (!ScrollAlignment.RegionsMatchAfterShift(previous, changedPadding, new[] { region }, detected))
@@ -132,6 +140,75 @@ try { Marshal.Copy(shiftedNoise, 0, shiftedData.Scan0, shiftedNoise.Length); }
 finally { largeCurrent.UnlockBits(shiftedData); }
 if (ScrollAlignment.TryEstimateVerticalShift(largePrevious, largeCurrent, out int pageFlipShift))
     throw new InvalidOperationException($"An unrelated 4K page was accepted as a scroll (shift {pageFlipShift}).");
+
+const int frameWidth = 640, frameHeight = 800, headerRows = 80, footerRows = 20, wheelShift = 450;
+using var chromeTop = NoiseBitmap(frameWidth, headerRows, 61);
+using var chromeBottom = NoiseBitmap(frameWidth, footerRows, 62);
+using var page = NoiseBitmap(frameWidth, 1500, 63);
+using var otherPage = NoiseBitmap(frameWidth, 1500, 64);
+using var beforeWheel = ChromeFrame(page, 0);
+using var afterWheel = ChromeFrame(page, wheelShift);
+if (!ScrollAlignment.TryEstimateVerticalShift(beforeWheel, afterWheel, out int chromeShift) || chromeShift != -wheelShift)
+    throw new InvalidOperationException($"Scroll under fixed browser chrome was not verified (shift {chromeShift}).");
+var visibleRegion = new TextRegion("stays", new Rectangle(200, 600, 100, 50));
+var underChromeRegion = new TextRegion("lands under header", new Rectangle(200, 520, 100, 50));
+var leavingRegion = new TextRegion("scrolled away", new Rectangle(200, 100, 100, 50));
+if (!ScrollAlignment.TryMatchRegionsAfterShift(beforeWheel, afterWheel, new[] { visibleRegion, underChromeRegion, leavingRegion },
+        chromeShift, out var chromeRetained, out var chromeIndices)
+    || chromeIndices.Length != 1 || chromeIndices[0] != 0 || chromeRetained[0].Bounds.Y != 150)
+    throw new InvalidOperationException("Regions touching fixed chrome were not skipped while the visible region was retained.");
+var cutContainer = visibleRegion with { SourceEvidenceBounds = new Rectangle(180, 580, 140, 200) };
+var landsAtChrome = visibleRegion with { SourceEvidenceBounds = new Rectangle(180, 538, 140, 150) };
+foreach (var fragment in new[] { cutContainer, landsAtChrome })
+    if (!ScrollAlignment.TryMatchRegionsAfterShift(beforeWheel, afterWheel, new[] { visibleRegion, fragment },
+            chromeShift, out _, out var safeIndices) || !safeIndices.SequenceEqual(new[] { 0 }))
+        throw new InvalidOperationException("A cut source container was restored because its lettering box was inside the scrolling band.");
+var joined = new[] {
+    visibleRegion,
+    visibleRegion with { PassageId = "joined", PassageCount = 2 },
+    underChromeRegion with { PassageId = "joined", PassageCount = 2, PassageOrder = 1 }
+};
+if (!ScrollAlignment.TryMatchRegionsAfterShift(beforeWheel, afterWheel, joined, chromeShift,
+        out _, out var joinedIndices) || !joinedIndices.SequenceEqual(new[] { 0 }))
+    throw new InvalidOperationException("A partially clipped passage restored only one of its captions/covers.");
+joined[2] = leavingRegion with { PassageId = "joined", PassageCount = 2, PassageOrder = 1 };
+if (!ScrollAlignment.TryMatchRegionsAfterShift(beforeWheel, afterWheel, joined, chromeShift,
+        out _, out var departedIndices) || !departedIndices.SequenceEqual(new[] { 0, 1 }))
+    throw new InvalidOperationException("A fully departed lobe discarded the safe visible continuation of a verified passage.");
+var sharedCover = new Rectangle(180, 580, 160, 100);
+var coverGroup = new[] { visibleRegion,
+    visibleRegion with { SourceEvidenceBounds = sharedCover },
+    visibleRegion with { SourceEvidenceBounds = sharedCover, TextCompleteness = SourceCompleteness.Incomplete }
+};
+if (!ScrollAlignment.TryMatchRegionsAfterShift(beforeWheel, afterWheel, coverGroup, chromeShift,
+        out _, out var coverIndices) || !coverIndices.SequenceEqual(new[] { 0 }))
+    throw new InvalidOperationException("A shared source cover restored while one of its captions was incomplete.");
+using var replacedPage = ChromeFrame(otherPage, wheelShift);
+if (ScrollAlignment.TryEstimateVerticalShift(beforeWheel, replacedPage, out int replacedShift))
+    throw new InvalidOperationException($"A replaced page under fixed chrome was accepted as a scroll (shift {replacedShift}).");
+
+Bitmap ChromeFrame(Bitmap content, int scrollY)
+{
+    var frame = new Bitmap(frameWidth, frameHeight, PixelFormat.Format32bppArgb);
+    using var graphics = Graphics.FromImage(frame);
+    graphics.DrawImageUnscaled(chromeTop, 0, 0);
+    using var visible = content.Clone(new Rectangle(0, scrollY, frameWidth, frameHeight - headerRows - footerRows), PixelFormat.Format32bppArgb);
+    graphics.DrawImageUnscaled(visible, 0, headerRows);
+    graphics.DrawImageUnscaled(chromeBottom, 0, frameHeight - footerRows);
+    return frame;
+}
+
+static Bitmap NoiseBitmap(int width, int height, int seed)
+{
+    var bytes = new byte[width * height * 4];
+    new Random(seed).NextBytes(bytes);
+    for (int i = 3; i < bytes.Length; i += 4) bytes[i] = 255;
+    var bitmap = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+    var data = bitmap.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+    try { Marshal.Copy(bytes, 0, data.Scan0, bytes.Length); }
+    finally { bitmap.UnlockBits(data); }
+    return bitmap;
+}
 
 Console.WriteLine("PASS: vertical shift aligns unchanged text, carries exact padded OCR proof, and rejects changed dialogue or padding pixels.");
 

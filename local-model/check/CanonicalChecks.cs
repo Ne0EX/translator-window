@@ -1,8 +1,10 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Translumo.Local;
@@ -11,6 +13,7 @@ internal static class CanonicalChecks
 {
     internal static async Task Run(string python, string worker)
     {
+        RecoveredTitleReuseChecks.Run();
         string model = Path.Combine(Path.GetTempPath(), "canonical-model-" + Guid.NewGuid());
         Directory.CreateDirectory(model);
         string asset = Path.Combine(model, "fixture.gguf");
@@ -18,6 +21,8 @@ internal static class CanonicalChecks
         try
         {
             using var translator = new LocalTranslator(python, worker, model);
+            var stageTrace = new ConcurrentQueue<(string Stage, JsonElement Detail)>();
+            translator.StageTrace = (stage, detail) => stageTrace.Enqueue((stage, JsonSerializer.SerializeToElement(detail)));
             CanonicalSourcePassage Source(params string[] blocks) => new(blocks.ToImmutableArray(), blocks.Length == 1 ? "independent" : "joined:" + blocks.Length);
             Task<CanonicalTranslation> Translate(CanonicalSourcePassage passage, CancellationToken token = default)
                 => translator.TranslateCanonicalAsync(passage, "ja-comic", "th", token);
@@ -27,14 +32,44 @@ internal static class CanonicalChecks
             var first = await Translate(passage);
             var same = await Translate(Source(" first unchanged ", "second"));
             Require(Calls() == calls + 1 && ReferenceEquals(first, same), "Identical immutable semantic source did not reuse canonical text");
+            var firstTrace = stageTrace.ToArray();
+            Require(firstTrace.Select(item => item.Stage).SequenceEqual(new[] {
+                    "translation-request-enqueued", "translation-request-dispatched", "translation-passage-received", "translation-request-complete" })
+                && firstTrace.Select(item => item.Detail.GetProperty("requestId").GetInt64()).Distinct().Count() == 1
+                && firstTrace[1].Detail.GetProperty("queueMilliseconds").GetDouble() >= 0
+                && firstTrace[2].Detail.GetProperty("sourceRevision").GetString() == passage.SourceRevision
+                && firstTrace[2].Detail.GetProperty("nativeTiming").GetProperty("queueMs").GetDouble() == 2
+                && firstTrace[2].Detail.GetProperty("nativeTiming").GetProperty("predictedMs").GetDouble() == 5,
+                "Translation trace lost request identity, validated passage/native timings, or fabricated a cache-hit request");
             Require(first.Source.SourceText == " first unchanged \nsecond" && first.FinishReason == "stop"
-                && first.ConfigurationIdentity.Length == 64 && first.PromptTokens + first.OutputTokenLimit <= first.ContextTokenLimit, "Provenance/source/capacity lost");
+                && first.ConfigurationIdentity.Length == 64 && first.GlossaryIdentity == "vocab-0123abcd"
+                && first.PromptTokens + first.OutputTokenLimit <= first.ContextTokenLimit, "Provenance/source/capacity lost");
             await Translate(Source("second", " first unchanged "));
             await Translate(Source(" first corrected ", "second"));
             await translator.TranslateCanonicalAsync(passage with { Scope = "other" }, "ja-comic", "th", default);
             await translator.TranslateCanonicalAsync(passage, "en", "th", default);
             await translator.TranslateCanonicalAsync(passage, "ja-comic", "ko", default);
             Require(Calls() == calls + 6, "Source/order/scope/language changes reused stale meaning");
+
+            calls = Calls();
+            var label = Source("same source");
+            await Translate(label);
+            await Translate(label with { VerifiedTitle = "same source" });
+            await Translate(label with { NoSheet = true });
+            await Translate(label with { NoSheet = true });
+            Require(Calls() == calls + 3, "Title and accent requests must not reuse sheet-influenced translations");
+            var requests = File.ReadLines(worker + ".calls").Skip(calls).Select(line => JsonDocument.Parse(line)).ToArray();
+            try
+            {
+                Require(requests.Select(request => request.RootElement.GetProperty("suppressSheet")[0].GetBoolean()).SequenceEqual(new[] { false, true, true }),
+                    "Title and accent requests must suppress sheet terminology");
+            }
+            finally { foreach (var request in requests) request.Dispose(); }
+            calls = Calls();
+            await Translate(Source("page title") with { VerifiedTitle = "page title" });
+            using (var request = JsonDocument.Parse(File.ReadLines(worker + ".calls").Last()))
+                Require(Calls() == calls + 1 && request.RootElement.GetProperty("suppressSheet")[0].GetBoolean(),
+                    "Page-verified titles must suppress sheet terminology without a window series");
 
             TextRegion Region(string text, string? group, int order, int count, int x) => new(text, new Rectangle(x, 10, 40, 80), group, order, count,
                 SourceCompleteness.Complete, SourceCompleteness.Complete,
@@ -80,7 +115,48 @@ internal static class CanonicalChecks
             using (var canceled = new CancellationTokenSource(100)) await Canceled(Translate(Source("canon-slow"), canceled.Token));
             await Translate(Source("canon-slow"));
             Require(Calls() == calls + 2 && translator.CanonicalCacheState.Inflight == 0, "Canceled generation was cached or left an orphaned job");
-            foreach (string failure in new[] { "canon-error", "canon-duplicate", "canon-mismatch", "canon-bad-proof", "canon-limit" })
+
+            translator.ConfigureCanonicalCache(128, 2 * 1024 * 1024);
+            calls = Calls();
+            int canceledPublications = 0;
+            string? canceledPid = null;
+            using (var canceled = new CancellationTokenSource())
+                await Canceled(translator.TranslatePassagesAsync(Enumerable.Range(0, 17)
+                    .Select(index => Region("canon-page-" + index, null, 0, 1, index * 50)).ToArray(),
+                    "ja-comic", "th", canceled.Token, passage => {
+                        canceledPublications++;
+                        canceledPid = passage.Translation.Text.Split('|').Last();
+                        canceled.Cancel();
+                        return Task.CompletedTask;
+                    }));
+            var afterPage = await Translate(Source("after-page-cancel"));
+            Require(Calls() == calls + 2 && canceledPublications == 1
+                && afterPage.Text == "after-page-cancel|" + canceledPid
+                && translator.CanonicalCacheState.Inflight == 0 && translator.CanonicalCacheState.Entries == 1,
+                "Page cancellation restarted the warm worker, submitted a later batch, published late progress, or cached canceled work");
+
+            foreach (string failure in new[] { "canon-cancel-bad-active", "canon-cancel-bad-proof", "canon-cancel-error" })
+            {
+                translator.ConfigureCanonicalCache(128, 2 * 1024 * 1024);
+                calls = Calls();
+                int publications = 0;
+                using (var canceled = new CancellationTokenSource())
+                    await Canceled(translator.TranslatePassagesAsync(new[] { Region(failure, null, 0, 1, 0) },
+                        "ja-comic", "th", canceled.Token, passage => {
+                            publications++;
+                            canceledPid = passage.Translation.Text.Split('|').Last();
+                            canceled.Cancel();
+                            return Task.CompletedTask;
+                        }));
+                await Invalid(async () => { await Translate(Source("must-not-dispatch")); });
+                Require(Calls() == calls + 1 && publications == 1
+                    && translator.CanonicalCacheState.Entries == 0 && translator.CanonicalCacheState.Inflight == 0,
+                    "Cancellation hid malformed drained output or dispatched the next request before validation");
+                var recovered = await Translate(Source("after-" + failure));
+                Require(recovered.Text.Split('|').Last() != canceledPid,
+                    "Malformed drained output failed to retire its invalid worker");
+            }
+            foreach (string failure in new[] { "canon-error", "canon-duplicate", "canon-mismatch", "canon-bad-proof", "canon-limit", "canon-bad-glossary", "canon-short-glossary", "canon-old-glossary", "canon-bad-timing", "canon-oversized-timing", "canon-inconsistent-timing" })
             {
                 int publications = 0;
                 await Invalid(async () => { await translator.TranslatePassagesAsync(new[] { Region(failure, null, 0, 1, 0) }, "ja-comic", "th", default,
@@ -100,7 +176,7 @@ internal static class CanonicalChecks
             Require(Calls() == calls + 1, "Changed prompt/worker revision reused stale cache");
             await Translate(Source("canon-exit")); await Task.Delay(100); calls = Calls(); await Translate(Source("canon-exit"));
             Require(Calls() == calls + 1, "Exited worker retained stale configuration cache");
-            Console.WriteLine("PASS: canonical ordered 2/3-block jobs, neighbor isolation, immutable geometry/subset reuse, semantic/runtime invalidation, byte/count eviction, concurrent dedup, cancellation, malformed/limit rejection, process liveness.");
+            Console.WriteLine("PASS: canonical ordered 2/3-block jobs, neighbor isolation, immutable geometry/subset reuse, semantic/runtime invalidation, byte/count eviction, concurrent dedup, warm cancellation/drain without later batches, canceled final validation, malformed/limit rejection, process liveness.");
         }
         finally { File.Delete(asset); Directory.Delete(model); }
     }

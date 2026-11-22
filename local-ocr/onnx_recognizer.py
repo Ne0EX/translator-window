@@ -1,6 +1,7 @@
 """Torch-free ONNX Runtime backend for the pinned manga-ocr model."""
 
 import ctypes
+from contextlib import redirect_stdout
 import json
 import os
 from pathlib import Path
@@ -103,7 +104,9 @@ class OnnxMangaRecognizer:
             os.environ["PATH"] = dll_path + os.pathsep + current_path
         self.dll_directories.append(os.add_dll_directory(dll_path))
         if hasattr(ort, "preload_dlls"):
-            ort.preload_dlls(cuda=True, cudnn=False, directory=dll_path)
+            # ONNX Runtime prints preload diagnostics; stdout is the worker's JSON protocol.
+            with redirect_stdout(sys.stderr):
+                ort.preload_dlls(cuda=True, cudnn=False, directory=dll_path)
         self.cudnn_dll = ctypes.WinDLL(str(torch_dlls / "cudnn64_9.dll"))
 
     def _open_sessions(self, providers):
@@ -299,6 +302,51 @@ class OnnxMangaRecognizer:
             return ""
         text = "".join(self.vocab[token] for token in tokens if 4 < token < len(self.vocab))
         return "".join(text.split())
+
+    def score_candidates(self, image, candidates):
+        """Mean teacher-forced token log probability, including EOS; unknown strings abstain."""
+        if len(candidates) > 9:
+            raise ValueError("At most nine recognition candidates are accepted per crop.")
+        token_ids = {token: index for index, token in enumerate(self.vocab) if index > 4 and len(token) == 1}
+        encoded = []
+        for candidate in candidates:
+            if not isinstance(candidate, str) or not 1 <= len(candidate) < EXPECTED_GENERATION["max_length"] - 1:
+                encoded.append(None)
+                continue
+            tokens = [token_ids.get(char) for char in candidate]
+            encoded.append(tokens if all(token is not None for token in tokens) else None)
+        if not any(tokens is not None for tokens in encoded):
+            return [None] * len(candidates)
+        try:
+            return self._score_candidates(image, encoded)
+        except ORT_RUNTIME_ERRORS:
+            if not self.allow_cpu_fallback or not self.using_cuda:
+                raise
+            self._open_sessions(["CPUExecutionProvider"])
+            return self._score_candidates(image, encoded)
+
+    def _score_candidates(self, image, encoded):
+        hidden = self.encoder.run(None, {"pixel_values": self._pixels([image])})[0]
+        output = []
+        for tokens in encoded:
+            if tokens is None:
+                output.append(None)
+                continue
+            start = EXPECTED_GENERATION["decoder_start_token_id"]
+            targets = [start, *tokens, EXPECTED_GENERATION["eos_token_id"]]
+            result = self.decoder_init.run(None, {
+                "input_ids": np.full((4, 1), start, dtype=np.int64), "encoder_hidden_states": hidden,
+            })
+            token_scores = []
+            for index, target in enumerate(targets):
+                token_scores.append(self._log_softmax(result[0][0, -1])[target])
+                if index + 1 < len(targets):
+                    inputs = {"input_ids": np.full((4, 1), target, dtype=np.int64),
+                              "encoder_hidden_states": hidden, "beam_indices": np.arange(4, dtype=np.int64)}
+                    inputs.update(zip(self.past_names, result[1:]))
+                    result = self.decoder_with_past.run(None, inputs)
+            output.append(float(np.mean(token_scores)))
+        return output
 
     def _recognize(self, images):
         output = []

@@ -1,0 +1,557 @@
+{
+  "schemaVersion": 1,
+  "dataset": "weight-eval-v1",
+  "frozen": true,
+  "method": "Independent visual annotation of SOURCE-only frozen T19 crops, before viewing candidate or baseline renders, predictions, diagnostics, or gate outcomes. Only target id, role, footprint, source/scene paths and source checksum were reused from the frozen inventory. Classes describe apparent solid-letter stroke mass: thin=hairline; light=slight; regular=ordinary; bold=conspicuously thick; black=very heavy. Outline, glow and ornament were not counted as solid lettering. Mixed treatments or unresolved adjacent classes are unknown. These are qualitative visual judgments, not physical font-weight identities. The source contact sheet contains cropped source-review panels with target ids and new labels; no translated render is included. Reviewed source crop paths: D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\sen-v29-target-review.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\sen-v30-target-review.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\s1-target-review.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\cd-v00-target-review.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\cd-v01-target-review.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\ty-v00-target-review.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\ty-v01-target-review.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\ty-v03-target-review.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\wistoria-target-review.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\cd-v00-cover.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\cd-v01-title.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\ty-v00-title.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\ty-v01-title.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\ty-v03-headings.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\wistoria-credits.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\sen-v29-content.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\sen-v30-content.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\s1-content.png; D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\wistoria-title.png T20 additional authorized scope: cd-v02/thumbnail-japanese-logo is the Japanese manga-title logo in the lower recommendation thumbnail. T19 excluded this area as website metadata; this new T20 target is not a change to the T19 inventory. Independently located from SOURCE full view only; approximate manual source-lettering bounds x=1366,y=1747,width=170,height=116,angleDeg=0 (about +/-3 capture pixels), retaining intervening small Latin lettering within the rectangular footprint. Source identity copied from T19 cd-v02 metadata and its SHA256 verified. Newly inspected SOURCE full view: D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\live24-cd\\v02\\view.png. Newly generated and inspected SOURCE crops: C:\\Users\\magic\\AppData\\Local\\Temp\\claude\\D--Codingspace-translater-window\\ca549fa4-5735-435a-b827-04741068cc02\\scratchpad\\t18\\t20s\\weight-labels-cd-v02-thumbnail-source.png; C:\\Users\\magic\\AppData\\Local\\Temp\\claude\\D--Codingspace-translater-window\\ca549fa4-5735-435a-b827-04741068cc02\\scratchpad\\t18\\t20s\\weight-labels-cd-v02-logo-source.png. Existing 33 targets and their labels were preserved unchanged. User-authorized source-only spot-check revision: cd-v01/title and cd-v02/thumbnail-japanese-logo are light; reason: the user described the source logo as a thin big font, corroborated by the orchestrator source-only review. All other 32 target labels and all source geometry remain unchanged. Added only cd-v00 and cd-v01 thumbnail-japanese-logo targets using the already annotated, pixel-identical cd-v02 source crop. Source full view and source-only crop were inspected; raw RGB crop SHA256 is 9945f0263d50cd6d695357f61e7c617cb95bda50f9b45021a65f11bf842113f7. All existing targets, labels and geometry remain unchanged.",
+  "reviewer": "source-only agent",
+  "views": [
+    {
+      "id": "sen-v29",
+      "scenePath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\scenes\\sen-v29\\scene.json",
+      "sourcePath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\live24d-sen\\v29\\view.png",
+      "sourceSha256": "9e05a710d80e7035fbf750c0465c4368df82368d7e322af9be4ad6d7198fa20b",
+      "targets": [
+        {
+          "id": "banner-upper",
+          "footprint": {
+            "x": 1364,
+            "y": 1132,
+            "width": 584,
+            "height": 108,
+            "angleDeg": 0
+          },
+          "weightClass": "bold",
+          "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\sen-v29-target-review.png",
+          "reason": "The solid serif strokes are visibly substantial; the surrounding glow is excluded."
+        },
+        {
+          "id": "banner-lower",
+          "footprint": {
+            "x": 1720,
+            "y": 1658,
+            "width": 748,
+            "height": 110,
+            "angleDeg": 0
+          },
+          "weightClass": "bold",
+          "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\sen-v29-target-review.png",
+          "reason": "The yellow and white serif letters have conspicuously thick main strokes, independent of the glow."
+        }
+      ]
+    },
+    {
+      "id": "sen-v30",
+      "scenePath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\scenes\\sen-v30\\scene.json",
+      "sourcePath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\live24d-sen\\v30\\view.png",
+      "sourceSha256": "f299e61be3bba24d5b7280ae3f324ecfaf8c17624225362b2c97628787cf2c6b",
+      "targets": [
+        {
+          "id": "banner-upper",
+          "footprint": {
+            "x": 1720,
+            "y": 608,
+            "width": 748,
+            "height": 110,
+            "angleDeg": 0
+          },
+          "weightClass": "bold",
+          "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\sen-v30-target-review.png",
+          "reason": "The yellow and white serif letters have conspicuously thick main strokes, independent of the glow."
+        },
+        {
+          "id": "banner-lower",
+          "footprint": {
+            "x": 1504,
+            "y": 1388,
+            "width": 818,
+            "height": 119,
+            "angleDeg": 0
+          },
+          "weightClass": "bold",
+          "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\sen-v30-target-review.png",
+          "reason": "The large serif letters have substantial solid stems; the glow is not counted as stroke weight."
+        },
+        {
+          "id": "read-button",
+          "footprint": {
+            "x": 1837,
+            "y": 1580,
+            "width": 150,
+            "height": 68,
+            "angleDeg": 0
+          },
+          "weightClass": "black",
+          "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\sen-v30-target-review.png",
+          "reason": "The white block letters have very thick solid strokes and tight internal spaces."
+        },
+        {
+          "id": "small-title-upper",
+          "footprint": {
+            "x": 1377,
+            "y": 1569,
+            "width": 260,
+            "height": 34,
+            "angleDeg": 0
+          },
+          "weightClass": "bold",
+          "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\sen-v30-target-review.png",
+          "reason": "The compact lettering has visibly heavy main strokes across the short line."
+        },
+        {
+          "id": "small-title-lower",
+          "footprint": {
+            "x": 1394,
+            "y": 1624,
+            "width": 343,
+            "height": 45,
+            "angleDeg": 0
+          },
+          "weightClass": "unknown",
+          "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\sen-v30-target-review.png",
+          "reason": "The line mixes upright serif lettering and a differently weighted handwritten word; one weight class is not determined."
+        }
+      ]
+    },
+    {
+      "id": "s1",
+      "scenePath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\scenes\\s1\\scene.json",
+      "sourcePath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\live-t18-best-d2\\run\\20261025-215536953-3bb1b43f.source.png",
+      "sourceSha256": "eed8d49322f4c58ab26719a58258ee5c6a39e43a8797f07c7847e8cb272d58f5",
+      "targets": [
+        {
+          "id": "banner-upper",
+          "footprint": {
+            "x": 1720,
+            "y": 608,
+            "width": 748,
+            "height": 110,
+            "angleDeg": 0
+          },
+          "weightClass": "bold",
+          "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\s1-target-review.png",
+          "reason": "The yellow and white serif letters have conspicuously thick main strokes, independent of the glow."
+        },
+        {
+          "id": "banner-lower",
+          "footprint": {
+            "x": 1504,
+            "y": 1388,
+            "width": 818,
+            "height": 119,
+            "angleDeg": 0
+          },
+          "weightClass": "bold",
+          "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\s1-target-review.png",
+          "reason": "The large serif letters have substantial solid stems; the glow is not counted as stroke weight."
+        },
+        {
+          "id": "read-button",
+          "footprint": {
+            "x": 1837,
+            "y": 1580,
+            "width": 150,
+            "height": 68,
+            "angleDeg": 0
+          },
+          "weightClass": "black",
+          "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\s1-target-review.png",
+          "reason": "The white block letters have very thick solid strokes and tight internal spaces."
+        },
+        {
+          "id": "small-title-upper",
+          "footprint": {
+            "x": 1377,
+            "y": 1569,
+            "width": 260,
+            "height": 34,
+            "angleDeg": 0
+          },
+          "weightClass": "bold",
+          "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\s1-target-review.png",
+          "reason": "The compact lettering has visibly heavy main strokes across the short line."
+        },
+        {
+          "id": "small-title-lower",
+          "footprint": {
+            "x": 1394,
+            "y": 1624,
+            "width": 343,
+            "height": 45,
+            "angleDeg": 0
+          },
+          "weightClass": "unknown",
+          "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\s1-target-review.png",
+          "reason": "The line mixes upright serif lettering and a differently weighted handwritten word; one weight class is not determined."
+        }
+      ]
+    },
+    {
+      "id": "cd-v00",
+      "scenePath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\scenes\\cd-v00\\scene.json",
+      "sourcePath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\live24-cd\\v00\\view.png",
+      "sourceSha256": "0a17ee8f0578636722e8e00a1290a7a52364779df7a0416cead3a9911ddc18dd",
+      "targets": [
+        {
+          "id": "title-right",
+          "footprint": {
+            "x": 2527,
+            "y": 231,
+            "width": 180,
+            "height": 704,
+            "angleDeg": 0
+          },
+          "weightClass": "regular",
+          "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\cd-v00-target-review.png",
+          "reason": "The pink lettering has ordinary main-stroke mass and open counters despite its textured edges."
+        },
+        {
+          "id": "title-left",
+          "footprint": {
+            "x": 1965,
+            "y": 369,
+            "width": 182,
+            "height": 871,
+            "angleDeg": 0
+          },
+          "weightClass": "regular",
+          "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\cd-v00-target-review.png",
+          "reason": "The pink lettering has ordinary main-stroke mass and open counters despite its textured edges."
+        },
+        {
+          "id": "credit",
+          "footprint": {
+            "x": 1993,
+            "y": 248,
+            "width": 225,
+            "height": 38,
+            "angleDeg": 0
+          },
+          "weightClass": "regular",
+          "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\cd-v00-target-review.png",
+          "reason": "The white serif credit retains open counters and moderate main-stroke thickness."
+        },
+        {
+          "id": "purchase-banner",
+          "footprint": {
+            "x": 1960,
+            "y": 1264,
+            "width": 572,
+            "height": 107,
+            "angleDeg": 0
+          },
+          "weightClass": "black",
+          "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\cd-v00-target-review.png",
+          "reason": "The white block banner has extremely thick strokes and small internal gaps."
+        },
+        {
+          "id": "purchase-cta",
+          "footprint": {
+            "x": 2556,
+            "y": 1266,
+            "width": 112,
+            "height": 103,
+            "angleDeg": 0
+          },
+          "weightClass": "black",
+          "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\cd-v00-target-review.png",
+          "reason": "The yellow block lettering has extremely thick strokes and strongly compressed internal spaces."
+        },
+        {
+          "id": "thumbnail-japanese-logo",
+          "footprint": {
+            "x": 1366,
+            "y": 1747,
+            "width": 170,
+            "height": 116,
+            "angleDeg": 0
+          },
+          "weightClass": "light",
+          "cropPath": "C:\\Users\\magic\\AppData\\Local\\Temp\\claude\\D--Codingspace-translater-window\\ca549fa4-5735-435a-b827-04741068cc02\\scratchpad\\t18\\t20s\\astra2-placement14\\cd-v00-source-logo.png",
+          "reason": "Reuses the existing source-only light annotation of cd-v02/thumbnail-japanese-logo: the 170x116 source pixels at x=1366,y=1747 are byte-identical across cd-v00, cd-v01 and cd-v02 (SHA256 of raw RGB pixels: 9945f0263d50cd6d695357f61e7c617cb95bda50f9b45021a65f11bf842113f7). No label was inferred from the rendered weight."
+        }
+      ]
+    },
+    {
+      "id": "cd-v01",
+      "scenePath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\scenes\\cd-v01\\scene.json",
+      "sourcePath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\live24-cd\\v01\\view.png",
+      "sourceSha256": "088b15318abc8bd597fa44632102ea328eac8bfc15648708c024eb638461c0c2",
+      "targets": [
+        {
+          "id": "title",
+          "footprint": {
+            "x": 1959,
+            "y": 790,
+            "width": 737,
+            "height": 144,
+            "angleDeg": 0
+          },
+          "weightClass": "light",
+          "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\cd-v01-target-review.png",
+          "reason": "User description of the source logo: thin big font; corroborated by orchestrator source-only review. Label value is unchanged."
+        },
+        {
+          "id": "chapter-heading",
+          "footprint": {
+            "x": 2008,
+            "y": 310,
+            "width": 45,
+            "height": 404,
+            "angleDeg": 0
+          },
+          "weightClass": "bold",
+          "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\cd-v01-target-review.png",
+          "reason": "The vertical heading uses visibly heavy compact strokes."
+        },
+        {
+          "id": "credit",
+          "footprint": {
+            "x": 2416,
+            "y": 1301,
+            "width": 259,
+            "height": 59,
+            "angleDeg": 0
+          },
+          "weightClass": "black",
+          "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\cd-v01-target-review.png",
+          "reason": "The credit uses extremely heavy block strokes with small counters; the small reading aid is subordinate."
+        },
+        {
+          "id": "thumbnail-japanese-logo",
+          "footprint": {
+            "x": 1366,
+            "y": 1747,
+            "width": 170,
+            "height": 116,
+            "angleDeg": 0
+          },
+          "weightClass": "light",
+          "cropPath": "C:\\Users\\magic\\AppData\\Local\\Temp\\claude\\D--Codingspace-translater-window\\ca549fa4-5735-435a-b827-04741068cc02\\scratchpad\\t18\\t20s\\astra2-placement14\\cd-v01-source-logo.png",
+          "reason": "Reuses the existing source-only light annotation of cd-v02/thumbnail-japanese-logo: the 170x116 source pixels at x=1366,y=1747 are byte-identical across cd-v00, cd-v01 and cd-v02 (SHA256 of raw RGB pixels: 9945f0263d50cd6d695357f61e7c617cb95bda50f9b45021a65f11bf842113f7). No label was inferred from the rendered weight."
+        }
+      ]
+    },
+    {
+      "id": "ty-v00",
+      "scenePath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\scenes\\ty-v00\\scene.json",
+      "sourcePath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\live24-ty\\v00\\view.png",
+      "sourceSha256": "ebb3b5796bf44ed12899232a341359f0ac81bbd0cea91e70fb43cac993b14156",
+      "targets": [
+        {
+          "id": "title",
+          "footprint": {
+            "x": 1427,
+            "y": 280,
+            "width": 240,
+            "height": 717,
+            "angleDeg": 0
+          },
+          "weightClass": "bold",
+          "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\ty-v00-target-review.png",
+          "reason": "The large high-contrast serif title has conspicuously broad solid vertical stems."
+        },
+        {
+          "id": "series",
+          "footprint": {
+            "x": 1676,
+            "y": 287,
+            "width": 67,
+            "height": 384,
+            "angleDeg": 0
+          },
+          "weightClass": "regular",
+          "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\ty-v00-target-review.png",
+          "reason": "The smaller serif heading has moderate stroke mass and open forms."
+        },
+        {
+          "id": "credit",
+          "footprint": {
+            "x": 1311,
+            "y": 280,
+            "width": 106,
+            "height": 513,
+            "angleDeg": 0
+          },
+          "weightClass": "regular",
+          "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\ty-v00-target-review.png",
+          "reason": "The serif credit has ordinary stroke mass with clear open counters."
+        },
+        {
+          "id": "volume-ja",
+          "footprint": {
+            "x": 1507,
+            "y": 1033,
+            "width": 65,
+            "height": 72,
+            "angleDeg": 0
+          },
+          "weightClass": "unknown",
+          "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\ty-v00-target-review.png",
+          "reason": "A single small reversed glyph is too soft at this resolution to resolve regular versus bold confidently."
+        },
+        {
+          "id": "publisher",
+          "footprint": {
+            "x": 1180,
+            "y": 1954,
+            "width": 152,
+            "height": 30,
+            "angleDeg": 0
+          },
+          "weightClass": "unknown",
+          "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\ty-v00-target-review.png",
+          "reason": "The small reversed publisher lettering is too blurred to distinguish its stroke weight reliably."
+        }
+      ]
+    },
+    {
+      "id": "ty-v01",
+      "scenePath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\scenes\\ty-v01\\scene.json",
+      "sourcePath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\live24-ty\\v01\\view.png",
+      "sourceSha256": "d664334efda0625846f4956d56c1ceaea554d1b92b8eeaa4ea2cfbc3808bc5f0",
+      "targets": [
+        {
+          "id": "title",
+          "footprint": {
+            "x": 1190,
+            "y": 563,
+            "width": 122,
+            "height": 378,
+            "angleDeg": 0
+          },
+          "weightClass": "bold",
+          "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\ty-v01-target-review.png",
+          "reason": "The large high-contrast serif title has conspicuously broad solid vertical stems."
+        },
+        {
+          "id": "volume-ja",
+          "footprint": {
+            "x": 1199,
+            "y": 971,
+            "width": 101,
+            "height": 51,
+            "angleDeg": 0
+          },
+          "weightClass": "regular",
+          "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\ty-v01-target-review.png",
+          "reason": "The single glyph and its brackets show moderate solid stroke thickness without a heavy treatment."
+        }
+      ]
+    },
+    {
+      "id": "ty-v03",
+      "scenePath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\scenes\\ty-v03\\scene.json",
+      "sourcePath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\live24-ty\\v03\\view.png",
+      "sourceSha256": "e9b91605f20eff60d0b53fcf27b33c1fc5ecfdd899ded30b35da6be3f347d849",
+      "targets": [
+        {
+          "id": "contents-heading",
+          "footprint": {
+            "x": 2868,
+            "y": 463,
+            "width": 62,
+            "height": 193,
+            "angleDeg": 0
+          },
+          "weightClass": "regular",
+          "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\ty-v03-target-review.png",
+          "reason": "The heading has ordinary stroke thickness and open forms."
+        },
+        {
+          "id": "middle-volume-heading",
+          "footprint": {
+            "x": 2691,
+            "y": 502,
+            "width": 61,
+            "height": 315,
+            "angleDeg": 0
+          },
+          "weightClass": "regular",
+          "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\ty-v03-target-review.png",
+          "reason": "The heading and its smaller reading text show ordinary stroke mass."
+        },
+        {
+          "id": "lower-volume-heading",
+          "footprint": {
+            "x": 1467,
+            "y": 503,
+            "width": 62,
+            "height": 314,
+            "angleDeg": 0
+          },
+          "weightClass": "regular",
+          "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\ty-v03-target-review.png",
+          "reason": "The heading and its smaller reading text show ordinary stroke mass."
+        }
+      ]
+    },
+    {
+      "id": "wistoria",
+      "scenePath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\scenes\\wistoria\\scene.json",
+      "sourcePath": "C:\\Users\\magic\\AppData\\Local\\Temp\\claude\\D--Codingspace-translater-window\\ca549fa4-5735-435a-b827-04741068cc02\\scratchpad\\t18\\style-ref\\wistoria-4-ja.jpg",
+      "sourceSha256": "d59d2b80a98cd3e94083e4acb92bdb0defc632eb10af0d03e1f1259b63c42c71",
+      "targets": [
+        {
+          "id": "title",
+          "footprint": {
+            "x": 7,
+            "y": 254,
+            "width": 413,
+            "height": 87,
+            "angleDeg": 0
+          },
+          "weightClass": "unknown",
+          "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\wistoria-target-review.png",
+          "reason": "Decorative tapering, edge treatments, and varying letter construction prevent one confident weight class."
+        },
+        {
+          "id": "credit-original",
+          "footprint": {
+            "x": 294,
+            "y": 12,
+            "width": 119,
+            "height": 24,
+            "angleDeg": 0
+          },
+          "weightClass": "unknown",
+          "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\wistoria-target-review.png",
+          "reason": "The credit is small and softened by the bright background and edge treatment; source alone does not distinguish regular from bold."
+        },
+        {
+          "id": "credit-art",
+          "footprint": {
+            "x": 295,
+            "y": 48,
+            "width": 112,
+            "height": 26,
+            "angleDeg": 0
+          },
+          "weightClass": "unknown",
+          "cropPath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\labels\\crops\\wistoria-target-review.png",
+          "reason": "The credit is small and softened by the bright background and edge treatment; source alone does not distinguish regular from bold."
+        }
+      ]
+    },
+    {
+      "id": "cd-v02",
+      "scenePath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\t19-u12-eval\\scenes\\cd-v02\\scene.json",
+      "sourcePath": "D:\\Codingspace\\translater-window\\.cache\\implement-spec\\qa\\live24-cd\\v02\\view.png",
+      "sourceSha256": "5e8155898342b094816d243c05417a68ce0074932aa9aee25d7750c4a5c47e9f",
+      "targets": [
+        {
+          "id": "thumbnail-japanese-logo",
+          "footprint": {
+            "x": 1366,
+            "y": 1747,
+            "width": 170,
+            "height": 116,
+            "angleDeg": 0
+          },
+          "weightClass": "light",
+          "cropPath": "C:\\Users\\magic\\AppData\\Local\\Temp\\claude\\D--Codingspace-translater-window\\ca549fa4-5735-435a-b827-04741068cc02\\scratchpad\\t18\\t20s\\weight-labels-cd-v02-logo-source.png",
+          "reason": "User description of the source logo: thin big font; corroborated by orchestrator source-only review. Label value is unchanged."
+        }
+      ]
+    }
+  ]
+}

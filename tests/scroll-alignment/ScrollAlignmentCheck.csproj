@@ -8,5 +8,6 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../src/Translumo/Local/TextRegion.cs" Link="TextRegion.cs" />
+    <Compile Include="../../src/Translumo/Local/OwnershipMask.cs" />
   </ItemGroup>
 </Project>

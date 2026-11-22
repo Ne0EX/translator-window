@@ -5,13 +5,21 @@ GPL-3.0; see LICENSE.comic-text-detector and README.md.
 """
 import argparse
 import base64
+from copy import deepcopy
+from functools import partial
+import gc
 import hashlib
 import json
 import mmap
 import os
 from pathlib import Path
+import queue
+import random
 import re
 import sys
+import threading
+import time
+import unicodedata
 
 import cv2
 import numpy as np
@@ -36,6 +44,70 @@ def resolve_detector_model(model):
     return model
 
 
+def same_strip_lettering(image, candidate, existing):
+    shared = overlap(candidate, existing)
+    smaller = min(candidate[2]*candidate[3], existing[2]*existing[3])
+    if shared > .8*smaller:
+        return True
+    if shared < .6*smaller:
+        return False
+    x, y, width, height = candidate
+    ox, oy, ow, oh = existing
+    left, top = min(x, ox), min(y, oy)
+    right, bottom = max(x+width, ox+ow), max(y+height, oy+oh)
+    gray = image[top:bottom, left:right].min(axis=2)
+    _, ink = cv2.threshold(gray, 0, 1, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    if ink.sum() > ink.size/2:
+        ink = 1-ink
+    candidate_ink = np.count_nonzero(ink[y-top:y+height-top, x-left:x+width-left])
+    shared_ink = np.count_nonzero(ink[max(y, oy)-top:min(y+height, oy+oh)-top,
+                                    max(x, ox)-left:min(x+width, ox+ow)-left])
+    # Padding may disagree while the strip contributes no new lettering to the full-context box.
+    return candidate_ink >= 4 and shared_ink >= .9*candidate_ink
+
+
+def inside_scope(box, scope):
+    # Match ReadingScope.Keep: a third of the text box can straddle the page edge.
+    return any(overlap(box, area) * 3 >= box[2] * box[3] for area in scope)
+
+
+def strip_origin(region):
+    return {'stripOnly': True} if region.get('stripOnly', False) else {}
+
+
+def outside_chrome(box, bands, height):
+    if bands is None:
+        return True
+    top, bottom = bands
+    return (top == 0 or box[1] > top) and (bottom == height or box[1] + box[3] < bottom)
+
+
+def scope_span(scope, width, height, pad=128):
+    """The frame columns holding the reading scope, or None when one pass there would be coarser than a strip."""
+    if not scope:
+        return None
+    left = max(0, min(area[0] for area in scope) - pad)
+    right = min(width, max(area[0] + area[2] for area in scope) + pad)
+    # A strip pass is at most 2048 + 2*pad wide; staying within max(height, that) keeps its detector scale.
+    return (left, right) if 0 < right - left <= max(height, 2048 + 2 * pad) and right - left < width else None
+
+
+def keep_strip_regions(regions, scope, known=(), bands=None, height=0):
+    def clear(region):
+        return not region.get('stripOnly', False) or outside_chrome(
+            [region[key] for key in ('x', 'y', 'width', 'height')], bands, height)
+    regions = [region for region in regions if clear(region)]
+    known = [region for region in known if clear(region)]
+    if scope is None:
+        return regions
+    def inside(region):
+        return inside_scope([region[key] for key in ('x', 'y', 'width', 'height')], scope)
+    passages = {region['passageId'] for region in (*regions, *known)
+                if region.get('passageId') is not None and inside(region)}
+    return [region for region in regions if not region.get('stripOnly', False) or inside(region)
+            or region.get('passageId') in passages]
+
+
 class Detector:
     def __init__(self, model):
         self.full_model_path = str(model)
@@ -45,28 +117,107 @@ class Detector:
         options.intra_op_num_threads = 4
         options.inter_op_num_threads = 1
         self.model_path, self.options = str(model), options
-        self.session = create_session(ort, self.model_path, options,
-                                      os.environ.get("LOCAL_OCR_DETECTOR_DEVICE", "cpu"))
+        # Auto uses CUDA when present: freeing the arena after each run holds ~0.1 GB between pages.
+        self.device = "cpu" if os.environ.get("LOCAL_OCR_DETECTOR_DEVICE", "auto") == "cpu" else "cuda"
+        self.session = create_session(ort, self.model_path, options, self.device)
         self.input_name = self.session.get_inputs()[0].name
 
-    def detect(self, image):
+    def _run(self, name, outputs, tensor):
+        """Run the blocks or full detector graph; CUDA releases its arena and falls back to CPU on failure."""
+        model = lambda: self.model_path if name == "session" else self.full_model_path
+        if getattr(self, name, None) is None:
+            setattr(self, name, create_session(ort, model(), self.options, getattr(self, "device", "cpu")))
+        session = getattr(self, name)
+        feed = {session.get_inputs()[0].name if name == "line_session" else self.input_name: tensor}
+        if "CUDAExecutionProvider" not in getattr(session, "get_providers", list)():
+            return session.run(outputs, feed)
+        shrink = ort.RunOptions()
+        shrink.add_run_config_entry("memory.enable_memory_arena_shrinkage", "gpu:0")
+        try:
+            return session.run(outputs, feed, shrink)
+        except Exception as error:
+            print(f"CUDA detector unavailable; continuing with local CPU inference: {error}", file=sys.stderr, flush=True)
+            setattr(self, name, ort.InferenceSession(model(), self.options, providers=["CPUExecutionProvider"]))
+            return getattr(self, name).run(outputs, feed)
+
+    def detect(self, image, ownership=False, reading_scope=None, chrome_bands=None):
         height, width = image.shape[:2]
         if min(height, width) < 4 or max(height, width) > 20000 or height * width > 100_000_000:
             raise ValueError("Image dimensions must be 4..20000 pixels and at most 100 megapixels.")
+        self.frame_segmentation = None
+        self.segmentation_span = None  # None: the plane covers the whole frame
+        self.last_blocks = scoped_blocks = None
+        self.ownership_detection_seconds = 0
+        self.strip_scope = reading_scope
+        span = scope_span(reading_scope, width, height) if width > 2048 else None
+        if span is not None:
+            # Only scoped text is kept, so one pass over the page at strip resolution replaces frame + strips.
+            left, right = span
+            regions = [dict(region, x=region['x'] + left)
+                       for region in self._detect_regions(image[:, left:right], ownership)]
+            if right - left <= height and self.last_blocks is not None:
+                # Same height, same detector scale: refinement can reuse this page pass instead of rerunning it.
+                scoped_blocks = (left, right, *self.last_blocks)
+            if self.frame_segmentation is not None:
+                self.segmentation_span = span
+        else:
+            regions = self._detect_regions(image, ownership)
+        if width > 2048 and span is None:
+            scope = reading_scope
+            # Keep full-context paragraphs; overlapping strips recover lettering lost at desktop scale.
+            count = (width + 2047) // 2048
+            for index in range(count):
+                left = max(0, width * index // count - 128)
+                right = min(width, width * (index + 1) // count + 128)
+                for region in self._detect_regions(image[:, left:right]):
+                    if (left and region['x'] < 8
+                            or right < width and region['x'] + region['width'] > right - left - 8):
+                        continue  # A clipped strip-edge box must be supplied by the overlapping strip.
+                    candidate = dict(region, x=region['x'] + left)
+                    box = [candidate[key] for key in ('x', 'y', 'width', 'height')]
+                    if (scope is None and outside_chrome(box, chrome_bands, height)
+                            or scope is not None and inside_scope(box, scope)) and not any(same_strip_lettering(image, box,
+                               [other[key] for key in ('x', 'y', 'width', 'height')]) for other in regions):
+                        candidate['stripOnly'] = True
+                        regions.append(candidate)
+        try:
+            recovered = self.refine_regions(image, regions, _blocks=scoped_blocks)
+        except Exception as error:
+            print(f"Text refinement unavailable; keeping block detections: {error}", file=sys.stderr, flush=True)
+            recovered = regions
+        try:
+            recovered += outlined_regions(image, recovered)
+        except Exception as error:
+            print(f"Outline recovery unavailable; keeping detected text: {error}", file=sys.stderr, flush=True)
+        try:
+            return recovered + narrow_container_regions(image, recovered)
+        except Exception as error:
+            print(f"Narrow container recovery unavailable; keeping detected text: {error}", file=sys.stderr, flush=True)
+            return recovered
+
+    def _detect_regions(self, image, ownership=False):
+        height, width = image.shape[:2]
         scale = 1024 / max(height, width)
         scaled_width, scaled_height = max(1, round(width * scale)), max(1, round(height * scale))
         resized = cv2.resize(image, (scaled_width, scaled_height), interpolation=cv2.INTER_LINEAR)
         canvas = np.zeros((1024, 1024, 3), dtype=np.uint8)
         canvas[:scaled_height, :scaled_width] = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
         blob = np.ascontiguousarray(canvas.transpose(2, 0, 1)[None], dtype=np.float32) / 255
-        try:
-            predictions = self.session.run(["blk"], {self.input_name: blob})[0][0]
-        except Exception:
-            if "CUDAExecutionProvider" not in self.session.get_providers():
-                raise
-            print("CUDA detector unavailable; continuing with local CPU inference.", file=sys.stderr, flush=True)
-            self.session = ort.InferenceSession(self.model_path, self.options, providers=["CPUExecutionProvider"])
-            predictions = self.session.run(["blk"], {self.input_name: blob})[0][0]
+        predictions = None
+        if ownership:
+            started = time.perf_counter()
+            try:
+                blocks, seg = self._run("line_session", ["blk", "seg"], blob)
+                predictions = blocks[0]
+                # Keep only the detector-sized plane; resize each bounded crop, never the entire 4K frame.
+                self.frame_segmentation = (seg[0, 0, :scaled_height, :scaled_width].copy(), width, height)
+            except Exception as error:
+                print(f"Ownership segmentation unavailable; keeping block detection: {error}", file=sys.stderr, flush=True)
+            finally:
+                self.ownership_detection_seconds = time.perf_counter() - started
+        if predictions is None:
+            predictions = self._run("session", ["blk"], blob)[0][0]
+        self.last_blocks = (canvas, blob, predictions)
         accepted = select_text_boxes(predictions)
         normal_count = len(accepted)
         # Weak detector proposals need independent lettering evidence; do not lower the general cutoff.
@@ -109,22 +260,9 @@ class Detector:
                         top, bottom = max(0, top - pad // 10), min(height, bottom + pad // 10)
                 regions.append({"x": left, "y": top, "width": right - left, "height": bottom - top,
                                 "vertical": bool(box_height > box_width * 0.8)})
-        try:
-            recovered = self.refine_regions(image, regions)
-        except Exception as error:
-            print(f"Text refinement unavailable; keeping block detections: {error}", file=sys.stderr, flush=True)
-            recovered = regions
-        try:
-            recovered += outlined_regions(image, recovered)
-        except Exception as error:
-            print(f"Outline recovery unavailable; keeping detected text: {error}", file=sys.stderr, flush=True)
-        try:
-            return recovered + narrow_container_regions(image, recovered)
-        except Exception as error:
-            print(f"Narrow container recovery unavailable; keeping detected text: {error}", file=sys.stderr, flush=True)
-            return recovered
+        return regions
 
-    def refine_regions(self, image, regions, focused=False):
+    def refine_regions(self, image, regions, focused=False, _blocks=None):
         # Narrow the existing text span rather than lowering the block cutoff
         # for a desktop whose wide margins shrink manga lettering.
         height, width = image.shape[:2]
@@ -145,10 +283,18 @@ class Detector:
         view = image[:, left:right]
         scale = 1024 / max(view.shape[:2])
         sw, sh = max(1, round(view.shape[1] * scale)), max(1, round(height * scale))
-        canvas = np.zeros((1024, 1024, 3), np.uint8)
-        canvas[:sh, :sw] = cv2.cvtColor(cv2.resize(view, (sw, sh)), cv2.COLOR_BGR2RGB)
-        tensor = np.ascontiguousarray(canvas.transpose(2, 0, 1)[None], dtype=np.float32) / 255
-        raw = self.session.run(["blk"], {self.input_name: tensor})[0][0]
+        if _blocks is not None and _blocks[0] <= left and right <= _blocks[1]:
+            # A focused retry, or the scoped page pass, already ran blocks over a crop holding this span.
+            left, right = _blocks[:2]
+            view = image[:, left:right]
+            scale = 1024 / max(view.shape[:2])
+            sw, sh = max(1, round(view.shape[1] * scale)), max(1, round(height * scale))
+            _, _, canvas, tensor, raw = _blocks
+        else:
+            canvas = np.zeros((1024, 1024, 3), np.uint8)
+            canvas[:sh, :sw] = cv2.cvtColor(cv2.resize(view, (sw, sh)), cv2.COLOR_BGR2RGB)
+            tensor = np.ascontiguousarray(canvas.transpose(2, 0, 1)[None], dtype=np.float32) / 255
+            raw = self._run("session", ["blk"], tensor)[0][0]
         scores = raw[:, 4] * raw[:, 5:].max(axis=1)
         if not focused:
             # A weak paragraph proposal needs confident columns on the same paper.
@@ -185,7 +331,8 @@ class Detector:
                 if not backgrounds[0] or len(set(backgrounds)) != 1:
                     continue
                 regions = [r for r in regions if r not in hits] + [dict(
-                    x=x0, y=y0, width=x1-x0, height=y1-y0, vertical=bool(h > w*.8))]
+                    x=x0, y=y0, width=x1-x0, height=y1-y0, vertical=bool(h > w*.8),
+                    **({'stripOnly': True} if all(r.get('stripOnly', False) for r in hits) else {}))]
         boxes = raw[scores > .2, :4].copy()
         boxes[:, :2] -= boxes[:, 2:] / 2
         boxes[:, [0, 2]] *= view.shape[1] / sw
@@ -219,13 +366,8 @@ class Detector:
             canvas.fill(0)
             canvas[:sh, :sw] = cv2.cvtColor(cv2.resize(view, (sw, sh)), cv2.COLOR_BGR2RGB)
             tensor = np.ascontiguousarray(canvas.transpose(2, 0, 1)[None], dtype=np.float32) / 255
-        if self.line_session is None:
-            # ponytail: one local CPU fallback for missed white angled narration;
-            # a pruned line-head graph can reduce its cost if this becomes frequent.
-            self.line_session = ort.InferenceSession(self.full_model_path, self.options,
-                                                    providers=["CPUExecutionProvider"])
-        seg, det = self.line_session.run(["seg", "det"],
-                                        {self.line_session.get_inputs()[0].name: tensor})
+        # One local fallback for missed white angled narration.
+        seg, det = self._run("line_session", ["seg", "det"], tensor)
         probability = det[0, 0]
         contours, _ = cv2.findContours(np.uint8(probability > .3), cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
         segmentation = np.zeros((height, width), np.float32)
@@ -277,7 +419,7 @@ class Detector:
             else:
                 recovered.append(region)
         if not recovered and not focused:
-            return self.refine_regions(image, regions, focused=True)
+            return self.refine_regions(image, regions, focused=True, _blocks=(left, right, canvas, tensor, raw))
         return regions + recovered
 
 
@@ -780,7 +922,7 @@ def split_chart_regions(image, regions):
             if not hits or all(hit in seed_indexes for hit in hits):
                 accepted.append(_expand_chart_label(box, ink, verticals, horizontals, scale))
         recovered = [
-            {"x": bx, "y": by, "width": bw, "height": bh, "vertical": True}
+            {"x": bx, "y": by, "width": bw, "height": bh, "vertical": True, **strip_origin(region)}
             for bx, by, bw, bh, _ in sorted(accepted, key=lambda item: (item[1], item[0]))
         ]
         # Stepped narration boxes can pass as chart bars and attach only some columns; a split that leaves a column of
@@ -823,7 +965,7 @@ def decode_request_image(request):
         return cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
 
 
-def reconcile_known_regions(regions, known, width, height):
+def reconcile_known_regions(regions, known, width, height, strip_scope=None, chrome_bands=None, verified_titles=()):
     """Reuse only an unambiguous detector match inside its pixel-validated OCR footprint."""
     if known is None:
         known = []
@@ -841,11 +983,31 @@ def reconcile_known_regions(regions, known, width, height):
         if not isinstance(text, str) or not text.strip() or len(text) > 4096:
             raise ValueError("Known OCR region text must be a nonempty string of at most 4096 characters.")
         passage_metadata(item)
+        cleaning_reference(item)
+        title_metadata(item)
+        accent_lines(item)
+        if type(item.get('stripOnly', False)) is not bool:
+            raise ValueError('Invalid strip detection provenance.')
+        # Re-read cached decisions made by the old score/overlap title heuristic.
+        if item.get('titleUnreadable') or item.get('titleSubstitution') is not None and id(item) not in verified_titles:
+            continue
         core = (x, y, box_width, box_height)
         guard = (max(0, x - 8), max(0, y - 8),
                  min(width, x + box_width + 8) - max(0, x - 8),
                  min(height, y + box_height + 8) - max(0, y - 8))
-        validated.append((core, guard, item))
+        if (strip_scope is not None or not item.get('stripOnly', False)
+                or outside_chrome(core, chrome_bands, height)):
+            validated.append((core, guard, item))
+
+    if strip_scope is not None:
+        passages = {item.get('passageId') for core, _, item in validated
+                    if item.get('passageId') is not None and inside_scope(core, strip_scope)}
+        passages.update(region['passageId'] for region in regions
+                        if region.get('passageId') is not None
+                        and inside_scope([region[key] for key in ('x', 'y', 'width', 'height')], strip_scope))
+        validated = [(core, guard, item) for core, guard, item in validated
+                     if not item.get('stripOnly', False) or inside_scope(core, strip_scope)
+                     or item.get('passageId') in passages]
 
     boxes = [(region["x"], region["y"], region["width"], region["height"]) for region in regions]
     known_hits = [[index for index, box in enumerate(boxes) if overlap(core, box) > 0]
@@ -873,14 +1035,85 @@ def reconcile_known_regions(regions, known, width, height):
             item = claimed[index]
             output.append(contain_lettering({**region, "x": item["x"], "y": item["y"], "width": item["width"],
                            "height": item["height"], "text": item["text"],
+                           **cleaning_reference(item), **title_metadata(item), **accent_lines(item),
                            **(passage_metadata(item) if all(region.get(key) == item.get(key) for key in
                                ("passageOrder", "passageCount", "membershipEvidence", "membershipConfidence", "sourceAssociationId"))
-                              else passage_metadata(region))}))
+                              else passage_metadata(region)),
+                           # Ids are frame coordinates: a scrolled cache id would orphan this frame's partners.
+                           **({"passageId": region["passageId"]} if region.get("passageId") else {})}))
         else:
             output.append(region)
     output.extend({"x": item["x"], "y": item["y"], "width": item["width"],
-                   "height": item["height"], "text": item["text"], **passage_metadata(item)} for item in missed)
+                   "height": item["height"], "text": item["text"], **passage_metadata(item),
+                   **cleaning_reference(item), **title_metadata(item), **accent_lines(item), **strip_origin(item)} for item in missed)
     return output, len(claimed) + len(missed)
+
+
+def title_metadata(item):
+    result = {}
+    unreadable = item.get('titleUnreadable', False)
+    if type(unreadable) is not bool:
+        raise ValueError('Invalid unreadable title flag.')
+    if unreadable:
+        result['titleUnreadable'] = True
+    score = item.get('recognitionScore')
+    if score is not None:
+        if type(score) not in (float, int) or not np.isfinite(score):
+            raise ValueError('Invalid title recognition score.')
+        result['recognitionScore'] = score
+    sub = item.get('titleSubstitution')
+    if sub is not None:
+        if (not isinstance(sub, dict) or not isinstance(sub.get('from'), str)
+                or not 2 <= len(sub['from']) <= 24 or sub.get('to') != item.get('text')
+                or not isinstance(sub.get('source'), str) or not 1 <= len(sub['source']) <= 128
+                or any(type(sub.get(key)) not in (int, float) or not np.isfinite(sub[key])
+                       for key in ('score', 'beamScore')) or unreadable):
+            raise ValueError('Invalid title substitution.')
+        result['titleSubstitution'] = sub
+    return result
+
+
+def accent_lines(item):
+    lines = item.get('accentLines')
+    if lines is None:
+        return {}
+    if (not isinstance(lines, list) or not 1 <= len(lines) <= 16
+            or any(not isinstance(line, dict) or not isinstance(line.get('text'), str)
+                   or not line['text'] or not isinstance(line.get('vertical'), bool)
+                   or not isinstance(line.get('bounds'), list) or len(line['bounds']) != 4
+                   or any(type(value) is not int for value in line['bounds']) for line in lines)):
+        raise ValueError('Invalid accent lines.')
+    for line in lines:
+        x, y, width, height = line['bounds']
+        if min(x, y) < 0 or min(width, height) <= 0 or x + width > item['width'] or y + height > item['height']:
+            raise ValueError('Accent line outside region.')
+    if ''.join(line['text'] for line in lines) != item.get('text'):
+        raise ValueError('Accent lines do not match recognized text.')
+    return {'accentLines': lines}
+
+
+def cleaning_reference(item):
+    reference = item.get('cleaningMaskRef')
+    if reference is None:
+        return {}
+    if not isinstance(reference, str) or re.fullmatch(r'[0-9a-f]{64}', reference) is None:
+        raise ValueError('Invalid cleaning mask reference.')
+    return {'cleaningMaskRef': reference}
+
+
+def protected_regions(value, width, height):
+    if value is None:
+        return ()
+    if not isinstance(value, list) or len(value) > 4096:
+        raise ValueError('Protected regions must be an array with at most 4096 items.')
+    output = []
+    for box in value:
+        if (not isinstance(box, list) or len(box) != 4 or any(type(n) is not int for n in box)
+                or min(box[:2]) < 0 or min(box[2:]) <= 0
+                or box[0] + box[2] > width or box[1] + box[3] > height):
+            raise ValueError('Protected region is outside the image.')
+        output.append(tuple(box))
+    return tuple(output)
 
 
 def passage_metadata(item):
@@ -893,7 +1126,7 @@ def passage_metadata(item):
     output = {} if passage is None else dict(passageId=passage, passageOrder=order, passageCount=count)
     for key, allowed in [('textCompleteness', ('Unknown', 'Complete', 'Incomplete')),
                          ('containerCompleteness', ('Unknown', 'Complete', 'Incomplete')),
-                         ('membershipEvidence', ('Unknown', 'IndependentDetection', 'ObservedContainerConnection', 'SourceAnnotation', 'NativeParagraph')),
+                         ('membershipEvidence', ('Unknown', 'IndependentDetection', 'ObservedContainerConnection', 'SourceAnnotation', 'NativeParagraph', 'SharedLettering')),
                          ('membershipConfidence', ('Unknown', 'Confirmed'))]:
         value = item.get(key, 'Unknown')
         if value not in allowed:
@@ -1000,6 +1233,15 @@ def request_progress(request):
     return progress
 
 
+def request_inpainting(request):
+    enabled, only = request.get("inpaint", False), request.get("inpaintOnly", False)
+    if type(enabled) is not bool or type(only) is not bool:
+        raise ValueError("Inpainting flags must be booleans.")
+    if only and (not enabled or request.get("progress", False) is not False or request.get("warm", False) is not False):
+        raise ValueError("Inpaint-only requests require inpaint:true without progress or warmup.")
+    return enabled, only
+
+
 def recognition_parts(image, region, all_separators=False):
     if np.prod(region.get("recognitionSize", 0)) > RECOGNITION_TRANSFORM_PIXELS:
         region = {key: value for key, value in region.items()
@@ -1094,6 +1336,213 @@ def recognition_parts(image, region, all_separators=False):
 
 def recognition_crops(image, region):
     return [crop for crop, _ in recognition_parts(image, region)]
+
+
+def title_letters(text):
+    return ''.join(ch for ch in unicodedata.normalize('NFKC', text) if ch.isalnum())
+
+
+def title_edit_distance(left, right):
+    row = list(range(len(right) + 1))
+    for i, a in enumerate(left, 1):
+        next_row = [i]
+        for j, b in enumerate(right, 1):
+            next_row.append(min(next_row[-1] + 1, row[j] + 1, row[j-1] + (a != b)))
+        row = next_row
+    return row[-1]
+
+
+def title_aligned_length(read, candidate):
+    row = [0] * (len(candidate) + 1)
+    for a in read:
+        next_row = [0]
+        for j, b in enumerate(candidate, 1):
+            next_row.append(row[j-1] + 1 if a == b else max(next_row[-1], row[j]))
+        row = next_row
+    return row[-1]
+
+
+def title_order_margin(read, candidate):
+    """Ordered character support must beat all 31 deterministic shuffled controls."""
+    read, candidate = title_letters(read), title_letters(candidate)
+    if min(len(read), len(candidate)) < 4:
+        return 0
+    ordered = title_aligned_length(read, candidate)
+    rng = random.Random(0)
+    controls = []
+    for _ in range(31):
+        shuffled = list(candidate)
+        rng.shuffle(shuffled)
+        controls.append(title_aligned_length(read, ''.join(shuffled)))
+    # One character is the smallest possible margin; 31 controls bound empirical null rank to 1/32.
+    return ordered - max(controls)
+
+
+def title_read_distance(read, candidate):
+    read, candidate = title_letters(read), title_letters(candidate)
+    return title_edit_distance(read, candidate) / max(1, len(read), len(candidate))
+
+
+def title_read_support(read, candidate):
+    read, candidate = title_letters(read), title_letters(candidate)
+    # Near-equal lengths use the existing split-read allowance: one character in eight.
+    # A strict majority of both strings must align in order; edits also count unaligned positions.
+    return (min(len(read), len(candidate)) >= 4
+            and abs(len(read)-len(candidate)) / max(len(read), len(candidate)) <= 1/8
+            and title_aligned_length(read, candidate) > max(len(read), len(candidate)) / 2
+            and title_order_margin(read, candidate) > 0)
+
+
+def title_line_parts(image, region, whole_envelopes=False):
+    """Find separated lettering rows/columns with data-derived luminance and projection thresholds."""
+    x, y, width, height = (region[key] for key in ('x', 'y', 'width', 'height'))
+    if 'recognitionPerspective' in region or 'recognitionAffine' in region:
+        return []
+    crop = image[y:y+height, x:x+width]
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    if not gray.size or np.ptp(gray) == 0:
+        return []
+    threshold, _ = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    border = np.r_[gray[0], gray[-1], gray[:, 0], gray[:, -1]]
+    ink = gray <= threshold if np.median(border) > threshold else gray > threshold
+    vertical = region.get('vertical', False)
+    _, _, components, _ = cv2.connectedComponentsWithStats(np.uint8(ink), 8)
+    components = components[1:]
+    if not len(components):
+        return []
+    extent = components[:, 2 if vertical else 3]
+    order = np.argsort(extent)
+    typical = extent[order[np.searchsorted(np.cumsum(components[order, 4]), components[:, 4].sum() / 2)]]
+    # Whole-component envelopes preserve thin glyph bridges; smaller caption lettering is a separate scale.
+    projection = np.zeros(width if vertical else height, dtype=np.float64)
+    for left, top, w, h, area in components:
+        start, length = (left, w) if vertical else (top, h)
+        if length >= typical / 2:
+            projection[start:start+length] += area
+    if not projection.max():
+        return []
+    projection8 = np.uint8(np.rint(projection * 255 / projection.max()))
+    _, active = cv2.threshold(projection8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    if whole_envelopes:
+        active=np.uint8(projection>0)*255
+    edges = np.flatnonzero(np.diff(np.r_[0, active.ravel() > 0, 0]))
+    merged = list(zip(edges[::2], edges[1::2]))
+    if not 1 <= len(merged) <= 16:
+        return []
+    if vertical:
+        merged.reverse()
+    parts = []
+    for start, stop in merged:
+        start, stop = max(0, int(start)-1), min(len(projection), int(stop)+1)
+        box = [start, 0, stop-start, height] if vertical else [0, start, width, stop-start]
+        if whole_envelopes:
+            selected=[p for p in components if (start<=p[0]+p[2]/2<stop if vertical else start<=p[1]+p[3]/2<stop)]
+            if not selected:continue
+            first=min(p[1 if vertical else 0] for p in selected)
+            last=max(p[1]+p[3] if vertical else p[0]+p[2] for p in selected)
+            if vertical:box[1],box[3]=max(0,int(first)-1),min(height,int(last)+1)-max(0,int(first)-1)
+            else:box[0],box[2]=max(0,int(first)-1),min(width,int(last)+1)-max(0,int(first)-1)
+        left, top, w, h = box
+        parts.append((crop[top:top+h, left:left+w], box))
+    return parts
+
+
+def title_accent_lines(image, region, title, recognizer, max_length=24, max_distance=None, parts=None):
+    """Align any number of independently read rows/columns to the verified title."""
+    if not 4 <= len(title) <= max_length:
+        return None
+    parts = title_line_parts(image, region) if parts is None else parts
+    if not parts or len(parts) > len(title):
+        return None
+    crops = prepare_recognition_images([crop for crop, _ in parts])
+    reads = recognizer.recognize(crops)
+    if (not isinstance(reads, (list, tuple)) or len(reads) != len(parts)
+            or any(not isinstance(read, str) or not read.strip() for read in reads)
+            or title_order_margin(''.join(reads), title) <= 0):
+        return None
+    # Retain a third path to detect ambiguity beyond a single uncertain boundary.
+    paths = {0: [(0, [])]}
+    for row, read in enumerate(reads):
+        next_paths = {}
+        for start, choices in paths.items():
+            for stop in range(start+1, len(title)-(len(reads)-row-1)+1):
+                cost = title_edit_distance(title_letters(read), title_letters(title[start:stop]))
+                entries = next_paths.setdefault(stop, [])
+                entries.extend((score+cost, cuts+[stop]) for score, cuts in choices)
+                entries.sort(key=lambda entry: entry[0])
+                del entries[3:]
+        paths = next_paths
+    ranked = paths.get(len(title), [])
+    if not ranked:
+        return None
+    if max_distance is not None and ranked[0][0] > max_distance * len(title_letters(title)):
+        return None
+    if len(ranked) > 1 and ranked[0][0] == ranked[1][0]:
+        if not hasattr(recognizer, 'score_candidates') or len(ranked) > 2 and ranked[0][0] == ranked[2][0]:
+            return None
+        # Only a two-way boundary ambiguity is scored; independent read/order evidence is already required.
+        alternatives = [[0] + entry[1] for entry in ranked[:2]]
+        totals = [0., 0.]
+        for row, crop in enumerate(crops):
+            options = [title[cuts[row]:cuts[row+1]] for cuts in alternatives]
+            values = recognizer.score_candidates(crop, options)
+            if (not isinstance(values, (list, tuple, np.ndarray)) or len(values) != 2
+                    or any(not isinstance(value, (int, float, np.floating)) or not np.isfinite(value)
+                           for value in values)):
+                return None
+            totals = [total + float(value) for total, value in zip(totals, values)]
+        if totals[0] == totals[1]:
+            return None
+        if totals[1] > totals[0]:
+            ranked[0] = ranked[1]
+    cuts = [0] + ranked[0][1]
+    return [{'text': title[start:stop], 'bounds': box, 'vertical': region.get('vertical', False)}
+            for start, stop, (_, box) in zip(cuts, cuts[1:], parts)]
+
+
+def colour_accent_lines(image, region, recognizer):
+    x,y,w,h=(region[key] for key in ('x','y','width','height'))
+    pixels=image[y:y+h,x:x+w]
+    # Existing core-support and chroma tolerances; only coloured multiline text needs the extra reads.
+    if np.count_nonzero(np.ptp(pixels,axis=2)>=64)<48:
+        return None
+    # A light column cannot lose its envelope to a neighbouring heavy accent's projection vote.
+    parts=title_line_parts(image,region,whole_envelopes=True)
+    if len(parts)<2:return None
+    return title_accent_lines(image,region,region['text'],recognizer,max_length=128,max_distance=1/8,parts=parts)
+
+
+def split_title_reads(image, region, recognizer):
+    """Read two spatially different crops; enumerate only compatible overlap seams."""
+    x, y, width, height = (region[key] for key in ('x', 'y', 'width', 'height'))
+    vertical = region.get('vertical', False)
+    length = height if vertical else width
+    if length < 2:
+        return []
+    midpoint, margin = length // 2, max(1, length // 10)
+    crop = image[y:y+height, x:x+width]
+    parts = ([crop[:midpoint+margin, :], crop[midpoint-margin:, :]] if vertical else
+             [crop[:, :midpoint+margin], crop[:, midpoint-margin:]])
+    try:
+        texts = recognizer.recognize(prepare_recognition_images(parts))
+    except Exception as error:
+        print(f'Split title recognition unavailable: {error}', file=sys.stderr, flush=True)
+        return []
+    if (not isinstance(texts, (list, tuple)) or len(texts) != 2
+            or any(not isinstance(text, str) or not text.strip() for text in texts)):
+        return []
+    first, second = title_letters(texts[0]), title_letters(texts[1])
+    if not first or not second:
+        return []
+    return [first + second[n:] for n in range(min(len(first), len(second)) + 1)
+            if n == 0 or title_edit_distance(first[-n:], second[:n]) <= 1]
+
+
+def unstable_recovered_title(image, region, beam, recognizer):
+    """Confirm a single line against overlapping reads, tolerating one seam edit."""
+    # Existing split-read contract: one seam edit and no more than one edit per eight characters.
+    return not any(title_read_distance(read, beam) <= 1/8
+                   for read in split_title_reads(image, region, recognizer))
 
 
 def column_gaps(ink, axis=0):
@@ -1259,24 +1708,94 @@ def paper_pieces(image, region, labels, x0, y0):
             for left, top, right, bottom in sorted(boxes, key=lambda box: (-box[2], box[1]))]
 
 
-def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
+def recover_lobe_lettering(image, region, silhouette, x0, y0, regions):
+    x, y, width, height = (region[key] for key in ('x', 'y', 'width', 'height'))
+    ink = np.uint8((image[y0:y0+silhouette.shape[0], x0:x0+silhouette.shape[1]].min(axis=2) < 220)
+                   & (silhouette != 0))
+    _, _, stats, _ = cv2.connectedComponentsWithStats(ink)
+    candidates = []
+    for bx, by, bw, bh, area in stats[1:]:
+        left, top, right, bottom = x0+bx, y0+by, x0+bx+bw, y0+by+bh
+        if (area < 4 or max(bw, bh) > max(12, .6*min(width, height))
+                or left < x+width and right > x and top < y+height and bottom > y):
+            continue
+        if any(left < other['x']+other['width'] and right > other['x']
+               and top < other['y']+other['height'] and bottom > other['y'] for other in regions):
+            continue
+        # Without OCR proof, only symmetric compact punctuation dots qualify; hearts and drops are artwork.
+        blob = ink[by:by+bh, bx:bx+bw]
+        if (max(bw, bh) > max(4, min(width, height)/4) or area < .65*bw*bh
+                or min(bw, bh) < .75*max(bw, bh)
+                or np.count_nonzero(blob != blob[::-1]) > .2*area
+                or np.count_nonzero(blob != blob[:, ::-1]) > .2*area):
+            continue
+        if bx < 2 or by < 2 or bx+bw+2 > ink.shape[1] or by+bh+2 > ink.shape[0]:
+            continue
+        if not np.all(silhouette[by-2:by+bh+2, bx-2:bx+bw+2]):
+            continue
+        candidates.append((left, top, right, bottom))
+    groups = []
+    for blob in sorted(candidates, key=lambda box: (box[1], box[0])):
+        def nearby(other):
+            reach = max(12, 2*max(blob[2]-blob[0], blob[3]-blob[1], other[2]-other[0], other[3]-other[1]))
+            return ((blob[0] < other[2] and other[0] < blob[2] and blob[1] <= other[3]+reach and other[1] <= blob[3]+reach)
+                    or (blob[1] < other[3] and other[1] < blob[3] and blob[0] <= other[2]+reach and other[0] <= blob[2]+reach))
+        near = [group for group in groups if any(nearby(other) for other in group)]
+        groups = [group for group in groups if group not in near] + [[blob] + [other for group in near for other in group]]
+    recovered = []
+    for group in groups:
+        if not 3 <= len(group) <= 12:
+            continue
+        sizes = np.asarray([(right-left, bottom-top) for left, top, right, bottom in group])
+        centers = np.asarray([((left+right)/2, (top+bottom)/2) for left, top, right, bottom in group])
+        along = int(np.argmax(np.ptp(centers, axis=0)))
+        gaps = np.diff(np.sort(centers[:, along]))
+        if (np.any(sizes.max(axis=0) > 1.5*sizes.min(axis=0))
+                or np.ptp(centers[:, 1-along]) > .5*np.median(sizes[:, 1-along])
+                or gaps.min() < 1.4*sizes[:, along].max() or gaps.max() > 1.5*gaps.min()):
+            continue
+        recovered.extend(group)
+    if not recovered:
+        return None
+    left, top = min(x, min(box[0] for box in recovered)), min(y, min(box[1] for box in recovered))
+    right, bottom = max(x+width, max(box[2] for box in recovered)), max(y+height, max(box[3] for box in recovered))
+    # Expanding around a missed lobe must not import an already detected independent passage.
+    if any((other['x'], other['y'], other['width'], other['height']) != (x, y, width, height)
+           and left < other['x']+other['width'] and right > other['x']
+           and top < other['y']+other['height'] and bottom > other['y'] for other in regions):
+        return None
+    return dict(region, x=int(left), y=int(top), width=int(right-left), height=int(bottom-top))
+
+
+def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _recover=True, _gray=None):
+    # Crop reductions revisit the same page pixels; one scalar plane preserves every contour decision.
+    if not regions:
+        return []
+    if _gray is None:
+        # Same values as image.min(axis=2) on BGR, ~15x faster than a strided last-axis reduction.
+        _gray = np.minimum(np.minimum(image[..., 0], image[..., 1]), image[..., 2])
     result = []
     for region in regions:
         x, y, width, height = (region[key] for key in ('x', 'y', 'width', 'height'))
         pad = max(32, min(width, height)*2)
-        # Keep the detector bounds intact; excessive context must not disable a valid contour at larger zoom.
+        # Keep detector bounds intact and budget the context with its eight-pixel OCR proof border.
         while True:
             x0, y0 = max(0, x-pad), max(0, y-pad)
             x1, y1 = min(image.shape[1], x+width+pad), min(image.shape[0], y+height+pad)
-            if (x1-x0)*(y1-y0) <= 2_000_000 or pad == 32:
+            if (x1-x0+16)*(y1-y0+16) <= 2_000_000 or pad == 32:
                 break
             pad = max(32, pad//2)
+        # Restore must prove the context used to judge an independent region, including any clipped continuation.
+        if (x1-x0+16)*(y1-y0+16) <= 2_000_000:
+            region = dict(region, sourceEvidenceBounds=[x0, y0, x1-x0, y1-y0])
         if _paper_clip is None and width >= height*1.5 and not any(key in region for key in
                 ('foldColumn', 'recognitionPerspective', 'recognitionAffine')):
             # Reuse the same contour test for horizontal chains; rotate only a bounded geometry crop.
-            if (x1-x0)*(y1-y0) <= 2_000_000:
+            if (x1-x0+16)*(y1-y0+16) <= 2_000_000:
                 rotated = cv2.rotate(image[y0:y1, x0:x1], cv2.ROTATE_90_CLOCKWISE)
-                children = visual_regions(rotated, [dict(x=y1-y-height, y=x-x0, width=height, height=width)])
+                # Recovery needs all independently detected regions, which this grouping-only crop does not carry.
+                children = visual_regions(rotated, [dict(x=y1-y-height, y=x-x0, width=height, height=width)], _recover=False,
+                                          _gray=cv2.rotate(_gray[y0:y1, x0:x1], cv2.ROTATE_90_CLOCKWISE))
                 if len(children) > 1 and 'passageId' not in children[0]:
                     # Separate balloons along a horizontal box: independent regions, in reading order.
                     for child in children:
@@ -1287,7 +1806,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
                     cx, cy, cw, ch = children[0]['sourceEvidenceBounds']
                     evidence = list(map(int, [x0+cy, y1-cx-cw, ch, cw]))
                     for order, child in enumerate(reversed(children)):
-                        result.append(dict(x=x0+child['y'], y=y1-child['x']-child['width'],
+                        result.append(dict(x=x0+child['y'], y=y1-child['x']-child['width'], **strip_origin(region),
                                            width=child['height'], height=child['width'], vertical=True,
                                            passageId=f'joined:{x}:{y}', passageOrder=order, passageCount=len(children),
                                            membershipEvidence=child['membershipEvidence'], membershipConfidence=child['membershipConfidence'],
@@ -1300,13 +1819,13 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
             result.append(region)
             continue
         # ponytail: bounded, neutral-paper contours; dark and open chains remain unsplit.
-        if (x1-x0)*(y1-y0) > 2_000_000:
+        if (x1-x0+16)*(y1-y0+16) > 2_000_000:
             result.append(region)
             continue
         while True:
             # Light screentone leaves white gaps between its dots that chain a balloon to the whole panel; an opening
             # keeps solid paper only.
-            paper = cv2.morphologyEx(np.uint8(image[y0:y1, x0:x1].min(axis=2) >= 232), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+            paper = cv2.morphologyEx(np.uint8(_gray[y0:y1, x0:x1] >= 232), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
             if _paper_clip is not None:
                 cx, cy, clipped, _ = _paper_clip
                 support = np.zeros_like(paper)
@@ -1330,10 +1849,11 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
             # treating it as an open container, within the same pixel budget.
             grown = (max(0, x-pad*2), max(0, y-pad*2), min(image.shape[1], x+width+pad*2), min(image.shape[0], y+height+pad*2))
             if (not open_support or _paper_clip is not None or grown == (x0, y0, x1, y1)
-                    or (grown[2]-grown[0])*(grown[3]-grown[1]) > 2_000_000):
+                    or (grown[2]-grown[0]+16)*(grown[3]-grown[1]+16) > 2_000_000):
                 break
             pad *= 2
             x0, y0, x1, y1 = grown
+        region = dict(region, sourceEvidenceBounds=[x0, y0, x1-x0, y1-y0])
         if not label or len(set(selected)) != 1:
             # One detector box over lettering in separate balloons (no paper joins them): one region per balloon.
             if _paper_clip is None and (pieces := paper_pieces(image, region, labels, x0, y0)):
@@ -1348,9 +1868,18 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
         silhouette = np.uint8(labels == label)
         contours, _ = cv2.findContours(silhouette, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         cv2.drawContours(silhouette, contours, -1, 1, cv2.FILLED)
-        ink = ((image[y:y+height, x:x+width].min(axis=2) < 220)
+        ink = ((_gray[y:y+height, x:x+width] < 220)
                & (silhouette[y-y0:y-y0+height, x-x0:x-x0+width] != 0))
         source_closed = not open_support and (_paper_clip is None or _paper_clip[3])
+        region = contain_lettering(dict(region, sourceEvidenceBounds=list(map(int, [x0+sx, y0+sy, sw, sh]))))
+        if source_closed and _paper_clip is None and not _corners and _recover:
+            expanded = recover_lobe_lettering(image, region, silhouette, x0, y0, regions)
+            if expanded is not None:
+                children = visual_regions(image, [expanded], _depth, (x0, y0, silhouette, True), _corners=True, _gray=_gray)
+                if len(children) > 1 and all(child.get('membershipConfidence') == 'Confirmed'
+                                            and child.get('containerCompleteness') == 'Complete' for child in children):
+                    result.extend(children)
+                    continue
         paragraphs = _paragraph_bounds(ink) if source_closed else None
         stepped = source_closed and not paragraphs and stepped_columns(ink)
         if not diagonal:
@@ -1358,7 +1887,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
             # Use only actual lettering inside this observed connected contour.
             ink_boxes = []
             for bx, by, bw, bh in boxes:
-                part_ink = ((image[by:by+bh, bx:bx+bw].min(axis=2) < 220)
+                part_ink = ((_gray[by:by+bh, bx:bx+bw] < 220)
                             & (silhouette[by-y0:by-y0+bh, bx-x0:bx-x0+bw] != 0))
                 if np.count_nonzero(part_ink) >= 16:
                     tx, ty, tw, th = cv2.boundingRect(np.uint8(part_ink))
@@ -1436,7 +1965,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
                 for a, b in steps or [(a, b) for index, a in enumerate(corners) for b in corners[index+1:]]:
                     dx, dy = b-a
                     length = float(np.hypot(dx, dy))
-                    if not steps and not min(sw, sh)*.15 <= length <= max(sw, sh)*.7:
+                    if not steps and not 0 < length <= max(sw, sh)*.7:
                         continue
                     distance = ((xx+x-x0-a[0])*dy - (yy+y-y0-a[1])*dx)/length
                     sides = (ink & (distance > 0), ink & (distance < 0))
@@ -1537,14 +2066,14 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
                                                   if x + (start + stop) // 2 == cuts[0])
                 if cuts and not lone and len(groups) == len(cuts) + 1:
                     for order, box in enumerate(reversed(groups)):
-                        result.append(dict(zip(('x', 'y', 'width', 'height'), map(int, box)), vertical=True,
+                        result.append(dict(zip(('x', 'y', 'width', 'height'), map(int, box)), vertical=True, **strip_origin(region),
                                            passageId=f'joined:{x}:{y}', passageOrder=order, passageCount=len(groups),
                                            membershipEvidence='Unknown' if open_support and clipped_view else 'ObservedContainerConnection', membershipConfidence='Unknown' if open_support and clipped_view else 'Confirmed',
                                            containerCompleteness=('Incomplete' if clipped_view else 'Unknown') if open_support else 'Complete', sourceEvidenceBounds=list(map(int, [x0+sx, y0+sy, sw, sh]))))
                     continue
-            # A wider tail cut cannot bypass lettering across the actual narrower neck.
+            # A wider tail cut cannot bypass lettering across the actual narrower neck; qualified paragraphs prove their own clear separator.
             if not candidates or shortest_clear != shortest_neck:
-                if not paragraphs or shortest_clear != shortest_neck:
+                if not paragraphs:
                     result.append(region)
                     continue
                 # Each group is a lobe of one passage: a sentence running on across the gap is still translated whole
@@ -1566,7 +2095,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
                     child = dict(zip(('x', 'y', 'width', 'height'), map(int, box)))
                     positive = positive_first if child_index == 0 else not positive_first
                     partition = silhouette & np.uint8(distance_support > 0 if positive else distance_support < 0)
-                    parts = visual_regions(image, [child], _depth+1, (x0, y0, partition, source_closed))
+                    parts = visual_regions(image, [child], _depth+1, (x0, y0, partition, source_closed), _gray=_gray)
                     children.extend((part['x'], part['y'], part['width'], part['height']) for part in parts)
                 if len(children) > 16:
                     result.append(region)
@@ -1575,7 +2104,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
             # Paper that runs on into the art (a balloon touching white areas) is still a whole, visible balloon; only a
             # balloon cut by the view edge may continue out of sight and stays unresolved.
             for order, box in enumerate(lettering):
-                result.append(dict(zip(('x', 'y', 'width', 'height'), map(int, box)), vertical=True,
+                result.append(dict(zip(('x', 'y', 'width', 'height'), map(int, box)), vertical=True, **strip_origin(region),
                                    passageId=f'joined:{x}:{y}', passageOrder=order, passageCount=len(lettering),
                                    membershipEvidence='Unknown' if open_support and clipped_view else 'ObservedContainerConnection', membershipConfidence='Unknown' if open_support and clipped_view else 'Confirmed',
                                    containerCompleteness=('Incomplete' if clipped_view else 'Unknown') if open_support else 'Complete', sourceEvidenceBounds=list(map(int, [x0+sx, y0+sy, sw, sh]))))
@@ -1609,7 +2138,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
                 if len(inside) < 8:
                     return False
                 left, right = inside[0]+x0+4, inside[-1]+x0-3
-                return right > left and not np.any(image[row, left:right].min(axis=1) < 220)
+                return right > left and not np.any(_gray[row, left:right] < 220)
             if not clear(cut):
                 narrow = [int(r)+lo+y0 for r in np.flatnonzero(band <= band.min()*1.15)]
                 narrow = [r for r in narrow if abs(r-cut) <= max(12, width//4) and clear(r)]
@@ -1634,7 +2163,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
         boxes = [(x, start, width, stop-start) for start, stop in zip(edges, edges[1:])]
         lettering = []
         for bx, by, bw, bh in boxes:
-            ink = ((image[by:by+bh, bx:bx+bw].min(axis=2) < 220)
+            ink = ((_gray[by:by+bh, bx:bx+bw] < 220)
                    & (silhouette[by-y0:by-y0+bh, bx-x0:bx-x0+bw] != 0))
             if np.count_nonzero(ink) < 16:
                 break
@@ -1646,26 +2175,26 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False):
         if len(boxes) < 2 or len(boxes) > 16 or len(lettering) != len(boxes):
             # Column groups set apart by a wide gap may be lobes whose notches no row pinch can see.
             if not diagonal and not _corners and (len(parts) >= 2 or wide_gap(column_gaps(
-                    image[y:y+height, x:x+width].min(axis=2) < 220))):
+                    _gray[y:y+height, x:x+width] < 220))):
                 # Stepped narration boxes overlap into one paper shape that widens where they meet, so no row pinches;
                 # their concave corners can still show the neck.
-                result.extend(visual_regions(image, [region], _depth, _paper_clip, _corners=True))
+                result.extend(visual_regions(image, [region], _depth, _paper_clip, _corners=True, _gray=_gray))
                 continue
             result.append(region)
             continue
         passage = f'joined:{x}:{y}'
         for order, box in enumerate(lettering):
-            result.append(dict(zip(('x', 'y', 'width', 'height'), map(int, box)), vertical=True,
+            result.append(dict(zip(('x', 'y', 'width', 'height'), map(int, box)), vertical=True, **strip_origin(region),
                                passageId=passage, passageOrder=order, passageCount=len(boxes),
                                membershipEvidence='Unknown' if open_support and clipped_view else 'ObservedContainerConnection', membershipConfidence='Unknown' if open_support and clipped_view else 'Confirmed',
                                containerCompleteness=('Incomplete' if clipped_view else 'Unknown') if open_support else 'Complete', sourceEvidenceBounds=list(map(int, [x0+sx, y0+sy, sw, sh]))))
     return result
 
 
-def recognition_images(image, region):
+def prepare_recognition_images(crops):
     from PIL import Image
     group = []
-    for crop in recognition_crops(image, region):
+    for crop in crops:
         paper = np.median(crop, axis=(0, 1))
         grayscale = crop.min(axis=2)
         # ponytail: crop median approximates neutral near-white paper;
@@ -1689,91 +2218,789 @@ def recognition_images(image, region):
     return group
 
 
-def over_art(image, x, y, width, height):
-    """True unless the 3-pixel ring around the box is one light paper colour (balloon interiors keep their own cover)."""
+def recognition_images(image, region):
+    return prepare_recognition_images(recognition_crops(image, region))
+
+
+def page_candidate_texts(image, regions, recognizer):
+    """Read separate page lines without changing the regions' canonical recognition."""
+    candidates, pending = {}, []
+    median_height = float(np.median([min(r['width'], r['height']) for r in regions])) if regions else 0
+    for index, region in enumerate(regions):
+        x, y, width, height = (region[key] for key in ('x', 'y', 'width', 'height'))
+        parts = recognition_parts(image, region, all_separators=True)
+        if len(parts) == 1 and width >= height >= 24 and not region.get('vertical', False):
+            rows = np.any(cv2.cvtColor(image[y:y+height, x:x+width], cv2.COLOR_BGR2GRAY) < 160, axis=1)
+            edges = np.flatnonzero(np.diff(np.r_[0, rows.astype(np.int8), 0]))
+            lines = list(zip(edges[::2], edges[1::2]))
+            cuts = [0]
+            for (top, bottom), (next_top, next_bottom) in zip(lines, lines[1:]):
+                if (next_top - bottom >= max(6, min(bottom - top, next_bottom - next_top) / 2)
+                        and min(bottom - top, next_bottom - next_top) >= 8):
+                    cuts.append(int((bottom + next_top) // 2))
+            cuts.append(height)
+            if 2 < len(cuts) <= 17:
+                parts = [(image[max(0, y+a-(8 if a == 0 else 0)):
+                                min(image.shape[0], y+b+(8 if b == height else 0)),
+                                max(0, x-8):min(image.shape[1], x+width+8)], None)
+                         for a, b in zip(cuts, cuts[1:])]
+        if len(parts) == 1:
+            text = region.get('text', '').strip()
+            if 2 <= len(text) <= 24 and min(width, height) >= 1.2 * median_height:
+                candidates[index] = [text]
+        else:
+            # A heading can start a larger block; do not promote its author or synopsis lines.
+            heights = []
+            for crop, _ in parts:
+                ink = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) < 160
+                rows = np.flatnonzero(np.any(ink, axis=1))
+                heights.append(int(rows[-1] - rows[0] + 1) if len(rows) else 0)
+            if len(pending) < 128 and heights[0] >= 1.2 * max(heights[1:]) and heights[0] >= 8:
+                pending.append((index, prepare_recognition_images([parts[0][0]])[0]))
+    for offset in range(0, len(pending), 32):
+        batch = pending[offset:offset+32]
+        texts = recognizer.recognize([crop for _, crop in batch])
+        if len(texts) != len(batch) or any(not isinstance(text, str) for text in texts):
+            raise ValueError('Local manga recognizer returned invalid page candidate text.')
+        for (index, _), text in zip(batch, texts):
+            text = text.strip()
+            if 2 <= len(text) <= 24:
+                candidates.setdefault(index, []).append(text)
+    return candidates
+
+
+def verify_page_title(image, index, regions, candidates, crops, recognizer, title_candidates=()):
+    """A page/context read and an independent logo read must agree beyond shuffled order."""
+    region = regions[index]
+    beam = region.get('text', '')
+    if len(crops) != 1 or not 4 <= len(title_letters(beam)) <= 24:
+        return None, None
+    options, sources = [], {}
+    def add(text, source):
+        japanese = sum('\u3040' <= ch <= '\u30ff' or '\u3400' <= ch <= '\u9fff'
+                       or '\uff66' <= ch <= '\uff9d' for ch in text)
+        if (4 <= len(text) <= 24 and japanese > len(text) / 2
+                and sum(ch.isdigit() for ch in text) < len(text) / 4
+                and re.fullmatch(r'[\d０-９一二三四五六七八九十年月日月火水木金土曜週時分・/\-\s]+', text) is None
+                and text != beam and text not in options):
+            options.append(text)
+            sources[text] = source
+    def distance(source):
+        other = regions[source]
+        dx = max(region['x'] - other['x'] - other['width'], other['x'] - region['x'] - region['width'], 0)
+        dy = max(region['y'] - other['y'] - other['height'], other['y'] - region['y'] - region['height'], 0)
+        return dx * dx + dy * dy, source
+    for source in sorted(candidates, key=distance):
+        if source == index or distance(source)[0] > (2 * max(region['width'], region['height'])) ** 2:
+            continue
+        for text in candidates[source]:
+            add(text, f'page:{source}')
+    for text in title_candidates:
+        add(text, 'context')
+    if not options:
+        return None, None
+    parts = title_line_parts(image, region)
+    if not parts:
+        return None, None
+    if len(parts) > 1:
+        reads = recognizer.recognize(prepare_recognition_images([crop for crop, _ in parts]))
+        if (not isinstance(reads, (list, tuple)) or len(reads) != len(parts)
+                or any(not isinstance(read, str) or not read.strip() for read in reads)):
+            return None, None
+        independent = [''.join(reads)]
+    else:
+        independent = split_title_reads(image, region, recognizer)
+    # Agreement across genuinely different crops protects a confident beam, regardless of its model score.
+    if not independent or any(title_read_distance(read, beam) <= 1/8 for read in independent):
+        return None, None
+    ranking = sorted((min(title_read_distance(read, text) for read in independent
+                          if title_read_support(read, text)
+                          and title_read_distance(read, text) < title_read_distance(read, beam)), text)
+                     for text in options if any(title_read_support(read, text)
+                         and title_read_distance(read, text) < title_read_distance(read, beam) for read in independent))
+    if not ranking or len(ranking) > 1 and ranking[0][0] == ranking[1][0]:
+        return None, None
+    _, text = ranking[0]
+    scores = recognizer.score_candidates(crops[0], [text, beam])
+    if (not isinstance(scores, (list, tuple, np.ndarray)) or len(scores) != 2
+            or any(not isinstance(score, (int, float, np.floating)) or not np.isfinite(score) for score in scores)):
+        return None, None
+    score, beam_score = map(float, scores)
+    return {'from': beam, 'to': text, 'score': score, 'beamScore': beam_score,
+            'source': sources[text]}, beam_score
+
+
+def over_art(image, x, y, width, height, core=None):
+    """Only flat paper around the lettering can be rebuilt by the eraser."""
     full_height, full_width = image.shape[:2]
     left, top = max(0, x - 3), max(0, y - 3)
     right, bottom = min(full_width, x + width + 3), min(full_height, y + height + 3)
     window = image[top:bottom, left:right].astype(np.int16)
     ring = np.ones(window.shape[:2], bool)
-    ring[y - top:y - top + height, x - left:x - left + width] = False
+    cx, cy, cw, ch = core or (x, y, width, height)
+    ring[max(0, cy - top):max(0, cy - top + ch), max(0, cx - left):max(0, cx - left + cw)] = False
     pixels = window[ring]
     if len(pixels) == 0:
         return False
     paper = np.median(pixels, axis=0)
-    flat = (np.abs(pixels - paper).max(axis=1) <= 24).mean() >= 0.9
+    flat = (np.abs(pixels - paper).max(axis=1) <= 8).mean() >= 0.9
     return not (flat and paper.mean() >= 200)
 
 
-def attach_inpainting(image, regions, inpainter, cache):
+class Cancelled(Exception):
+    def __init__(self):
+        super().__init__("cancelled")
+
+
+def patch_box(region):
+    x, y, width, height = (region[key] for key in ("x", "y", "width", "height"))
+    margin = max(4, min(width, height) // 8)
+    return x - margin, y - margin, width + 2 * margin, height + 2 * margin
+
+
+def classify_patch_need(image, regions):
+    height, width = image.shape[:2]
+    for region in regions:
+        x, y, w, h = patch_box(region)
+        left, top = max(0, x), max(0, y)
+        core = tuple(region[key] for key in ("x", "y", "width", "height"))
+        region["needsPatch"] = over_art(image, x, y, w, h, core)
+        region["letteringBounds"] = [left, top, min(width, x + w) - left, min(height, y + h) - top]
+
+
+def ownership_crop_key(crop, geometry):
+    # Native crops may exceed the decoded mask cap; hash row views without copying the full crop.
+    digest = hashlib.sha256()
+    for row in crop:
+        digest.update(memoryview(row))
+    digest.update(repr(geometry).encode())
+    return digest.digest()
+
+
+def attach_ownership(image, regions, candidates, detector, used=0, stop=None, cleaning_masks=False, style_support=False):
+    from ownership import FRAME_PIXELS, REGION_PIXELS, ownership_mask, ink_plane, touches_edge, hysteresis
+    height, width = image.shape[:2]
+    cache = getattr(detector, "ownership_cache", None)
+    if cache is None:
+        detector.ownership_cache = cache = {}
+    for region in candidates:
+        if stop is not None and stop.is_set():
+            raise Cancelled()
+        region.pop("ownership", None)
+        region.pop("ownershipReason", None)
+        region.pop("styleSupport", None)
+        region.pop('_cleaningMask', None)
+        region["maskKind"] = "rect"
+        if not str(region.get("text", "")).strip():
+            region["ownershipReason"] = "empty-text"
+            continue
+        x, y, w, h = region["letteringBounds"]
+        ex, ey, ew, eh = region.get("sourceEvidenceBounds", [region[key] for key in ("x", "y", "width", "height")])
+        pad = max(6, int(np.ceil(eh * .15)))
+        crop_left, crop_top = max(0, min(ex - pad, x)), max(0, min(ey - pad, y))
+        right, bottom = min(width, max(ex + ew + pad, x + w)), min(height, max(ey + eh + pad, y + h))
+        if min(w, h, right - crop_left, bottom - crop_top) < 3:
+            region["ownershipReason"] = "crop-too-small"
+            continue
+        scale = 1
+        while True:
+            # Align the crop grid to the mask without discarding any evidence pixels.
+            left = crop_left - (crop_left - x) % scale
+            top = crop_top - (crop_top - y) % scale
+            if max(((w - 1) // scale + 1) * ((h - 1) // scale + 1),
+                   ((right - left - 1) // scale + 1) * ((bottom - top - 1) // scale + 1)) <= REGION_PIXELS:
+                break
+            scale += 1
+        virtual_padding = (left < 0 or top < 0) and (right - left) * (bottom - top) > 8 * 1024 * 1024
+        mask_width, mask_height = (w - 1) // scale + 1, (h - 1) // scale + 1
+        mask_pixels = mask_width * mask_height
+        if used + mask_pixels > FRAME_PIXELS:
+            region["ownershipReason"] = "frame-budget"
+            continue
+        used += mask_pixels
+        rotation = None
+        key = None
+        try:
+            quad = region.get("sourceQuad")
+            if quad is not None:
+                dx, dy = np.asarray(quad[1]) - np.asarray(quad[0])
+                rotation = float(np.degrees(np.arctan2(dy, dx)))
+            crop = image[max(0, top):bottom, max(0, left):right]
+            if (left < 0 or top < 0) and not virtual_padding:
+                crop = cv2.copyMakeBorder(crop, max(0, -top), 0, max(0, -left), 0, cv2.BORDER_REPLICATE)
+            protected = []
+            for other in regions:
+                if other is region:
+                    continue
+                ox, oy, ow, oh = (other[key] for key in ("x", "y", "width", "height"))
+                if overlap((min(x, left), min(y, top), max(x + w, right) - min(x, left),
+                            max(y + h, bottom) - min(y, top)), (ox, oy, ow, oh)) > 0:
+                    protected.append((ox, oy, ow, oh))
+            geometry = ((bottom - top, right - left, image.shape[2]), x - left, y - top, w, h, scale,
+                        sorted((ox - left, oy - top, ow, oh) for ox, oy, ow, oh in protected))
+            if cleaning_masks:
+                geometry += ('seg-cleaning',)
+            if style_support:
+                geometry += ('style-support',)
+            if virtual_padding:
+                geometry += (crop.shape,)
+            frame = getattr(detector, "frame_segmentation", None)
+            if frame is None:
+                region["ownershipReason"] = "segmentation-missing"
+                continue
+            probability, frame_width, frame_height = frame
+            seg_left, seg_right = getattr(detector, "segmentation_span", None) or (0, width)
+            if (frame_width, frame_height) != (seg_right - seg_left, height) or seg_right > width:
+                region["ownershipReason"] = "segmentation-size"
+                continue
+            if x + w <= seg_left or x >= seg_left + frame_width:
+                region["ownershipReason"] = "segmentation-outside"
+                continue
+            scale_x, scale_y = frame_width / probability.shape[1], height / probability.shape[0]
+            transform = np.float32([[scale_x / scale, 0, ((scale_x - 1) / 2 - (left - seg_left)) / scale],
+                                    [0, scale_y / scale, ((scale_y - 1) / 2 - top) / scale]])
+            probability = cv2.warpAffine(probability, transform,
+                                         ((right - left - 1) // scale + 1, (bottom - top - 1) // scale + 1),
+                                         flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            key = ownership_crop_key(crop, (geometry, ownership_crop_key(probability, ())))
+            if key in cache:
+                detector.ownership_cache_hits = getattr(detector, "ownership_cache_hits", 0) + 1
+                png = cache[key][1]
+                kind = cache[key][3]
+                region["ownershipReason"] = cache[key][4]
+                if png is not None:
+                    region["ownership"] = {"png": png, "scale": scale, "kind": kind}
+                    region["maskKind"] = kind
+                if cleaning_masks and len(cache[key])>2 and cache[key][2] is not None:
+                    region['_cleaningMask'] = {'png': cache[key][2], 'scale': scale}
+                    region['maskKind'] = 'seg'
+                if style_support and len(cache[key]) > 5 and cache[key][5] is not None:
+                    region['styleSupport'] = {'png': cache[key][5], 'scale': scale}
+                continue
+            if virtual_padding:
+                xs = np.clip(np.arange(left, right, scale), 0, width - 1)
+                ys = np.clip(np.arange(top, bottom, scale), 0, height - 1)
+                crop = image[ys[:, None], xs[None, :]]
+            else:
+                crop = crop[::scale, ::scale]
+            protected_plane = np.zeros(probability.shape, np.uint8)
+            for ox, oy, ow, oh in protected:
+                sy=slice(max(0, (oy - top) // scale),max(0, (oy + oh - top + scale - 1) // scale))
+                sx=slice(max(0, (ox - left) // scale),max(0, (ox + ow - left + scale - 1) // scale))
+                probability[sy,sx] = 0
+                protected_plane[sy,sx] = 1
+            if len(cache) >= 128 or sum(entry[0] for entry in cache.values()) + mask_pixels > FRAME_PIXELS:
+                cache.clear()
+            seg_png = None
+            support_png = None
+            if style_support:
+                mx, my = (x - left) // scale, (y - top) // scale
+                support = hysteresis(probability[my:my + mask_height, mx:mx + mask_width])
+                if support is not None and support.any():
+                    support[protected_plane[my:my + mask_height, mx:mx + mask_width] != 0] = 5
+                    encoded, png = cv2.imencode('.png', support)
+                    if encoded:
+                        support_png = base64.b64encode(png).decode('ascii')
+                        region['styleSupport'] = {'png': support_png, 'scale': scale}
+            if cleaning_masks:
+                from cleaning import segmentation_mask
+                mx, my = (x - left) // scale, (y - top) // scale
+                mx1, my1 = mx + mask_width, my + mask_height
+                seg = segmentation_mask(crop[my:my1,mx:mx1], probability[my:my1,mx:mx1],
+                                        protected_plane[my:my1,mx:mx1], scale)
+                if seg is not None:
+                    encoded, png = cv2.imencode('.png', seg)
+                    if encoded:
+                        seg_png = base64.b64encode(png).decode('ascii')
+                        region['_cleaningMask'] = {'png': seg_png, 'scale': scale}
+                        region['maskKind'] = 'seg'
+            layers = ownership_mask(crop, probability)
+            reason = 'ownership:layers' if layers is None else None
+            kind = 'glyph'
+            mx, my = (x - left) // scale, (y - top) // scale
+            mx1, my1 = mx + mask_width, my + mask_height
+            def bounded(layers):
+                mask = layers[my:my1, mx:mx1].copy()
+                x0, x1 = max(0, mx - 1), min(layers.shape[1], mx1 + 1)
+                y0, y1 = max(0, my - 1), min(layers.shape[0], my1 + 1)
+                if (mask.shape != (mask_height, mask_width) or not mask.any() or touches_edge(mask)
+                        or layers[y0:my, x0:x1].any() or layers[my1:y1, x0:x1].any()
+                        or layers[y0:y1, x0:mx].any() or layers[y0:y1, mx1:x1].any()):
+                    return None
+                return mask
+            mask = bounded(layers) if layers is not None else None
+            if layers is not None and mask is None:
+                reason = 'ownership:clipped'
+            if mask is None:
+                layers, ink_reason = ink_plane(crop, probability, eh / scale, protected_plane)
+                kind = 'ink'
+                if layers is not None:
+                    layers[protected_plane != 0] = 0
+                    mask = bounded(layers)
+                    if mask is None:
+                        ink_reason = 'ink:clipped'
+                reason = reason + (';' + ink_reason if ink_reason else ';ink:accepted')
+            png_text = None
+            if mask is not None:
+                for ox, oy, ow, oh in protected:
+                    mask[max(0, (oy-y) // scale):max(0, (oy+oh-y+scale-1) // scale),
+                         max(0, (ox-x) // scale):max(0, (ox+ow-x+scale-1) // scale)] = 5
+                encoded, png = cv2.imencode(".png", mask)
+                if encoded:
+                    png_text = base64.b64encode(png).decode("ascii")
+                    region["ownership"] = {"png": png_text, "scale": scale, "kind": kind}
+                    region["maskKind"] = "seg" if seg_png is not None else kind
+                else:
+                    reason = 'encoding-failed'
+            region['ownershipReason'] = reason
+            cache[key] = (mask_pixels, png_text, seg_png, kind, reason, support_png)
+        except Exception as error:
+            cache.pop(key, None)
+            region["ownershipReason"] = "exception:" + type(error).__name__
+            print(f"Ownership unavailable; keeping recognized text: {error}", file=sys.stderr, flush=True)
+        finally:
+            if ("ownership" in region or "styleSupport" in region) and rotation is not None:
+                region["rotationDeg"] = rotation
+    return used
+
+
+def attach_inpainting(image, regions, inpainter, cache, stop=None, mask_cache=None, protected=(), diagnostics=False):
     """Rebuilds the art under recognized lettering that sits over art and attaches it to the region as a PNG patch
     covering the box and a margin for the lettering's outline. Repeated pixels (a scrolled page) reuse earlier patches."""
     if inpainter is None:
         return
+    from cleaning import plan, AllocationLimit
+    def check():
+        if stop is not None and stop.is_set():
+            raise Cancelled()
     for region in regions:
+        check()
         if not str(region.get("text", "")).strip():
             continue
-        x, y, width, height = region["x"], region["y"], region["width"], region["height"]
-        margin = max(4, min(width, height) // 8)
-        box = (x - margin, y - margin, width + 2 * margin, height + 2 * margin)
-        if not over_art(image, *box):
+        box = patch_box(region)
+        if not (region['needsPatch'] if 'needsPatch' in region else over_art(image, *box)):
             continue
-        key = hashlib.sha1(np.ascontiguousarray(image[max(0, box[1]):box[1] + box[3], max(0, box[0]):box[0] + box[2]]).tobytes()
-                           + repr(box[2:]).encode()).hexdigest()
-        if key not in cache:
-            if len(cache) >= 512:
-                cache.clear()
-            patches = inpainter.patches(image, [box])
-            cache[key] = None if not patches else (patches[0][0] - box[0], patches[0][1] - box[1],
-                                                    base64.b64encode(cv2.imencode(".png", patches[0][2])[1]).decode("ascii"))
-        if cache[key] is not None:
-            dx, dy, png = cache[key]
-            region["inpaint"] = {"x": box[0] + dx, "y": box[1] + dy, "png": png}
+        try:
+            resolved = mask_cache.resolve(image, region, check) if mask_cache is not None else None
+            core = tuple(region[key] for key in ('x', 'y', 'width', 'height'))
+            own_text = ''.join(char for char in str(region.get('text', '')) if char.isalnum())
+            others = list(protected)
+            for other in regions:
+                if other is region:
+                    continue
+                other_box = tuple(other[key] for key in ('x', 'y', 'width', 'height'))
+                other_text = ''.join(char for char in str(other.get('text', '')) if char.isalnum())
+                if (region.get('passageId') is None and other.get('passageId') is None
+                        and len(other_text) >= 2 and other_text in own_text
+                        and core[2] * core[3] > other_box[2] * other_box[3]
+                        and overlap(core, other_box) >= other_box[2] * other_box[3] * .8):
+                    continue
+                others.append(other_box)
+            # The worker has neither clean ground truth nor a protected-art plane;
+            # segmentation alone cannot prove it is safer than the rectangle.
+            unverified_seg = resolved is not None and resolved[2] == 'seg'
+            if resolved is not None and resolved[2]=='glyph' and (region.get('titleSubstitution') or {}).get('source')=='glyph-components':
+                from cleaning import glyph_plan
+                from lettering import stroke_interval
+                labels,scale,_=resolved
+                bounds=region['letteringBounds']
+                if scale!=1:raise AllocationLimit('glyph-native-mask-required')
+                width=float(np.median(stroke_interval(labels==2,1))) if np.any(labels==2) else 0.
+                proposal=glyph_plan(image,bounds,labels,width,protected=others,check=check)
+            elif (region.get('titleSubstitution') or {}).get('source')=='glyph-components':
+                region['patchMissing']='not-produced'
+                continue
+            else:proposal = plan(image, box, protected=others, check=check)
+            if proposal is None:
+                continue
+            if unverified_seg:
+                proposal.fallback = 'seg-unverified'
+            key = proposal.key(image, check)
+            hit = key in cache
+            if key not in cache:
+                patches = [inpainter.clean_patch(image, proposal, check)]
+                check()
+                cached = None if not patches else (patches[0][0] - proposal.box[0], patches[0][1] - proposal.box[1],
+                                                   base64.b64encode(cv2.imencode(".png", patches[0][2])[1]).decode("ascii"))
+                # Keep the existing entry cap and additionally bound encoded patch memory.
+                if len(cache) >= 512 or sum(len(item[2]) for item in cache.values() if item is not None) + (0 if cached is None else len(cached[2])) > 67_108_864:
+                    cache.clear()
+                cache[key] = cached
+            if cache[key] is not None:
+                dx, dy, png = cache[key]
+                quality=None
+                if proposal.kind=='glyph':
+                    from lettering import erase_quality
+                    patch=cv2.imdecode(np.frombuffer(base64.b64decode(png),np.uint8),cv2.IMREAD_COLOR)
+                    quality=erase_quality(image,proposal,patch)
+                    if not quality['accepted']:
+                        region['patchMissing']='not-produced'
+                        region['cleaning']=proposal.diagnostics(image,diagnostics)
+                        region['cleaning']['quality']=quality
+                        continue
+                region["inpaint"] = {"x": proposal.box[0] + dx, "y": proposal.box[1] + dy, "png": png}
+                region['cleaning'] = proposal.diagnostics(image, diagnostics)
+                if quality is not None:region['cleaning']['quality']=quality
+                if diagnostics:
+                    region['cleaning']['cacheHit'] = hit
+                region['maskKind'] = proposal.kind
+        except Cancelled:
+            raise
+        except AllocationLimit as error:
+            region["patchMissing"] = "inference-failed"
+            if diagnostics:
+                region['cleaningFailure'] = str(error)
+        except Exception:
+            region["patchMissing"] = "inference-failed"
 
 
-def process_image(image, language, known, detector, get_recognizer, progress=False, emit=None, inpaint=None):
-    regions = detector.detect(image)
-    if language == "ja":
-        regions = split_chart_regions(image, regions)
-        regions = visual_regions(image, regions)
+class Inpainting:
+    def __init__(self, model_path, device, stop):
+        self.model_path, self.device, self.stop = Path(model_path), device, stop
+        self.model, self.failure, self.cache = None, None, {}
+
+    def finish(self, image, regions, enabled, mask_cache=None, protected=(), diagnostics=False):
+        for region in regions:
+            region.pop("inpaint", None)
+            region.pop("patchMissing", None)
+            region.pop('cleaning', None)
+            region.pop('cleaningFailure', None)
+        reason = "disabled"
+        if enabled:
+            if self.stop.is_set():
+                raise Cancelled()
+            reason = self.failure
+            if self.model is None and reason is None:
+                if not self.model_path.is_file():
+                    reason = "weights-missing"
+                else:
+                    try:
+                        from inpainter import Inpainter
+                        self.model = Inpainter(self.model_path, device=self.device)
+                    except Exception:
+                        self.failure = reason = "load-failed"
+            if self.model is not None:
+                try:
+                    attach_inpainting(image, regions, self.model, self.cache, self.stop,
+                                      mask_cache, protected, diagnostics)
+                finally:
+                    torch = sys.modules.get("torch")
+                    if torch is not None and torch.cuda.is_initialized():
+                        torch.cuda.empty_cache()
+        for region in regions:
+            if region["needsPatch"] and "inpaint" not in region:
+                region.setdefault("patchMissing", reason or "not-produced")
+
+    def unload(self):
+        torch = sys.modules.get("torch")
+        cuda = torch.cuda if torch is not None and torch.cuda.is_initialized() else None
+        before = cuda.memory_reserved() if cuda is not None else None
+        released = self.model is not None
+        self.model = self.failure = None
+        self.cache.clear()
+        gc.collect()
+        if cuda is not None:
+            cuda.empty_cache()
+        return {"modelReleased": released, "reservedBytesBefore": before,
+                "reservedBytesAfter": cuda.memory_reserved() if cuda is not None else None}
+
+
+def start_reader(stream, stop):
+    requests = queue.Queue()
+
+    def read():
+        try:
+            for line in stream:
+                if line.strip() in ('{"unload":true}', '{"cancel":true}'):
+                    stop.set()
+                requests.put(line)
+        finally:
+            requests.put(None)
+    threading.Thread(target=read, daemon=True).start()
+    return requests
+
+
+def serve(requests, emit, handle, inpainting):
+    while True:
+        line = requests.get()
+        if line is None:
+            return
+        if line.strip() == '{"unload":true}':
+            emit({"unloaded": inpainting.unload()})
+        elif line.strip() == '{"cancel":true}':
+            inpainting.stop.clear()
+            emit({"canceled": True})
+        else:
+            try:
+                reply = handle(line)
+            except Exception as error:
+                reply = {"error": str(error)}
+            emit(reply)
+
+
+def recover_lettering(image, known, hints, detector, get_recognizer, stop=None):
+    from lettering import recover, read_recovered, covers_source_span
+    from cleaning import MaskCache
+    regions,_ = reconcile_known_regions([],known,image.shape[1],image.shape[0],
+        verified_titles={id(item) for item in known or ()})
+    if not isinstance(hints,list) or not 1<=len(hints)<=16 or len(regions)!=len(hints):
+        raise ValueError('Invalid lettering recovery batch.')
+    if not hasattr(detector,'cleaning_cache'):detector.cleaning_cache=MaskCache()
+    def check():
+        if stop is not None and stop.is_set():raise Cancelled()
+    for region,hint in zip(regions,hints):
+        check()
+        if (not isinstance(hint,dict) or hint.get('role') not in ('Title','Heading','Display','Banner')
+            or not isinstance(hint.get('height'),(int,float)) or not 1<=hint['height']<=20000
+            or not isinstance(hint.get('colour'),list) or len(hint['colour'])!=3
+            or any(type(c) is not int or not 0<=c<=255 for c in hint['colour'])
+            or hint.get('stroke') is not None and (not isinstance(hint['stroke'],list) or len(hint['stroke'])!=2
+                or any(type(v) not in (int,float) or not np.isfinite(v) or not 0<v<1 for v in hint['stroke']))):
+            raise ValueError('Invalid lettering recovery evidence.')
+        extents=protected_regions([hint.get('extent')],image.shape[1],image.shape[0])
+        box=[region[k] for k in ('x','y','width','height')]
+        recovered=recover(image,box,extents[0],hint['height'],hint['colour'],hint['stroke'],check)
+        reading=read_recovered(recovered,get_recognizer(),prepare_recognition_images,title_read_distance,
+                              title_letters,title_edit_distance) if recovered is not None and covers_source_span(recovered,box) else None
+        if reading is None:
+            region['titleUnreadable']=True
+            continue
+        text,score=reading;old=region['text']
+        region.update(zip(('x','y','width','height'),map(int,recovered['bounds'])))
+        region.update(text=text,titleSubstitution=dict(source='glyph-components',score=score,beamScore=score,**{'from':old,'to':text}),
+                      recognitionScore=score,titleUnreadable=False,vertical=recovered['vertical'])
+        classify_patch_need(image,[region]);region['needsPatch']=True
+        region['patchMissing']='disabled'
+        x,y,w,h=region['letteringBounds'];cx,cy,cw,ch=recovered['bounds']
+        labels=np.zeros((h,w),np.uint8)
+        owned=recovered['labels'].copy();owned[owned==3]=1
+        labels[cy-y:cy-y+ch,cx-x:cx-x+cw]=owned
+        png=base64.b64encode(cv2.imencode('.png',labels)[1]).decode('ascii')
+        reference=detector.cleaning_cache.remember(image,region,dict(png=png,scale=1),kind='glyph')
+        if reference is None:
+            region['titleUnreadable']=True
+            continue
+        region['cleaningMaskRef']=reference
+        region['sourceEvidenceBounds']=region['letteringBounds']
+        pad=max(6,int(np.ceil(h*.15)));scale=1
+        while ((w+2*pad+scale-1)//scale)*((h+2*pad+scale-1)//scale)>262144:scale+=1
+        sampled=labels[::scale,::scale]
+        region['ownership']=dict(png=base64.b64encode(cv2.imencode('.png',sampled)[1]).decode('ascii'),scale=scale,kind='glyph')
+        region['ownershipReason']=None
+        region['accentLines']=[dict(text=text,bounds=[0,0,cw,ch],vertical=recovered['vertical'])]
+    failed={r.get('passageId') for r in regions if r.get('titleUnreadable') and r.get('passageId')}
+    for region in regions:
+        if region.get('passageId') in failed:region['titleUnreadable']=True
+    return dict(regions=regions,reused=0)
+
+
+def process_image(image, language, known, detector, get_recognizer, progress=False, emit=None, finish=None, stop=None,
+                  inpaint_only=False, ownership=False, cleaning_masks=False, reading_scope=None, chrome_bands=None,
+                  title_candidates=None, lettering=None):
+    if type(inpaint_only) is not bool:
+        raise ValueError("Inpaint-only must be a boolean.")
+    if type(ownership) is not bool:
+        raise ValueError("Ownership must be a boolean.")
+    if type(cleaning_masks) is not bool:
+        raise ValueError('Cleaning masks must be a boolean.')
+    if lettering is not None:
+        return recover_lettering(image,known,lettering,detector,get_recognizer,stop)
+    if title_candidates is None:
+        title_candidates = []
+    if (not isinstance(title_candidates, list) or len(title_candidates) > 8
+            or any(not isinstance(text, str) or not 2 <= len(text) <= 24 for text in title_candidates)):
+        raise ValueError('Invalid title candidates.')
+    detector.ownership_cache_hits = 0
+    if not hasattr(detector, 'verified_title_cache'):
+        detector.verified_title_cache = {}
+    title_cache = detector.verified_title_cache
+    # The whole-frame digest also invalidates page candidate evidence when neighbouring text changes.
+    title_context = (hashlib.sha256(str(image.shape).encode() + image.tobytes()).digest(),
+                     tuple(sorted(set(title_candidates))))
+    ownership_seconds = 0
+    ownership_used = 0
+
+    def attach(candidates):
+        nonlocal ownership_seconds, ownership_used
+        started = time.perf_counter()
+        ownership_used = attach_ownership(image, regions, candidates, detector, ownership_used, stop, cleaning_masks,
+                                          style_support=ownership)
+        if cleaning_masks:
+            from cleaning import MaskCache
+            if not hasattr(detector, 'cleaning_cache'):
+                detector.cleaning_cache = MaskCache()
+            for region in candidates:
+                if '_cleaningMask' in region:
+                    reference = detector.cleaning_cache.remember(image, region, region['_cleaningMask'], kind='seg')
+                    if reference is not None:
+                        region['cleaningMaskRef'] = reference
+                region.pop('_cleaningMask', None)
+                if not ownership:
+                    region.pop('ownership', None)
+        ownership_seconds += time.perf_counter() - started
+
+    def complete():
+        if finish is not None:
+            finish(image, regions)
+        if ownership:
+            shared = getattr(detector, "ownership_detection_seconds", 0) if not inpaint_only else 0
+            print(f"Ownership timing: {(ownership_seconds + shared) * 1000:.1f} ms "
+                  f"(shared detection {shared * 1000:.1f} ms, {len(regions)} regions, "
+                  f"{detector.ownership_cache_hits} cache hits)", file=sys.stderr, flush=True)
+        return {"regions": regions, "reused": reused}
+
+    regions = []
+    if not inpaint_only:
+        options = {'reading_scope': reading_scope} if reading_scope is not None else {}
+        if reading_scope is None and chrome_bands is not None:
+            options['chrome_bands'] = chrome_bands
+        if ownership or cleaning_masks:
+            options['ownership'] = True
+        regions = detector.detect(image, **options)
+        if language == "ja":
+            if ownership:
+                from lettering import sibling_boxes
+                regions += sibling_boxes(image,regions)
+            regions = split_chart_regions(image, regions)
+            regions = visual_regions(image, regions)
+        strip_scope = getattr(detector, 'strip_scope', reading_scope)
+        validated_known, _ = reconcile_known_regions([], known, image.shape[1], image.shape[0]) if known else ((), 0)
+        regions = keep_strip_regions(regions, strip_scope, validated_known,
+                                     chrome_bands if reading_scope is None else None, image.shape[0])
+        regions = annotate_source_evidence(image, regions)
     height, width = image.shape[:2]
-    regions = annotate_source_evidence(image, regions)
-    regions, reused = reconcile_known_regions(regions, known, width, height)
+    strip_scope = None if inpaint_only else getattr(detector, 'strip_scope', reading_scope)
+    # Inpaint-only requests erase already-read text; OCR cache admission must not drop them.
+    verified_titles = {id(item) for item in known or ()} if inpaint_only else set()
+    if language == 'ja' and not inpaint_only:
+        cached = [deepcopy(value) for key, value in title_cache.items() if key[:2] == title_context]
+        if cached:
+            boxes = {tuple(item[key] for key in ('x', 'y', 'width', 'height')) for item in cached}
+            known = [item for item in known or ()
+                     if tuple(item[key] for key in ('x', 'y', 'width', 'height')) not in boxes] + cached
+            verified_titles = {id(item) for item in cached}
+    regions, reused = reconcile_known_regions(regions, known, width, height, strip_scope,
+                                               chrome_bands if not inpaint_only and reading_scope is None else None,
+                                               verified_titles)
     validate_passages(regions)
-    if progress:
+    classify_patch_need(image, regions)
+    if ownership or cleaning_masks:
+        attach([region for region in regions if "text" in region])
+    if progress and not inpaint_only:
         detected = [{**region, "vertical": region.get(
             "vertical", bool(region["height"] > region["width"] * 0.8),
         )} for region in regions]
         emit({"detected": detected})
-    if language == "ja" and regions:
+        for region in regions:
+            region.pop("ownership", None)
+    if language == "ja" and regions and not inpaint_only:
         pending = [(index, region) for index, region in enumerate(regions) if "text" not in region]
         if not pending:
-            if inpaint:
-                inpaint(image, regions)
-            return {"regions": regions, "reused": reused}
+            return complete()
         recognizer = get_recognizer()
-        crops = [recognition_images(image, region) for _, region in pending]
+        verify_titles = hasattr(recognizer, 'score_candidates') and len(regions) <= 128
+        heights = [min(region['width'], region['height']) for region in regions]
+        median_height = float(np.median(heights)) if heights else 0
+        held = []
         batch_size = 8 if progress else 32  # At most two crops per region; recognizer accepts 64.
-        for offset in range(0, len(crops), batch_size):
+        for offset in range(0, len(pending), batch_size):
+            if stop is not None and stop.is_set():
+                raise Cancelled()
             batch = pending[offset:offset + batch_size]
-            groups = crops[offset:offset + batch_size]
+            # Later crops cannot help this batch; keep its pixels and ordering unchanged while starting it sooner.
+            line_parts = [recognition_parts(image, region) for _, region in batch]
+            groups = [prepare_recognition_images([crop for crop, _ in group]) for group in line_parts]
             texts = recognizer.recognize([crop for group in groups for crop in group])
             if len(texts) != sum(map(len, groups)) or any(not isinstance(text, str) for text in texts):
                 raise ValueError("Local manga recognizer returned invalid text.")
             recognized = []
             cursor = 0
-            for (index, region), group in zip(batch, groups):
+            for ((index, region), group, boxes) in zip(batch, groups, line_parts):
                 parts = texts[cursor:cursor + len(group)]
                 cursor += len(group)
                 text = "".join(parts) if all(part.strip() for part in parts) else ""
                 if text.strip():
                     region["text"] = text
-                    recognized.append({"index": index, "text": text})
+                    vertical = region.get('vertical', False)
+                    lines = []
+                    for part, (_, box) in zip(parts, boxes):
+                        if box is None:
+                            break
+                        x, y, w, h = box
+                        if (vertical and h < 2*w) or (not vertical and w < 2*h):
+                            break
+                        lines.append({'text': part, 'bounds': [x-region['x'], y-region['y'], w, h], 'vertical': vertical})
+                    if len(lines) == len(parts):
+                        region['accentLines'] = lines
+                    elif ownership:
+                        aligned=colour_accent_lines(image,region,recognizer)
+                        if aligned is not None:region['accentLines']=aligned
+                    if ownership or cleaning_masks:
+                        attach([region])
+                    item = {"index": index, "text": text}
+                    if 'accentLines' in region:
+                        item['accentLines'] = region['accentLines']
+                    if region.get("ownershipReason") is not None:
+                        item["ownershipReason"] = region["ownershipReason"]
+                    if 'cleaningMaskRef' in region:
+                        item['cleaningMaskRef'] = region['cleaningMaskRef']
+                    if 'styleSupport' in region:
+                        item['styleSupport'] = region['styleSupport']
+                        item['letteringBounds'] = region['letteringBounds']
+                    if "ownership" in region:
+                        item.update(ownership=region["ownership"], letteringBounds=region["letteringBounds"])
+                    if "ownership" in region or "styleSupport" in region:
+                        item["vertical"] = region.get("vertical", bool(region["height"] > region["width"] * .8))
+                        if "rotationDeg" in region:
+                            item["rotationDeg"] = region["rotationDeg"]
+                    if (verify_titles and len(group) == 1 and 4 <= len(title_letters(text)) <= 24
+                            and min(region['width'], region['height']) >= 1.5 * median_height
+                            and not region.get('passageId')
+                            and region.get('membershipEvidence') == 'IndependentDetection'
+                            and region.get('containerCompleteness') != 'Complete'):
+                        held.append((index, region, group, item))
+                    else:
+                        recognized.append(item)
+                    if progress:
+                        region.pop("ownership", None)
             if progress and recognized:
                 emit({"recognized": recognized})
-    if inpaint:
-        inpaint(image, regions)
-    return {"regions": regions, "reused": reused}
+        if held:
+            candidates = page_candidate_texts(image, regions, recognizer)
+            for index, region, group, item in held:
+                if stop is not None and stop.is_set():
+                    raise Cancelled()
+                substitution, score = verify_page_title(image, index, regions, candidates, group, recognizer,
+                                                        title_candidates)
+                if substitution is not None:
+                    region['text'] = item['text'] = substitution['to']
+                    region['titleSubstitution'] = item['titleSubstitution'] = substitution
+                    lines = region.get('accentLines')
+                    if lines is not None and len(lines) == 1:
+                        lines[0]['text'] = substitution['to']
+                    else:
+                        region.pop('accentLines', None)
+                        item.pop('accentLines', None)
+                        lines = title_accent_lines(image, region, substitution['to'], recognizer)
+                        if lines is not None:
+                            region['accentLines'] = item['accentLines'] = lines
+                if score is not None:
+                    region['recognitionScore'] = item['recognitionScore'] = score
+                if substitution is not None:
+                    x, y, w, h = (region[key] for key in ('x', 'y', 'width', 'height'))
+                    crop_hash = hashlib.sha256(image[y:y+h, x:x+w].tobytes()).digest()
+                    candidate_set = tuple(sorted({text for values in candidates.values() for text in values}
+                                                 | set(title_candidates)))
+                    key = (*title_context, (x, y, w, h), crop_hash, candidate_set)
+                    # Same bounded lifetime as the existing ownership cache; retain no source pixels.
+                    if len(title_cache) >= 128:
+                        title_cache.pop(next(iter(title_cache)))
+                    title_cache[key] = deepcopy({key: value for key, value in region.items()
+                        if key in ('x', 'y', 'width', 'height', 'text', 'titleSubstitution', 'recognitionScore',
+                                   'accentLines', 'stripOnly')})
+                if progress:
+                    emit({'recognized': [item]})
+    return complete()
 
 
 def main():
@@ -1788,21 +3015,9 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8")
     detector = Detector(args.model)
     recognizer = None
-    inpainter = None
-    inpainted = {}
-
-    def inpaint(image, regions):
-        nonlocal inpainter
-        if inpainter is None:
-            from inpainter import MODEL_FILE, Inpainter
-            path = args.inpainter_model or Path(args.model).resolve().parent.parent / "inpainting" / MODEL_FILE
-            if not path.is_file():
-                return
-            inpainter = Inpainter(path, device=os.environ.get("LOCAL_OCR_DEVICE", "auto"))
-        attach_inpainting(image, regions, inpainter, inpainted)
-        if inpainter.device == "cuda":
-            # LaMa's cached working blocks (~0.7 GB at 512) would otherwise stay reserved beside the translator until the next page.
-            inpainter.torch.cuda.empty_cache()
+    stop = threading.Event()
+    path = args.inpainter_model or Path(args.model).resolve().parent.parent / "inpainting" / "lama_large_512px.ckpt"
+    inpainting = Inpainting(path, os.environ.get("LOCAL_OCR_DEVICE", "auto"), stop)
 
     def get_recognizer():
         nonlocal recognizer
@@ -1824,7 +3039,8 @@ def main():
         print(json.dumps(process_image(image, args.language, None, detector, get_recognizer), ensure_ascii=False))
         return
     sys.stdin.reconfigure(encoding="utf-8")
-    for line in sys.stdin:
+
+    def handle(line):
         try:
             if len(line) > 150_000_000:
                 raise ValueError("Encoded frame exceeds 150 MB.")
@@ -1836,15 +3052,34 @@ def main():
             if language not in ("", "ja", "ko", "en", "th"):
                 raise ValueError("Unsupported comic language.")
             progress = request_progress(request)
+            inpaint, inpaint_only = request_inpainting(request)
+            protection = protected_regions(request.get('protectedRegions'), image.shape[1], image.shape[0])
+            scope = request.get('readingScope')
+            if scope is not None:
+                scope = protected_regions(scope, image.shape[1], image.shape[0])
+            bands = request.get('chromeBands')
+            if bands is not None and (not isinstance(bands, list) or len(bands) != 2
+                    or any(type(value) is not int for value in bands)
+                    or not 0 <= bands[0] < bands[1] <= image.shape[0]):
+                raise ValueError('Invalid fixed chrome bands.')
+            diagnostics = request.get('cleaningDiagnostics', False)
+            if type(diagnostics) is not bool:
+                raise ValueError('Cleaning diagnostics must be a boolean.')
+            def finish(page, items):
+                inpainting.finish(page, items, inpaint, getattr(detector, 'cleaning_cache', None), protection, diagnostics)
             reply = process_image(image, language, request.get("known"), detector, get_recognizer,
-                                  progress, emit, inpaint if request.get("inpaint") is True else None)
+                                  progress, emit, finish, stop, inpaint_only,
+                                  request.get("ownership", False), request.get('cleaningMasks', False), scope, bands,
+                                  request.get('titleCandidates'),request.get('lettering'))
             if request.get("warm") is True and language == "ja":
                 # Session start: load the recognizer and run it once so the first page skips model and kernel setup.
                 from PIL import Image
                 get_recognizer().recognize([Image.new("RGB", (64, 64), "white")])
         except Exception as error:
             reply = {"error": str(error)}
-        print(json.dumps(reply), flush=True)
+        return reply
+
+    serve(start_reader(sys.stdin, stop), emit, handle, inpainting)
 
 
 if __name__ == "__main__":

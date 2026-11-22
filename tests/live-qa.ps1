@@ -3,7 +3,7 @@
 # -Window attaches to an already open source application (for example a browser) instead of the local viewer.
 # -AppRoot runs another checkout's build (for example a baseline) under the same driver; metrics.csv samples resources each second.
 param([string]$Pages, [Parameter(Mandatory)][string]$Out, [string]$Window, [string]$AppRoot, [string]$Evidence,
-      [string]$Steps = "wait:25,pgdn,wait:12,pgup,wait:12,right,wait:25", [int]$Stationary = 0)
+      [string]$Steps = "wait:25,pgdn,wait:12,pgup,wait:12,right,wait:25", [int]$Stationary = 0, [string]$Mode)
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
 Add-Type @"
@@ -41,6 +41,9 @@ if (Test-Path $settings) { Copy-Item $settings $backup -Force }
 $env:DOTNET_ROOT = Join-Path $root ".tools\dotnet"
 $A = [System.Windows.Automation.AutomationElement]
 $Tree = [System.Windows.Automation.TreeScope]
+# A system "Application Error" box steals focus and covers the page, so the read would be contaminated.
+$errorBox = $A::RootElement.FindAll($Tree::Children, [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { "$($_.Current.Name)" -like "*Application Error*" } | Select-Object -First 1
+if ($errorBox) { throw "Close the '$($errorBox.Current.Name)' window before a live read; it would cover the page and take focus." }
 
 function Find-Window([string]$prefix, [int]$processId, [int]$seconds = 60) {
     $deadline = (Get-Date).AddSeconds($seconds)
@@ -132,13 +135,19 @@ try {
         }
     }
     $app = Find-Window "Translumo Local" $appProcess.Id
-    Select-Item (Combo $app "Capture") { param($n) $n -eq "Window" }
+    # The window can appear before its controls are in the UIA tree; wait up to 30 s for them.
+    $capture = $null; $deadline = (Get-Date).AddSeconds(30)
+    while (-not $capture) {
+        try { $capture = Combo $app "Capture" } catch { if ((Get-Date) -gt $deadline) { throw }; Start-Sleep -Milliseconds 500 }
+    }
+    Select-Item $capture { param($n) $n -eq "Window" }
     Start-Sleep -Milliseconds 500
     (Named $app "Refresh").GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
     Start-Sleep -Milliseconds 500
     $isSource = { param($n) $n -eq $viewerTitle -or (-not $Window -and $n -like "*Local manga source viewer*") }
     Select-Item (Window-Combo $app $isSource) $isSource
     Select-Item (Combo $app "Subtitle style") { param($n) $n -like "*overwrite*" }
+    if ($Mode) { Select-Item (Combo $app "Reading mode") { param($n) $n -eq $Mode } }
     New-Item -ItemType File -Force (Join-Path $evidence "request"), (Join-Path $evidence "trace-request") | Out-Null
     (Named $app "Start translation").GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
     Note "started"
@@ -171,17 +180,23 @@ try {
             [LiveQaNative]::GetWindowRect($viewerHandle, [ref]$rect) | Out-Null
             [LiveQaNative]::SetCursorPos([int](($rect.Left + $rect.Right) / 2), [int](($rect.Top + $rect.Bottom) / 2)) | Out-Null
             $misses = 0
-            # A 'restored' export re-shows the previous captions after navigation; only a 'complete' one means translated.
-            function Complete { @(Get-ChildItem $evidence -Filter *.json | Where-Object { (Get-Content $_.FullName -Raw) -match '"phase": "complete"' }).Count }
+            # A restored layer is intermediate; complete and verified-partial are final render outcomes.
+            function Complete { @(Get-ChildItem $evidence -Filter *.json | Where-Object { (Get-Content $_.FullName -Raw) -match '"phase"\s*:\s*"(?:complete|verified-partial)"' }).Count }
             for ($screen = 0; $screen -lt [int]$parts[1]; $screen++) {
                 $before = (Complete)
                 New-Item -ItemType File -Force (Join-Path $evidence "request") | Out-Null
-                $until = (Get-Date).AddSeconds(40)
-                while ((Get-Date) -lt $until -and (Complete) -eq $before) { Start-Sleep -Milliseconds 100 }
+                $until = (Get-Date).AddSeconds($(if ($screen -eq 0) { 75 } else { 40 }))
+                # A 'restored' export consumes the request; ask again so the rescan's complete view is kept too.
+                while ((Get-Date) -lt $until -and (Complete) -eq $before) {
+                    # The app may be deleting the request at this moment; retry on the next poll.
+                    try { if (-not (Test-Path (Join-Path $evidence "request"))) { New-Item -ItemType File -Force (Join-Path $evidence "request") | Out-Null } } catch { }
+                    Start-Sleep -Milliseconds 100
+                }
                 if ((Complete) -eq $before) {
                     Note "flow: screen $screen never completed"; if (++$misses -ge 2) { break }
                 } else { $misses = 0; Note "flow: screen $screen complete" }
                 Start-Sleep -Seconds 1
+                if ($screen + 1 -ge [int]$parts[1]) { break }
                 Note "flow: scroll $screen utc $((Get-Date).ToUniversalTime().ToString('o'))"
                 # A paged viewer turns with a key (flow:<screens>:left); a scrolling one takes wheel notches.
                 if ($parts[2] -match '^\d+$') {

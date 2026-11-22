@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Windows;
 using System.Windows.Media;
 
@@ -28,8 +30,14 @@ public sealed record CaptionStyleProfile(
     CaptionStyleOptions? Choices = null,
     bool SourceForegroundQualified = false,
     (Color Top, Color Bottom)? Gradient = null,
-    double EffectRatio = 0)
+    double EffectRatio = 0,
+    bool AutoStyling = false)
 {
+    [JsonInclude] internal FaceMatch? Match { get; init; }
+    [JsonInclude] internal CaptionPaint? Paint { get; init; }
+    [JsonInclude] internal DisplayFit? DisplayFit { get; init; }
+    [JsonInclude] internal bool RecoveredLettering { get; init; }
+    [JsonInclude] internal TitlePlate? Plate { get; init; }
     public bool ForegroundExplicit => Choices is null || CaptionStyles.TryParseColor(Choices.Foreground, out _);
     public bool WeightExplicit => Choices is null || Choices.Weight is not null;
     public bool EffectExplicit => Choices is null || Choices.Effect is not null;
@@ -56,7 +64,7 @@ public static class CaptionStyles
                 Colors.Black, CaptionEffect.Outline, Colors.White)
         };
         string requested = string.IsNullOrWhiteSpace(options.Typeface) ? preset.Typeface : options.Typeface.Trim();
-        string typeface = installed.FirstOrDefault(name => name.Equals(requested, StringComparison.OrdinalIgnoreCase))
+        string typeface = ThaiFonts.IsBundled(requested) ? requested : installed.FirstOrDefault(name => name.Equals(requested, StringComparison.OrdinalIgnoreCase))
             ?? installed.FirstOrDefault(name => name.Equals("Leelawadee UI", StringComparison.OrdinalIgnoreCase))
             ?? installed.FirstOrDefault(name => name.Equals("Tahoma", StringComparison.OrdinalIgnoreCase))
             ?? installed.FirstOrDefault(name => name.Equals("Microsoft Sans Serif", StringComparison.OrdinalIgnoreCase))
@@ -95,17 +103,25 @@ public static class CaptionStyles
 
     internal static CaptionStyleProfile FromSource(CaptionStyleProfile selected, SourceStyleEvidence? evidence)
     {
-        if (selected.Role != CaptionRole.Auto || evidence is null) return selected;
+        if (!selected.AutoStyling || evidence is null) return selected;
         var gradient = !selected.ForegroundExplicit ? evidence.ForegroundGradient : null;
-        var foreground = !selected.ForegroundExplicit && evidence.Foreground is { } ink ? ink
+        var measuredPaint = !selected.ForegroundExplicit && (evidence.Role is LetteringRole.Title or LetteringRole.Banner or LetteringRole.Heading or LetteringRole.Credit
+            || evidence is { WeightSource: "patch-body", Outlines.Length: 0 })
+            ? evidence.Fill : null;
+        var foreground = evidence.RoleCue != "display-band" && measuredPaint is { Stops.Length: > 0 } ? measuredPaint.Stops[measuredPaint.Stops.Length / 2]
+            : !selected.ForegroundExplicit && evidence.Foreground is { } ink ? ink
             : gradient is { } pair ? Color.FromRgb((byte)((pair.Top.R + pair.Bottom.R) / 2), (byte)((pair.Top.G + pair.Bottom.G) / 2),
                 (byte)((pair.Top.B + pair.Bottom.B) / 2)) : selected.Foreground;
-        var effect = !selected.EffectExplicit && evidence.Outline is not null ? CaptionEffect.Outline : selected.Effect;
+        var effect = !selected.EffectExplicit && measuredPaint is not null
+            && (evidence.Outlines is { Length: 0 } || evidence.Outlines is null && evidence.Outline is null)
+            ? CaptionEffect.None
+            : !selected.EffectExplicit && evidence.Outline is not null ? CaptionEffect.Outline : selected.Effect;
         bool outlined = !selected.EffectExplicit && evidence.Outline is not null;
-        return selected with { Foreground = foreground, Effect = effect, Gradient = gradient,
-            SourceForegroundQualified = !selected.ForegroundExplicit && (evidence.Foreground is not null || gradient is not null),
+        var resolved = selected with { Foreground = foreground, Effect = effect, Gradient = gradient,
+            SourceForegroundQualified = !selected.ForegroundExplicit && (evidence.Foreground is not null || gradient is not null || measuredPaint is not null),
             EffectRatio = outlined ? evidence.OutlineRatio ?? 0 : 0,
             EffectColor = outlined ? evidence.Outline!.Value : Contrast(foreground) };
+        return resolved with { Paint = CaptionPaint.FromSource(resolved, evidence) };
     }
 
     // Hierarchy needs a measured body: fewer than three scale samples, or a sample without reliable scale, stays Body.
@@ -129,42 +145,97 @@ public static class CaptionStyles
         return result;
     }
 
-    // Auto roles only; explicit family and weight always win. Aside keeps the readable body face (size floor is the placer's).
+    // Explicit family and weight always win. Aside keeps the readable body face (size floor is the placer's).
     internal static CaptionStyleProfile ForHierarchy(CaptionStyleProfile style, CaptionHierarchy hierarchy, SourceStyleEvidence? evidence,
-        IEnumerable<string> installed, string? targetText = null)
+        IEnumerable<string> installed, string? targetText = null, bool matchFaces = false, double scale = 1, Rect? fallbackBounds = null)
     {
-        if (style.Role != CaptionRole.Auto) return style;
-        var category = evidence?.FontCategory ?? (hierarchy == CaptionHierarchy.Shout ? ThaiTypefaceCategory.Heavy : ThaiTypefaceCategory.Regular);
-        if (category == ThaiTypefaceCategory.Regular && style.TypefaceExplicit) return style;
+        if (!style.AutoStyling) return style;
+        bool rich = evidence?.Role is LetteringRole.Title or LetteringRole.Banner or LetteringRole.Heading or LetteringRole.Credit
+            || ThaiFaceMatcher.MeasuredEmphasis(evidence);
+        var matched = matchFaces && rich ? ThaiFaceMatcher.Match(style, evidence, targetText, scale, fallbackBounds) : null;
+        var category = (rich ? evidence?.FontCategory : null)
+            ?? (hierarchy == CaptionHierarchy.Shout ? ThaiTypefaceCategory.Heavy : ThaiTypefaceCategory.Regular);
+        if (matched is not null && rich) return matched;
+        if (category == ThaiTypefaceCategory.Regular && style.TypefaceExplicit)
+            return matched?.Match?.AbstainReason == "explicit-family" ? matched : style;
         var (family, weight, _) = ThaiTypefaces.Pick(category, installed, targetText);
-        return style with
+        var resolved = (matched ?? style) with
         {
             Typeface = style.TypefaceExplicit ? style.Typeface : family,
-            Weight = style.WeightExplicit ? style.Weight : weight
+            Weight = style.WeightExplicit || category == ThaiTypefaceCategory.Regular ? style.Weight : weight
         };
+        return resolved.Match is { } match ? resolved with { Match = match with {
+            Family = resolved.Typeface, Weight = resolved.Weight.ToOpenTypeWeight(),
+            FileSha256 = ThaiFonts.Faces.FirstOrDefault(face => face.Family == resolved.Typeface
+                && face.Weight == resolved.Weight.ToOpenTypeWeight())?.Sha256,
+            Distance = null, Fit = "hierarchy" } } : resolved;
     }
 
     // Each passage keeps one readable treatment: differing per-block source treatment is emphasis this path cannot place
     // phrase-by-phrase, so the passage falls back to the shared style and reports it.
     internal static CaptionStyleProfile[] ForPassages(CaptionStyleProfile selected, IReadOnlyList<SourceStyleEvidence?> evidence,
-        IReadOnlyList<string?> passages, IReadOnlyList<string?> targets, IReadOnlyCollection<string> installed, out string[] notes)
+        IReadOnlyList<string?> passages, IReadOnlyList<string?> targets, IReadOnlyCollection<string> installed, out string[] notes,
+        IReadOnlyList<CaptionStyleProfile?>? retained = null, bool matchFaces = false, double scale = 1,
+        IReadOnlyList<Rect>? fallbackBounds = null, IReadOnlyList<CaptionHierarchy>? hierarchies = null)
     {
-        var hierarchies = Hierarchies(evidence);
+        hierarchies ??= Hierarchies(evidence);
         var styles = new CaptionStyleProfile[evidence.Count];
         notes = new string[evidence.Count];
+        var bodyWeights = evidence.Where(value => value?.Role == LetteringRole.Body && value.WeightSource != "patch-body")
+            .Select(value => value?.StrokeEm is { } stroke ? ThaiFonts.ClassifyWeight(stroke) : value?.WeightClass)
+            .Where(value => value.HasValue).Select(value => value switch {
+                WeightClass.Thin => 100, WeightClass.Light => 300, WeightClass.Bold => 700, WeightClass.Black => 900, _ => 400 }).Order().ToArray();
+        var displayBase = !selected.WeightExplicit && bodyWeights.Length >= 3
+            ? selected with { Weight = FontWeight.FromOpenTypeWeight(bodyWeights[bodyWeights.Length / 2]) } : selected;
         for (int i = 0; i < styles.Length; i++)
         {
-            styles[i] = ForHierarchy(FromSource(selected, evidence[i]), hierarchies[i], evidence[i], installed, targets[i]);
+            var basis = evidence[i]?.Role is LetteringRole.Title or LetteringRole.Banner or LetteringRole.Heading or LetteringRole.Credit ? displayBase : selected;
+            styles[i] = retained?[i] ?? ForHierarchy(FromSource(basis, evidence[i]), hierarchies[i], evidence[i], installed, targets[i], matchFaces, scale, fallbackBounds?[i]);
             notes[i] = hierarchies[i] == CaptionHierarchy.Body ? "body" : "hierarchy:" + hierarchies[i].ToString().ToLowerInvariant();
         }
         foreach (var group in Enumerable.Range(0, styles.Length).Where(i => passages[i] is not null).GroupBy(i => passages[i]))
         {
             var members = group.ToArray();
-            if (members.Length < 2 || members.All(i => styles[i] == styles[members[0]])) continue;
-            foreach (int i in members) { styles[i] = selected; notes[i] = "body;emphasis-unreproduced"; }
+            if (members.Length > 1 && group.Key!.StartsWith("lettering:", StringComparison.Ordinal)
+                && members.All(i => evidence[i]?.GlyphOwnership == true))
+            {
+                double? Median(Func<SourceStyleEvidence, double?> value)
+                {
+                    var samples = members.Select(i => value(evidence[i]!)).Where(v => v is not null).Select(v => v!.Value).Order().ToArray();
+                    return samples.Length == members.Length ? samples[samples.Length / 2] : null;
+                }
+                var shared = evidence[members[0]]! with { StrokeEm = Median(e => e.StrokeEm), Weight = Median(e => e.Weight),
+                    Contrast = Median(e => e.Contrast), SlantDeg = Median(e => e.SlantDeg), Irregularity = Median(e => e.Irregularity) };
+                var vector = FaceVector.FromEvidence(shared with { FaceVector = null });
+                shared = shared with { FaceVector = vector with { Brush = Median(e => e.FaceVector?.Brush),
+                    Rounded = Median(e => e.FaceVector?.Rounded), Pointed = Median(e => e.FaceVector?.Pointed),
+                    Square = Median(e => e.FaceVector?.Square) } };
+                var style = ForHierarchy(FromSource(displayBase, shared), hierarchies[members[0]], shared, installed,
+                    targets[members[0]], matchFaces, scale, fallbackBounds?[members[0]]);
+                foreach (int i in members) { styles[i] = style; notes[i] = "lettering-group"; }
+                continue;
+            }
+            if (members.Length < 2 || members.All(i => Agree(styles[i], styles[members[0]]))) continue;
+            foreach (int i in members)
+            {
+                var match = styles[i].Match;
+                styles[i] = selected with { Match = match is null ? null : match with {
+                    Family = selected.Typeface, Weight = selected.Weight.ToOpenTypeWeight(),
+                    FileSha256 = ThaiFonts.Faces.FirstOrDefault(face => face.Family == selected.Typeface
+                        && face.Weight == selected.Weight.ToOpenTypeWeight())?.Sha256,
+                    Distance = null, AbstainReason = "passage-style-disagreement", Fit = "uniform-fallback" } };
+                notes[i] = "body;emphasis-unreproduced";
+            }
         }
         return styles;
     }
+
+    private static bool Agree(CaptionStyleProfile a, CaptionStyleProfile b)
+        => a.Typeface == b.Typeface && a.Weight == b.Weight && a.Effect == b.Effect
+            && SourceStyleMeasurements.DeltaE(a.Foreground, b.Foreground) < 6
+            && SourceStyleMeasurements.DeltaE(a.EffectColor, b.EffectColor) < 6
+            && Math.Abs(a.EffectRatio - b.EffectRatio) <= Math.Max(a.EffectRatio, b.EffectRatio) * .2
+            && a.Gradient == b.Gradient && CaptionPaint.Agree(a.Paint, b.Paint);
 
     internal static CaptionStyleProfile OnBackground(CaptionStyleProfile selected, Color? background)
     {
@@ -173,6 +244,67 @@ public static class CaptionStyles
             && background is { A: 255 } fill)
             return selected with { Foreground = Contrast(fill), EffectColor = Contrast(Contrast(fill)) };
         return selected;
+    }
+
+    internal static CaptionStyleProfile OnCover(CaptionStyleProfile selected, Color background, bool patchEvidence = false, double backgroundUnevenness = 0, double? minimumContrast = null)
+    {
+        if (selected.RecoveredLettering) return selected;
+        if (!selected.AutoStyling || !selected.SourceForegroundQualified || selected.ForegroundExplicit) return selected;
+        if (selected.Effect == CaptionEffect.None && selected.Paint is null)
+            return OnBackground(selected, background);
+        static double Luma(Color c) => .299 * c.R + .587 * c.G + .114 * c.B;
+        if (!selected.EffectExplicit && selected.Effect == CaptionEffect.None && selected.Paint is { Inner: null } unoutlined
+            && (minimumContrast is { } actualContrast ? actualContrast < 60
+                : Math.Abs(Luma(selected.Foreground) - Luma(background)) < 60 + 2 * Math.Max(0, backgroundUnevenness)))
+        {
+            var guardColor = Contrast(selected.Foreground);
+            return selected with { Effect = CaptionEffect.Outline, EffectColor = guardColor,
+                Paint = unoutlined with { Inner = new Stroke(guardColor, .07) } };
+        }
+        bool vanishes = Math.Abs(Luma(selected.Foreground) - Luma(background)) < 60
+            || selected.Gradient is { } gradient && (Math.Abs(Luma(gradient.Top) - Luma(background)) < 60
+                || Math.Abs(Luma(gradient.Bottom) - Luma(background)) < 60)
+            || selected.Paint is { } rich && (Math.Abs(Luma(rich.Start) - Luma(background)) < 60
+                || rich.Middle is { } middle && Math.Abs(Luma(middle) - Luma(background)) < 60
+                || rich.End is { } end && Math.Abs(Luma(end) - Luma(background)) < 60);
+        // A ring must span at least one DIP at the 24-DIP body reference and be fully opaque to carry the fill.
+        if (selected.Paint is { Inner: { Width: >= 1d / 24, Color.A: 255 } edge } patchPaint
+            && Math.Abs(Luma(edge.Color) - Luma(patchPaint.Start)) >= 60
+            && (patchPaint.Middle is null || Math.Abs(Luma(edge.Color) - Luma(patchPaint.Middle.Value)) >= 60)
+            && (patchPaint.End is null || Math.Abs(Luma(edge.Color) - Luma(patchPaint.End.Value)) >= 60)
+            && (patchPaint.Middle is null || (Luma(patchPaint.Start) < Luma(edge.Color)) == (Luma(patchPaint.Middle.Value) < Luma(edge.Color)))
+            && (patchPaint.End is null || (Luma(patchPaint.Start) < Luma(edge.Color)) == (Luma(patchPaint.End.Value) < Luma(edge.Color))))
+        {
+            // Add a guard only where the same local ground can obscure both the core and its ring.
+            bool FadeTogether(Color fill)
+            {
+                double low = Math.Max(Luma(fill), Luma(edge.Color)) - 60;
+                double high = Math.Min(Luma(fill), Luma(edge.Color)) + 60;
+                double spread = Math.Max(0, backgroundUnevenness);
+                return low < high && low < Luma(background) + spread && high > Luma(background) - spread;
+            }
+            if (!FadeTogether(patchPaint.Start) && !(patchPaint.Middle is { } center && FadeTogether(center))
+                && !(patchPaint.End is { } endColor && FadeTogether(endColor))) return selected;
+            if (patchPaint.Outer is { Width: > 0, Color.A: 255 } outside
+                && Math.Abs(Luma(outside.Color) - Luma(edge.Color)) >= 60
+                && Math.Abs(Luma(outside.Color) - Luma(background)) >= 60) return selected;
+            if (!selected.EffectExplicit && patchPaint.Outer is null)
+            {
+                var guard = Luma(edge.Color) <= 195 && Luma(background) <= 195 ? Colors.White : Colors.Black;
+                if (Math.Abs(Luma(guard) - Luma(edge.Color)) >= 60 && Math.Abs(Luma(guard) - Luma(background)) >= 60)
+                    return selected with { Paint = patchPaint with { Outer = new Stroke(guard, edge.Width) } };
+            }
+        }
+        if (vanishes)
+        {
+            var ink = Contrast(background);
+            return selected with { Foreground = ink, Gradient = null,
+                Paint = selected.Paint is { } paint ? paint with { Start = ink, Middle = null, End = null } : null,
+                EffectColor = selected.EffectExplicit ? selected.EffectColor
+                    : Math.Abs(Luma(ink) - Luma(selected.Foreground)) >= 90 ? selected.Foreground : Contrast(ink) };
+        }
+        return !selected.EffectExplicit && Math.Abs(Luma(selected.Foreground) - Luma(selected.EffectColor)) < 90
+            ? selected with { EffectColor = Contrast(selected.Foreground) } : selected;
     }
 
     private static Color Contrast(Color foreground)
@@ -192,3 +324,60 @@ public static class CaptionStyles
         return color.A >= 128;
     }
 }
+
+internal sealed record PreparedCaptionStyles(SourceStyleEvidence?[] Evidence, CaptionStyleProfile[] Profiles,
+    string[] Notes, CaptionHierarchy[] Hierarchies, string[] Targets)
+{
+    [JsonInclude] internal bool PendingInpaint { get; init; }
+    [JsonInclude] internal IReadOnlyList<EmphasisSpan>?[]? Emphasis { get; init; }
+    [JsonInclude] internal AccentMappingResult[][]? AccentMappings { get; init; }
+    [JsonInclude] internal CaptionStyleProfile[]? LayoutProfiles { get; init; }
+    [JsonInclude] internal DisplayFit?[]? AbstainedDisplayFits { get; init; }
+
+    internal JsonElement Export(IReadOnlyList<TextRegion> regions)
+        => JsonSerializer.SerializeToElement(new SavedStyling(1, regions.Select(region => region.ContentRevision).ToArray(), this), StorageOptions);
+
+    internal static PreparedCaptionStyles Restore(JsonElement json, IReadOnlyList<TextRegion> regions, IReadOnlyList<string> targets)
+    {
+        var saved = json.Deserialize<SavedStyling>(StorageOptions);
+        var value = saved?.Prepared;
+        int count = regions.Count;
+        if (saved?.Version != 1 || value is null || saved.Revisions is null
+            || !saved.Revisions.SequenceEqual(regions.Select(region => region.ContentRevision))
+            || value.Targets is null || !value.Targets.SequenceEqual(targets)
+            || value.Evidence?.Length != count || value.Profiles?.Length != count
+            || value.Notes?.Length != count || value.Hierarchies?.Length != count
+            || value.LayoutProfiles is { } layout && layout.Length != count
+            || value.AbstainedDisplayFits is { } fits && fits.Length != count
+            || value.Emphasis is { } emphasis && emphasis.Length != count
+            || value.AccentMappings is { } mappings && mappings.Length != count)
+            throw new InvalidOperationException("Saved styling is missing, incomplete, or belongs to different source/target text.");
+        for (int i = 0; i < count; i++)
+            if (value.Emphasis?[i] is { Count: > 0 } spans && InlineEmphasis.Verify(regions[i].Text, targets[i], spans) is null)
+                throw new InvalidOperationException("Saved accent mapping does not verify against the unchanged source and target.");
+        return value;
+    }
+
+    private sealed record SavedStyling(int Version, string[] Revisions, PreparedCaptionStyles Prepared);
+    private static readonly JsonSerializerOptions StorageOptions = new() {
+        IncludeFields = true, NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals,
+        Converters = { new StoredColor(), new StoredWeight(), new StoredRect() } };
+    private sealed class StoredColor : JsonConverter<Color>
+    {
+        public override Color Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options)
+            => (Color)ColorConverter.ConvertFromString(reader.GetString()!);
+        public override void Write(Utf8JsonWriter writer, Color value, JsonSerializerOptions options) => writer.WriteStringValue(value.ToString());
+    }
+    private sealed class StoredWeight : JsonConverter<FontWeight>
+    {
+        public override FontWeight Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options) => FontWeight.FromOpenTypeWeight(reader.GetInt32());
+        public override void Write(Utf8JsonWriter writer, FontWeight value, JsonSerializerOptions options) => writer.WriteNumberValue(value.ToOpenTypeWeight());
+    }
+    private sealed class StoredRect : JsonConverter<Rect>
+    {
+        public override Rect Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options) => Rect.Parse(reader.GetString()!);
+        public override void Write(Utf8JsonWriter writer, Rect value, JsonSerializerOptions options) => writer.WriteStringValue(value.ToString(CultureInfo.InvariantCulture));
+    }
+}
+
+internal sealed record AccentMappingResult(string SourceText, string? Translation, EmphasisSpan? Span, string Result);

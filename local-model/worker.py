@@ -22,8 +22,9 @@ CANONICAL_PROMPT_REVISION = 'canonical-passage-v5'
 CANONICAL_CONTEXT_TOKENS = 2048
 
 LANGUAGES = {'ja': 'Japanese', 'ko': 'Korean', 'en': 'English', 'th': 'Thai'}
-# Thai output never carries Japanese kana or kanji, CJK punctuation (。「」〜) or Korean Hangul (편집 slipped in once).
-THAI_MANGA_GRAMMAR = r'root ::= [^\u3000-\u303f\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]+'
+# Thai manga excludes source scripts and accented Latin leakage while retaining ASCII names and handles.
+THAI_MANGA_GRAMMAR_REVISION = 'thai-manga-v4'
+THAI_MANGA_GRAMMAR = r'root ::= [^\u00c0-\u024f\u0300-\u036f\u1e00-\u1eff\u3000-\u303f\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]+'
 
 
 class Translator:
@@ -130,11 +131,10 @@ class Translator:
             return self.complete(prompt, max_tokens, grammar)
 
     @staticmethod
-    def _prompt(source, target, comic, text, context='', series=None):
+    def _prompt(source, target, comic, text, context=''):
         if context:
             # Hy-MT2's documented contextual template: the passage informs the block, but only the block is translated.
-            pairs = dict((names.glossary(context) if source == 'ja' and names.available() else []) + (
-                vocabulary.matches(text, context, series) if source == 'ja' else []))
+            pairs = dict(vocabulary.matches(text, context) if source == 'ja' else [])
             reference = ''.join(f'{name} translates to {thai}\n' for name, thai in pairs.items())
             prefix = f'Reference the following translations:\n{reference}\n' if reference else ''
             return (f'{prefix}{context}\nReference the above information and translate the following text into '
@@ -197,15 +197,14 @@ class Translator:
                          'backend': 'native' if self.using_native else 'compatibility',
                          'cuda': self.using_cuda, 'context': CANONICAL_CONTEXT_TOKENS,
                          'temperature': 0, 'topP': 0.6, 'topK': 20, 'repeatPenalty': 1.05,
-                         'promptRevision': CANONICAL_PROMPT_REVISION, 'grammarRevision': 'thai-manga-v2',
-                         'glossary': names.identity()}
+                         'promptRevision': CANONICAL_PROMPT_REVISION, 'grammarRevision': THAI_MANGA_GRAMMAR_REVISION,
+                         'glossary': vocabulary.identity()}
         return hashlib.sha256(json.dumps(configuration, sort_keys=True).encode('utf-8')).hexdigest().upper()
 
     @staticmethod
-    def _canonical_prompt(source, target, comic, text, series=None, balloons=1):
-        # Hy-MT2's documented default and terminology templates; source-derived name readings use the latter.
-        pairs = dict((names.glossary(text) if source == 'ja' and names.available() else []) + (
-            vocabulary.matches(text, series=series) if source == 'ja' else []))
+    def _canonical_prompt(source, target, comic, text, balloons=1, use_sheet=True):
+        # Hy-MT2's documented default and terminology templates; general terms use the latter.
+        pairs = dict(vocabulary.matches(text) if source == 'ja' and use_sheet else [])
         reference = ''.join(f'{name} translates to {thai}\n' for name, thai in pairs.items())
         prefix = f'Reference the following translations:\n{reference}\n' if reference else ''
         if balloons > 1:
@@ -274,8 +273,6 @@ class Translator:
             raise ValueError('Request must be a JSON object.')
         texts, source, target = request.get('texts'), request.get('source'), request.get('target')
         canonical = request.get('canonical', False)
-        # The reading session's series (from the captured window title) selects its own term sheet.
-        series = request.get('series') if isinstance(request.get('series'), str) else None
         if not isinstance(canonical, bool):
             raise ValueError('canonical must be true or false.')
         self.reply_metadata = None
@@ -299,6 +296,11 @@ class Translator:
         if source not in LANGUAGES or target not in LANGUAGES:
             raise ValueError('Supported language codes: ja, ko, en, th.')
         blocks, scopes = request.get('blocks'), request.get('scopes')
+        suppress_sheet = request.get('suppressSheet', [False] * len(texts))
+        if (not isinstance(suppress_sheet, list) or len(suppress_sheet) != len(texts)
+                or any(not isinstance(value, bool) for value in suppress_sheet)
+                or not canonical and any(suppress_sheet)):
+            raise ValueError('suppressSheet must contain one boolean per canonical passage.')
         if canonical:
             if (any(contexts) or request.get('cache') is not False or not isinstance(blocks, list)
                     or not isinstance(scopes, list) or len(blocks) != len(texts) or len(scopes) != len(texts)):
@@ -312,12 +314,12 @@ class Translator:
         grammar = THAI_MANGA_GRAMMAR if comic and source == 'ja' and target == 'th' else None
         self.load()
 
-        keys = [(series, source, target, comic, context, text) for text, context in zip(texts, contexts)]
+        keys = [(source, target, comic, False, context, text) for text, context in zip(texts, contexts)]
         capacities = {}
         if canonical:
             if source == target:
                 raise ValueError('Canonical model completion requires different source and target languages; source passthrough is not a generated stop result.')
-            keys = [(series, source, target, comic, scopes[index], text) for index, text in enumerate(texts)]
+            keys = [(source, target, comic, suppress_sheet[index], scopes[index], text) for index, text in enumerate(texts)]
             self.reply_metadata = [None] * len(texts)
         missing = list(dict.fromkeys(
             key for key, text in zip(keys, texts) if text.strip() and source != target and (canonical or key not in self.cache)))
@@ -329,8 +331,8 @@ class Translator:
                 if (input_tokens if canonical else len(self._tokens(text + '\n' + context))) > 512:
                     raise ValueError('A text region and its passage context exceed 512 model tokens.')
                 max_tokens = min(512, max(128, input_tokens * 3 + 32))
-                prompt = (self._canonical_prompt(source, target, comic, text, series, self._balloon_count(context, text))
-                          if canonical else self._prompt(source, target, comic, text, context, series))
+                prompt = (self._canonical_prompt(source, target, comic, text, self._balloon_count(context, text), not key[-3])
+                          if canonical else self._prompt(source, target, comic, text, context))
                 if canonical:
                     tokens = self.engine.chat_prompt_tokens(prompt) if self.using_native else self._legacy_chat_tokens(prompt)[0]
                     if len(tokens) + max_tokens > CANONICAL_CONTEXT_TOKENS:
@@ -353,8 +355,8 @@ class Translator:
         emitted = set()
 
         def publish_key(key, translated):
-            if isinstance(translated, str) and target == 'th':
-                translated = vocabulary.edit(translated, key[-1] if source == 'ja' else '', key[-2] if source == 'ja' else '', series)
+            if isinstance(translated, str) and target == 'th' and not key[-3]:
+                translated = vocabulary.edit(translated, key[-1] if source == 'ja' else '', key[-2] if source == 'ja' else '')
             if canonical and (not isinstance(translated, str) or not translated.strip() or len(translated) > 16000):
                 raise ValueError('Invalid or over-budget canonical output.')
             for index, item_key in enumerate(keys):
@@ -363,8 +365,11 @@ class Translator:
                     if canonical:
                         metadata = {'sourceRevision': self.source_revision(scopes[index], blocks[index]),
                                     'configurationIdentity': self._configuration_identity(),
-                                    'promptRevision': CANONICAL_PROMPT_REVISION, 'glossaryIdentity': names.identity(),
+                                    'promptRevision': CANONICAL_PROMPT_REVISION, 'glossaryIdentity': vocabulary.identity(),
                                     'finishReason': 'stop', 'mangaMode': comic, **capacities[key]}
+                        timing = getattr(self.engine, 'job_timings', {}).get(key) if self.using_native else None
+                        if timing is not None:
+                            metadata['timing'] = dict(timing)
                         self.reply_metadata[index] = metadata
                     if progress and progress_callback is not None and index not in emitted:
                         progress_callback(index, translated, metadata) if canonical else progress_callback(index, translated)

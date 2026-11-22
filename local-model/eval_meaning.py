@@ -16,14 +16,14 @@ import worker  # noqa: E402
 LEGACY = worker.Translator._canonical_prompt
 
 
-def official(source, target, comic, text):
+def official(source, target, comic, text, balloons=1, use_sheet=True):
     return (f'Translate the following text into {worker.LANGUAGES[target]}. Note that you should only output '
             f'the translated result without any additional explanation:\n\n{text}')
 
 
-def terminology(source, target, comic, text):
-    import names
-    pairs = names.glossary(text)
+def terminology(source, target, comic, text, balloons=1, use_sheet=True):
+    import vocabulary
+    pairs = vocabulary.matches(text) if use_sheet else []
     if not pairs:
         return official(source, target, comic, text)
     reference = '\n'.join(f'{name} translates to {thai}' for name, thai in pairs)

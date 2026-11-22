@@ -1,6 +1,8 @@
 """Focused offline checks for cached ONNX manga recognition."""
 
 import argparse
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -179,15 +181,38 @@ def check_cuda_dll_loading():
     original_windll = onnx_recognizer.ctypes.WinDLL
     try:
         onnx_recognizer.os.add_dll_directory = lambda path: calls.append(("add", path)) or object()
-        ort.preload_dlls = lambda **kwargs: calls.append(("preload", kwargs))
+        def preload(**kwargs):
+            calls.append(("preload", kwargs))
+            print("Skip loading CUDA and cuDNN DLLs since torch is imported.")
+        ort.preload_dlls = preload
         onnx_recognizer.ctypes.WinDLL = lambda path: calls.append(("cudnn", path)) or object()
         dlls = Path("trusted-torch-lib").resolve()
-        recognizer._preload_cuda_dlls(dlls)
+        protocol, diagnostics = io.StringIO(), io.StringIO()
+        with redirect_stdout(protocol), redirect_stderr(diagnostics):
+            recognizer._preload_cuda_dlls(dlls)
+            print('{"regions": []}')
+        assert protocol.getvalue() == '{"regions": []}\n'
+        assert diagnostics.getvalue() == 'Skip loading CUDA and cuDNN DLLs since torch is imported.\n'
         assert [item[0] for item in calls] == ["add", "preload", "cudnn"], calls
         assert calls[1][1] == {"cuda": True, "cudnn": False, "directory": str(dlls)}
         assert calls[2][1] == str(dlls / "cudnn64_9.dll")
         assert recognizer.cudnn_dll is not None and recognizer.dll_directories
         assert os.environ["PATH"].split(os.pathsep)[0] == str(dlls)
+        def failing_preload(**_kwargs):
+            print("literal preload failure")
+            raise OSError("literal DLL error")
+        ort.preload_dlls = failing_preload
+        protocol, diagnostics = io.StringIO(), io.StringIO()
+        with redirect_stdout(protocol), redirect_stderr(diagnostics):
+            try:
+                recognizer._preload_cuda_dlls(dlls)
+            except OSError as error:
+                assert str(error) == "literal DLL error"
+            else:
+                raise AssertionError("DLL preload error was hidden")
+            print('{"error": "literal DLL error"}')
+        assert protocol.getvalue() == '{"error": "literal DLL error"}\n'
+        assert diagnostics.getvalue() == 'literal preload failure\n'
     finally:
         onnx_recognizer.os.add_dll_directory = original_add
         ort.preload_dlls = original_preload

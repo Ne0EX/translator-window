@@ -131,7 +131,7 @@ class Inpainter:
         self.generator = generator.eval().to(self.device)
 
     def inpaint(self, image, mask):
-        """image HxWx3 uint8 (any channel order), mask HxW, nonzero = rebuild. Returns the image with masked pixels rebuilt."""
+        """image HxWx3 uint8 BGR, mask HxW, nonzero = rebuild. Returns BGR with masked pixels rebuilt."""
         import cv2
         torch = self.torch
         height, width = mask.shape
@@ -145,28 +145,14 @@ class Inpainter:
         work = np.pad(work, ((0, pad_h), (0, pad_w), (0, 0)), mode="reflect")
         work_mask = np.pad(work_mask, ((0, pad_h), (0, pad_w)))
         with torch.inference_mode():
-            pixels = torch.from_numpy(np.ascontiguousarray(work)).permute(2, 0, 1)[None].float().div(255).to(self.device)
+            # The worker uses OpenCV BGR; the pretrained LaMa generator expects RGB.
+            pixels = torch.from_numpy(np.ascontiguousarray(work[:, :, ::-1])).permute(2, 0, 1)[None].float().div(255).to(self.device)
             holes = torch.from_numpy((work_mask > 0).astype(np.float32))[None, None].to(self.device)
-            result = self.generator(pixels, holes)[0].permute(1, 2, 0).mul(255).clamp(0, 255).byte().cpu().numpy()[:h, :w]
+            result = self.generator(pixels, holes)[0].permute(1, 2, 0).mul(255).clamp(0, 255).byte().cpu().numpy()[:h, :w, ::-1]
         if scale < 1:
             result = cv2.resize(result, (width, height), interpolation=cv2.INTER_CUBIC)
         return np.where(mask[..., None] > 0, result, image)
 
-    def patches(self, image, boxes):
-        """Rebuilds the art under each box (x, y, w, h); returns (x, y, patch) with patch the box's pixels."""
-        height, width = image.shape[:2]
-        out = []
-        for x, y, w, h in boxes:
-            x, y = max(0, x), max(0, y)
-            w, h = min(w, width - x), min(h, height - y)
-            if w < 2 or h < 2:
-                continue
-            reach = max(32, int(max(w, h) * CONTEXT))
-            left, top = max(0, x - reach), max(0, y - reach)
-            right, bottom = min(width, x + w + reach), min(height, y + h + reach)
-            crop = image[top:bottom, left:right]
-            mask = np.zeros(crop.shape[:2], np.uint8)
-            mask[y - top:y - top + h, x - left:x - left + w] = 255
-            rebuilt = self.inpaint(crop, mask)
-            out.append((x, y, rebuilt[y - top:y - top + h, x - left:x - left + w]))
-        return out
+    def clean_patch(self, image, proposal, check=None):
+        from cleaning import render
+        return render(image, proposal, self.inpaint, check)

@@ -11,6 +11,36 @@ import uuid
 from PIL import Image
 
 
+def caption_state_failures(report):
+    failures = []
+    if report["phase"] not in ("complete", "restored", "verified-partial"):
+        failures.append("Snapshot is not an accepted caption state")
+    for caption in report["captions"]:
+        if caption["kind"] in ("caption", "association-badge") and caption.get("drawnBounds") != caption["bounds"]:
+            failures.append(f"Region {caption['regionId']} drawn caption bounds differ from recorded bounds")
+    return failures
+
+
+def self_check():
+    report = {"phase": "verified-partial", "captions": [
+        {"kind": "caption", "regionId": "0", "bounds": [223, 55, 120, 40], "drawnBounds": [223, 55, 120, 40]}]}
+    for phase in ("complete", "restored", "verified-partial"):
+        report["phase"] = phase
+        assert not caption_state_failures(report), phase
+    for phase in ("progressive", "verified-progress", "deferred"):
+        report["phase"] = phase
+        assert caption_state_failures(report), phase
+    report["phase"] = "verified-partial"
+    caption = report["captions"][0]
+    for kind in ("caption", "association-badge"):
+        caption["kind"] = kind
+        caption["drawnBounds"] = [0, 0, 120, 40]
+        assert caption_state_failures(report), "Origin-arranged text must fail live evidence checks"
+        del caption["drawnBounds"]
+        assert caption_state_failures(report), "Live text exports must include drawn bounds"
+    print("PASS live accepted phases and drawn bounds for captions and association badges")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path)
@@ -19,7 +49,7 @@ def main():
                         help="Independently read literal requiring a complete associated caption; repeatable")
     args = parser.parse_args()
     report = json.loads(args.report.read_text(encoding="utf-8-sig"))
-    failures = []
+    failures = caption_state_failures(report)
 
     def require(condition, message):
         if not condition:
@@ -33,7 +63,6 @@ def main():
     uuid.UUID(report["assemblyModuleVersionId"])
     require(report["overlayVisible"] and report["overlayOpacity"] > 0, "Caption layer was not visible")
     require(all(math.isfinite(value) and value > 0 for value in report["dpi"]), "Invalid display DPI")
-    require(report["phase"] in ("complete", "restored"), "Snapshot is not an accepted caption state")
     require(report["acceptedGeneration"] >= report["sourceGeneration"], "Source generation is newer than acceptance")
 
     images = {}

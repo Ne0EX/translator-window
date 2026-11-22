@@ -101,15 +101,81 @@ internal static partial class Program
             new TextRegion("夢を見た", new Drawing.Rectangle(2200, 1004, 40, 120)) });
         Require(reread.Count == 2 && reread.Any(region => region.Text == "夢も諦めてみじめに出戻り") && reread.Any(region => region.Text == "夢を見た"),
             "One column read twice keeps its larger read; a separate column with a similar opening stays.");
-        string seriesFile = System.IO.Path.Combine(AppContext.BaseDirectory, "../../../../../local-model/series.json");
-        foreach (var dir in new[] { Environment.CurrentDirectory, AppContext.BaseDirectory })
-            for (var at = new System.IO.DirectoryInfo(dir); at is not null; at = at.Parent)
-                if (System.IO.File.Exists(System.IO.Path.Combine(at.FullName, "local-model", "series.json")))
-                { seriesFile = System.IO.Path.Combine(at.FullName, "local-model", "series.json"); goto found; }
-        found:
-        Require(ReadingSeries.Resolve("ザラメな恋は甘くない　読切 - Chapter 1 - Page 1 - Sen Manga - Comet", seriesFile) == "zarame-no-koi"
-            && ReadingSeries.Resolve("Google แปลภาษา - Comet", seriesFile) is null,
-            "A reader tab's title identifies its series; other windows have none.");
+        static RegionCover Needed(Drawing.Rectangle core, PatchState patch) => RegionCover.Single(new CoverPart(
+            new Drawing.Rectangle(0, 0, core.Width, core.Height), new Drawing.Rectangle(-5, -5, core.Width + 10, core.Height + 10), patch));
+        var joined = SpatialOcr.WithoutContainedDuplicates(new[] {
+            new TextRegion("あいうえおかき", new Drawing.Rectangle(100, 100, 40, 120)) {
+                Cover = Needed(new Drawing.Rectangle(100, 100, 40, 120), new PatchState.Pending()) },
+            new TextRegion("えおかきくけ", new Drawing.Rectangle(110, 150, 40, 120)) {
+                Cover = Needed(new Drawing.Rectangle(110, 150, 40, 120), new PatchState.Missing(PatchFailure.Disabled)) } });
+        Require(joined.Count == 1 && joined[0].Bounds == new Drawing.Rectangle(100, 100, 50, 170)
+            && joined[0].Cover.Equals(new RegionCover(new[] {
+                new CoverPart(new Drawing.Rectangle(0, 0, 40, 120), new Drawing.Rectangle(-5, -5, 50, 130), new PatchState.Pending()),
+                new CoverPart(new Drawing.Rectangle(10, 50, 40, 120), new Drawing.Rectangle(5, 45, 50, 130), new PatchState.Missing(PatchFailure.Disabled)) })),
+            "Joined fragments must keep both cover parts, rebased onto the joined bounds.");
+        var paragraph = new TextRegion("好みだとか良いとかそういう言葉ほど出てこなくて余計なことばかり言ってしまう",
+            new Drawing.Rectangle(1394, 341, 367, 199)) {
+            SourceEvidenceBounds = new Drawing.Rectangle(1333, 298, 826, 640),
+            Cover = Needed(new Drawing.Rectangle(1394, 341, 367, 199), new PatchState.Delivered("paragraph")) };
+        var suffix = new TextRegion("余計なことばかり言ってしまう", new Drawing.Rectangle(1381, 383, 121, 177)) {
+            SourceEvidenceBounds = new Drawing.Rectangle(1333, 298, 653, 746),
+            Cover = Needed(new Drawing.Rectangle(1381, 383, 121, 177), new PatchState.Delivered("suffix")) };
+        foreach (var duplicate in new[] { new[] { paragraph, suffix }, new[] { suffix, paragraph } })
+        {
+            var deduplicated = SpatialOcr.WithoutContainedDuplicates(duplicate);
+            Require(deduplicated.Count == 1 && deduplicated[0].Text == paragraph.Text
+                && deduplicated[0].Bounds == new Drawing.Rectangle(1381, 341, 380, 219)
+                && deduplicated[0].SourceEvidenceBounds == new Drawing.Rectangle(1333, 298, 826, 746)
+                && deduplicated[0].Cover.Equals(new RegionCover(new[] {
+                    new CoverPart(new Drawing.Rectangle(13, 0, 367, 199), new Drawing.Rectangle(8, -5, 377, 209), new PatchState.Delivered("paragraph")),
+                    new CoverPart(new Drawing.Rectangle(0, 42, 121, 177), new Drawing.Rectangle(-5, 37, 131, 187), new PatchState.Delivered("suffix")) })),
+                "A fully repeated suffix with partial spatial containment must join once in either input order and retain both covers and source bounds.");
+        }
+        foreach (var texts in new[] { new[] { "あいう", "あいうえお" }, new[] { "あいうあいう", "あいうあいうえお" } })
+        {
+            var boundary = SpatialOcr.WithoutContainedDuplicates(new[] {
+                new TextRegion(texts[0], new Drawing.Rectangle(100, 100, 100, 100)),
+                new TextRegion(texts[1], new Drawing.Rectangle(170, 100, 100, 100)) });
+            Require(boundary.Count == 1 && boundary[0].Text == texts[1]
+                && boundary[0].Bounds == new Drawing.Rectangle(100, 100, 170, 100),
+                "A full prefix read must preserve the complete longer text without adding a repeated tail.");
+        }
+        foreach (var repeated in new[] { "ありがとう", "あいうあいう" })
+        {
+            var separate = new[] {
+                new TextRegion(repeated, new Drawing.Rectangle(100, 100, 100, 100)),
+                new TextRegion(repeated, new Drawing.Rectangle(170, 100, 100, 100)) };
+            Require(SpatialOcr.WithoutContainedDuplicates(separate).SequenceEqual(separate),
+                "Identical independent phrases below the existing strong-overlap rule must remain separate, even when periodic.");
+            var overlapping = SpatialOcr.WithoutContainedDuplicates(new[] { separate[0],
+                separate[1] with { Bounds = new Drawing.Rectangle(140, 100, 100, 100) } });
+            Require(overlapping.Count == 1 && overlapping[0].Text == repeated,
+                "Identical reads with strong overlap still follow the existing duplicate rule.");
+        }
+        foreach (int x in new[] { 1761, 1751 })
+        {
+            var neighboring = new[] { paragraph, suffix with { Bounds = new Drawing.Rectangle(x, 383, 121, 177) } };
+            Require(SpatialOcr.WithoutContainedDuplicates(neighboring).SequenceEqual(neighboring),
+                "A repeated clause in a separate or barely overlapping neighboring region must remain distinct.");
+        }
+        foreach (var members in new[] {
+            new[] { paragraph with { PassageId = "narration" }, suffix },
+            new[] { paragraph, suffix with { PassageId = "narration" } },
+            new[] { paragraph with { PassageId = "narration", PassageCount = 2 },
+                suffix with { PassageId = "narration", PassageOrder = 1, PassageCount = 2 } } })
+            Require(SpatialOcr.WithoutContainedDuplicates(members).SequenceEqual(members),
+                "Established passage membership must prevent boundary deduplication of either region.");
+        var contained = SpatialOcr.WithoutContainedDuplicates(new[] {
+            new TextRegion("あいうえおかきくけこ", new Drawing.Rectangle(100, 100, 100, 200)),
+            new TextRegion("かきく", new Drawing.Rectangle(110, 120, 40, 60)) {
+                Cover = Needed(new Drawing.Rectangle(110, 120, 40, 60), new PatchState.NotNeeded()) } });
+        Require(contained.Count == 1 && contained[0].Bounds == new Drawing.Rectangle(100, 100, 100, 200)
+            && contained[0].Cover.Equals(RegionCover.Single(new CoverPart(new Drawing.Rectangle(10, 20, 40, 60),
+                new Drawing.Rectangle(5, 15, 50, 70), new PatchState.NotNeeded()))),
+            "A dropped contained read must leave its cover part on the kept region.");
+        Require(ReadingSeries.TitleCandidates(null).Count == 0
+            && ReadingSeries.TitleCandidates("まだ君を見上げてる - コミックDAYS - Comet").Contains("まだ君を見上げてる"),
+            "Recorded window title supplies candidates; missing metadata supplies none.");
         Require(SameSourceText("あ...・・あの・・・", "あ……あの……") && SameSourceText("今夜は２人!!", "今夜は2人!!")
             && !SameSourceText("ハイドロコーン100ミリ", "ハイドロコーン1000ミリ") && !SameSourceText("べッド", "ベッド"),
             "Ellipsis/width conventions must match while real character errors stay recognition errors.");
@@ -174,7 +240,7 @@ internal static partial class Program
             ReplayResult Publish(ReplayCase fixture, BitmapSource frame, TextRegion[] regions, CanonicalPassageResult canonical,
                 Drawing.Rectangle? target = null, CancellationToken token = default, string[]? translations = null)
             {
-                overlay.Render(target ?? capture, regions, translations ?? Enumerable.Repeat("", regions.Length).ToArray(),
+                RenderComplete(overlay, target ?? capture, regions, translations ?? Enumerable.Repeat("", regions.Length).ToArray(),
                     SubtitleStyle.Overwrite, 6, frame, japaneseToThai: true, allowMissingTranslations: true,
                     captionStyle: style, cancellationToken: token, canonicalPassages: new[] { canonical });
                 overlay.ConfirmRender();

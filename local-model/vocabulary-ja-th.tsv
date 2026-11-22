@@ -1,9 +1,6 @@
 # Translator's vocabulary: Japanese term, preferred Thai, optional context (a regex that must match the passage),
 # optional editor replacements (|-separated Thai the model writes instead; replaced with the preferred Thai).
 # Longer terms win over the shorter terms inside them. Edit freely; the identity changes with the file.
-恋愛ポンコツ	ไม่เอาไหนเรื่องความรัก
-恋愛ボンコツ	ไม่เอาไหนเรื่องความรัก		ที่มีความรักแบบไร้สาระ
-ボンコツ	ไม่เอาไหน
 ポンコツ	ไม่เอาไหน
 お嬢様	คุณหนู		สาวน้อย|หญิงสาว
 執事	พ่อบ้าน		ผู้ดูแล|ผู้ช่วย

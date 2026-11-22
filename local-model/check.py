@@ -3,6 +3,7 @@
 import argparse
 import io
 import json
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -14,7 +15,7 @@ import urllib.parse
 
 import native_server
 from native_server import NativeServer, NativeServerError
-from worker import Translator, serve
+from worker import THAI_MANGA_GRAMMAR, Translator, serve
 
 
 def command(model):
@@ -171,6 +172,29 @@ def check_native_client():
                 except ValueError:
                     pass
             assert penalties == [1.05, 1.3, 1.05, 1.3], penalties
+            finishes = iter(['length', 'stop'])
+            def timed_complete(path, body=None, **_):
+                return {'choices': [{'finish_reason': next(finishes), 'message': {'content': 'complete'}}],
+                        'timings': {'prompt_ms': 4, 'predicted_ms': 8}}
+            with mock.patch.object(server, '_request', timed_complete):
+                assert list(server.complete_many([('timed', 'p', 64)])) == [('timed', 'complete')]
+            timing = server.job_timings['timed']
+            assert timing['queueMs'] >= 0 and timing['httpMs'] >= 0
+            assert timing['attempts'] == 2 and timing['promptMs'] == 8 and timing['predictedMs'] == 16
+            for invalid in (None, -1, float('nan'), float('inf'), True, 'unknown', 180_001, 10**400):
+                response = {'choices': [{'finish_reason': 'stop', 'message': {'content': 'complete'}}],
+                            'timings': {'prompt_ms': invalid, 'predicted_ms': invalid}}
+                with mock.patch.object(server, '_request', return_value=response):
+                    assert list(server.complete_many([('unknown', 'p', 64)])) == [('unknown', 'complete')]
+                assert set(server.job_timings) == {'unknown'}, 'Timing from an earlier request leaked'
+                assert server.job_timings['unknown']['promptMs'] is None
+                assert server.job_timings['unknown']['predictedMs'] is None
+                assert server.job_timings['unknown']['attempts'] == 1
+            response['timings'] = {'prompt_ms': 180_000, 'predicted_ms': 1}
+            with mock.patch.object(server, '_request', return_value=response):
+                assert list(server.complete_many([('inconsistent', 'p', 64)])) == [('inconsistent', 'complete')]
+            assert server.job_timings['inconsistent']['promptMs'] is None
+            assert server.job_timings['inconsistent']['predictedMs'] is None
             server.close()
             server.close()
             assert process.terminated
@@ -351,33 +375,21 @@ def main():
     check_manga_output_language()
     import names
     import vocabulary
-    names.self_check()
     vocabulary.self_check()
-    with mock.patch('names.available', return_value=True), mock.patch('names.glossary', return_value=[('赤城', 'อากากิ')]):
-        for prompt in (
-            Translator._canonical_prompt('ja', 'th', True, '赤城さん', series='mada-kimi-wo-miageteru'),
-            Translator._canonical_prompt('ja', 'th', True, '赤城さん\n元気?', series='mada-kimi-wo-miageteru', balloons=2),
-            Translator._prompt('ja', 'th', True, '赤城さん', context='赤城さん元気?', series='mada-kimi-wo-miageteru'),
-        ):
-            assert prompt.count('赤城 translates to ') == 1 and '赤城 translates to อาคากิ\n' in prompt, prompt
-        assert '赤城 translates to อากากิ\n' in Translator._canonical_prompt('ja', 'th', True, '赤城さん'), 'series overrides stay scoped'
-    for spelling in ('อากางิ', 'อากากิ'):
-        assert vocabulary.edit(spelling, '赤城', series='mada-kimi-wo-miageteru') == 'อาคากิ'
-        assert vocabulary.edit(spelling, '赤城') == spelling, 'series edits stay scoped'
-    for text in ('อากางิและอากากิ', 'อาคากิและอากางิ', 'อากางิและอากางิ'):
-        assert vocabulary.edit(text, '赤城と赤城', series='mada-kimi-wo-miageteru') == 'อาคากิและอาคากิ'
-        assert vocabulary.edit(text, '別の人', series='mada-kimi-wo-miageteru') == text, 'aliases need a matched source term'
-    with mock.patch('vocabulary._sheet', return_value=[('言語', 'ภาษาไทย', None, ['ไทย'])]):
-        assert vocabulary.edit('ภาษาไทยและไทย', '言語') == 'ภาษาไทยและภาษาไทย', 'existing preferred spelling is not replaced inside itself'
-    if names.available():
-        assert names.glossary('美咲は健太に赤い傘を貸した。日本の牛田さん') == [('美咲', 'มิซากิ'), ('健太', 'เคนตะ'), ('牛田', 'อุชิดะ')]
-        assert names.glossary('妹が兄を助けたんだ。') == []
-        prompt = Translator._canonical_prompt('ja', 'th', True, '牛田さん!!')
-        assert prompt.startswith('Reference the following translations:\n牛田 translates to อุชิดะ\n'), prompt
+    with mock.patch('vocabulary._load', return_value=[('TESTTERM', 'TESTPREFERRED', None, ['TESTWRONG'])]):
+        prompt = Translator._canonical_prompt('ja', 'th', True, 'TESTTERM')
+        assert 'TESTTERM translates to TESTPREFERRED\n' in prompt
+        assert vocabulary.edit('TESTWRONG and TESTPREFERRED', 'TESTTERM') == 'TESTPREFERRED and TESTPREFERRED'
+        assert vocabulary.edit('TESTWRONG', 'TESTTERM', terms=False) == 'TESTWRONG'
+        assert 'TESTTERM translates to' not in Translator._canonical_prompt('ja', 'th', True, 'TESTTERM', use_sheet=False)
+    with mock.patch('names.available', return_value=True), mock.patch('names.glossary', return_value=[('TESTNAME', 'TESTNAMEOUTPUT')]):
+        for prompt in (Translator._canonical_prompt('ja', 'th', True, 'TESTNAME'),
+                       Translator._prompt('ja', 'th', True, 'TESTNAME', context='TESTNAME')):
+            assert 'TESTNAME translates to' not in prompt, 'proper names must not be injected as vocabulary'
     prompt = Translator._canonical_prompt('ja', 'th', True, 'あー\nこっちに落ちてる', balloons=2)
     assert prompt.endswith(':\n\nあー こっちに落ちてる') and Translator._balloon_count('joined:2', 'a\nb') == 2
     assert Translator._balloon_count('independent', 'a\nb') == 1 and Translator._balloon_count('joined:3', 'a\nb') == 1
-    print('PASS: source-derived name glossary readings, country/common-word exclusion and terminology prompt; connected balloons translated as one utterance.')
+    print('PASS: general terminology and no-sheet prompt; connected balloons translated as one utterance.')
     with tempfile.TemporaryDirectory() as empty:
         replies = run(empty, [
             'invalid json',
@@ -543,9 +555,19 @@ def main():
 
 
 def check_manga_output_language():
+    allowed = re.compile(THAI_MANGA_GRAMMAR.split('::=', 1)[1].strip())
+    for start, end in ((0x00c0, 0x024f), (0x0300, 0x036f), (0x1e00, 0x1eff)):
+        assert all(allowed.fullmatch(chr(code)) is None for code in range(start, end + 1))
+    assert allowed.fullmatch(''.join(chr(code) for code in range(32, 127)))
+    assert allowed.fullmatch('ไทย “ASCII @name 123”♥')
+    assert allowed.fullmatch('gi\u0300') is None
+    assert allowed.fullmatch('gi\u034f\u036f') is None
+    assert allowed.fullmatch('กี่ น้ำ Thai gi') is not None
+    assert all(allowed.fullmatch(char) is None for char in '。「」〜あア漢한')
     class Native:
         def tokenize(self, text): return [1, 2]
         def complete_many(self, jobs, grammar=None):
+            assert grammar is None or grammar == THAI_MANGA_GRAMMAR
             for key, _, _ in jobs:
                 yield key, 'กด “ชอบ♥”' if grammar else 'กด “いいね♥”'
 
@@ -570,7 +592,7 @@ def check_manga_output_language():
     probe.cache.clear()
     with mock.patch.dict(sys.modules, {'llama_cpp': types.SimpleNamespace(LlamaGrammar=Grammar)}):
         probe.translate(request)
-    assert len(captured) == 1 and '\\u3040-\\u30ff' in captured[0]
+    assert captured == [THAI_MANGA_GRAMMAR]
     print('PASS: Japanese manga to Thai constrains both native and legacy generation before caching; normal text stays unchanged.')
 
 
@@ -594,12 +616,14 @@ def check_canonical_protocol():
             self.completions.append(options)
             return {'choices': [{'finish_reason': self.reason, 'text': 'ข้อความครบทั้งหมด'}]}
     class CanonicalNative:
-        def __init__(self): self.calls = []
+        def __init__(self): self.calls = []; self.job_timings = {}
         def tokenize(self, text): return [1, 2]
         def chat_prompt_tokens(self, text): return list(range(40))
         def complete_many(self, jobs, grammar=None, strict_completion=False):
             assert strict_completion
             self.calls.extend(jobs)
+            self.job_timings = {key: {'queueMs': index, 'httpMs': 10, 'promptMs': None,
+                                     'predictedMs': 5, 'attempts': 1} for index, (key, _, _) in enumerate(jobs)}
             for key, prompt, _ in reversed(jobs): yield key, 'ครบ:' + key[-1]
         def close(self): pass
     with tempfile.TemporaryDirectory() as directory:
@@ -627,7 +651,11 @@ def check_canonical_protocol():
             assert proof['sourceRevision'] == hashlib.sha256(expected.encode('utf-8')).hexdigest().upper()
             assert proof['finishReason'] == 'stop' and proof['promptTokens'] + output_limit <= 2048
             assert len(proof['configurationIdentity']) == 64
+            assert proof['timing']['queueMs'] == index and proof['timing']['promptMs'] is None
+            assert events[2 - index][2]['timing'] == proof['timing'], 'Staged/final per-key timings changed'
         original_identity = probe.reply_metadata[0]['configurationIdentity']
+        with mock.patch('worker.THAI_MANGA_GRAMMAR_REVISION', 'thai-manga-v2'):
+            assert probe._configuration_identity() != original_identity, 'Old grammar must not reuse canonical translations'
         probe.translate(request)
         assert len(native.calls) == 6, 'Worker canonical cache must be disabled; host owns cancellation-safe reuse'
         output = io.StringIO()
@@ -635,6 +663,30 @@ def check_canonical_protocol():
         frames = [json.loads(line) for line in output.getvalue().splitlines()]
         assert len(frames) == 4 and all('canonical' in frame for frame in frames)
         assert frames[-1]['activeConfigurationIdentity'] == original_identity
+
+        class SheetNative(CanonicalNative):
+            def complete_many(self, jobs, grammar=None, strict_completion=False):
+                assert strict_completion
+                self.calls.extend(jobs)
+                for key, _, _ in jobs: yield key, 'ผิด.'
+        sheet_native = SheetNative()
+        sheet_probe = Translator(model, 'auto', native_path)
+        sheet_probe.engine, sheet_probe.using_native, sheet_probe.using_cuda = sheet_native, True, True
+        sheet_request = {'texts': ['人名', '人名'], 'blocks': [['人名'], ['人名']],
+                         'scopes': ['independent', 'independent'], 'source': 'ja-comic', 'target': 'th',
+                         'canonical': True, 'cache': False, 'suppressSheet': [False, True]}
+        with mock.patch('names.available', return_value=False), \
+                mock.patch('vocabulary._load', return_value=[('人名', 'ถูก', None, ['ผิด'])]):
+            assert sheet_probe.translate(sheet_request) == ['ถูก', 'ผิด.']
+            assert len(sheet_native.calls) == 2
+            assert '人名 translates to ถูก' in sheet_native.calls[0][1]
+            assert '人名 translates to ถูก' not in sheet_native.calls[1][1]
+            for invalid in ([], [True], [False, 1], 'yes'):
+                try:
+                    sheet_probe.translate({**sheet_request, 'suppressSheet': invalid})
+                    raise AssertionError('Invalid sheet suppression flags accepted')
+                except ValueError: pass
+        sheet_probe.close()
 
         engine = CanonicalEngine()
         probe = Translator(model, 'cpu', native_path)

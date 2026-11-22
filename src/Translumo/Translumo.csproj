@@ -15,12 +15,13 @@
     <ApplicationIcon>Resources\Icons\favicon.ico</ApplicationIcon>
   </PropertyGroup>
   <!-- No cloud adapters, updater, or legacy Python downloads in the local executable. -->
-  <ItemGroup><InternalsVisibleTo Include="ReplayCheck" /></ItemGroup>
+  <ItemGroup><InternalsVisibleTo Include="ReplayCheck" /><InternalsVisibleTo Include="UnreadableCheck" /></ItemGroup>
   <ItemGroup><PackageReference Include="Tesseract" Version="5.2.0" /><Content Include="../../models/tessdata/*" Link="tessdata/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <ApplicationDefinition Include="App.xaml" />
     <Compile Include="App.xaml.cs;Local\**\*.cs;SelectionAreaWindow.xaml.cs" />
     <Page Include="SelectionAreaWindow.xaml" />
     <Resource Include="Resources\Icons\favicon.ico" />
+    <Content Include="Resources/Fonts/Thai/**/*" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <EmbeddedResource Include="Resources/Thai/words_th.txt" LogicalName="Translumo.ThaiWords.txt" />
     <Content Include="..\..\local-model\worker.py" Link="local-model\worker.py" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>

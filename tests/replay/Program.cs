@@ -41,6 +41,27 @@ internal static partial class Program
         string? failure = null;
         try
         {
+            _reading = args.Contains("--reading") ? ParseReading(Value(args, "--reading") ?? "") : null;
+            if (args.Contains("--title-verify-self-check")) { VerifyKeptTitle(); return 0; }
+            if (args.Contains("--cleaning-replay-self-check")) { VerifyFrozenCleaningIdentity(); return 0; }
+            if (Value(args, "--cleaning-replay") is { } cleaningInput) { RunCleaningReplay(args, cleaningInput); return 0; }
+            if (Value(args, "--layout-bench") is { } savedViews) { RunLayoutBench(args, savedViews); return 0; }
+            if (Value(args, "--write-fit-proof") is { } fitInputs)
+            {
+                WriteFitProof(fitInputs, Value(args, "--fit-proof-out") ?? throw new ArgumentException("--fit-proof-out is required."));
+                return 0;
+            }
+            if (args.Contains("--layout-continuity-only")) { VerifySizeContinuity(); return 0; }
+            if (Value(args, "--fixed-stack-export") is { } stackExport)
+            {
+                VerifySavedStack(stackExport, Value(args, "--fixed-stack-source")!, Value(args, "--diagnostics"));
+                return 0;
+            }
+            if (args.Contains("--reading-combinations-only"))
+            {
+                VerifyReadingCombinations(Value(args, "--diagnostics"));
+                return 0;
+            }
             if (args.Contains("--canonical-distribution-only"))
             {
                 VerifyCanonicalDistribution(Value(args, "--diagnostics"));
@@ -84,6 +105,7 @@ internal static partial class Program
             _inspectPaintedBounds = args.Contains("--painted-bounds");
             if (args.Contains("--placement-footprint-check"))
             {
+                VerifyGlyphGeometryMeasurements();
                 VerifyPlacementFootprints();
                 VerifyPlacementNegatives();
                 return 0;
@@ -93,6 +115,7 @@ internal static partial class Program
                 VerifyPerformanceReporting();
                 return 0;
             }
+            _progressiveProcessing = args.Contains("--processing-progressive");
             processingReport = Value(args, "--processing-report");
             string? processingSequence = Value(args, "--processing-sequence");
             Require(processingSequence is null || (processingReport is not null && Value(args, "--processing") is null),
@@ -198,13 +221,13 @@ internal static partial class Program
             region.PassageId, region.PassageOrder, region.PassageCount, region.TextCompleteness, region.ContainerCompleteness,
             region.MembershipEvidence, region.MembershipConfidence, region.SourceAssociationId, region.SourceEvidenceBounds?.Drawing)).ToArray();
         var translations = fixture.Regions.Select(region => region.Translation).ToArray();
-        var captionStyle = CaptionStyles.ResolveInstalled(new CaptionStyleOptions(CaptionRole.Auto));
+        var captionStyle = CaptionStyles.ResolveInstalled(new CaptionStyleOptions(CaptionRole.Auto)) with { AutoStyling = true };
         var overlay = new SubtitleOverlay();
         try
         {
             ReplayResult Publish(bool allowMissing)
             {
-                overlay.Render(capture, regions, translations, SubtitleStyle.Overwrite, 6, frame,
+                RenderComplete(overlay, capture, regions, translations, SubtitleStyle.Overwrite, 6, frame,
                     japaneseToThai: true, allowMissingTranslations: allowMissing, captionStyle: captionStyle);
                 overlay.ConfirmRender();
                 overlay.UpdateLayout();
@@ -253,6 +276,14 @@ internal static partial class Program
                 "Final publication must preserve accepted index caption geometry, font, and text when all translations were already ready.");
             Require(progress.RenderHash == final.RenderHash,
                 "Final publication must preserve index pixels when all translations were already ready.");
+            var indexCaptions = final.Items.Where(item => item.Kind == "caption").ToArray();
+            Require(indexCaptions.Any(item => !item.Bounds.Drawing.IntersectsWith(
+                    fixture.Regions.Single(region => region.Id == item.RegionId).Bounds.Drawing)),
+                "The index fixture must exercise a local caption displaced outside its original source column.");
+            Require(final.Outcomes.All(outcome => outcome.Placement == "local")
+                && indexCaptions.All(item => item.FallbackReason is null)
+                && final.Items.All(item => item.Kind != "association-badge"),
+                "Locally reflowed index captions must not be exported as readable-margin fallbacks.");
             var fresh = Replay(fixture, frame);
             Require(final.Outcomes.All(outcome => outcome.Cover == "specialized-index")
                 && final.RenderHash == fresh.RenderHash,
@@ -371,7 +402,10 @@ internal static partial class Program
 
     private static void RunFixed(string fixturePath, string? diagnostics, bool performance, bool sourceScaleOnly)
     {
+        if (!sourceScaleOnly && !performance) VerifyKeptTitle();
         var suite = Read<ReplaySuite>(fixturePath);
+        if (!sourceScaleOnly && !performance) VerifySizeContinuity();
+        if (!sourceScaleOnly && !performance) VerifyReadingCombinations(diagnostics);
         if (sourceScaleOnly) suite = suite with { Cases = suite.Cases.Where(fixture => fixture.Background == "bubble").ToArray() };
         Require(suite.SchemaVersion == 1 && suite.Cases.Length > 0, "Replay fixture schema is unsupported or empty.");
         foreach (var fixture in suite.Cases)
@@ -390,7 +424,10 @@ internal static partial class Program
                 ? Array.FindIndex(fixture.Regions, region => region.Id == pendingId) : null;
             Require(pendingRegion is null || pendingRegion.Value >= 0,
                 $"{fixture.Id}: progressive region must identify an existing text region.");
-            var first = Replay(fixture, frame, performance);
+            ReplayResult first;
+            _coverOnlyPath = diagnostics is null ? null : Path.Combine(diagnostics, fixture.Id + ".cover-only.png");
+            try { first = Replay(fixture, frame, performance); }
+            finally { _coverOnlyPath = null; }
             // Compare fresh all-ready placement with completion through the same live renderer instance.
             var second = Replay(fixture, frame, performance: performance && pendingRegion is not null,
                 pendingRegionIndex: pendingRegion);
@@ -406,6 +443,88 @@ internal static partial class Program
             if (fixture.Background == "colored-ink") VerifySourceInkPreservation(fixture, diagnostics);
             if (fixture.Background == "display-band")
             {
+                var assessedRegions = fixture.Regions.Select(region => new TextRegion(region.RecognizedText, region.Bounds.Drawing,
+                    TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation,
+                    MembershipConfidence: PassageMembershipConfidence.Confirmed) {
+                    Cover = region.Id == "headline" ? RegionCover.Single(new CoverPart(new(0, 0, region.Bounds.Width, region.Bounds.Height),
+                        new(-6, -6, region.Bounds.Width + 12, region.Bounds.Height + 12), new PatchState.Delivered("unavailable"))) : RegionCover.Unassessed
+                }).ToArray();
+                var assessed = Replay(fixture, frame, observedRegions: assessedRegions, reading: new ReadingSessionOptions(true, true));
+                Require(assessed.Outcomes[0] is { CoverKind: "erased", CoverReason: "display" }
+                    && assessed.RenderHash == first.RenderHash,
+                    "A qualified display-band rebuild must survive the worker's art-patch assessment.");
+                // A delivered patch stays usable when protecting a neighbour clips the core.
+                using var sourceStream = new MemoryStream();
+                var encoder = new PngBitmapEncoder();
+                encoder.Frames.Add(BitmapFrame.Create(frame));
+                encoder.Save(sourceStream);
+                sourceStream.Position = 0;
+                using var page = new Drawing.Bitmap(sourceStream);
+                using var patch = new Drawing.Bitmap(572, 102);
+                using (var graphics = Drawing.Graphics.FromImage(patch)) graphics.Clear(Drawing.Color.FromArgb(10, 200, 30));
+                using var patchStream = new MemoryStream();
+                patch.Save(patchStream, ImageFormat.Png);
+                using var payload = JsonDocument.Parse(JsonSerializer.Serialize(new {
+                    x = 214, y = 194, png = Convert.ToBase64String(patchStream.ToArray()) }));
+                InpaintedArt.Clear();
+                var art = InpaintedArt.Accept(page, new Drawing.Rectangle(214, 194, 572, 102), payload.RootElement);
+                Require(art is PatchState.Delivered, "The display patch fixture must be valid.");
+                var overlapping = fixture with { LocalHeadings = null, SourceInkPoints = null,
+                    Regions = new[] { fixture.Regions[0], fixture.Regions[1] with { Translation = "" },
+                        new RegionFixture("protected", new Box(760, 195, 35, 10), "pending", "") } };
+                var overlappingRegions = assessedRegions.Select((region, index) => index == 0
+                    ? region with { Cover = RegionCover.Single(new CoverPart(new(0, 0, 560, 90),
+                        new(-6, -6, 572, 102), art)) } : region).Concat(new[] {
+                        new TextRegion("pending", new Drawing.Rectangle(760, 195, 35, 10)) }).ToArray();
+                var clipped = Replay(overlapping, frame, allowMissing: true, allowLayoutRejection: true,
+                    observedRegions: overlappingRegions, reading: new ReadingSessionOptions(true, true));
+                Require(clipped.Outcomes[0] is { CoverKind: "inpainted", CoverComplete: false },
+                    "A clipped delivered display patch must remain inpainted and report incomplete coverage.");
+                var clippedCover = clipped.Items.Single(item => item.Kind == "cover" && item.RegionId == "headline");
+                Require(clippedCover.Bounds == new Box(214, 194, 572, 102),
+                    $"Display patch must retain its safe extent; got {clippedCover.Bounds}.");
+                int protectedPixel = (202 * fixture.Width + 765) * 4;
+                Require(Pixels(frame).AsSpan(protectedPixel, 4).SequenceEqual(Pixels(clipped.Rendered).AsSpan(protectedPixel, 4)),
+                    "A protected overlapping source pixel must remain unchanged.");
+                int retainedPixel = (220 * fixture.Width + 765) * 4;
+                Require(Pixels(clipped.Rendered).AsSpan(retainedPixel, 4).SequenceEqual(new byte[] { 30, 200, 10, 255 }),
+                    "The safe patch below a shallow protected corner must remain visible.");
+                InpaintedArt.Clear();
+                // A neighbouring display's qualified halo extends beyond its OCR rectangle.
+                var bandPixels = Pixels(frame);
+                var otherBand = new Drawing.Rectangle(786, 195, 120, 20);
+                Paint(bandPixels, fixture.Width, fixture.Height, otherBand, (_, _) => ((byte)250, (byte)40, (byte)85));
+                for (int x = 790; x < 904; x += 8)
+                    Paint(bandPixels, fixture.Width, fixture.Height, new Drawing.Rectangle(x, 200, 3, 10),
+                        (_, _) => ((byte)255, (byte)235, (byte)50));
+                var qualified = DisplayLettering.TryCreate(bandPixels, fixture.Width, fixture.Height, otherBand, CancellationToken.None);
+                Require(qualified is not null && qualified.Cover.FootprintBounds == new Drawing.Rectangle(784, 193, 124, 24),
+                    "The neighbouring band has a qualified footprint extending two pixels beyond its OCR bounds.");
+                var bandFrame = BitmapSource.Create(fixture.Width, fixture.Height, fixture.Dpi, fixture.Dpi,
+                    PixelFormats.Bgra32, null, bandPixels, fixture.Width * 4);
+                bandFrame.Freeze();
+                using var bandStream = new MemoryStream();
+                var bandEncoder = new PngBitmapEncoder();
+                bandEncoder.Frames.Add(BitmapFrame.Create(bandFrame));
+                bandEncoder.Save(bandStream);
+                bandStream.Position = 0;
+                using var bandPage = new Drawing.Bitmap(bandStream);
+                var bandArt = InpaintedArt.Accept(bandPage, new Drawing.Rectangle(214, 194, 572, 102), payload.RootElement);
+                Require(bandArt is PatchState.Delivered, "The neighbouring-band patch fixture must be valid.");
+                var bands = fixture with { LocalHeadings = null, SourceInkPoints = null,
+                    Regions = new[] { fixture.Regions[0], fixture.Regions[1] with { Bounds = new Box(786, 195, 120, 20), Translation = "" } } };
+                var bandRegions = new[] { assessedRegions[0] with { Cover = RegionCover.Single(
+                    new CoverPart(new(0, 0, 560, 90), new(-6, -6, 572, 102), bandArt)) },
+                    assessedRegions[1] with { Bounds = otherBand } };
+                var bandResult = Replay(bands, bandFrame, allowMissing: true, allowLayoutRejection: true,
+                    observedRegions: bandRegions, reading: new ReadingSessionOptions(true, true));
+                var bandCover = bandResult.Items.Single(item => item.Kind == "cover" && item.RegionId == "headline");
+                Require(bandCover.Bounds == new Box(214, 194, 572, 102),
+                    $"The display patch must retain its safe extent beside a qualified halo; got {bandCover.Bounds}.");
+                int protectedHalo = (200 * fixture.Width + 785) * 4;
+                Require(bandPixels.AsSpan(protectedHalo, 4).SequenceEqual(Pixels(bandResult.Rendered).AsSpan(protectedHalo, 4)),
+                    "A qualified neighbouring display's halo outside its OCR rectangle must remain unchanged.");
+                InpaintedArt.Clear();
                 int halo = (196 * fixture.Width + 333) * 4;
                 Require(Pixels(first.Rendered)[halo + 1] > 220,
                     "Heading cover must remove the old red glyph halo beyond the detection rectangle.");
@@ -1619,14 +1738,16 @@ internal static partial class Program
                         incompleteChain with { Id = incompleteChain.Id + (allowPartial ? "-progressive" : "-final") },
                         mixedFrame, incompleteResult, "fixed-text");
                 }
-                Require(mixedResult.Outcomes.Take(2).All(outcome => outcome.Placement == "unresolved")
+                Require(mixedResult.Outcomes.Take(2).All(outcome => outcome is {
+                        Cover: "visible-source", Placement: "layout-failed", CoverReason: "readable-placement" })
                     && mixedResult.Outcomes[2].Placement == "local"
-                    && mixedResult.Items.Count(item => item.Kind == "caption") == 1,
+                    && mixedResult.Items.Count(item => item.Kind == "caption") == 1
+                    && mixedResult.Items.All(item => item.RegionId == "independent"),
                     "An unplaceable passage must report its failure while another passage remains readable.");
                 foreach (int inkTop in new[] { 160, 232 })
                     Require(Pixels(mixedResult.Rendered).AsSpan((inkTop * fixture.Width + 292) * 4, 4)
                         .SequenceEqual(mixedPixels.AsSpan((inkTop * fixture.Width + 292) * 4, 4)),
-                        "An unresolved passage must retain the original lettering in every lobe.");
+                        "A failed passage must retain the original lettering in every lobe.");
                 if (diagnostics is not null) WriteDiagnostics(diagnostics, autoChain, joinedFrame, autoResult, "fixed-text");
                 var joinedResult = Replay(joined, joinedFrame);
                 Verify(joined, joinedResult);
@@ -1852,28 +1973,69 @@ internal static partial class Program
     }
 
     private static void RunProcessing(string manifestPath, string root, string? diagnostics,
-        SpatialOcr? sharedOcr = null, LocalTranslator? sharedTranslator = null)
+        SpatialOcr? sharedOcr = null, LocalTranslator? sharedTranslator = null, Drawing.Bitmap? previous = null,
+        ScrollAlignment.ChromeEvidence? chromeEvidence = null)
     {
         var input = ReadProcessingInput(manifestPath);
-        // The live window picks the series term sheet from its title; a recorded scene carries the title it was captured under.
-        _replaySeries = ReadingSeries.Resolve(input.WindowTitle, Path.Combine(root, "local-model", "series.json"));
         string viewPath = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(manifestPath))!, input.CapturedView));
-        _processingMeasurement?.Record("source-input", new { input.Id, input.Dpi, input.Zoom, input.AutoStyle, input.SourceLanguage, input.TargetLanguage, image = ProcessingFileIdentity(viewPath), settingsSha256 = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(input, _jsonOptions))) });
+        _processingMeasurement?.Record("source-input", new { input.Id, input.Dpi, input.Zoom, input.AutoStyle, reading = _reading, input.SourceLanguage, input.TargetLanguage, image = ProcessingFileIdentity(viewPath), settingsSha256 = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(input, _jsonOptions))) });
         using var bitmap = new Drawing.Bitmap(viewPath);
+        var chromeBands = chromeEvidence?.Resolve(bitmap, previous);
         var frame = ToBitmapSource(bitmap);
         using var cancellation = new CancellationTokenSource(TimeSpan.FromMinutes(5));
         using var ownedOcr = sharedOcr is null ? CreateProcessingOcr(root) : null;
         var ocr = sharedOcr ?? ownedOcr!;
+        ocr.TitleCandidates = () => ReadingSeries.TitleCandidates(input.WindowTitle);
+        ocr.CleaningDiagnostics = diagnostics is not null && ocr.Reading.Inpainting ? response => {
+            Directory.CreateDirectory(diagnostics);
+            File.WriteAllText(Path.Combine(diagnostics, input.Id + ".cleaning-worker.json"), response);
+        } : null;
         Box[]? detected = null;
         IReadOnlyList<TextRegion> regions;
+        using var ownedTranslator = sharedTranslator is null ? CreateProcessingTranslator(root) : null;
+        var translator = sharedTranslator ?? ownedTranslator!;
+        string[] translations;
+        System.Collections.Immutable.ImmutableArray<CanonicalPassageResult> canonical;
+        ReplayResult? progressiveRender = null;
+        var placementTrace = diagnostics is null ? null : new List<string>();
+        string? coverOnlyPath = diagnostics is not null && ocr.Reading.Inpainting
+            ? Path.Combine(diagnostics, input.Id + ".cover-only.png") : null;
+        if (_progressiveProcessing)
+        {
+            try
+            {
+                var (progressive, rendered) = ProcessProgressively(bitmap, input, ocr, translator, cancellation.Token, previous, chromeEvidence,
+                    placementTrace is null ? null : placementTrace.Add, coverOnlyPath);
+                progressiveRender = rendered;
+                regions = progressive.Regions;
+                frame = progressive.Frame ?? frame;
+                translations = progressive.Translations.ToArray();
+                canonical = System.Collections.Immutable.ImmutableArray.CreateRange(progressive.CanonicalPassages
+                    ?? Array.Empty<CanonicalPassageResult>());
+                detected = regions.Select(region => Box.From(region.Bounds)).ToArray();
+                var bindings = CanonicalPassages.Bind(regions);
+                _processingMeasurement?.TranslationRequest(bindings.Select(binding => binding.Source.SourceText).ToArray(),
+                    bindings.Select(binding => binding.Source.Scope).ToArray(), input.SourceLanguage, input.TargetLanguage);
+                _processingMeasurement?.TranslationCompleted();
+                _processingMeasurement?.Inventory("progressive-complete");
+            }
+            finally
+            {
+                ocr.CleaningDiagnostics = null;
+                if (placementTrace is not null)
+                    WritePlacementTrace(diagnostics!, input.Id + ".placement-trace.txt", placementTrace);
+            }
+        }
+        else
+        {
         _processingMeasurement?.Begin("ocr-call");
         try
         {
-            regions = ocr.RecognizeProgressiveAsync(bitmap, input.SourceLanguage, cancellation.Token, progress => {
+            regions = ocr.RecognizeTextFrameAsync(bitmap, input.SourceLanguage, cancellation.Token, Array.Empty<TextRegion>(), progress => {
                 detected ??= progress.Select(region => Box.From(region.Bounds)).ToArray();
                 _processingMeasurement?.Record("recognition-progress", new { detectedCount = progress.Count, recognizedIndices = progress.Select((region, index) => (region, index)).Where(item => !string.IsNullOrWhiteSpace(item.region.Text)).Select(item => item.index).ToArray() });
                 return System.Threading.Tasks.Task.CompletedTask;
-            }).GetAwaiter().GetResult();
+            }, chromeBands: chromeBands).GetAwaiter().GetResult().Regions;
         }
         catch (Exception error)
         {
@@ -1884,10 +2046,6 @@ internal static partial class Program
         }
         _processingMeasurement?.End("ocr-call", true);
         _processingMeasurement?.Inventory("ocr-ready");
-        using var ownedTranslator = sharedTranslator is null ? CreateProcessingTranslator(root) : null;
-        var translator = sharedTranslator ?? ownedTranslator!;
-        string[] translations;
-        System.Collections.Immutable.ImmutableArray<CanonicalPassageResult> canonical;
         _processingMeasurement?.Begin("translation-call");
         try
         {
@@ -1915,10 +2073,48 @@ internal static partial class Program
         _processingMeasurement?.End("translation-call", true);
         _processingMeasurement?.TranslationCompleted();
         _processingMeasurement?.Record("translation-runtime", new { observedParallelism = translator.Parallelism, nativeModeObserved = translator.Parallelism == 4 && _processingMeasurement.NativeChildObserved ? (bool?)true : null });
+        if (ocr.Reading.Inpainting)
+        {
+            _processingMeasurement?.Begin("inpaint-call");
+            try
+            {
+                regions = ocr.InpaintFrameAsync(bitmap, regions, cancellation.Token).GetAwaiter().GetResult();
+                _processingMeasurement?.End("inpaint-call", true);
+                _processingMeasurement?.Record("inpaint-outcomes", new {
+                    delivered = regions.SelectMany(region => region.Cover.Parts).Count(part => part.Patch is PatchState.Delivered),
+                    missing = regions.SelectMany(region => region.Cover.Parts).Select(part => part.Patch).OfType<PatchState.Missing>()
+                        .GroupBy(patch => patch.Reason).Select(group => new { reason = group.Key.ToString(), count = group.Count() }).ToArray()
+                });
+            }
+            catch (Exception error)
+            {
+                _processingMeasurement?.End("inpaint-call", false);
+                _processingMeasurement?.End("processing", false);
+                WriteFailureDiagnostics(diagnostics, input, frame, detected, regions, translations, "inpainting", error);
+                throw;
+            }
+        }
+        }
+        if (diagnostics is not null)
+        {
+            Directory.CreateDirectory(diagnostics);
+            File.WriteAllText(Path.Combine(diagnostics, input.Id + ".style-support.json"), JsonSerializer.Serialize(
+                regions.Select((region, index) => new { index, mask = region.StyleSupport })
+                    .Where(item => item.mask is not null).Select(item => new {
+                        item.index, bounds = Box.From(item.mask!.Bounds), scale = item.mask.Scale,
+                        item.mask.Vertical, item.mask.RotationDeg, labels = item.mask.ReadLabels()
+                    }), _jsonOptions));
+        }
         var processingRegions = regions.Select((region, index) => new RegionFixture(index.ToString(), Box.From(region.Bounds),
             region.Text, translations[index], region.PassageId, region.PassageOrder, region.PassageCount,
             region.TextCompleteness, region.ContainerCompleteness, region.MembershipEvidence, region.MembershipConfidence, region.SourceAssociationId,
-            region.SourceEvidenceBounds is { } evidence ? Box.From(evidence) : null)).ToArray();
+            region.SourceEvidenceBounds is { } evidence ? Box.From(evidence) : null,
+            region.Cover.Parts.Select(part => new CoverPartFixture(Box.From(part.Core), Box.From(part.Lettering),
+                part.Patch.GetType().Name, part.Patch is PatchState.Missing missing ? missing.Reason.ToString() : null,
+                part.CleaningMaskRef, part.Cleaning)).ToArray(),
+            region.LatinDisposition, region.Ownership?.Kind, region.OwnershipReason,
+            region.TitleUnreadable, region.TitleSubstitution, region.RecognitionScore,
+            region.AccentLines?.Select(line => new AccentLineFixture(line.Text, Box.From(line.Bounds), line.Vertical)).ToArray(), region.ScriptEvidence)).ToArray();
         var fixture = new ReplayCase(input.Id, "complete-processing", bitmap.Width, bitmap.Height, input.Dpi,
             input.Zoom, input.SourceLanguage, input.TargetLanguage, "local-capture",
             processingRegions, Array.Empty<ContainerFixture>(), input.ProtectedArtwork,
@@ -1928,7 +2124,10 @@ internal static partial class Program
         ReplayResult result;
         _processingMeasurement?.Begin("replay-call");
         var layoutClock = System.Diagnostics.Stopwatch.StartNew();
-        try { result = Replay(fixture, frame, canonical: canonical); _processingMeasurement?.End("replay-call", true); }
+        _coverOnlyPath = coverOnlyPath;
+        try { result = progressiveRender ?? Replay(fixture, frame, canonical: canonical, observedRegions: regions,
+            placementTrace: placementTrace is null ? null : placementTrace.Add, emphasisTranslator: translator,
+            cancellationToken: cancellation.Token); _processingMeasurement?.End("replay-call", true); }
         catch (SubtitleLayoutException error)
         {
             _processingMeasurement?.End("replay-call", false);
@@ -1936,6 +2135,13 @@ internal static partial class Program
             WriteFailureDiagnostics(diagnostics, input, frame, detected, regions, translations,
                 "caption-placement", error);
             throw;
+        }
+        finally
+        {
+            _coverOnlyPath = null;
+            ocr.CleaningDiagnostics = null;
+            if (placementTrace is not null && !_progressiveProcessing)
+                WritePlacementTrace(diagnostics!, input.Id + ".placement-trace.txt", placementTrace);
         }
         layoutClock.Stop();
         _processingMeasurement?.End("processing", true);
@@ -1950,6 +2156,14 @@ internal static partial class Program
         {
             var pieces = passage.RegionIndices.Select(index => result.Items.SingleOrDefault(item =>
                 item.Kind == "caption" && item.RegionId == index.ToString())).ToArray();
+            if (passage.RegionIndices.Any(index => result.Outcomes[index].Placement == "source-preserved"))
+            {
+                Require(passage.RegionIndices.All(index => result.Outcomes[index] is {
+                        Placement: "source-preserved", Cover: "visible-source", CoverKind: "none" }
+                    && !result.Items.Any(item => item.RegionId == index.ToString())),
+                    $"{fixture.Id}/{passage.RegionIndices[0]}: abstaining must preserve every member of a title passage.");
+                continue;
+            }
             Require(pieces.All(piece => piece is not null && piece.FontSize >= 12),
                 $"{fixture.Id}/{passage.RegionIndices[0]}: joined passage did not reach readable captions.");
             Require(Squash(string.Concat(pieces.Select(piece => CaptionText(piece!.Text))))
@@ -1957,8 +2171,23 @@ internal static partial class Program
                 $"{fixture.Id}/{passage.RegionIndices[0]}: joined passage text was shortened or changed.");
         }
         var members = joined.SelectMany(passage => passage.RegionIndices).Select(index => index.ToString()).ToHashSet();
+        foreach (int index in Enumerable.Range(0, result.Outcomes.Count)
+                     .Where(index => result.Outcomes[index].Placement == "source-preserved"))
+        {
+            Require(result.Outcomes[index] is { Cover: "visible-source", CoverKind: "none" }
+                && !result.Items.Any(item => item.RegionId == index.ToString()),
+                $"{fixture.Id}/{index}: source preservation drew a partial replacement.");
+            members.Add(index.ToString());
+        }
         Verify(fixture with { Regions = fixture.Regions.Where(region => !members.Contains(region.Id)).ToArray() }, result);
-        Console.WriteLine($"PASS complete processing: {regions.Count} recognized regions reached {result.Items.Count(item => item.Kind == "caption")} captions in {layoutClock.ElapsedMilliseconds} ms of layout.");
+        string layout = _progressiveProcessing ? "." : $" in {layoutClock.ElapsedMilliseconds} ms of layout.";
+        Console.WriteLine($"PASS complete processing: {regions.Count} recognized regions reached {result.Items.Count(item => item.Kind == "caption")} captions{layout}");
+    }
+
+    private static void WritePlacementTrace(string directory, string name, IEnumerable<string> trace)
+    {
+        Directory.CreateDirectory(directory);
+        File.WriteAllLines(Path.Combine(directory, name), trace);
     }
 
     private static void WriteFailureDiagnostics(string? directory, ProcessingInput input, BitmapSource frame,
@@ -1995,29 +2224,34 @@ internal static partial class Program
 
     private static ReplayResult Replay(ReplayCase fixture, BitmapSource frame, bool performance = false,
         bool allowMissing = false, bool allowLayoutRejection = false, int? pendingRegionIndex = null,
-        CaptionStyleProfile? overrideStyle = null, IReadOnlyList<CanonicalPassageResult>? canonical = null)
+        CaptionStyleProfile? overrideStyle = null, IReadOnlyList<CanonicalPassageResult>? canonical = null,
+        IReadOnlyList<TextRegion>? observedRegions = null, ReadingSessionOptions? reading = null, bool pendingPatches = false,
+        Action<string>? placementTrace = null, Action<double>? layoutMeasured = null,
+        LocalTranslator? emphasisTranslator = null, CancellationToken cancellationToken = default)
     {
         var screen = Forms.Screen.PrimaryScreen?.Bounds ?? throw new InvalidOperationException("No primary display is available.");
         Require(fixture.Width <= screen.Width && fixture.Height <= screen.Height,
             $"{fixture.Id}: the synthetic captured view must fit the primary display.");
         var capture = new Drawing.Rectangle(screen.X, screen.Y, fixture.Width, fixture.Height);
-        var regions = fixture.Regions.Select(region => new TextRegion(region.RecognizedText, region.Bounds.Drawing,
+        var regions = observedRegions?.ToArray() ?? fixture.Regions.Select(region => new TextRegion(region.RecognizedText, region.Bounds.Drawing,
             region.PassageId, region.PassageOrder, region.PassageCount, region.TextCompleteness, region.ContainerCompleteness,
             region.MembershipEvidence, region.MembershipConfidence, region.SourceAssociationId, region.SourceEvidenceBounds?.Drawing)).ToArray();
-        var overlay = new SubtitleOverlay();
+        var overlay = new SubtitleOverlay { PlacementTrace = placementTrace };
         try
         {
             bool japaneseToThai = fixture.SourceLanguage.StartsWith("ja", StringComparison.OrdinalIgnoreCase)
                 && fixture.TargetLanguage.StartsWith("th", StringComparison.OrdinalIgnoreCase);
-            var captionStyle = overrideStyle ?? (fixture.AutoStyle || fixture.Background == "colored-ink"
-                ? CaptionStyles.ResolveInstalled(new CaptionStyleOptions(CaptionRole.Auto)) : null);
+            var mode = reading ?? _reading;
+            var captionStyle = overrideStyle ?? CaptionStyles.ResolveInstalled(new CaptionStyleOptions(
+                mode is not null || fixture.AutoStyle || fixture.Background == "colored-ink" ? CaptionRole.Auto : CaptionRole.Dialogue));
+            captionStyle = captionStyle with { AutoStyling = mode?.AutoStyling ?? (fixture.AutoStyle || fixture.Background == "colored-ink") };
             SceneItem[]? pendingSnapshot = null;
             void VerifyPendingSource()
             {
                 if (pendingRegionIndex is not int pendingIndex) return;
                 var partialTranslations = fixture.Regions.Select((region, index) =>
                     index == pendingIndex ? "" : region.Translation).ToArray();
-                overlay.Render(capture, regions, partialTranslations, SubtitleStyle.Overwrite, 6, frame,
+                RenderComplete(overlay, capture, regions, partialTranslations, SubtitleStyle.Overwrite, 6, frame,
                     japaneseToThai, allowMissingTranslations: true, captionStyle: captionStyle);
                 overlay.UpdateLayout();
                 var pendingTransform = HwndSource.FromHwnd(new WindowInteropHelper(overlay).Handle)?.CompositionTarget?.TransformFromDevice
@@ -2033,7 +2267,7 @@ internal static partial class Program
                     Require(pendingItems.All(item => !fixture.Regions.Any(region => region.PassageId == passage
                         && region.Id == item.RegionId)), "A pending Auto passage must preserve every lobe until its full plan is ready.");
                     var retained = Enumerable.Range(0, regions.Length).Where(index => index != pendingIndex).ToArray();
-                    overlay.Render(capture, retained.Select(index => regions[index]).ToArray(),
+                    RenderComplete(overlay, capture, retained.Select(index => regions[index]).ToArray(),
                         retained.Select(index => fixture.Regions[index].Translation).ToArray(),
                         SubtitleStyle.Overwrite, 6, frame, japaneseToThai, allowMissingTranslations: true, captionStyle: captionStyle);
                     Require(retained.Select((index, position) => (index, position))
@@ -2054,14 +2288,25 @@ internal static partial class Program
                 }
             }
             VerifyPendingSource();
+            if (pendingPatches)
+            {
+                var pending = regions.Select(region => region with { Cover = new RegionCover(region.Cover.Parts.Select(part =>
+                    part with { Patch = part.Patch is PatchState.NotNeeded ? part.Patch : new PatchState.Pending() }).ToArray()) }).ToArray();
+                RenderComplete(overlay, capture, pending, fixture.Regions.Select(region => region.Translation).ToArray(),
+                    SubtitleStyle.Overwrite, 6, frame, japaneseToThai, captionStyle: captionStyle);
+                Require(overlay.Outcomes.All(outcome => outcome.CoverKind != "fallback-square"),
+                    "Pending patches must not draw a fallback square in any reading mode.");
+            }
             var measurement = performance ? BeginPerformanceMeasurement(fixture, frame, captionStyle, pendingRegionIndex) : null;
             if (measurement is not null) overlay.FrameComparisonMeasured = measurement.FrameComparisons.Add;
             var firstRender = Stopwatch.StartNew();
+            PreparedCaptionStyles? exportedStyles = null;
             try
             {
-                overlay.Render(capture, regions, fixture.Regions.Select(region => region.Translation).ToArray(),
+                exportedStyles = RenderComplete(overlay, capture, regions, fixture.Regions.Select(region => region.Translation).ToArray(),
                     SubtitleStyle.Overwrite, 6, frame, japaneseToThai, allowMissingTranslations: allowMissing,
-                    captionStyle: captionStyle, canonicalPassages: canonical);
+                    captionStyle: captionStyle, canonicalPassages: canonical, emphasisTranslator: emphasisTranslator,
+                    source: fixture.SourceLanguage, target: fixture.TargetLanguage, cancellationToken: cancellationToken);
             }
             catch (SubtitleLayoutException) when (allowLayoutRejection)
             {
@@ -2071,6 +2316,7 @@ internal static partial class Program
             }
             overlay.UpdateLayout();
             firstRender.Stop();
+            layoutMeasured?.Invoke(firstRender.Elapsed.TotalMilliseconds);
             _processingMeasurement?.Record("wpf-render-layout-complete", new { durationTicks = firstRender.ElapsedTicks, durationMilliseconds = firstRender.Elapsed.TotalMilliseconds });
             if (measurement is not null) measurement.FirstRenderMilliseconds = firstRender.Elapsed.TotalMilliseconds;
             if (performance)
@@ -2083,7 +2329,7 @@ internal static partial class Program
                     var nextFrame = frame.Clone();
                     nextFrame.Freeze();
                     var watch = Stopwatch.StartNew();
-                    overlay.Render(capture, regions, translations, SubtitleStyle.Overwrite, 6, nextFrame,
+                    RenderComplete(overlay, capture, regions, translations, SubtitleStyle.Overwrite, 6, nextFrame,
                         japaneseToThai, captionStyle: captionStyle, canonicalPassages: canonical);
                     overlay.UpdateLayout();
                     watch.Stop();
@@ -2130,11 +2376,17 @@ internal static partial class Program
                         $"{fixture.Id}/{id}: the live heading still fell back to a margin caption.");
                     var heading = visuals.Single(border => Equals(border.Tag, index) && border.Child is TextBlock);
                     var text = (TextBlock)heading.Child;
-                    Require(text.Foreground is LinearGradientBrush && text.Background is DrawingBrush
-                        && text.Effect is System.Windows.Media.Effects.DropShadowEffect,
-                        $"{fixture.Id}/{id}: heading needs a sampled fill, solid glyph stroke and glow.");
+                    var paint = (text as OutlinedTextBlock)?.Paint;
+                    Require(paint is not null
+                        ? paint is { End: not null, Inner: { Width: > 0, Color.A: 255 },
+                            Glow: { Radius: > 0, Opacity: > 0, Color.A: > 0 } }
+                        : text.Foreground is LinearGradientBrush && text.Background is DrawingBrush
+                            && text.Effect is System.Windows.Media.Effects.DropShadowEffect,
+                        $"{fixture.Id}/{id}: heading needs a sampled fill, solid glyph stroke and glow; "
+                        + $"paint={paint}, foreground={text.Foreground}, background={text.Background}, effect={text.Effect}, "
+                        + $"outcome={outcomes[index]}.");
                 }
-                overlay.Render(capture, regions, fixture.Regions.Select(region => region.Translation).ToArray(),
+                RenderComplete(overlay, capture, regions, fixture.Regions.Select(region => region.Translation).ToArray(),
                     SubtitleStyle.Overwrite, 6, frame, japaneseToThai, captionStyle: captionStyle, canonicalPassages: canonical);
                 overlay.UpdateLayout();
                 Require(visuals.Where(border => border.Child is TextBlock).All(border => canvas.Children.Contains(border)),
@@ -2159,10 +2411,18 @@ internal static partial class Program
                         + string.Join(",", covered.AsSpan(pixel, 4).ToArray()));
                 }
             }
+            // The saved-view benchmark needs the live layout and digest, without another full-resolution raster.
+            if (layoutMeasured is not null) return new ReplayResult(items, "", frame, outcomes);
+            if (_coverOnlyPath is not null)
+            {
+                var covers = Enumerable.Range(0, items.Length).Where(index => items[index].Kind == "cover").ToArray();
+                SavePng(RenderCapturedView(frame, covers.Select(index => visuals[index]).ToArray(),
+                    covers.Select(index => items[index]).ToArray(), fixture.Width, fixture.Height), _coverOnlyPath);
+            }
             var rendered = RenderCapturedView(frame, visuals, items, fixture.Width, fixture.Height);
             if (pendingRegionIndex is not null)
             {
-                overlay.Render(capture, regions, fixture.Regions.Select(region => region.Translation).ToArray(),
+                RenderComplete(overlay, capture, regions, fixture.Regions.Select(region => region.Translation).ToArray(),
                     SubtitleStyle.Overwrite, 6, frame, japaneseToThai, captionStyle: captionStyle, canonicalPassages: canonical);
                 overlay.UpdateLayout();
                 var repeatedVisuals = canvas.Children.OfType<Border>().ToArray();
@@ -2180,7 +2440,7 @@ internal static partial class Program
             {
                 var obstructed = BuildFrame(fixture with { Background = "dense-margins" });
                 var translations = fixture.Regions.Select(region => region.Translation).ToArray();
-                overlay.Render(capture, regions, translations, SubtitleStyle.Overwrite, 6, obstructed,
+                RenderComplete(overlay, capture, regions, translations, SubtitleStyle.Overwrite, 6, obstructed,
                     japaneseToThai, captionStyle: captionStyle, canonicalPassages: canonical);
                 overlay.UpdateLayout();
                 var overArt = canvas.Children.OfType<Border>().ToArray();
@@ -2188,7 +2448,7 @@ internal static partial class Program
                     && Enumerable.Range(0, regions.Length).All(index => overArt.Any(border => Equals(border.Tag, index)
                         && border.Child is TextBlock { FontSize: >= 12 })),
                     "Readable text over artwork must be typeset on the page over its source, never as side text.");
-                overlay.Render(capture, regions, translations, SubtitleStyle.Overwrite, 6, frame,
+                RenderComplete(overlay, capture, regions, translations, SubtitleStyle.Overwrite, 6, frame,
                     japaneseToThai, captionStyle: captionStyle, canonicalPassages: canonical);
                 overlay.UpdateLayout();
                 var restored = canvas.Children.OfType<Border>()
@@ -2199,19 +2459,22 @@ internal static partial class Program
             if (fixture.LocalHeadings is { Length: > 0 })
             {
                 var custom = CaptionStyles.ResolveInstalled(new CaptionStyleOptions(CaptionRole.Auto,
-                    Foreground: "#0066FF", Effect: CaptionEffect.None));
-                overlay.Render(capture, regions, fixture.Regions.Select(region => region.Translation).ToArray(),
+                    Foreground: "#0066FF", Effect: CaptionEffect.None)) with { AutoStyling = captionStyle.AutoStyling };
+                RenderComplete(overlay, capture, regions, fixture.Regions.Select(region => region.Translation).ToArray(),
                     SubtitleStyle.Overwrite, 6, frame, japaneseToThai, captionStyle: custom);
                 overlay.UpdateLayout();
                 foreach (var text in canvas.Children.OfType<Border>()
                     .Where(border => border.Tag is int index && fixture.LocalHeadings.Contains(fixture.Regions[index].Id))
                     .Select(border => border.Child).OfType<TextBlock>())
                     Require(text.Foreground is SolidColorBrush color && color.Color == Color.FromRgb(0, 102, 255)
-                        && text.Effect is null && text.Background is null,
+                        && text.Effect is null && text.Background is null
+                        && ((text as OutlinedTextBlock)?.Paint is not { } paint
+                            || paint.Start == color.Color && paint.End is null && paint.Middle is null
+                                && paint.Inner is null && paint.Outer is null && paint.Glow is null && paint.Shadow is null),
                         $"{fixture.Id}: explicit color and no-effect settings must replace the automatic treatment.");
                 if (fixture.Background == "display-band")
                 {
-                    overlay.Render(capture, regions, fixture.Regions.Select(region => region.Translation).ToArray(),
+                    RenderComplete(overlay, capture, regions, fixture.Regions.Select(region => region.Translation).ToArray(),
                         SubtitleStyle.Overwrite, 6, frame, japaneseToThai, captionStyle: captionStyle, canonicalPassages: canonical);
                     var changedPixels = Pixels(frame);
                     foreach (var region in fixture.Regions)
@@ -2220,11 +2483,12 @@ internal static partial class Program
                     var changed = BitmapSource.Create(fixture.Width, fixture.Height, fixture.Dpi, fixture.Dpi,
                         PixelFormats.Bgra32, null, changedPixels, fixture.Width * 4);
                     changed.Freeze();
-                    overlay.Render(capture, regions, fixture.Regions.Select(region => region.Translation).ToArray(),
+                    RenderComplete(overlay, capture, regions, fixture.Regions.Select(region => region.Translation).ToArray(),
                         SubtitleStyle.Overwrite, 6, changed, japaneseToThai, captionStyle: captionStyle, canonicalPassages: canonical);
                     overlay.UpdateLayout();
                     Require(canvas.Children.OfType<Border>().Select(border => border.Child).OfType<TextBlock>()
-                        .All(text => text.Foreground is not LinearGradientBrush),
+                        .All(text => text.Foreground is not LinearGradientBrush
+                            && (text as OutlinedTextBlock)?.Paint?.End is null),
                         $"{fixture.Id}: changing source pixels must invalidate the old display treatment.");
                 }
                 overlay.Clear();
@@ -2232,9 +2496,31 @@ internal static partial class Program
                     $"{fixture.Id}: Stop must clear the styled caption layer.");
             }
             string hash = Convert.ToHexString(SHA256.HashData(Pixels(rendered)));
-            return new ReplayResult(items, hash, rendered, outcomes, pendingSnapshot);
+            return new ReplayResult(items, hash, rendered, outcomes, pendingSnapshot, exportedStyles?.Export(regions));
         }
         finally { overlay.Close(); }
+    }
+
+    private static void VerifyKeptTitle()
+    {
+        var region = new RegionFixture("title", new Box(0, 0, 1, 1), "見出し", "", TitleUnreadable: true);
+        var fixture = new ReplayCase("kept-title", "title", 1, 1, 96, 1, "ja", "th", "local-capture",
+            new[] { region }, Array.Empty<ContainerFixture>(), Array.Empty<ProtectedFixture>(), Array.Empty<PassageFixture>());
+        var image = BitmapSource.Create(1, 1, 96, 96, PixelFormats.Bgra32, null, new byte[4], 4);
+        var empty = new ReplayResult(Array.Empty<SceneItem>(), "", image, Array.Empty<CaptionOutcome>());
+        Verify(fixture, empty);
+        foreach (string kind in new[] { "caption", "cover" })
+        {
+            var item = new SceneItem(kind, region.Id, region.Bounds, "x", Array.Empty<string>(), "", "", 12, "", "", null);
+            bool rejected = false;
+            try { Verify(fixture, empty with { Items = new[] { item } }); }
+            catch (InvalidOperationException) { rejected = true; }
+            Require(rejected, $"A kept title must reject a {kind}.");
+        }
+        bool missingRejected = false;
+        try { Verify(fixture with { Regions = new[] { region with { TitleUnreadable = false } } }, empty); }
+        catch (InvalidOperationException) { missingRejected = true; }
+        Require(missingRejected, "A translated region must still require a caption.");
     }
 
     private static void Verify(ReplayCase fixture, ReplayResult result)
@@ -2263,6 +2549,12 @@ internal static partial class Program
             $"{fixture.Id}: caption layer escaped the captured view.");
         foreach (var region in fixture.Regions)
         {
+            if (region.LatinDisposition == "latin-kept" || region.TitleUnreadable)
+            {
+                Require(!result.Items.Any(item => item.RegionId == region.Id && item.Kind is "caption" or "cover"),
+                    $"{fixture.Id}/{region.Id}: kept source acquired a caption or cover.");
+                continue;
+            }
             var caption = result.Items.SingleOrDefault(item => item.Kind == "caption" && item.RegionId == region.Id);
             Require(caption is not null, $"{fixture.Id}/{region.Id}: translation did not reach a caption.");
             Require(CaptionText(caption!.Text) == region.Translation,
@@ -2347,6 +2639,7 @@ internal static partial class Program
             fixture.TargetLanguage,
             regions = fixture.Regions,
             layoutOutcomes = result.Outcomes,
+            preparedStyling = result.PreparedStyling,
             semanticAccuracy = "unreviewed",
             detectedRegions = fixture.DetectedRegions,
             intendedPassages = fixture.IntendedPassages,
@@ -2495,6 +2788,7 @@ internal static partial class Program
 
     private static void SavePng(BitmapSource bitmap, string path)
     {
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
         using var stream = File.Create(path);
         var encoder = new PngBitmapEncoder();
         encoder.Frames.Add(BitmapFrame.Create(bitmap));
@@ -2614,7 +2908,15 @@ internal static partial class Program
         string? PassageId = null, int PassageOrder = 0, int PassageCount = 1,
         SourceCompleteness TextCompleteness = SourceCompleteness.Complete, SourceCompleteness ContainerCompleteness = SourceCompleteness.Unknown,
         PassageMembershipEvidence MembershipEvidence = PassageMembershipEvidence.SourceAnnotation,
-        PassageMembershipConfidence MembershipConfidence = PassageMembershipConfidence.Confirmed, string? SourceAssociationId = null, Box? SourceEvidenceBounds = null);
+        PassageMembershipConfidence MembershipConfidence = PassageMembershipConfidence.Confirmed, string? SourceAssociationId = null, Box? SourceEvidenceBounds = null,
+        CoverPartFixture[]? CoverParts = null, string? LatinDisposition = null,
+        string? OwnershipKind = null, string? OwnershipReason = null, bool TitleUnreadable = false,
+        TitleSubstitution? TitleSubstitution = null, double? RecognitionScore = null, AccentLineFixture[]? AccentLines = null,
+        ScriptEvidence? ScriptEvidence = null);
+    private sealed record AccentLineFixture(string Text, Box Bounds, bool Vertical);
+    private static string? _coverOnlyPath;
+    private sealed record CoverPartFixture(Box Core, Box Lettering, string PatchState, string? Failure,
+        string? CleaningMaskRef = null, CleaningInfo? Cleaning = null);
     private sealed record ContainerFixture(string RegionId, Box Bounds, bool RequireCaptionInside = false);
     private sealed record ProtectedFixture(string Id, Box Bounds);
     private sealed record PassageFixture(string Id, string SourceText, string? RegionId, string ExpectedStage, Box? Bounds = null);
@@ -2644,10 +2946,11 @@ internal static partial class Program
         }
     }
     private sealed record ReplayResult(IReadOnlyList<SceneItem> Items, string RenderHash, BitmapSource Rendered,
-        IReadOnlyList<CaptionOutcome> Outcomes, IReadOnlyList<SceneItem>? PendingItems = null);
+        IReadOnlyList<CaptionOutcome> Outcomes, IReadOnlyList<SceneItem>? PendingItems = null, JsonElement? PreparedStyling = null);
     private sealed record SceneItem(string Kind, string? RegionId, Box Bounds, string? Text, string[] Lines,
         string Typeface, string FontWeight, double FontSize, string Foreground, string Background,
-        string? FallbackReason, Box? PaintedBounds = null, string? Treatment = null)
+        string? FallbackReason, Box? PaintedBounds = null, string? Treatment = null, string? Effect = null, string? Outline = null,
+        GlyphGeometry? GlyphGeometry = null, Box? DrawnBounds = null)
     {
         public static SceneItem From(Border border, ReplayCase fixture, Drawing.Rectangle capture,
             Drawing.Rectangle desktop, Matrix transform)
@@ -2662,13 +2965,122 @@ internal static partial class Program
             string kind = text is null ? "cover"
                 : border.Uid == "association-badge" ? "association-badge" : "caption";
             var bounds = new Box(x, y, width, height);
-            string? fallback = kind == "caption" && index >= 0
-                && !bounds.Drawing.IntersectsWith(fixture.Regions[index].Bounds.Drawing) ? "readable-margin" : null;
+            var drawn = text is null ? (Rect?)null : SubtitleOverlay.DrawnCaptionBounds(border);
+            string? fallback = kind == "caption" && border.Parent is Panel parent
+                && parent.Children.OfType<Border>().Any(other => other.Uid == "association-badge" && Equals(other.Tag, border.Tag))
+                ? "readable-margin" : null;
             return new SceneItem(kind, regionId, bounds, text?.Text,
                 text?.Text.Replace("\r", "").Split('\n') ?? Array.Empty<string>(),
                 text?.FontFamily.Source ?? "", text?.FontWeight.ToString() ?? "", text?.FontSize ?? 0,
                 text?.Foreground?.ToString() ?? "", border.Background?.ToString() ?? "", fallback,
-                _inspectPaintedBounds ? PaintedBoundsFor(border, bounds) : null, string.IsNullOrEmpty(border.Uid) ? null : border.Uid);
+                _inspectPaintedBounds ? PaintedBoundsFor(border, bounds) : null, string.IsNullOrEmpty(border.Uid) ? null : border.Uid,
+                text?.Effect?.GetType().Name, text is OutlinedTextBlock { Paint.Inner: { Width: > 0 } inner } ? inner.Color.ToString()
+                    : text is OutlinedTextBlock { StrokeWidth: > 0 } outlined ? outlined.Stroke?.ToString() : null,
+                text is OutlinedTextBlock fitted && fitted.Tag is DisplayFit fit ? GlyphGeometryFor(fitted, border, bounds, transform, fit) : null,
+                drawn is { } actual ? new Box((int)Math.Round(actual.X / transform.M11) + desktop.X - capture.X,
+                    (int)Math.Round(actual.Y / transform.M22) + desktop.Y - capture.Y,
+                    (int)Math.Round(actual.Width / transform.M11), (int)Math.Round(actual.Height / transform.M22)) : null);
         }
+    }
+
+    private sealed record HardFootprint(double X, double Y, double Width, double Height, double AngleDeg);
+    private sealed record GlyphGeometry(HardFootprint HardFootprint, double LetterHeightPx, bool ClippedMarks,
+        double PageBodyFontSize, bool FitLimited, double? CapturePixelsPerDip = null);
+    private static GlyphGeometry GlyphGeometryFor(OutlinedTextBlock text, Border border, Box box, Matrix scale, DisplayFit fit)
+    {
+        Rect hard = text.HardLetteringBounds();
+        GeneralTransform actual = text.TransformToAncestor(border);
+        Point origin = actual.Transform(new Point()), x = actual.Transform(new Point(1, 0)), y = actual.Transform(new Point(0, 1));
+        var matrix = new Matrix(x.X - origin.X, x.Y - origin.Y, y.X - origin.X, y.Y - origin.Y, origin.X, origin.Y);
+        Geometry fill = text.BuildTextGeometry();
+        if (Environment.GetEnvironmentVariable("T19_FIT_TRACE") == "1")
+        {
+            double ppd = VisualTreeHelper.GetDpi(text).PixelsPerDip;
+            var typeface = new Typeface(text.FontFamily, text.FontStyle, text.FontWeight, text.FontStretch);
+            var native = new FormattedText(text.Text.Replace("\r", ""), text.Language.GetEquivalentCulture(),
+                text.FlowDirection, typeface, text.FontSize, text.Foreground, ppd) {
+                TextAlignment = text.TextAlignment,
+                MaxTextWidth = Math.Max(1, text.ActualWidth - text.Padding.Left - text.Padding.Right),
+                LineHeight = text.LineHeight
+            };
+            var nominal = new FormattedText(text.Text.Replace("\r", ""), text.Language.GetEquivalentCulture(),
+                text.FlowDirection, typeface, 100, Brushes.Black, 1) { LineHeight = 105 };
+            Console.WriteLine("T19-FIT-TRACE " + JsonSerializer.Serialize(new {
+                text.Text, RenderFontSize = text.FontSize, PixelsPerDip = ppd, text.ActualWidth, text.ActualHeight,
+                text.Padding, SlotWidth = native.MaxTextWidth, NominalAdvance = nominal.WidthIncludingTrailingWhitespace,
+                OriginBounds = native.BuildGeometry(new Point()).Bounds,
+                PaddedBounds = native.BuildGeometry(new Point(text.Padding.Left, text.Padding.Top)).Bounds,
+                FillBounds = fill.Bounds, HardBounds = hard, fit.Ink, fit.Width, fit.Height, FitFontSize = fit.FontSize,
+                fit.PadLeft, fit.PadTop, fit.PadRight, fit.PadBottom, fit.Compression, Box = box
+            }));
+        }
+        var inBorder = new GeometryGroup { Transform = new MatrixTransform(matrix) };
+        inBorder.Children.Add(fill);
+        // A layout clip can fully contain the lettering. Slot overflow alone also does not
+        // establish clipping: fitted captions deliberately disable their layout-slot clip.
+        bool clipped = EscapesGlyphClip(fill, VisualTreeHelper.GetClip(text))
+            || EscapesGlyphClip(inBorder, VisualTreeHelper.GetClip(border));
+        HardFootprint footprint = TransformHardFootprint(hard, matrix, box, scale, out double letterScale);
+        return new(footprint, text.LineLetterHeight() * letterScale, clipped, fit.BodySize * scale.M22,
+            fit.Steps.Contains("fit-limited", StringComparison.Ordinal), 1 / scale.M22);
+    }
+
+    private static bool EscapesGlyphClip(Geometry fill, Geometry? clip)
+        => clip is not null && !Geometry.Combine(fill, clip, GeometryCombineMode.Exclude, null,
+            .001, ToleranceType.Absolute).IsEmpty();
+
+    private static HardFootprint TransformHardFootprint(Rect hard, Matrix actual, Box box, Matrix scale, out double letterScale)
+    {
+        // Use the visual's actual affine transform, including arrangement, border padding,
+        // and LayoutTransform. A failed display fit can take a rotated base-caption path.
+        var capture = new Matrix(actual.M11 / scale.M11, actual.M12 / scale.M22,
+            actual.M21 / scale.M11, actual.M22 / scale.M22, actual.OffsetX / scale.M11, actual.OffsetY / scale.M22);
+        double angle = Math.Atan2(capture.M12, capture.M11) * 180 / Math.PI;
+        var unrotated = new Matrix(capture.M11, capture.M12, capture.M21, capture.M22, 0, 0);
+        unrotated.Rotate(-angle);
+        Rect aligned = new MatrixTransform(unrotated).TransformBounds(hard);
+        Point center = capture.Transform(new Point(hard.X + hard.Width / 2, hard.Y + hard.Height / 2));
+        // The letter height excludes horizontal compression/skew, in the lettering's own axes.
+        letterScale = Math.Abs(unrotated.M22);
+        return new(box.X + center.X - aligned.Width / 2, box.Y + center.Y - aligned.Height / 2,
+            aligned.Width, aligned.Height, angle);
+    }
+
+    private static void VerifyGlyphGeometryMeasurements()
+    {
+        static bool Near(double actual, double expected) => Math.Abs(actual - expected) < 1e-8;
+        var ink = new RectangleGeometry(new Rect(2, 3, 20, 10));
+        Require(!EscapesGlyphClip(ink, null)
+            && !EscapesGlyphClip(ink, new RectangleGeometry(new Rect(0, 0, 30, 20)))
+            && !EscapesGlyphClip(ink, new RectangleGeometry(new Rect(2, 3, 20, 10))),
+            "A missing or containing clip does not clip marks.");
+        Require(EscapesGlyphClip(ink, new RectangleGeometry(new Rect(2, 3, 19, 10))),
+            "A one-pixel clipped glyph edge must fail.");
+        var hole = new CombinedGeometry(GeometryCombineMode.Exclude,
+            new RectangleGeometry(new Rect(0, 0, 30, 20)), new RectangleGeometry(new Rect(10, 5, 2, 2)));
+        Require(EscapesGlyphClip(ink, hole), "Clip bounds cannot hide an interior clipping hole.");
+        var shifted = new GeometryGroup { Transform = new TranslateTransform(7, 11) };
+        shifted.Children.Add(ink);
+        Require(!EscapesGlyphClip(shifted, new RectangleGeometry(new Rect(0, 0, 30, 25)))
+            && EscapesGlyphClip(shifted, new RectangleGeometry(new Rect(0, 0, 28, 25))),
+            "Border clips are evaluated after the arranged child offset.");
+        var box = new Box(100, 200, 100, 100);
+        HardFootprint arranged = TransformHardFootprint(ink.Bounds, new Matrix(1, 0, 0, 1, 7, 11), box,
+            new Matrix(2, 0, 0, 3, 0, 0), out double arrangedLetter);
+        Require(Near(arranged.X, 104.5) && Near(arranged.Y, 204.66666666666667)
+            && Near(arranged.Width, 10) && Near(arranged.Height, 3.3333333333333333)
+            && Near(arranged.AngleDeg, 0) && Near(arrangedLetter, .3333333333333333),
+            "Arranged offset and capture scaling must be included exactly once.");
+        HardFootprint turned = TransformHardFootprint(ink.Bounds, new Matrix(0, 1, -1, 0, 40, 50), box,
+            Matrix.Identity, out double turnedLetter);
+        Require(Near(turned.X, 122) && Near(turned.Y, 257) && Near(turned.Width, 20)
+            && Near(turned.Height, 10) && Near(turned.AngleDeg, 90) && Near(turnedLetter, 1),
+            "A rotated fallback must report its actual angle and oriented dimensions.");
+        var fitted = Matrix.Identity;
+        fitted.Scale(.85, 1); fitted.Skew(10, 0); fitted.Rotate(15); fitted.Translate(40, 50);
+        HardFootprint compressed = TransformHardFootprint(ink.Bounds, fitted, box, Matrix.Identity, out double fittedLetter);
+        Require(Near(compressed.Width, 18.76326980708465) && Near(compressed.Height, 10)
+            && Near(compressed.AngleDeg, 15) && Near(fittedLetter, 1),
+            "The actual transform retains compression/skew without inflating letter height.");
     }
 }

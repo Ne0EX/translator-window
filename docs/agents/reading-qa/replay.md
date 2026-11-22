@@ -79,11 +79,53 @@ A sequence has `schemaVersion: 1` and at least two `trials`, each with `fixtureP
 For one scene use `--processing <scene.json>` instead of `--processing-sequence`.
 Retain the same report gate and artifact checks for direct invocations.
 
+For saved-frame pipeline timing, also append `--processing-progressive`. This runs
+the production OCR/progress/translation queues and exports their final overlay,
+including placement traces and the cleaned-only image. The report records the
+resolved caption profile, OCR and native translation stages, preparation and render
+durations; `TIMING` log lines preserve events if the run is interrupted. Compare
+identical inputs and reading modes, exclude warmups, and use `progressive-pipeline`
+and `render-final` durations. This does not measure live capture, browser page turns
+or compositor visibility. The default processing path remains sequential.
+
+To replay a reading mode, append `--reading fast`, `--reading best`,
+`--reading custom:on:off` (inpainting only), or `--reading custom:off:on`
+(auto-styling only) to the direct DLL command above. The switch sets both the OCR
+session's inpainting option and the caption's auto-styling flag. Omit it to retain
+the scene's `autoStyle` and the existing OCR default. Use a separate output folder
+for each mode. `--reading-combinations-only --diagnostics <folder>` runs the
+model-free four-mode regression and writes a source | Fast | Best | Custom(on,off)
+| Custom(off,on) sheet using a validated synthetic art patch.
+
 The current replay factory leaves `LocalTranslator.Series` unset. Existing captured
 scene files do not restore the live window title, so these runs do not qualify
 series-specific term sheets or editor corrections. Keep their visible name errors
 in the grades and report this context limit. A title-qualified live check is separate
 evidence; do not silently add series data to a frozen comparison halfway through.
+
+## Model-free saved-view layout benchmark
+
+```powershell
+$env:DOTNET_TieredCompilation = '0' # Use the same JIT policy for every compared build.
+& $dotnet $replayDll --layout-bench "$qa/t18-r3/out-sen-fast" --layout-scenes "$qa/live24d-sen" --reading fast --layout-report "$evidence/layout.json"
+# On the candidate, append --layout-baseline <round2-layout.json> --layout-expect <head-layout.json>.
+```
+
+This renders saved regions, translations and pixels through `SubtitleOverlay` with
+matching scene DPI/settings, without OCR or models. Each view gets one warmup,
+three fresh-overlay samples (`--layout-samples` overrides this), and an untimed
+profile of fit/wrap/segmentation calls, budgeted background samples and inclusive
+stage times. Reports retain font/line digests and save after every view. Comparisons
+enforce <=1.2x baseline median and exact digests; cleanup and raster export are
+outside timing. Saved exports omit canonical passage text and inpainting bytes:
+joined lobes use their published text and delivered patches remain unavailable.
+Use identical inputs/mode on both builds; this qualifies layout, not redistribution
+or inpainting, and leaves frozen expectations untouched.
+
+`--diagnostics <directory>` additionally exports an untimed saved-pixel render and
+caption bounds after each view. On memory-constrained hosts, pass one `trial-*`
+directory per process and run processes sequentially; compare the same inputs and
+JIT policy. Check a task's stricter timing limit separately (T18 uses 1.10x).
 
 ## Sonnet comparison and cache provenance
 

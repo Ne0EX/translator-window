@@ -10,6 +10,8 @@ namespace Translumo.Local;
 // Semantic source excludes coordinates, source-proof locators, zoom and caption styling.
 public sealed record CanonicalSourcePassage(ImmutableArray<string> Blocks, string Scope)
 {
+    internal string? VerifiedTitle { get; init; }
+    internal bool NoSheet { get; init; }
     public const string Separator = "\n";
     public string SourceText => string.Join(Separator, Blocks);
     public string SourceRevision
@@ -31,16 +33,19 @@ public sealed record CanonicalSourcePassage(ImmutableArray<string> Blocks, strin
         if (SourceText.Length > 4000) throw new ArgumentException("The complete source passage exceeds the explicit input character limit.");
     }
     // ImmutableArray equality is by reference; identical source must compare equal for reuse and cache keys.
-    public bool Equals(CanonicalSourcePassage? other) => other is not null && Scope == other.Scope
+    public bool Equals(CanonicalSourcePassage? other) => other is not null && Scope == other.Scope && VerifiedTitle == other.VerifiedTitle && NoSheet == other.NoSheet
         && Blocks.AsSpan().SequenceEqual(other.Blocks.AsSpan());
-    public override int GetHashCode() => HashCode.Combine(Scope, SourceText);
+    public override int GetHashCode() => HashCode.Combine(Scope, SourceText, VerifiedTitle, NoSheet);
 }
 
 // 'stop' is transport/completion evidence, not a semantic correctness verdict.
 public sealed record CanonicalTranslation(CanonicalSourcePassage Source, string SourceLanguage,
     string TargetLanguage, string ConfigurationIdentity, string PromptRevision,
     string GlossaryIdentity, string FinishReason, string Text, bool MangaMode = false,
-    int PromptTokens = 0, int OutputTokenLimit = 0, int ContextTokenLimit = 0);
+    int PromptTokens = 0, int OutputTokenLimit = 0, int ContextTokenLimit = 0)
+{
+    internal string? Series { get; init; }
+}
 
 // Geometry-dependent distribution is a separate consumer. Both arrays are in source order;
 // SourceOrders retain original block positions when verified scroll retains a subset.
@@ -68,9 +73,10 @@ internal static class CanonicalPassages
 {
     // Verified rescans re-bind a retained translation to its current view indices instead of asking the worker again.
     internal static CanonicalPassageResult? Reuse(CanonicalPassageBinding binding, IReadOnlyList<CanonicalPassageResult>? retained,
-        string source, string target)
+        string source, string target, string? series = null)
         => retained?.Where(item => item.Translation.Source == binding.Source && item.AssociationId == binding.AssociationId
                 && item.Translation.SourceLanguage == source && item.Translation.TargetLanguage == target)
+            .Where(item => item.Translation.Series == series)
             .Select(item => item with { RegionIndices = binding.RegionIndices, SourceOrders = binding.SourceOrders })
             .FirstOrDefault();
 
@@ -87,7 +93,10 @@ internal static class CanonicalPassages
             int count = blocks[0].Region.PassageCount;
             CanonicalSourcePassage? source = null;
             if (blocks.Length == count && blocks.Select(item => item.Region.PassageOrder).SequenceEqual(Enumerable.Range(0, count)))
-                source = new(blocks.Select(item => item.Region.Text).ToImmutableArray(), count == 1 ? "independent" : $"joined:{count}");
+                source = new CanonicalSourcePassage(blocks.Select(item => item.Region.Text).ToImmutableArray(), count == 1 ? "independent" : $"joined:{count}")
+                { VerifiedTitle = blocks.All(item => item.Region.TitleSubstitution?.Source == "glyph-components")
+                    ? string.Concat(blocks.Select(item => item.Region.Text))
+                    : count == 1 && blocks[0].Region.TitleSubstitution?.To == blocks[0].Region.Text ? blocks[0].Region.Text : null };
             else if (retained is not null && blocks[0].Region.VerifiedPassageContext is { } context)
             {
                 var known = retained.Where(item => item.AssociationId == blocks[0].Region.PassageId
