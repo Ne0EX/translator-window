@@ -1,10 +1,62 @@
 # Reading quality handoff
 
-Updated 2026-10-26, Asia/Bangkok. The current checkpoint below takes precedence over the earlier, interrupted and historical checkpoints.
+Updated 2026-10-31, Asia/Bangkok. The current checkpoint below takes precedence over the earlier, interrupted and historical checkpoints.
 
 QA practice is now indexed in [Reading QA practice](../../agents/reading-qa/README.md): workflow, replay/CLI commands, live recording, evidence, specialist grading and delegation. Use that guide for procedure and this handoff for current status and user decisions.
 
-## Current checkpoint (2026-10-29): T19/T20 auto-styling on `implement/t20-surgical`
+## Repair first; no live test (2026-10-31, latest)
+
+The user's latest instruction is to fix the defects before live testing. Three bounded fixes are now implemented and verified in the isolated `implement/poc-20261031` candidate: separate qualified background paint extent from caption placement, correct two missed connected-bubble predicates, and center the Comic Days heading across source-bridged decorative rules while retaining hard frame/page/overlap guards. Final app SHA is `07D97A279F3B4BDF61556C5479C4B41C3990DF029ADE62B2D99CB4184F030E79`; worker SHA is `4321F7475A13D983A4D182FA02D43CB0335B41099929F864BDD86BCD6A915F51`. [Result and unresolved defects](../../../../qa/offline-defects-20261031/result.md), [dashboard](http://127.0.0.1:8770/offline-defects-20261031/comparison/) and [192-second comparison video](../../../../qa/offline-defects-20261031/comparison/offline-comparison.mp4) supersede the prior C3 checkpoint as current evidence. The video is an offline slideshow, not a live read or timing measurement.
+
+Final integrated checks pass 22/22. Meaningful paint and split regressions fail against the relevant old code; reversing only the CD wiring reproduces its displacement. Thirteen cached pairs keep all 156 caption records identical; three backgrounds change and ten remain identical. Actual local-model replay completes seven problem sources from all three manga before and after. Native pixel review confirms TY splits 1→2 and 2→3 reach Thai captions; CD horizontal center error changes 72.5→0 pixels with font 18 and the same heading text. No new scoped visual regression was found. Fresh Thai is not held fixed and varies even in independent controls; no broad translation or performance win is claimed. C3 is the immediate comparator, not the accepted-best renderer; historical accepted-baseline reads remain separately linked.
+
+The overall requested quality repair is **not complete or live-ready**. Kojiki subtitle seam/curled remnant, publisher fringe outside the worker mask, title tonal strip, Sen background ghosts and TY/CD semantic clause distribution remain visible. The historical detached TY placement does not reproduce from its incomplete saved state; its speculative patch and ineffective test were withdrawn. Halo expansion erased an artwork control, crop segmentation selected unrelated art, and gradient integration worsened publisher ringing; none is promoted. [Clause diagnosis](../../../../qa/offline-defects-20261031/clause-root.md) identifies a bounded next PoC: validated source-block markers in the same whole-passage model call, reusing canonical newlines, with the documented Japanese word-order counterexample as a mandatory control. This is unimplemented and is not credited as a fix. Do not substitute a word-specific or length-threshold rule for missing semantic alignment.
+
+These retained implementation checks are complete; the unresolved defects above are still implementation work, separate from human review, unseen stories, repeated performance and live acceptance. The final video fully decodes, has exactly 5760 frames, all 32 sampled encoded scenes match their pinned sources, and 120 dashboard links return HTTP 200. Five actual encoded close-ups were opened for readability and remaining artifacts. No browser drive, live app launch/replacement, holdout, merge or push occurred. Private sources and all evidence remain local. Preserve the intentionally dirty candidate and `final-identity.json`; do not reuse old C3 test results as final-build evidence.
+
+## Offline background correction after renewed feedback (2026-10-31)
+
+The user rejects live testing while background cleaning still looks unchanged or worse. A bounded background-selection correction is now implemented in the isolated `implement/poc-20261031` candidate. Final app SHA is `C3C126FC0DA55F44933CF1647AE2F704E782EF9029AC2D38A6CCE2537CE5112F`. [Result and limitations](../../../../qa/background-fix-20261031/result.md), [comparison dashboard](http://127.0.0.1:8770/background-fix-20261031/comparison/) and [108-second background comparison](../../../../qa/background-fix-20261031/comparison/background-comparison-full.mp4) contain the evidence. The video is a saved-input slideshow, not live footage or latency.
+
+An accepted LaMa patch was being replaced by sampled erasure on open colored ground. The correction uses a source-validated patch for a complete single-part open nonwhite plan when it safely covers the existing output bounds. It preserves layout metadata, white/closed-container cleaning and all unavailable/partial/multipart fallbacks. No model, mask, threshold or translation changed. Final integrated checks pass 22/22, including renderer, replay, session/worker integration and the existing 112 paint controls. The new pixel regression fails against the old renderer and passes against the candidate.
+
+Corrected model-free replay pins source/worker/patch/style support and all font assets across 13 pairs. All 156 caption records are identical. Ten cover images are pixel-identical; three views change. Native review finds cleaner Kojiki subtitle and two TY12 source captions, including a restored dotted coastline. No new visible background regression was found. The subtitle still has a seam and small white fragment, and publisher fringe outside the mask is unchanged. Full-cover cleaning, split bubbles, recentering, source coverage, human review and unseen-story acceptance remain open. This is not live readiness.
+
+The replay helper initially lacked bundled fonts. That confounded the first caption comparison; the same old binary changed on repeat. Final evidence uses exact file/hash/glyph/weight validation for all 28 font assets and 21 faces. Six baseline covers reproduce historical pixels exactly, including TY06; seven remain reconstructed controls because canonical/prepared-style state was not saved. A forced rebuild also removed a stale negative-control renderer DLL before the passing full suite. Earlier failed attempts are preserved. Latest preflight had 6095 MiB available RAM and a free GPU lane; no model inference, live capture, app replacement, merge or push occurred in this round. The implementation checks are complete for this bounded correction, while background-quality acceptance remains open.
+
+## User feedback reopens quality QA (2026-10-31)
+
+The user reports substantial remaining overlap, split-bubble/recentering failures, and incomplete Kojiki cover backgrounds. They reject using the six native-paint fixes as a general reading-quality result and request real comparators. Inpainting reconstructs the background; Thai glyph rendering is a separate stage. This feedback supersedes any broad completion interpretation below.
+
+[Corrected dashboard](../../../../qa/poc-feedback-20261031/index.html) is served at `http://127.0.0.1:8769/`. Two 78-second videos compare all 13 matched saved views, separately for actual background-only covers and Thai-rendered results. Sixty-five original PNGs remain downloadable. Twelve of thirteen cover pairs are byte-identical, so the earlier paint candidate establishes no broad inpainting gain. The videos show candidate C8129FD5 and predate the new duplicate fix. Native Kojiki comparisons show source/mask/LaMa/MI-GAN/flat fill/final cover without Thai. The user-facing old dashboard now points to this correction.
+
+[Cover diagnosis](../../../../qa/poc-feedback-20261031/cover-diagnosis.md) separates intentional progressive white fallback, the subtitle's delivered LaMa patch being replaced by a sampled eraser with residue, and publisher fringes outside the mask. [Layout diagnosis](../../../../qa/poc-feedback-20261031/layout-diagnosis.md) freezes ten cases, including six minimum replay inputs and a successful same-view lobe control. Candidate CD/Sen images confirm unresolved proposition distribution and Japanese residue. Split geometry, recentering, mask expansion and eraser selection are not fixed.
+
+The isolated candidate now additionally corrects `SpatialOcr.WithoutContainedDuplicates` to recognize a complete shorter suffix and preserve merged cover/evidence bounds. A conservative equality guard retains independent repeated phrases below the existing stronger overlap rules. No numeric threshold changed. Regression fails on earlier app C8129FD5 and passes on final app SHA `44BDB53B7562C73F035CAD993F89DC9EC129FE5801D0F57F6460D4E3527C9E95`. Final build, canonical checks, full model-free replay and fake-worker OCR transport integration pass. [Patch evidence](../../../../qa/poc-feedback-20261031/duplicate-fix.md) and [identity](../../../../qa/poc-feedback-20261031/feedback-identity.json) preserve exact scope. The old 22/22 full-suite result must not be reused for this new app.
+
+Fresh model pipeline replay and visible before/after evidence for the new duplicate patch remain unrun. Doctor found only 2283 then2538 MiB free RAM, below the unchanged4096 MiB model gate, with no competing model jobs. Model-free verification and comparison delivery proceeded. No models or user apps were killed, no holdout was accessed, and nothing is merged or pushed. Human quality acceptance remains open. Next implementation experiment should trace the subtitle eraser residue through the real saved renderer with a colored-ground halo and crossing-art control before changing cover priority; preserve the existing plain-balloon cleaning behavior. Full-source duplicate integration and frozen-canonical lobe/centering comparisons remain required.
+
+## Method PoC preparation (2026-10-30)
+
+The user selected historical evidence and preparation after available RAM measured about 1.9 GB. No new model inference or live capture ran. The accepted baseline remains `82d1cb7`; no product code changed. [PoC report](../../../../qa/poc-20261030/README.md) contains frozen inputs, five OCR configurations, three inpainting variants, and the 26-view baseline replay recipe. All 22 model-free checks pass. The authoritative package is `qa/poc-20261030/inputs-v2`; it supersedes the original export after an integrity-guard correction.
+
+CPT, PP-OCRv6, learned balloon segmentation, and external-mask Thai layout remain scoped or pinned, not runtime-ready. Candidate inference, independent labels, repeated whole-pipeline timing/memory, human review, and acceptance remain open. The independent preparation review passed; cross-family Claude review was unavailable because of its weekly quota. No candidate has won a new comparison.
+
+The user's follow-up requested benchmark refinement. [Refined protocol](../../../../qa/poc-20261030/benchmark.md) now separates recognizer accuracy from full-view source coverage, defines paired controls and quality/resource denominators, and preserves T01/T17 acceptance separately from the proposed 10-second PoC target. A model-free builder creates blank independent annotation templates and a six-pair AB/BA schedule for each prepared comparison. The active package is `qa/poc-20261030/benchmark-v2`; six behavioral tests and all 11 package pins pass, with an independent review of the corrected batch policy. No new inference or annotation grading ran.
+
+A [local read-only dashboard](../../../../qa/poc-20261030/dashboard.md) now serves `benchmark-v2` at `http://127.0.0.1:8767`. It shows 72 planned jobs and zero actual reports, with manual refresh, filters, and evidence links. Eight dashboard tests, virtual-DOM checks, and HTTP probes pass after independent review. Browser visual inspection is unavailable because Work settings disable local browser use. The launcher restarts the local service if needed; it cannot run model jobs.
+
+## Completed PoC and three-manga Best read (2026-10-31)
+
+The user authorized the full PoC improvement/QA loop and PowerShell operation. All three accepted-baseline Best reads, five OCR screens over 330 fixed crops, and three inpainting screens over 83 fixed masks are complete. [Dashboard](../../../../qa/live-20261031-054105/index.html) and [final report](../../../../qa/live-20261031-054105/result.md) contain the conclusions and video evidence. The local read-only server is `http://127.0.0.1:8768/`; the original 8767 dashboard still represents the unrun 72-job repeated protocol.
+
+The isolated candidate `implement/poc-20261031` fixes native glyph paint underneath custom layers and corrects final-export selection/timing denominators in the QA helper. All six reported paint failures disappear without changing text, fonts or slots; all 75 layout records match. Full checks pass 22/22, including 112 raster combinations. Fresh accepted-title replay completes 13/13, with report, coverage and style-audit passes. Final saved pixel review opens all 13 full sheets and 24 close-ups with no new scoped visual blocker. Accepted colors and logo accents remain; eight footprint failures and seven detection gaps remain open. The exact candidate DLL SHA is `C8129FD5B4466E18165A12767402C12102EA7EA0FD33666AEBC5452A25372155`. [Candidate identity](../../../../qa/live-20261031-054105/candidate-identity.json) pins eight paths and preserved patch/test files. Product integration remains the user's decision; nothing was merged or pushed.
+
+TY includes the unobstructed 27/27 supplement as well as the original obstructed ending. CD contains 22 chapter-1 manga views, one end screen, and three chapter-2 views, not the historical 26-view regression set. Sen has 35 complete exports and 32 unique sources, including promotion/footer and a duplicated boundary. The diagnostic-dialog failure and successful retry are preserved. Seven selected reconstructed videos pass 111 unchanged settled-layer checks. Final TY/CD joins preserve all decoded frames; Sen keeps its verified MP4/4:4:4 WebM segments. The 48-second paint clip isolates the fixed-text change. These read videos show the baseline, not candidate live qualification.
+
+Direction is now supported by observed evidence: retain current ONNX OCR and LaMa, keep the paint fix for integration, prioritize translation meaning and mask/content-selection failures, then balloon-aware Thai layout. The primary OCR accuracy slice is only 18 unique JP crops/247 characters and uses blinded model transcription. Inpainting judgments are also model-based. No new OCR winner or whole-pipeline memory saving is established. Completion medians remain 11.10-19.62 seconds, and segment p95 values 14.17-28.78 seconds. The 10-second target, human labels/review, untouched stories, repeated AB/BA performance, candidate live qualification, existing absolute footprint acceptance and release remain open. See the final report for unrun CPT, PP-OCRv6 and learned segmentation work. No further model jobs are running.
+
+## Accepted baseline checkpoint (2026-10-29): T19/T20 auto-styling on `implement/t20-surgical`
 
 Start from branch `implement/t20-surgical` at `82d1cb7` (worktree `.cache/implement-spec/t20-surgical`). It contains
 T18, the reliability, reveal and layout work, T19, and the generalized T20 auto-styling. Nothing is merged into
@@ -27,9 +79,20 @@ T18, the reliability, reveal and layout work, T19, and the generalized T20 auto-
   before calling work done.
 
 ### State at 82d1cb7
-- check-all 21/21. Exemplars match the accepted look. 13 saved views pass, with no regression on matching inputs.
-- Speed on saved-page replays, time to all captions: Tameshiyo 8.3 / 18.0 -> 7.3 / 11.0 s; Comic Days 27.9 / 18.6 ->
-  14.0 / 11.3 s. The first caption is unchanged (live median 6.7 s).
+- Preserved final check-all evidence passes 21/21 with exit 0 in `qa/round4-finalcheck`. The final saved reports
+  complete 8 + 5 views in separate processes. Coverage passes. The raw style gate fails eight footprint targets;
+  the existing scoped exception accepts only the comparative footprint counter. Absolute footprint acceptance
+  remains open. See `qa/round4-saved/notes.md` for the prior pixel review and each cause.
+- Those reports share app SHA `263C1357401ED661D57A81BBF8F9AB10A9FC9E2F06DB545DBA352C2B986D9601` and replay SHA
+  `FD43282DAB296A83FC3243A279C4DF7EB6692F63DB91B5D0610767BF5529B3BB`. Their embedded version is precommit
+  `c2c3fce`, from the then-uncommitted work. A portable-PDB audit now binds both DLLs to 61 exact source-file
+  hashes. All 54 tracked source documents match both `5128b07` and `82d1cb7` after line-ending normalization;
+  seven generated files match locally. This proves recorded source identity, not complete resource or packaging
+  equivalence. See `qa/pickup-20261029-codex/source-identity.md` and its rerunnable proof script.
+- Final Tameshiyo saved-frame timing completed in `qa/round4-r3/candidate-final-ty`: all captions arrived in
+  7.332 and 11.531 s, against 8.247 and 17.966 s on the paired baseline. These are one observation per scene,
+  not live latency or a repeated benchmark. The previous 11.0 s came from an earlier binary. Final Comic Days
+  timing evidence is absent, so the earlier 14.0 / 11.3 s claim is not final-build proof.
 - **Fixed since the last live run:**
   - captions drawn at (0,0) over the browser tabs;
   - a final-render budget failure that blanked a page (Tameshiyo page 8);
@@ -40,7 +103,7 @@ T18, the reliability, reveal and layout work, T19, and the generalized T20 auto-
 - **Test videos.** `tests/composite-video.py` now matches the app's own composites. Earlier videos showed false grey
   borders and a "watermark" ghost.
 
-### Next (in order)
+### Historical next steps (superseded by October 31 above)
 1. **Live re-record on `82d1cb7`** (the user approved this loop; a new live session still needs their OK). Record all
    three manga in Best quality, in halves, with `tests/record-progressive.ps1`:
    - Tameshiyo: flow `goto:https://nc.tameshiyo.me/9784094066371,wait:8,flow:14:left`, then `wait:3,flow:13:left,wait:3`.
@@ -48,17 +111,42 @@ T18, the reliability, reveal and layout work, T19, and the generalized T20 auto-
    - Sen Manga: `flow:17:7` twice, starting from the senmanga URL in older checkpoints.
    Build the videos with `tests/composite-video.py <run> <crop>`. Crops: ty `598,188,2646,1900`, cd
    `1064,188,1692,1204`, sen `1330,188,1158,1900`. Send them to the user, then record Fast.
+   - **Current pickup:** the user explicitly approved all three Best quality recordings in this Codex session.
+     Preflight blocks model work while free RAM is below 4096 MB. After closing Claude Code at the user's request,
+     the post-review reading was 3303 MB, with no conflicting app/model jobs. No new live run has started. The approval
+     remains valid for this session.
+   - Rebuild the app before recording. The existing `bin/Release` app SHA is
+     `049A33CC68DB19E866D32B565C745F5358BFB3478435C4CCFF4924E9AC63957A`, different from the final tested app.
+   - The current driver stops before the last navigation. Start each paged second half with `left` to avoid
+     duplicating the boundary and missing the last view. For Sen, record 18 views in the second half and account
+     for its repeated first boundary view. Confirm chapter end and current crop dimensions from actual evidence.
+   - Prepared flows and approval state are in `qa/pickup-20261029-codex/recording-plan.json`. Its
+     `previous-exports/` preserves all 79 existing export files with matching SHA-256 hashes.
 2. **Open defects:**
-   - OCR captions browser tabs, bookmarks and site headers (for example "90 ประสบการณ์พรีเมียม").
+   - OCR captions browser tabs in saved replays and site UI in live evidence. The live example
+     "90 ประสบการณ์พรีเมียม" is a site-header button. The reported bookmarks text is a website comments section.
+     Keep these separate from actual browser-toolbar captions when diagnosing capture scope.
    - One doubled word (เอาล่ะ) on a Sen page.
    - The Sen1 transliteration たんだ -> ทันดะ and two empty translations.
-   - Weight coverage is low (measured on 1 of 17 display regions; precision is fine).
+   - Weight coverage is low. The final 13-view audit measures 3 of 20 display regions with no wrong qualified
+     weights. Earlier live evidence measured 1 of 17; the denominators differ.
    - The footprint counter (pre-existing).
 3. **More speed (profile: scratchpad `perf-1029.md`; the trace now has stage timestamps):**
    - start inpainting at OCR completion (waits on GPU headroom);
    - verify held titles early;
    - start OCR during the restore check;
    - a smaller first OCR chunk.
+
+### Pickup evidence audit (2026-10-29)
+
+`qa/pickup-20261029-codex/evidence-audit.md` records original logs, binary hashes, the completed final Tameshiyo
+timing and missing final Comic Days result. The coordinator reran the read-only report, coverage and style-audit
+gates on the saved final inventory. All three passed. This is no new model run or live qualification.
+`qa/pickup-20261029-codex/chrome-scope.md` separates browser-toolbar filtering from site-content scope and records
+the missing runtime scope evidence. Product code remains unchanged at `82d1cb7`; nothing is merged or pushed.
+The source-identity proof was independently rerun by the coordinator and passed for both DLL/PDB pairs and all
+61 recorded source documents. The approved Claude review returned an account weekly-limit message, so no Claude
+review verdict is available.
 
 ### How the work was run (for the next orchestrator)
 - **Codex worker.** `gpt-6-astra` at ultra effort; the user judged Terra too weak for this work. Run it in ~9-minute
