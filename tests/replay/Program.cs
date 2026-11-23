@@ -2557,7 +2557,7 @@ internal static partial class Program
             }
             var caption = result.Items.SingleOrDefault(item => item.Kind == "caption" && item.RegionId == region.Id);
             Require(caption is not null, $"{fixture.Id}/{region.Id}: translation did not reach a caption.");
-            Require(CaptionText(caption!.Text) == region.Translation,
+            Require(SameCaptionText(caption!.Text, region.Translation),
                 $"{fixture.Id}/{region.Id}: rendered text was shortened or changed.");
             Require(caption.FontSize >= 12, $"{fixture.Id}/{region.Id}: normal Thai caption fell below 12 DIP.");
             Require(caption.Lines.Length == 0 || !string.IsNullOrWhiteSpace(caption.Lines[0]) && !string.IsNullOrWhiteSpace(caption.Lines[^1]),
@@ -2811,6 +2811,16 @@ internal static partial class Program
     {
         int offset = (y * width + x) * 4;
         pixels[offset] = b; pixels[offset + 1] = g; pixels[offset + 2] = r; pixels[offset + 3] = 255;
+    }
+
+    // A line break may stand for the space it replaced (display fits trim it there); a space dropped inside a line still fails.
+    private static bool SameCaptionText(string? text, string? translation)
+    {
+        if (CaptionText(text) == translation) return true;
+        var lines = (text ?? "").Replace("", "").Split('
+');
+        return translation is not null && lines.Length > 1
+            && System.Text.RegularExpressions.Regex.IsMatch(translation, "^" + string.Join(" ?", lines.Select(System.Text.RegularExpressions.Regex.Escape)) + "$");
     }
 
     private static string CaptionText(string? text)

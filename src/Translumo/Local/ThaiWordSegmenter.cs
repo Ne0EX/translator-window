@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
@@ -28,6 +29,7 @@ internal static class ThaiWordSegmenter
     private sealed record Model(InferenceSession Session, Func<int, long> Id, HashSet<string>[] Lexicon);
     private static readonly Lazy<Model?> Loaded = new(Load);
     private static readonly ConcurrentDictionary<string, byte[]?> Cache = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, HashSet<int>> MinimalCuts = new(StringComparer.Ordinal);
 
     internal static bool Available => Loaded.Value is not null;
     internal static string? LoadFailure { get; private set; }
@@ -81,8 +83,21 @@ internal static class ThaiWordSegmenter
                 tiers[at] = cuts[0]!.Contains(at) ? LongBoundary : cuts[1]!.Contains(at) ? InsideCompound
                     : cuts[2]!.Contains(at) ? InsideWord : InsideMorpheme;
         }
-        if (Cache.Count > 4096) Cache.Clear();
+        if (Cache.Count > 4096) { Cache.Clear(); MinimalCuts.Clear(); }
+        if (tiers is not null) MinimalCuts[value] = cuts[2]!;
         return Cache[value] = tiers;
+    }
+
+    // The letters between the first and last letter form one minimal LATTE unit (a title, name or sound like โคชิกิ);
+    // punctuation around them does not count, since it shifts the coarser units (โอ|ฮายโย!!) but not the minimal one.
+    internal static bool OneMorpheme(string value)
+    {
+        if (Tiers(value) is null || !MinimalCuts.TryGetValue(value, out var cuts)) return false;
+        int first = 0, last = value.Length;
+        while (first < last && !char.IsLetter(value[first])) first++;
+        while (last > first && !char.IsLetterOrDigit(value[last - 1])
+               && CharUnicodeInfo.GetUnicodeCategory(value[last - 1]) != UnicodeCategory.NonSpacingMark) last--;
+        return last - first >= 2 && !cuts.Any(at => at > first && at < last);
     }
 
     // The runtime's tokenize(text, unit), as tokens (fixture checks).
@@ -139,7 +154,7 @@ internal static class ThaiWordSegmenter
             && Rune.GetUnicodeCategory(b) == System.Globalization.UnicodeCategory.DecimalDigitNumber
         || a.IsAscii && b.IsAscii && Rune.IsLetter(a) && Rune.IsLetter(b);
 
-    private static bool NoStart(int code) => code is >= 0x0E30 and <= 0x0E3A or 0x0E45 or >= 0x0E47 and <= 0x0E4E;
+    internal static bool NoStart(int code) => code is >= 0x0E30 and <= 0x0E3A or 0x0E45 or >= 0x0E47 and <= 0x0E4E;
     private static bool Leading(int code) => code is >= 0x0E40 and <= 0x0E44;
 
     private static bool[] Starts(Model model, int[] codes, int level)
@@ -198,5 +213,5 @@ internal static class ThaiWordSegmenter
     // the lexicon's compound rule. Inside a morpheme is removed from the break candidates by ThaiWords.
     internal static double BreakCost(string text, int at) =>
         at <= 0 || at >= text.Length || Tiers(text) is not { } tiers ? 0
-            : SubtitleOverlay.OneMorpheme(text, tiers) ? 0 : tiers[at] switch { InsideWord or InsideMorpheme => .9, InsideCompound => .5, _ => 0 };
+            : OneMorpheme(text) ? 0 : tiers[at] switch { InsideWord or InsideMorpheme => .9, InsideCompound => .5, _ => 0 };
 }

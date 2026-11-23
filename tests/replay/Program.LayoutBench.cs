@@ -54,7 +54,7 @@ internal static partial class Program
             var regions = root.GetProperty("regions").Deserialize<RegionFixture[]>(_jsonOptions)!;
             regions = regions.Select(region => TextRegion.ClassifySourceText(region.RecognizedText, scene.SourceLanguage) == SourceTextDisposition.LatinKept
                 ? region with { Translation = "" } : string.IsNullOrWhiteSpace(region.Translation)
-                ? region with { Translation = CaptionText(saved.Single(item => item.Kind == "caption" && item.RegionId == region.Id).Text)
+                ? region with { Translation = CaptionText(saved.SingleOrDefault(item => item.Kind == "caption" && item.RegionId == region.Id)?.Text)
                     .Replace("\r", "").Replace("\n", "") } : region).ToArray();
             string image = Path.Combine(Path.GetDirectoryName(path)!, root.GetProperty("capturedViewEvidence").GetString()!);
             var decoded = new FormatConvertedBitmap(new BitmapImage(new Uri(Path.GetFullPath(image))), PixelFormats.Bgra32, null, 0);
@@ -105,7 +105,8 @@ internal static partial class Program
                     string digest = Encode(captions);
                     Require(expected is null || expected == digest, id + ": caption digest changed between iterations.");
                     expected = digest;
-                    Require(captions.Length == regions.Length - observed.Count(region => region.KeepOriginal),
+                    // A region the saved run withheld (no caption, no translation) stays withheld here.
+                    Require(captions.Length == Digest(saved).Length,
                         id + ": a translatable saved caption disappeared.");
                     if (iteration >= 0 && iteration < samples) elapsed.Add(milliseconds);
                 }

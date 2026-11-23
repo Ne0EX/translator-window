@@ -36,7 +36,7 @@ internal static class SubtitleLayout
     private static readonly HashSet<string> Enclitics = new(StringComparer.Ordinal) {
         "นี้", "นั้น", "โน้น", "ล่ะ", "ละ", "นะ", "น่ะ", "สิ", "ซิ", "ก็", "จ้ะ", "จ้า", "ครับ", "ค่ะ", "คะ",
         "เถอะ", "หรอก", "เลย", "ไหม", "มั้ย", "เหรอ", "ไง", "กัน", "ๆ", "เนี่ย", "แหละ", "โว้ย", "ขอรับ", "เจ้าค่ะ", "เจ้าคะ",
-        "เปล่า", "ต่างหาก" };
+        "เปล่า", "ต่างหาก", "คุง", "ซัง", "ซามะ" };
     private static readonly HashSet<string> AmbiguousParticles = new(StringComparer.Ordinal) {
         "จ๊ะ", "จ๋า", "บ้าง", "จัง", "หน่อย", "แล้ว" };
     // พระ and นัก are prefixes that make a word (พระ|นาม, นัก|วาด), never the end of a line; passive ถูก leans on its verb.
@@ -143,6 +143,8 @@ internal static class SubtitleLayout
         string left = ThaiTail(before), right = ThaiHead(after);
         if (particle >= 1 || Proclitics.Contains(left) || Fragment(before) || Fragment(after) || NameEnd(after)) return 1;
         if (NameSplit(left, right) || Phrases.Contains(left + right)) return 1;
+        // คุณ before a name the dictionary does not know (a transliteration: คุณ|ไฮเตอร์) is a title; before a word it is free.
+        if (left == "คุณ" && right.Length > 0 && !ThaiLexicon.Value.Contains(right)) return 1;
         return Math.Max(particle, Compound(left, right) ? .5 : .05);
     }
 
@@ -166,7 +168,11 @@ internal static class SubtitleLayout
         string left = "", right = "";
         for (int at = end; at >= 0 && left.Length <= 16; at--) left = words[at] + left;
         for (int at = end + 1; at < words.Count && right.Length <= 16; at++) right += words[at];
+        bool clause = left.IndexOfAny(Spaces) >= 0;
         left = left[(left.LastIndexOfAny(Spaces) + 1)..];
+        // The first word or two of a new clause does not end a line (ใช่ไหม? ต้อง|เก็บ); below .5 so it never shrinks a font.
+        if (clause && left.Length is > 0 and <= 8 && !char.IsPunctuation(left[^1]) && !char.IsPunctuation(words[end + 1][0])
+            && !char.IsWhiteSpace(words[end + 1][0])) pair = Math.Max(pair, .2);
         if (right.IndexOfAny(Spaces) is var space and >= 0) right = right[..space];
         int open = left.LastIndexOfAny(Openers), close = right.IndexOfAny(Closers);
         // A straight quote glued to the word before it closes; one after a space opens.
@@ -475,6 +481,9 @@ internal static class SubtitleLayout
         Require(BreakPenalty("วัน", "นี้") == 1 && BreakPenalty("เอา", "ล่ะ ") == 1 && BreakPenalty("ที่", "บ้าน") == 1
             && BreakPenalty("ล่ะ ", "วัน") == 0 && BreakPenalty("บ้าง?", "คิด") == 0 && BreakPenalty("บ้าน", "หลัง") < .1,
             "Thai lines must not open on a particle or close on a linking word; spaces and punctuation break freely.");
+        Require(BreakPenalty("คุณ", "ไฮ") == 1 && BreakPenalty("โยชิตะ", "คุง") == 1 && BreakPenalty("คุณ", "แม่") < 1
+            && BreakPenalty(new[] { "ใช่", "ไหม? ", "ต้อง", "เก็บ", "ไว้" }, 2) >= .2 && BreakPenalty(new[] { "ใช่", "ไหม? ", "ต้อง", "เก็บ", "ไว้" }, 1) == 0,
+            "An honorific leans on its name, and a clause's first word does not end a line.");
         var grown = Grow(new[] { 0, 1 }, 17, 22, (int index, double size) => index == 1 && size > 20 ? null : size.ToString());
         Require(grown is not null && grown.All(value => value == "20") && Grow(new[] { 0 }, 17, 22,
                 (int index, double size) => size > 17 ? null : "17") is null,

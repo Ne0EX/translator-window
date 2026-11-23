@@ -4936,15 +4936,7 @@ public sealed class SubtitleOverlay : Window
             var agreed = UniscribeSoftBreaks(value);
             if (agreed is not null)
             {
-                var syllables = new HashSet<int>();
-                int cursor = 0;
-                foreach (string syllable in ThaiSyllables(value))
-                {
-                    int at = value.IndexOf(syllable, cursor, StringComparison.Ordinal);
-                    if (at < 0) break;
-                    syllables.Add(at);
-                    syllables.Add(cursor = at + syllable.Length);
-                }
+                var syllables = SyllableBreaks(value);
                 // A syllable break a letter or two from Uniscribe's word break is ICU misreading a name (ดูเหมือ|นว่าเร|นก็);
                 // Uniscribe's break replaces it (below, once ICU's own breaks are known).
                 breakPositions.RemoveWhere(at => !agreed.Contains(at)
@@ -4972,7 +4964,8 @@ public sealed class SubtitleOverlay : Window
             // LATTE: never inside a morpheme (graders' splits had no accepted break there); its softer tiers are BreakPenalty costs.
             // A caption that is one morpheme alone (a title, name or sound like โค|ชิกิ, โอ|ซาก้า) may still stack by syllable,
             // as its vertical source does, instead of shrinking onto one line.
-            if (ThaiWordSegmenter.Tiers(value) is { } tiers && !OneMorpheme(value, tiers))
+            bool stack = ThaiWordSegmenter.OneMorpheme(value);
+            if (!stack && ThaiWordSegmenter.Tiers(value) is { } tiers)
                 breakPositions.RemoveWhere(at => at > 0 && at < value.Length && tiers[at] == ThaiWordSegmenter.InsideMorpheme);
             // A consonant silenced by the thanthakhat closes the syllable before it; it never opens a line (ฮัม|ม์, คัน|ท์คู).
             breakPositions.RemoveWhere(at => at > 0 && Silenced(value, at));
@@ -4995,6 +4988,18 @@ public sealed class SubtitleOverlay : Window
                     && !starts.Any(start => Math.Abs(start - at) <= 1)
                     && (agreed!.Where(next => next > at).DefaultIfEmpty(value.Length).Min() - at > 1))
                     starts.Add(at);
+            // One stacked morpheme breaks only between its syllables (โอ|ฮาย|โย, never โอฮา|ยโย), wherever ICU's words fall,
+            // and never before a mark or vowel that cannot open a syllable (ยายา|าาา).
+            if (stack)
+            {
+                int first = 0, last = value.Length;
+                while (first < last && !char.IsLetter(value[first])) first++;
+                while (last > first && !char.IsLetter(value[last - 1])
+                       && CharUnicodeInfo.GetUnicodeCategory(value[last - 1]) != UnicodeCategory.NonSpacingMark) last--;
+                starts.RemoveAll(at => at > 0 && at < value.Length);
+                starts.AddRange(SyllableBreaks(value).Where(at => at > first && at < last
+                    && !ThaiWordSegmenter.NoStart(value[at]) && !Silenced(value, at)));
+            }
             // A long drawn-out tail (แฮ่ก~~~...) may wrap onto its own line; ICU counts it as no word and glues it on.
             foreach (Match tail in Regex.Matches(value, @"(?<=[\u0e01-\u0e4c])[~\uff5e\u301c.\u2026]{3,}"))
                 if (!starts.Contains(tail.Index)) starts.Add(tail.Index);
@@ -5120,20 +5125,25 @@ public sealed class SubtitleOverlay : Window
         return syllables.Select(syllable => syllable.Text).ToArray();
     }
 
-    // Every break between the first and last letter falls inside one LATTE morpheme.
-    internal static bool OneMorpheme(string value, byte[] tiers)
+    // Positions between the spelling's syllables (ซา|รา|เมะ).
+    private static HashSet<int> SyllableBreaks(string value)
     {
-        int first = 0, last = value.Length;
-        while (first < last && !char.IsLetter(value[first])) first++;
-        while (last > first && !char.IsLetterOrDigit(value[last - 1]) && CharUnicodeInfo.GetUnicodeCategory(value[last - 1]) != UnicodeCategory.NonSpacingMark) last--;
-        if (last - first < 2) return false;
-        for (int at = first + 1; at < last; at++)
-            if (tiers[at] != ThaiWordSegmenter.InsideMorpheme) return false;
-        return true;
+        var syllables = new HashSet<int>();
+        int cursor = 0;
+        foreach (string syllable in ThaiSyllables(value))
+        {
+            int at = value.IndexOf(syllable, cursor, StringComparison.Ordinal);
+            if (at < 0) break;
+            syllables.Add(at);
+            syllables.Add(cursor = at + syllable.Length);
+        }
+        return syllables;
     }
 
+    // The thanthakhat silences the consonant it sits on, or a cluster ending there (จัน|ทร์, ศาส|ตร์); no word starts so.
     private static bool Silenced(string value, int at)
     {
+        if (at + 1 < value.Length && value[at] is >= 'ก' and <= 'ฮ' && value[at + 1] is >= 'ก' and <= 'ฮ') at++;
         for (int next = at + 1; next < value.Length && CharUnicodeInfo.GetUnicodeCategory(value[next]) == UnicodeCategory.NonSpacingMark; next++)
             if (value[next] == '์') return true;
         return false;

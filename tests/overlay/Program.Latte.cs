@@ -32,5 +32,19 @@ internal static partial class Program
         Require(Cost("ถ้าเป็นคนน่ารักก็ดี", "ถ้าเป็นคนน่ารัก") == 0 && Cost("เรื่องในอดีตก็เช่นกัน", "เรื่องในอดีต") == 0,
             "Ordinary word boundaries must stay free.");
         Require(SubtitleOverlay.ThaiWords("ที่มันคาสเทลลาเหรอ").All(word => word != "คาส"), "A loanword must not be cut inside a morpheme.");
+        // A caption that is one morpheme stacks between its syllables only, whatever punctuation follows it.
+        static int[] Inner(string text, int letters)
+        {
+            var words = SubtitleOverlay.ThaiWords(text);
+            return words.Select((_, i) => words.Take(i).Sum(word => word.Length)).Where(at => at > 0 && at < letters).ToArray();
+        }
+        Require(Inner("โอฮายโย", 7).SequenceEqual(Inner("โอฮายโย!!", 7)) && Inner("โอฮายโย", 7).Length > 0
+            && Inner("โอฮายโย", 7).All(at => at is 2 or 5), "One-morpheme captions must stack on syllables, alike with or without punctuation.");
+        Require(Inner("โบชากิจิชา", 10).Length > 0, "A one-morpheme sound must be able to stack instead of shrinking onto one line.");
+        Require(SubtitleOverlay.ThaiWords("ยายาาาา!!").All(word => word[0] != 'า'), "No line may open on a vowel that cannot start a syllable.");
+        foreach (string text in new[] { "คันท์คู!?", "ฮัมม์!?", "เขาไปจันทร์บุรี", "นักวิทยาศาสตร์คนนั้น", "มาสเตอร์ของฉัน" })
+            Require(SubtitleOverlay.ThaiWords(text).All(word => !word.StartsWith("์") && !(word.Length > 1 && word[1] == '์')
+                    && !(word.Length > 2 && word[0] is >= 'ก' and <= 'ฮ' && word[1] is >= 'ก' and <= 'ฮ' && word[2] == '์')),
+                $"A silenced consonant or cluster must not open a line: {string.Join('|', SubtitleOverlay.ThaiWords(text))}.");
     }
 }
