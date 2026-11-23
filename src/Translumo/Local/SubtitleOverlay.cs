@@ -5121,7 +5121,7 @@ public sealed class SubtitleOverlay : Window
     }
 
     // Every break between the first and last letter falls inside one LATTE morpheme.
-    private static bool OneMorpheme(string value, byte[] tiers)
+    internal static bool OneMorpheme(string value, byte[] tiers)
     {
         int first = 0, last = value.Length;
         while (first < last && !char.IsLetter(value[first])) first++;

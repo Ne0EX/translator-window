@@ -198,5 +198,5 @@ internal static class ThaiWordSegmenter
     // the lexicon's compound rule. Inside a morpheme is removed from the break candidates by ThaiWords.
     internal static double BreakCost(string text, int at) =>
         at <= 0 || at >= text.Length || Tiers(text) is not { } tiers ? 0
-            : tiers[at] switch { InsideWord or InsideMorpheme => .9, InsideCompound => .5, _ => 0 };
+            : SubtitleOverlay.OneMorpheme(text, tiers) ? 0 : tiers[at] switch { InsideWord or InsideMorpheme => .9, InsideCompound => .5, _ => 0 };
 }
