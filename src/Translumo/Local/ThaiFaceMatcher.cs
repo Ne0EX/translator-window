@@ -777,7 +777,7 @@ internal static class DisplayFootprint
                 string first = string.Concat(words.Take(split)).TrimEnd();
                 string last = string.Concat(words.Skip(split)).TrimStart();
                 Consider(first + "\n" + last, "wrap2");
-                if (!vertical) continue;
+                if (!vertical && footprint.Height <= footprint.Width) continue;
                 for (int third = split + 1; third < words.Length; third++)
                     Consider(first + "\n" + string.Concat(words.Skip(split).Take(third - split)).Trim()
                         + "\n" + string.Concat(words.Skip(third)).TrimStart(), "wrap3");

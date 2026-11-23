@@ -106,8 +106,10 @@ internal static partial class Program
                     Require(expected is null || expected == digest, id + ": caption digest changed between iterations.");
                     expected = digest;
                     // A region the saved run withheld (no caption, no translation) stays withheld here.
-                    Require(captions.Length == Digest(saved).Length,
-                        id + ": a translatable saved caption disappeared.");
+                    var placed = captions.Select(caption => caption.RegionId).ToHashSet();
+                    var before = Digest(saved).Select(caption => caption.RegionId).ToHashSet();
+                    Require(placed.SetEquals(before), id + ": captioned regions differ from the saved run (lost: "
+                        + string.Join(",", before.Except(placed)) + "; gained: " + string.Join(",", placed.Except(before)) + ").");
                     if (iteration >= 0 && iteration < samples) elapsed.Add(milliseconds);
                 }
             }

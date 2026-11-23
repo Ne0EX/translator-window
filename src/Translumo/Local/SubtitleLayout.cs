@@ -42,6 +42,12 @@ internal static class SubtitleLayout
     // พระ and นัก are prefixes that make a word (พระ|นาม, นัก|วาด), never the end of a line; passive ถูก leans on its verb.
     private static readonly HashSet<string> Proclitics = new(StringComparer.Ordinal) {
         "ที่", "ของ", "การ", "ความ", "ผู้", "น่า", "แห่ง", "ซึ่ง", "ไม่", "อย่า", "พระ", "นัก", "ถูก" };
+    // Closed-class words that open a clause (conjunctions, modals, subject demonstratives): line-break etiquette, not
+    // passage distribution.
+    private static readonly HashSet<string> ClauseOpeners = new(StringComparer.Ordinal) {
+        "และ", "แต่", "หรือ", "ถ้า", "หาก", "เพราะ", "เพื่อ", "ดังนั้น", "เพราะฉะนั้น", "นอกจากนี้", "นอกจากนั้น", "จึง", "ก็เลย",
+        "แล้วก็", "ทั้งที่", "แม้", "แม้ว่า", "ถึงแม้", "เมื่อ", "ขณะที่", "หลังจาก", "ก่อนที่", "จนกว่า",
+        "ต้อง", "จะ", "ควร", "อาจ", "คง", "กำลัง", "มัน", "นั่น", "นี่" };
 
     // ICU glues trailing punctuation to a particle (นะ!?, เหรอ?) and keeps stacked particles as one word (สินะ, นะคะ).
     private static double ParticlePenalty(string token)
@@ -92,6 +98,8 @@ internal static class SubtitleLayout
     private static bool NameSplit(string left, string right)
     {
         if (left.EndsWith("โนะ", StringComparison.Ordinal)) return false;
+        // An honorific after the name (คิรา|อุจิคุง) is not part of its spelling.
+        right = Regex.Replace(right, "(?:คุง|ซัง|ซามะ|จัง)$", "");
         static string[] Open(string word) => word.Length == 0 || ShortWords.Contains(word) || ThaiLexicon.Value.Contains(word) ? []
             : SubtitleOverlay.ThaiSyllables(word).Select(syllable => Regex.Replace(syllable, "[\u0e48-\u0e4b]|.\u0e4c", "")).ToArray() is var spoken
                 && spoken.All(syllable => syllable.Length > 0 && (syllable[^1] is 'ะ' or 'า' or 'ิ' or 'ี' or 'ึ' or 'ุ' or 'ู'
@@ -168,11 +176,14 @@ internal static class SubtitleLayout
         string left = "", right = "";
         for (int at = end; at >= 0 && left.Length <= 16; at--) left = words[at] + left;
         for (int at = end + 1; at < words.Count && right.Length <= 16; at++) right += words[at];
-        bool clause = left.IndexOfAny(Spaces) >= 0;
+        // A clause's opening function word leans on the rest (ใช่ไหม? ต้อง|เก็บ, ครั้ง ดังนั้น |จึง): it does not end a line.
+        // A soft cost: summed over several breaks it can still lose a preferred plan, so keep it small.
+        string head = left.TrimEnd(Spaces);
+        int cut = head.Length;
+        while (cut > 0 && !char.IsWhiteSpace(head[cut - 1]) && !char.IsPunctuation(head[cut - 1])) cut--;
+        if (ClauseOpeners.Contains(head[cut..]) && words[end + 1].TrimStart() is [var next, ..] && !char.IsPunctuation(next))
+            pair = Math.Max(pair, .2);
         left = left[(left.LastIndexOfAny(Spaces) + 1)..];
-        // The first word or two of a new clause does not end a line (ใช่ไหม? ต้อง|เก็บ); below .5 so it never shrinks a font.
-        if (clause && left.Length is > 0 and <= 8 && !char.IsPunctuation(left[^1]) && !char.IsPunctuation(words[end + 1][0])
-            && !char.IsWhiteSpace(words[end + 1][0])) pair = Math.Max(pair, .2);
         if (right.IndexOfAny(Spaces) is var space and >= 0) right = right[..space];
         int open = left.LastIndexOfAny(Openers), close = right.IndexOfAny(Closers);
         // A straight quote glued to the word before it closes; one after a space opens.
@@ -484,6 +495,9 @@ internal static class SubtitleLayout
         Require(BreakPenalty("คุณ", "ไฮ") == 1 && BreakPenalty("โยชิตะ", "คุง") == 1 && BreakPenalty("คุณ", "แม่") < 1
             && BreakPenalty(new[] { "ใช่", "ไหม? ", "ต้อง", "เก็บ", "ไว้" }, 2) >= .2 && BreakPenalty(new[] { "ใช่", "ไหม? ", "ต้อง", "เก็บ", "ไว้" }, 1) == 0,
             "An honorific leans on its name, and a clause's first word does not end a line.");
+        Require(BreakPenalty(new[] { "ครั้ง ", "ดังนั้น ", "จึง", "ไป" }, 1) >= .2 && BreakPenalty(new[] { "แค่ ", "1 ", "จุด" }, 1) == 0
+            && BreakPenalty("คิรา", "อุจิคุง") == 1,
+            "Only a clause-opening function word leans on the next line; a number, a spaced phrase and a name's honorific do not.");
         var grown = Grow(new[] { 0, 1 }, 17, 22, (int index, double size) => index == 1 && size > 20 ? null : size.ToString());
         Require(grown is not null && grown.All(value => value == "20") && Grow(new[] { 0 }, 17, 22,
                 (int index, double size) => size > 17 ? null : "17") is null,

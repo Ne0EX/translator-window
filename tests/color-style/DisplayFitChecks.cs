@@ -40,6 +40,12 @@ internal static partial class Program
             new Rect(0, 0, 90, 280), 18, 1, new[] { "กา ", "กา ", "กา" }, default)!;
         Require(geometricColumn.Fits && geometricColumn.Text.Split('\n').Length is 2 or 3,
             "A measured tall column can use horizontal rows without inventing the worker's missing vertical flag.");
+        // A portrait footprint without the vertical flag (a short shout, オハヨ!!) may stack three syllable rows when they
+        // set larger than two.
+        var portrait = DisplayFootprint.Fit(new SourceStyleEvidence(LetterHeight: 40, Footprint: new Rect(0, 0, 102, 186),
+            Role: LetteringRole.Banner), style, "โอฮายโย!!", new Rect(0, 0, 102, 186), 18, 1, new[] { "โอ", "ฮาย", "โย!!" }, default)!;
+        Require(portrait.Fits && portrait.Text.Split('\n').Length == 3,
+            $"A portrait one-word shout stacks on its syllables: {portrait.Text.Replace('\n', '|')} at {portrait.FontSize:F1}.");
         var paddedColumn = DisplayFootprint.Fit(new SourceStyleEvidence(LetterHeight: 40,
             Footprint: new Rect(15, 0, 90, 280), Role: LetteringRole.Title), style, "กา กา กา",
             new Rect(0, 0, 150, 280), 18, 1, new[] { "กา ", "กา ", "กา" }, default)!;
