@@ -35,6 +35,33 @@ internal static partial class Program
         var column = Fit("กา กา กา", new Rect(0, 0, 90, 280), vertical: true);
         Require(column.Fits && column.Text.Split('\n').Length is 2 or 3 && column.Compression >= .85,
             "Vertical source becomes two or three horizontal rows within its column.");
+        var verticalEvidence = new SourceStyleEvidence(LetterHeight: 40, Footprint: new Rect(0, 0, 90, 280),
+            Role: LetteringRole.Banner, Vertical: true);
+        var verticalWords = new[] { "กา", "กา", "กา" };
+        var neutralColumn = DisplayFootprint.Fit(verticalEvidence, style, "กากากา", verticalEvidence.Footprint!.Value,
+            18, 1, verticalWords, default)!;
+        var pricedColumn = DisplayFootprint.Fit(verticalEvidence, style, "กากากา", verticalEvidence.Footprint!.Value,
+            18, 1, verticalWords, default, boundaryCosts: new[] { .9, .2 })!;
+        Require(neutralColumn.Fits && pricedColumn.Fits && pricedColumn.LetterHeight >= neutralColumn.LetterHeight,
+            "Vertical boundary costs cannot displace a taller completed fit.");
+        var tiedEvidence = verticalEvidence with { Footprint = new Rect(0, 0, 150, 280) };
+        var tied = DisplayFootprint.Fit(tiedEvidence, style, "กากากา", tiedEvidence.Footprint!.Value,
+            18, 1, verticalWords, default, boundaryCosts: new[] { .9, 0d })!;
+        // Use a forced two-row candidate set to keep single-line admission out of the tie comparison.
+        var tiedLeft = DisplayFootprint.Fit(tiedEvidence, style, "กากากา", tiedEvidence.Footprint!.Value,
+            18, 1, new[] { "กา", "กากา" }, default)!;
+        var tiedRight = DisplayFootprint.Fit(tiedEvidence, style, "กากากา", tiedEvidence.Footprint!.Value,
+            18, 1, new[] { "กากา", "กา" }, default)!;
+        Require(tiedLeft.Fits && tiedRight.Fits && tiedLeft.LetterHeight == tiedRight.LetterHeight
+            && tiedLeft.FontSize == tiedRight.FontSize && tied.Text == tiedRight.Text, "Equal-height and equal-size fits choose the cleaner boundary.");
+        var missingOrientation = new SourceStyleEvidence(LetterHeight: 40.4035,
+            Footprint: new Rect(0, 0, 225, 315), Role: LetteringRole.Banner);
+        var missing = DisplayFootprint.Fit(missingOrientation, style, "กากากา", new Rect(0, 0, 247, 398),
+            18, 1, verticalWords, default, boundaryCosts: new[] { .9, .2 })!;
+        var explicitHorizontal = DisplayFootprint.Fit(missingOrientation with { Vertical = false }, style, "กากากา",
+            new Rect(0, 0, 247, 398), 18, 1, verticalWords, default, boundaryCosts: new[] { .9, .2 })!;
+        Require(missing == explicitHorizontal,
+            "The saved 225x315 null-orientation geometry stays nonvertical; portrait dimensions alone do not supply orientation.");
         var geometricColumn = DisplayFootprint.Fit(new SourceStyleEvidence(LetterHeight: 40,
             Footprint: new Rect(0, 0, 90, 280), Role: LetteringRole.Title), style, "กา กา กา",
             new Rect(0, 0, 90, 280), 18, 1, new[] { "กา ", "กา ", "กา" }, default)!;

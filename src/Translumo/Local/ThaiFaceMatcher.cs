@@ -806,8 +806,11 @@ internal static class DisplayFootprint
                 if (best is null || Better(fit, material, cost, best, bestClass, bestCost))
                 { best = fit; bestClass = material; bestCost = cost; }
             }
-            static bool Better(DisplayFit fit, int material, double cost, DisplayFit best, int bestClass, double bestCost) =>
-                material < bestClass || material == bestClass && (fit.LetterHeight > best.LetterHeight
+            bool Better(DisplayFit fit, int material, double cost, DisplayFit best, int bestClass, double bestCost) =>
+                vertical ? fit.LetterHeight > best.LetterHeight
+                    || fit.LetterHeight == best.LetterHeight && (fit.FontSize > best.FontSize
+                        || fit.FontSize == best.FontSize && (material < bestClass || material == bestClass && cost < bestCost))
+                : material < bestClass || material == bestClass && (fit.LetterHeight > best.LetterHeight
                     || fit.LetterHeight == best.LetterHeight && (fit.FontSize > best.FontSize
                         || fit.FontSize == best.FontSize && cost < bestCost));
         }

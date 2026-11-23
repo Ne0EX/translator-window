@@ -8,6 +8,46 @@ internal static partial class Program
 {
     // The C# port of LATTE matches the Python runtime (0.1.2) token for token on real graded captions and edge cases, and
     // its tiers stop the graded word splits while leaving ordinary word boundaries free.
+    private static void CheckContourNames()
+    {
+        const string value = "…คิราอุจิคุง…?";
+        var text = new System.Windows.Controls.TextBlock { Text = value, FontSize = 15,
+            FontFamily = new System.Windows.Media.FontFamily("Leelawadee UI"),
+            Language = System.Windows.Markup.XmlLanguage.GetLanguage("th-TH") };
+        double Width(string line)
+        {
+            text.Text = line;
+            text.Measure(new System.Windows.Size(double.PositiveInfinity, double.PositiveInfinity));
+            return text.DesiredSize.Width;
+        }
+        double width = Math.Max(Width("…คิราอุจิ"), Width("อุจิคุง…?")) + 1;
+        foreach (var words in new[] { new[] { "…คิรา", "อุจิ", "คุง…?" }, SubtitleOverlay.ThaiWords(value) })
+        {
+            Require(SubtitleOverlay.WrapWords(text, words, width) && text.Text.Replace("\r", "") == "…คิราอุจิ\nคุง…?",
+                $"Keep the actual name before its honorific: {string.Join('|', words)} -> {text.Text}.");
+            var box = new System.Drawing.Rectangle(0, 0, (int)Math.Ceiling(width) + 8, 110);
+            var mask = Enumerable.Range(0, box.Width * box.Height)
+                .Select(i => i % box.Width >= (i / box.Width < 10 ? 6 : 2)
+                    && i % box.Width < box.Width - (i / box.Width < 10 ? 6 : 2)).ToArray();
+            var plan = new SourceCoverPlan(SourceCoverClass.Plain, box, box, box, mask,
+                Enumerable.Repeat((byte)255, mask.Length * 4).ToArray(), mask.Count(v => v));
+            text.Text = value;
+            Require(SubtitleOverlay.FitBubbleLines(text, words, box, box, plan, [], [], 1, 1,
+                    new System.Collections.Generic.Dictionary<string, double>(),
+                    new SubtitleOverlay.RenderWorkBudget(mask.Length), default, out var bounds,
+                    allowGaps: false, anchor: new System.Drawing.Point(box.Width / 2, box.Height / 2))
+                && text.Text == "…คิราอุจิ\nคุง…?" && box.Contains(bounds),
+                $"The irregular contour keeps the name intact and local: {string.Join('|', words)} -> {text.Text}.");
+        }
+        var anchor = new System.Drawing.Point(100, 100);
+        var near = new System.Drawing.Rectangle(70, 80, 60, 40);
+        var far = new System.Drawing.Rectangle(70, 150, 60, 40);
+        Require(!SubtitleOverlay.PreferContour(near, false, far, anchor, 19, 1)
+            && SubtitleOverlay.PreferContour(far, false, near, anchor, 19, 1)
+            && SubtitleOverlay.PreferContour(null, false, far, anchor, 19, 1),
+            "An available near-anchor rectangle survives a cleaner displaced contour; emergency placement remains available.");
+    }
+
     private static void CheckLatte()
     {
         Require(ThaiWordSegmenter.Available, $"LATTE assets and ONNX Runtime must load beside the check: {ThaiWordSegmenter.LoadFailure}");
@@ -53,6 +93,35 @@ internal static partial class Program
             Require(at >= 0 && SubtitleLayout.BreakPenalty(tokens, at) >= .2,
                 $"Actual tokens retain opener cost: {string.Join('|', tokens)}.");
         }
+        foreach (var (text, left) in new[] {
+            ("โสดอย่างฉันนี่ ดูเหมือนว่า", "โสดอย่างฉันนี่ "),
+            ("ไล่ตามมันขนาดนั้น", "ไล่ตามมัน"), ("พวกนั่นช่างโง่จริงๆ", "พวกนั่น"),
+            ("นั่นมันอะไรกันแน่?", "นั่นมัน") })
+        {
+            var tokens = SubtitleOverlay.ThaiWords(text);
+            int at = Boundary(text, left);
+            Require(at >= 0, $"Retain the actual boundary: {string.Join('|', tokens)}.");
+            double intrinsic = Math.Max(ThaiWordSegmenter.BreakCost(text, left.Length),
+                SubtitleLayout.BreakPenalty(tokens[at], tokens[at + 1]));
+            double actual = SubtitleLayout.BreakPenalty(tokens, at);
+            Require(left.EndsWith(' ') ? actual == 0 : intrinsic >= .2 || actual < .2,
+                $"Ambiguous pronouns add no opener pressure: {text} ({actual}).");
+        }
+        Require(SubtitleLayout.BreakPenalty(new[] { "นี่", "คือ" }, 0) >= .2,
+            "The exact standalone opener lookup remains available.");
+        Require(SubtitleOverlay.LineBreakPenalty("แตกต่าง", "แตก\nต่าง", new[] { "แตกต่าง" }) >= .5,
+            "A rendered cut inside an ordinary token retains the relaxed floor.");
+        const string scored = "โดยพื้นฐานแล้ว บนตัวบัตรก็อาจมีลวดลายที่แตกต่างกันเล็กน้อยได้เช่นกัน";
+        const string cutText = "โดยพื้นฐานแล้ว บนตัวบัตรก็อาจมีลวดลายที่แตก\nต่างกันเล็กน้อยได้เช่นกัน";
+        int cutOffset = "โดยพื้นฐานแล้ว บนตัวบัตรก็อาจมีลวดลายที่แตก".Length;
+        foreach (var tokens in new[] { new[] { scored }, SubtitleOverlay.ThaiWords(scored),
+            SubtitleOverlay.ThaiWords(scored, allowCompoundBreaks: true) })
+            Require(SubtitleOverlay.LineBreakPenalty(scored, cutText, tokens) >= ThaiWordSegmenter.BreakCost(scored, cutOffset)
+                && SubtitleOverlay.LineBreakPenalty(scored, cutText, tokens) >= .5,
+                "Ordinary and relaxed token representations must retain a rendered word cut.");
+        Require(SubtitleOverlay.LineBreakPenalty("โอฮายโย!!", "โอ\nฮาย\nโย!!", new[] { "โอฮายโย!!" }) == 0,
+            "Intentional one-morpheme stacks remain exempt from unmatched word-cut pricing.");
+        CheckContourNames();
         Require(Boundary("หนึ่งเท่านั้น", "หนึ่ง") >= 0 && Boundary("1 ข้อความ", "1 ") >= 0,
             "A unit prefix inside another word must not swallow the preceding boundary.");
         foreach (var (text, unit) in new[] { ("20 เท่า", "20 เท่า"), ("50 เท่าเลยทีเดียว", "50 เท่า"),

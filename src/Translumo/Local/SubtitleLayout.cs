@@ -73,7 +73,8 @@ internal static class SubtitleLayout
         for (int start = 0; start < word.Length; start++)
             if (ends[start])
                 foreach (string opener in ClauseOpeners)
-                    if (word.AsSpan(start).StartsWith(opener, StringComparison.Ordinal)) ends[start + opener.Length] = true;
+                    if (opener is not ("นี่" or "นั่น" or "มัน")
+                        && word.AsSpan(start).StartsWith(opener, StringComparison.Ordinal)) ends[start + opener.Length] = true;
         return ends[^1];
     }
 
@@ -197,7 +198,7 @@ internal static class SubtitleLayout
         string head = left.TrimEnd(Spaces);
         int cut = head.Length;
         while (cut > 0 && !char.IsWhiteSpace(head[cut - 1]) && !char.IsPunctuation(head[cut - 1])) cut--;
-        if ((OpenerRun(ThaiTail(words[end].TrimEnd(Spaces))) || OpenerRun(head[cut..])) && words[end + 1].TrimStart() is [var next, ..] && !char.IsPunctuation(next))
+        if ((OpenerRun(ThaiTail(words[end].TrimEnd(Spaces))) || OpenerRun(head[cut..]) || ClauseOpeners.Contains(head[cut..])) && words[end + 1].TrimStart() is [var next, ..] && !char.IsPunctuation(next))
             pair = Math.Max(pair, .2);
         left = left[(left.LastIndexOfAny(Spaces) + 1)..];
         if (right.IndexOfAny(Spaces) is var space and >= 0) right = right[..space];

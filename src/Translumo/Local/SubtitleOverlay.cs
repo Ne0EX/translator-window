@@ -196,7 +196,7 @@ public sealed class SubtitleOverlay : Window
     private const int MaxPlacementChecks = 16_384;
     private const long MaxBackgroundPixelSamples = 32_000_000;
     private sealed record PlannedCaption(Border Caption, Drawing.Rectangle Bounds, double FontSize, string Text);
-    private sealed class RenderWorkBudget
+    internal sealed class RenderWorkBudget
     {
         private int placementChecks;
         private long backgroundPixelSamples;
@@ -919,13 +919,13 @@ public sealed class SubtitleOverlay : Window
                 var geometryInput = regions.Select((region, i) => string.IsNullOrWhiteSpace(region.Text) ? null
                     : frame is not null ? SourceStyleEvidence.Unknown
                     : evidence[i] is { } value ? new SourceStyleEvidence(LetterHeight: value.LetterHeight,
-                        Footprint: value.Footprint, ScaleIsEstimate: value.ScaleIsEstimate) : SourceStyleEvidence.Unknown).ToArray();
+                        Footprint: value.Footprint, Vertical: value.Vertical, ScaleIsEstimate: value.ScaleIsEstimate) : SourceStyleEvidence.Unknown).ToArray();
                 (SourceStyleEvidence?[] Evidence, CaptionHierarchy[] Hierarchies) roleEvidence;
                 using (measuredWork?.Time("prepareRoles"))
                     roleEvidence = PrepareRoleEvidence(preparation, frame, regions, geometryInput, true, token);
                 var geometry = roleEvidence.Evidence.Select(value => value is null ? null : new SourceStyleEvidence(
                     LetterHeight: value.LetterHeight, Footprint: value.Footprint, Role: value.Role,
-                    RoleCue: value.RoleCue, ScaleIsEstimate: value.ScaleIsEstimate)).ToArray();
+                    RoleCue: value.RoleCue, Vertical: value.Vertical, ScaleIsEstimate: value.ScaleIsEstimate)).ToArray();
                 var page = roleEvidence.Evidence.Select((value, i) => value is null ? null
                     : (evidence[i] ?? SourceStyleEvidence.Unknown) with {
                         LetterHeight = value.LetterHeight, Footprint = value.Footprint, Role = value.Role,
@@ -1783,7 +1783,7 @@ public sealed class SubtitleOverlay : Window
         {
             var geometry = sourceEvidence.Select(value => value is null ? null : new SourceStyleEvidence(
                 LetterHeight: value.LetterHeight, Footprint: value.Footprint, Role: value.Role,
-                RoleCue: value.RoleCue, ScaleIsEstimate: value.ScaleIsEstimate)).ToArray();
+                RoleCue: value.RoleCue, Vertical: value.Vertical, ScaleIsEstimate: value.ScaleIsEstimate)).ToArray();
             var hierarchies = CaptionStyles.Hierarchies(geometry);
             var layoutProfiles = CaptionStyles.ForPassages(profile with { AutoStyling = true }, geometry,
                 regions.Select(region => region.PassageId).ToArray(), targets, InstalledFamilies.Value, out _,
@@ -3472,8 +3472,8 @@ public sealed class SubtitleOverlay : Window
                 best = new(new Border { Tag = index, Background = container ? CaptionBacking(regionStyles[index], background) : Brushes.Transparent,
                     Padding = new Thickness(inset, insetY, inset, insetY), Child = text }, position.Value, size, text.Text);
             }
-            if (contour is not null && (best is null || !Preferred(best)
-                || !NearAnchor(best.Bounds, anchor, size, scaleY) && NearAnchor(contour.Bounds, anchor, size, scaleY))) best = contour;
+            if (contour is not null && PreferContour(best?.Bounds, best is not null && Preferred(best),
+                contour.Bounds, anchor, size, scaleY)) best = contour;
             if ((best is null || !Preferred(best))
                 && Box(index, value, fitted: false, interiorSize: size, reserved: reserved) is { } wider
                 && (!container || NearAnchor(wider.Caption.Bounds, anchor, size, scaleY)
@@ -5178,7 +5178,14 @@ public sealed class SubtitleOverlay : Window
         for (int i = 0; i < words.Length - 1; i++)
         {
             end += words[i].Count(character => !char.IsWhiteSpace(character));
-            if (boundaries.Contains(end)) penalty += penalties?[i] ?? SubtitleLayout.BreakPenalty(words, i);
+            if (boundaries.Remove(end)) penalty += penalties?[i] ?? SubtitleLayout.BreakPenalty(words, i);
+        }
+        if (boundaries.Count > 0 && !ThaiWordSegmenter.OneMorpheme(value))
+        {
+            int letters = 0;
+            for (int offset = 0; offset < value.Length; offset++)
+                if (!char.IsWhiteSpace(value[offset]) && boundaries.Remove(++letters))
+                    penalty += Math.Max(.5, ThaiWordSegmenter.BreakCost(value, offset + 1));
         }
         return penalty;
     }
@@ -5724,6 +5731,11 @@ public sealed class SubtitleOverlay : Window
         for (int x = chunks.Length * sizeof(ulong); x < common.Length; x++) common[x] &= row[x];
     }
 
+    internal static bool PreferContour(Drawing.Rectangle? best, bool preferred, Drawing.Rectangle contour,
+        Drawing.Point anchor, double size, double scaleY) => best is null
+        || (!NearAnchor(best.Value, anchor, size, scaleY) || NearAnchor(contour, anchor, size, scaleY))
+            && (!preferred || !NearAnchor(best.Value, anchor, size, scaleY) && NearAnchor(contour, anchor, size, scaleY));
+
     private static bool NearAnchor(Drawing.Rectangle bounds, Drawing.Point anchor, double size, double scaleY)
         => Math.Max(Math.Abs(bounds.Left + bounds.Width / 2d - anchor.X),
             Math.Abs(bounds.Top + bounds.Height / 2d - anchor.Y)) <= size * 1.6 / scaleY;
@@ -5779,7 +5791,7 @@ public sealed class SubtitleOverlay : Window
         return accepted;
     }
 
-    private static bool FitBubbleLines(TextBlock text, string[] words, Drawing.Rectangle bubble,
+    internal static bool FitBubbleLines(TextBlock text, string[] words, Drawing.Rectangle bubble,
         Drawing.Rectangle capture, SourceCoverPlan plan, SourceCoverPlan[] neighbors,
         Drawing.Rectangle[] blockers, double scaleX, double scaleY,
         Dictionary<string, double> widths, RenderWorkBudget budget, CancellationToken cancellationToken,
@@ -5880,6 +5892,8 @@ public sealed class SubtitleOverlay : Window
         // The reader's rule: the Thai centres on the source lettering's centre wherever the contour admits it.
         if (anchor is { } target) centroid = target.Y;
         var penalties = BreakPenalties(words, penaltyCache);
+        var internalNames = Enumerable.Range(0, Math.Max(0, words.Length - 1))
+            .Select(at => SubtitleLayout.InternalNameSplit(words[at], words[at + 1])).Append(false).ToArray();
         var spans = new (double Width, bool Scrap)?[words.Length, words.Length];
         (double Width, bool Scrap) Span(int start, int end)
         {
@@ -5890,7 +5904,7 @@ public sealed class SubtitleOverlay : Window
             return measured;
         }
 
-        (string[] Lines, double[] Centers, Drawing.Rectangle Box, bool Aligned, double Spread, int Clearance, double Breaks)? Fit(int count, int top)
+        (string[] Lines, double[] Centers, Drawing.Rectangle Box, bool Aligned, double Spread, int Clearance, double Breaks, int Names)? Fit(int count, int top)
         {
             if (MeasuredWork is { } work) work.ContourFits++;
             cancellationToken.ThrowIfCancellationRequested();
@@ -5903,6 +5917,7 @@ public sealed class SubtitleOverlay : Window
                 (available[line], centers[line]) = Strip(top + line * lineHeight);
             var costs = new double[count + 1, words.Length + 1];
             var breaks = new int[count, words.Length];
+            var names = new int[count + 1, words.Length + 1];
             for (int line = 0; line <= count; line++)
             for (int start = 0; start <= words.Length; start++) costs[line, start] = double.PositiveInfinity;
             costs[count, words.Length] = 0;
@@ -5916,6 +5931,7 @@ public sealed class SubtitleOverlay : Window
                 costs[line, start] = allowGaps || start == 0
                     ? available[line] * available[line] + costs[line + 1, start] : double.PositiveInfinity;
                 breaks[line, start] = start;
+                names[line, start] = names[line + 1, start];
                 for (int end = start; end < words.Length; end++)
                 {
                     var (width, scrap) = Span(start, end);
@@ -5925,7 +5941,11 @@ public sealed class SubtitleOverlay : Window
                     double cost = remaining * remaining + costs[line + 1, end + 1]
                         + (count > 1 && scrap ? available[line] * available[line] : 0)
                         + penalties[end] * available[line] * available[line];
-                    if (cost >= costs[line, start]) continue;
+                    if (double.IsPositiveInfinity(cost)) continue;
+                    int splits = names[line + 1, end + 1] + (internalNames[end] ? 1 : 0);
+                    if (!double.IsPositiveInfinity(costs[line, start])
+                        && (splits > names[line, start] || splits == names[line, start] && cost >= costs[line, start])) continue;
+                    names[line, start] = splits;
                     costs[line, start] = cost;
                     breaks[line, start] = end + 1;
                 }
@@ -5975,7 +5995,7 @@ public sealed class SubtitleOverlay : Window
                         Math.Min(Run(x, middle, 0, -1, above + lineHeight) - above, Run(x, middle, 0, 1, below + lineHeight) - below)));
                 }
             }
-            return (lines, centers, candidateBounds, sharedLeft <= sharedRight, sharedLeft - sharedRight, clearance, breakCost);
+            return (lines, centers, candidateBounds, sharedLeft <= sharedRight, sharedLeft - sharedRight, clearance, breakCost, names[0, 0]);
         }
 
         // Positions near the centre are tried for every line count holding the fewest lines of text and up to two more
@@ -5991,7 +6011,7 @@ public sealed class SubtitleOverlay : Window
         int maxCount = Math.Min(Glyphs(text.Text), (bubble.Height - 4) / lineHeight);
         int step = Math.Max(1, lineHeight / 3);
         int enough = Math.Clamp(Math.Min(bubble.Width, bubble.Height) / 10, 3, Math.Max(3, lineHeight / 2));
-        var fits = new List<(bool Centred, int Clearance, string[] Lines, double[] Centers, Drawing.Rectangle Box, double Cost)>();
+        var fits = new List<(bool Centred, int Clearance, string[] Lines, double[] Centers, Drawing.Rectangle Box, double Cost, int Names, bool Aligned)>();
         for (int count = minimumLines; count <= maxCount; count++)
         {
             // The bounds' centre, positions around the contour's centre of area (the body of a lobe, not its neck), and
@@ -6020,11 +6040,17 @@ public sealed class SubtitleOverlay : Window
                 // Centred: every line set, aligned, within a few pixels of the source's centre.
                 bool centred = anchor is { } source && top == anchored && occupied == count && fit.Aligned
                     && Math.Abs(bubble.Left + fit.Centers[0] - source.X) <= 4;
-                fits.Add((centred, fit.Clearance, fit.Lines, fit.Centers, fit.Box, cost));
+                fits.Add((centred, fit.Clearance, fit.Lines, fit.Centers, fit.Box, cost, fit.Names, fit.Aligned));
             }
         }
         if (fits.Count == 0) return false;
         var chosen = fits[SubtitleLayout.CentredFit(fits.ConvertAll(fit => (fit.Centred, fit.Clearance, fit.Cost)), enough)];
+        int room = Math.Min(enough / 2, fits.Max(fit => fit.Clearance));
+        bool held = fits.Any(fit => fit.Centred && fit.Clearance >= room);
+        chosen = fits.Where(fit => (!held || fit.Centred && fit.Clearance >= room)
+                && fit.Aligned == chosen.Aligned
+                && fit.Lines.Count(row => row.Length > 0) == chosen.Lines.Count(row => row.Length > 0))
+            .OrderBy(fit => fit.Names).ThenBy(fit => fit.Cost).First();
         // Empty rows that skip a narrow top of the contour are space above the block, not blank lines of the caption.
         int lead = Array.FindIndex(chosen.Lines, row => row.Length > 0), trail = Array.FindLastIndex(chosen.Lines, row => row.Length > 0);
         var chosenLines = chosen.Lines[lead..(trail + 1)];
