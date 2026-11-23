@@ -2817,8 +2817,7 @@ internal static partial class Program
     private static bool SameCaptionText(string? text, string? translation)
     {
         if (CaptionText(text) == translation) return true;
-        var lines = (text ?? "").Replace("", "").Split('
-');
+        var lines = (text ?? "").Replace("\r", "").Split('\n');
         return translation is not null && lines.Length > 1
             && System.Text.RegularExpressions.Regex.IsMatch(translation, "^" + string.Join(" ?", lines.Select(System.Text.RegularExpressions.Regex.Escape)) + "$");
     }
