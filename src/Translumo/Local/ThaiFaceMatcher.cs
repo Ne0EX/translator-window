@@ -527,7 +527,7 @@ internal static class DisplayFootprint
 
     internal static DisplayFit? Fit(SourceStyleEvidence? source, CaptionStyleProfile style, string value,
         Rect bounds, double bodySize, double scale, string[] words, System.Threading.CancellationToken token,
-        double pixelsPerDip = 1, bool preserveSourceSpan = false)
+        double pixelsPerDip = 1, bool preserveSourceSpan = false, IReadOnlyList<double>? boundaryCosts = null)
     {
         if (!style.AutoStyling || source?.Role is not (LetteringRole.Title or LetteringRole.Banner or LetteringRole.Heading or LetteringRole.Credit)
             || source.LetterHeight is not > 0
@@ -770,36 +770,58 @@ internal static class DisplayFootprint
         }
         DisplayFit? Wrapped(double minimum, string taken)
         {
-            DisplayFit? best = null;
+            DisplayFit? best2 = null, best3 = null;
+            int class2 = int.MaxValue, class3 = int.MaxValue;
+            double cost2 = double.MaxValue, cost3 = double.MaxValue;
             for (int split = 1; split < words.Length; split++)
             {
                 token.ThrowIfCancellationRequested();
                 string first = string.Concat(words.Take(split)).TrimEnd();
                 string last = string.Concat(words.Skip(split)).TrimStart();
-                Consider(first + "\n" + last, "wrap2");
+                double cost = boundaryCosts?[split - 1] ?? 0;
+                Consider(first + "\n" + last, "wrap2", cost, cost, ref best2, ref class2, ref cost2);
                 if (!vertical && footprint.Height <= footprint.Width) continue;
                 for (int third = split + 1; third < words.Length; third++)
+                {
+                    double other = boundaryCosts?[third - 1] ?? 0;
                     Consider(first + "\n" + string.Concat(words.Skip(split).Take(third - split)).Trim()
-                        + "\n" + string.Concat(words.Skip(third)).TrimStart(), "wrap3");
+                        + "\n" + string.Concat(words.Skip(third)).TrimStart(), "wrap3", Math.Max(cost, other),
+                        cost + other, ref best3, ref class3, ref cost3);
+                }
             }
-            return best is null ? null : Widen(best);
-            void Consider(string text, string wrap)
+            // Portrait wrap3 improves a successful legacy wrap; it must not replace an abstention.
+            if (!vertical)
+                return best3 is not null && best2 is not null && best3.FontSize > best2.FontSize && class3 <= class2
+                    ? best3 : best2;
+            return best3 is not null && (best2 is null || Better(best3, class3, cost3, best2, class2, cost2)) ? best3 : best2;
+
+            void Consider(string text, string wrap, double maximumCost, double cost,
+                ref DisplayFit? best, ref int bestClass, ref double bestCost)
             {
                 token.ThrowIfCancellationRequested();
-                if (Sized(text, start, minimum, .85, Join(taken, "compress;" + wrap)) is not { } fit) return;
-                if (best is null || fit.LetterHeight > best.LetterHeight
-                    || fit.LetterHeight == best.LetterHeight && fit.FontSize > best.FontSize) best = fit;
+                if (Sized(text, start, minimum, .85, Join(taken, "compress;" + wrap)) is not { } nominal) return;
+                var fit = Complete(Widen(nominal));
+                if (!fit.Fits) return;
+                int material = maximumCost >= .5 ? 2 : maximumCost >= .2 ? 1 : 0;
+                if (best is null || Better(fit, material, cost, best, bestClass, bestCost))
+                { best = fit; bestClass = material; bestCost = cost; }
             }
+            static bool Better(DisplayFit fit, int material, double cost, DisplayFit best, int bestClass, double bestCost) =>
+                material < bestClass || material == bestClass && (fit.LetterHeight > best.LetterHeight
+                    || fit.LetterHeight == best.LetterHeight && (fit.FontSize > best.FontSize
+                        || fit.FontSize == best.FontSize && cost < bestCost));
         }
-        if (Wrapped(preferredFloor, steps) is { } wrapped) return Complete(wrapped);
-        if (((singleLine ? Sized(value, Math.Min(start, preferredFloor), floor, .85, Join(steps, "compress;floor")) : null)
-            ?? Wrapped(floor, Join(steps, "floor"))) is { } shrunk) return Complete(shrunk);
+        if (Wrapped(preferredFloor, steps) is { } wrapped) return wrapped;
+        if (singleLine && Sized(value, Math.Min(start, preferredFloor), floor, .85, Join(steps, "compress;floor")) is { } shrunk)
+            return Complete(shrunk);
+        if (Wrapped(floor, Join(steps, "floor")) is { } floorWrap) return floorWrap;
         // Physical fit limits may lower the source-size target, but never the page body floor.
-        var limitedLine = singleLine ? Sized(value, start, bodySize, .85, Join(steps, "compress;fit-limited")) : null;
+        var limitedNominal = singleLine ? Sized(value, start, bodySize, .85, Join(steps, "compress;fit-limited")) : null;
+        var limitedLine = limitedNominal is null ? null : Complete(limitedNominal);
         var limitedWrap = Wrapped(bodySize, Join(steps, "fit-limited"));
         var limited = limitedWrap is not null && (limitedLine is null || limitedWrap.LetterHeight > limitedLine.LetterHeight)
             ? limitedWrap : limitedLine;
-        if (limited is not null) return Complete(limited);
+        if (limited is not null) return limited;
         return Candidate(value, bodySize, 1, Join(steps, "display-unfit"), measureLetter: true) with { Fits = false, PixelsPerDip = pixelsPerDip };
     }
 }

@@ -12,7 +12,29 @@ internal static partial class Program
 {
     private sealed record CaptionDigest(string? RegionId, double FontSize, string[] Lines);
     private sealed record LayoutSample(string Id, double[] Milliseconds, double MedianMilliseconds,
-        CaptionDigest[] Captions, string Digest, bool MatchesSavedCaptions, SubtitleOverlay.LayoutWork Work);
+        CaptionDigest[] Captions, string Digest, bool MatchesSavedCaptions, SubtitleOverlay.LayoutWork Work, string?[] Lost, string?[] Gained);
+
+    private static (string?[] Lost, string?[] Gained) LayoutCoverage(CaptionDigest[] saved, CaptionDigest[] captions)
+    {
+        var before = saved.Select(caption => caption.RegionId).ToHashSet();
+        var placed = captions.Select(caption => caption.RegionId).ToHashSet();
+        return (before.Except(placed).Order(StringComparer.Ordinal).ToArray(),
+            placed.Except(before).Order(StringComparer.Ordinal).ToArray());
+    }
+
+    private static void CheckLayoutCoverage()
+    {
+        CaptionDigest[] saved = [new("a", 18, ["text"])];
+        var gain = LayoutCoverage(saved, [saved[0], new("b", 18, ["new"])]);
+        var loss = LayoutCoverage(saved, []);
+        var swap = LayoutCoverage(saved, [new("b", 18, ["new"])]);
+        Require(gain.Lost.Length == 0 && gain.Gained.SequenceEqual(new[] { "b" })
+            && loss.Lost.SequenceEqual(new[] { "a" }) && swap.Lost.SequenceEqual(new[] { "a" })
+            && swap.Gained.SequenceEqual(new[] { "b" }), "Coverage distinguishes gains, losses and equal-count replacements.");
+        Require(JsonSerializer.Serialize(saved) != JsonSerializer.Serialize(new[] { saved[0] with { FontSize = 19 } })
+            && JsonSerializer.Serialize(saved) != JsonSerializer.Serialize(new[] { saved[0] with { Lines = ["changed"] } }),
+            "The deterministic digest includes size and text, not just region IDs.");
+    }
 
     // Saved exports omit canonical translations and patch bytes. Freeze each published lobe's text;
     // delivered patches remain unavailable. This measures placement, not distribution or inpainting.
@@ -32,7 +54,9 @@ internal static partial class Program
                 && view.TryGetProperty("captions", out _);
         }).Order().ToArray();
         Require(paths.Length > 0, "No saved views found.");
+        CheckLayoutCoverage();
         var results = new List<LayoutSample>();
+        var coverageFailures = new List<string>();
         var assembly = AssemblyIdentity(typeof(SubtitleOverlay).Assembly);
         string commit = Commit();
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(reportPath))!);
@@ -41,7 +65,7 @@ internal static partial class Program
             tieredCompilation = Environment.GetEnvironmentVariable("DOTNET_TieredCompilation"),
             inputs = paths.Select(ProcessingFileIdentity), samples, warmupsPerView = 1, profilesPerView = 1,
             limitations = "Fixed published lobe text; no canonical redistribution or saved inpainting patches. New overlay per iteration; no raster export. Cleanup and profiling outside timing.",
-            views = results, succeeded, failure
+            views = results, coverageFailures, qualityAssessmentRequired = results.Any(view => view.Gained.Length > 0), succeeded, failure
         }, _jsonOptions));
         WriteReport(false, "Incomplete benchmark");
         foreach (string path in paths)
@@ -86,6 +110,7 @@ internal static partial class Program
             string Encode(CaptionDigest[] captions) => JsonSerializer.Serialize(captions, _jsonOptions);
             string? expected = null;
             CaptionDigest[] captions = Array.Empty<CaptionDigest>();
+            string?[] lost = [], gained = [];
             var elapsed = new List<double>();
             var work = new SubtitleOverlay.LayoutWork();
             try
@@ -105,11 +130,7 @@ internal static partial class Program
                     string digest = Encode(captions);
                     Require(expected is null || expected == digest, id + ": caption digest changed between iterations.");
                     expected = digest;
-                    // A region the saved run withheld (no caption, no translation) stays withheld here.
-                    var placed = captions.Select(caption => caption.RegionId).ToHashSet();
-                    var before = Digest(saved).Select(caption => caption.RegionId).ToHashSet();
-                    Require(placed.SetEquals(before), id + ": captioned regions differ from the saved run (lost: "
-                        + string.Join(",", before.Except(placed)) + "; gained: " + string.Join(",", placed.Except(before)) + ").");
+                    (lost, gained) = LayoutCoverage(Digest(saved), captions);
                     if (iteration >= 0 && iteration < samples) elapsed.Add(milliseconds);
                 }
             }
@@ -125,11 +146,12 @@ internal static partial class Program
             double median = (ordered[(ordered.Length - 1) / 2] + ordered[ordered.Length / 2]) / 2;
             bool matches = expected == Encode(Digest(saved));
             results.Add(new(id, elapsed.ToArray(), median, captions,
-                Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(expected!))), matches, work));
+                Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(expected!))), matches, work, lost, gained));
+            if (lost.Length > 0) coverageFailures.Add($"{id}: lost [{string.Join(",", lost)}]");
             WriteReport(false, "Incomplete benchmark");
             Console.WriteLine($"LAYOUT {id}: {median:F2} ms; saved digest {(matches ? "same" : "differs")}; fits={work.CandidateFits}, pixels={work.BackgroundPixels}, wraps={work.WrapCalls}, thai={work.ThaiWordCalls}");
         }
-        string? failure = null;
+        string? failure = coverageFailures.Count == 0 ? null : string.Join("; ", coverageFailures);
         foreach (string option in new[] { "--layout-baseline", "--layout-expect" })
             if (Value(args, option) is { } comparison)
             {

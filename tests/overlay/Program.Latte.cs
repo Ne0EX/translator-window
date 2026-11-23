@@ -32,6 +32,48 @@ internal static partial class Program
         Require(Cost("ถ้าเป็นคนน่ารักก็ดี", "ถ้าเป็นคนน่ารัก") == 0 && Cost("เรื่องในอดีตก็เช่นกัน", "เรื่องในอดีต") == 0,
             "Ordinary word boundaries must stay free.");
         Require(SubtitleOverlay.ThaiWords("ที่มันคาสเทลลาเหรอ").All(word => word != "คาส"), "A loanword must not be cut inside a morpheme.");
+        static int Boundary(string text, string left)
+        {
+            var tokens = SubtitleOverlay.ThaiWords(text);
+            int end = 0;
+            for (int at = 0; at < tokens.Length - 1; at++)
+            {
+                end += tokens[at].Length;
+                if (end == left.Length) return at;
+            }
+            return -1;
+        }
+        foreach (var (text, left) in new[] {
+            ("งานนั้น ฉันจะเป็นคนทำเองค่ะ", "งานนั้น ฉันจะ"),
+            ("แต่ถ้าเดินไป", "แต่ถ้า"), ("ก็คงจะเดินไป", "ก็คงจะ"), ("ก็จะเดินไป", "ก็จะ"),
+            ("ต่างๆ ก็คงจะดีนะ", "ต่างๆ ก็"), ("ฉันก็สามารถเดินได้", "ฉันก็") })
+        {
+            var tokens = SubtitleOverlay.ThaiWords(text);
+            int at = Boundary(text, left);
+            Require(at >= 0 && SubtitleLayout.BreakPenalty(tokens, at) >= .2,
+                $"Actual tokens retain opener cost: {string.Join('|', tokens)}.");
+        }
+        Require(Boundary("หนึ่งเท่านั้น", "หนึ่ง") >= 0 && Boundary("1 ข้อความ", "1 ") >= 0,
+            "A unit prefix inside another word must not swallow the preceding boundary.");
+        foreach (var (text, unit) in new[] { ("20 เท่า", "20 เท่า"), ("50 เท่าเลยทีเดียว", "50 เท่า"),
+            ("1 จุด", "1 จุด"), ("2 สัปดาห์", "2 สัปดาห์"), ("2 ชั้น", "2 ชั้น") })
+            Require(SubtitleOverlay.ThaiWords(text).Any(word => word.StartsWith(unit, StringComparison.Ordinal)),
+                $"A complete number and unit stay together: {text}.");
+        const string phrase = "จะแต่งงานหรือไม่?";
+        var displayTokens = SubtitleOverlay.ThaiWords(phrase);
+        var displayCosts = SubtitleOverlay.DisplayBreakCosts(phrase, displayTokens);
+        Require(displayCosts.SequenceEqual(Enumerable.Range(0, displayTokens.Length - 1)
+                .Select(at => SubtitleLayout.BreakPenalty(displayTokens, at)))
+            && SubtitleOverlay.DisplayBreakCosts("โอฮายโย!!", SubtitleOverlay.ThaiWords("โอฮายโย!!")).All(cost => cost == 0),
+            "Display fitting receives actual boundary costs, except the recognized syllable stack.");
+        var displayStyle = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto, "Kanit", CaptionWeight.Bold,
+            "#000000", CaptionEffect.None), Array.Empty<string>()) with { AutoStyling = true };
+        var displayBox = new System.Windows.Rect(0, 0, 102, 186);
+        var displayFit = DisplayFootprint.Fit(new SourceStyleEvidence(LetterHeight: 40, Footprint: displayBox,
+            Role: LetteringRole.Banner, Vertical: false), displayStyle, phrase, displayBox, 18, 1, displayTokens, default,
+            boundaryCosts: displayCosts)!;
+        Require(displayFit.Fits && !displayFit.Text.StartsWith("จะ\n", StringComparison.Ordinal),
+            "Actual token costs prevent a larger display fit from stranding the opener.");
         // A caption that is one morpheme stacks between its syllables only, whatever punctuation follows it.
         static int[] Inner(string text, int letters)
         {

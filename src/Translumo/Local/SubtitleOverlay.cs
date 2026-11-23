@@ -1433,8 +1433,9 @@ public sealed class SubtitleOverlay : Window
                             if (!found)
                             {
                                 Interlocked.Increment(ref preparation.DisplayFitCount);
-                                fit = DisplayFootprint.Fit(geometry[i], fitting, targets[i], footprint, body, scale, ThaiWords(targets[i]), token,
-                                    pixelsPerDip, preserveSourceSpan: recovered);
+                                var displayWords = ThaiWords(targets[i]);
+                                fit = DisplayFootprint.Fit(geometry[i], fitting, targets[i], footprint, body, scale, displayWords, token,
+                                    pixelsPerDip, preserveSourceSpan: recovered, boundaryCosts: DisplayBreakCosts(targets[i], displayWords));
                                 lock (preparation.DisplayFits)
                                     if (preparation.DisplayFits.Count < SourceStyleCache.MaxEntries) preparation.DisplayFits[key] = fit;
                             }
@@ -4929,8 +4930,10 @@ public sealed class SubtitleOverlay : Window
             var breakPositions = StringInfo.ParseCombiningCharacters(value).ToHashSet();
             // ICU and Uniscribe both split compounds into their parts (เผย|แพร่, ตัว|เอง, ครอง|ราชย์, เหมาะ|สม); Windows' own
             // Thai dictionary keeps them whole, so no line break falls inside one of its words.
+            var dictionaryWords = WindowsThaiWords(value).ToArray();
+            var wordEnds = dictionaryWords.Select(word => word.End).ToHashSet();
             var glued = allowCompoundBreaks ? new HashSet<int>()
-                : WindowsThaiWords(value).SelectMany(word => Enumerable.Range(word.Start + 1, word.End - word.Start - 1)).ToHashSet();
+                : dictionaryWords.SelectMany(word => Enumerable.Range(word.Start + 1, word.End - word.Start - 1)).ToHashSet();
             // ICU's Thai dictionary sometimes cuts inside a syllable (แล้วก|ลับ, วา|ดมัง). Its break stands where Uniscribe's
             // dictionary or the spelling's own syllables agree (ความ|สามารถ, ซา|รา|เมะ), never where both reject it.
             var agreed = UniscribeSoftBreaks(value);
@@ -4955,8 +4958,16 @@ public sealed class SubtitleOverlay : Window
             }
             const string numbers = @"(?:\p{Nd}+(?:[.,:/\-]\p{Nd}+)*|(?:ศูนย์|หนึ่ง|สอง|ยี่|สาม|สี่|ห้า|หก|เจ็ด|แปด|เก้า|สิบ|ร้อย|พัน|หมื่น|แสน|ล้าน|เอ็ด)+)";
             const string units = @"(?:กิโลเมตร|เซนติเมตร|มิลลิเมตร|เมตร|กิโลกรัม|กรัม|บาท|ปี|เดือน|วัน|ชั่วโมง|นาที|วินาที|คน|ครั้ง|ชิ้น|เปอร์เซ็นต์|%|จุด|เท่า|สัปดาห์|ศตวรรษ|ชั้น|ข้อ|รอบ|เล่ม|มกราคม|กุมภาพันธ์|มีนาคม|เมษายน|พฤษภาคม|มิถุนายน|กรกฎาคม|สิงหาคม|กันยายน|ตุลาคม|พฤศจิกายน|ธันวาคม)";
-            foreach (Match unit in Regex.Matches(value, @"(?:พี่|น้อง|ลูก|หลาน)(?:ชาย|สาว)|ตั้งแต่|[A-Za-z][A-Za-z0-9_-]*|" + numbers + @"(?:\s*" + units + @")?"))
-                breakPositions.RemoveWhere(at => at > unit.Index && at < unit.Index + unit.Length);
+            foreach (Match match in Regex.Matches(value, @"(?:พี่|น้อง|ลูก|หลาน)(?:ชาย|สาว)|ตั้งแต่|[A-Za-z][A-Za-z0-9_-]*|(?<number>" + numbers + @")(?<unit>\s*" + units + @")?"))
+            {
+                var number = match.Groups["number"];
+                var unit = match.Groups["unit"];
+                int end = match.Index + match.Length;
+                bool complete = end == value.Length || char.IsWhiteSpace(value[end]) || char.IsPunctuation(value[end])
+                    || wordEnds.Contains(end);
+                int protectedEnd = number.Success && (!unit.Success || !complete) ? number.Index + number.Length : end;
+                breakPositions.RemoveWhere(at => at > match.Index && at < protectedEnd);
+            }
             foreach (string unit in protectedUnits ?? Array.Empty<string>())
                 for (int at = value.IndexOf(unit, StringComparison.Ordinal); at >= 0;
                      at = value.IndexOf(unit, at + unit.Length, StringComparison.Ordinal))
@@ -5188,6 +5199,10 @@ public sealed class SubtitleOverlay : Window
 
     private static double GlyphWidth(TextBlock text, double width) => width - RichHorizontalPadding(text);
 
+    internal static double[] DisplayBreakCosts(string value, string[] words) => ThaiWordSegmenter.OneMorpheme(value)
+        ? new double[Math.Max(0, words.Length - 1)]
+        : Enumerable.Range(0, Math.Max(0, words.Length - 1)).Select(at => SubtitleLayout.BreakPenalty(words, at)).ToArray();
+
     internal static bool WrapWords(TextBlock text, IReadOnlyList<string> words, double width,
         Dictionary<string, double>? lineWidths = null, CancellationToken cancellationToken = default,
         Dictionary<IReadOnlyList<string>, double[]>? penaltyCache = null)
@@ -5208,6 +5223,9 @@ public sealed class SubtitleOverlay : Window
         // Minimize line count first, then balance the lines so a short final word is not stranded.
         var counts = Enumerable.Repeat(int.MaxValue, words.Count + 1).ToArray();
         var costs = new double[words.Count + 1];
+        var nameSplits = new int[words.Count + 1];
+        var internalNames = Enumerable.Range(0, Math.Max(0, words.Count - 1))
+            .Select(at => SubtitleLayout.InternalNameSplit(words[at], words[at + 1])).Append(false).ToArray();
         var next = new int[words.Count];
         var penalties = BreakPenalties(words, penaltyCache);
         counts[words.Count] = 0;
@@ -5232,10 +5250,13 @@ public sealed class SubtitleOverlay : Window
                 // extra line, so one more line is preferred over breaking a word.
                 double penalty = penalties[end];
                 int count = counts[end + 1] + 1 + (penalty >= 1 ? 1 : 0);
+                int names = nameSplits[end + 1] + (internalNames[end] ? 1 : 0);
                 double cost = remaining * remaining + costs[end + 1] + penalty * width * width;
-                if (count < counts[start] || count == counts[start] && cost < costs[start])
+                if (count < counts[start] || count == counts[start]
+                    && (names < nameSplits[start] || names == nameSplits[start] && cost < costs[start]))
                 {
                     counts[start] = count;
+                    nameSplits[start] = names;
                     costs[start] = cost;
                     next[start] = end + 1;
                 }

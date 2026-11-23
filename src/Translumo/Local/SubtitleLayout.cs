@@ -45,7 +45,7 @@ internal static class SubtitleLayout
     // Closed-class words that open a clause (conjunctions, modals, subject demonstratives): line-break etiquette, not
     // passage distribution.
     private static readonly HashSet<string> ClauseOpeners = new(StringComparer.Ordinal) {
-        "และ", "แต่", "หรือ", "ถ้า", "หาก", "เพราะ", "เพื่อ", "ดังนั้น", "เพราะฉะนั้น", "นอกจากนี้", "นอกจากนั้น", "จึง", "ก็เลย",
+        "และ", "แต่", "หรือ", "ถ้า", "หาก", "เพราะ", "เพื่อ", "ดังนั้น", "เพราะฉะนั้น", "นอกจากนี้", "นอกจากนั้น", "จึง", "ก็", "ก็เลย",
         "แล้วก็", "ทั้งที่", "แม้", "แม้ว่า", "ถึงแม้", "เมื่อ", "ขณะที่", "หลังจาก", "ก่อนที่", "จนกว่า",
         "ต้อง", "จะ", "ควร", "อาจ", "คง", "กำลัง", "มัน", "นั่น", "นี่" };
 
@@ -64,6 +64,22 @@ internal static class SubtitleLayout
                             Math.Min(ends[start], AmbiguousParticles.Contains(particle) ? .5 : 1));
         return ends[^1];
     }
+
+    private static bool OpenerRun(string word)
+    {
+        if (word.Length == 0) return false;
+        var ends = new bool[word.Length + 1];
+        ends[0] = true;
+        for (int start = 0; start < word.Length; start++)
+            if (ends[start])
+                foreach (string opener in ClauseOpeners)
+                    if (word.AsSpan(start).StartsWith(opener, StringComparison.Ordinal)) ends[start + opener.Length] = true;
+        return ends[^1];
+    }
+
+    internal static bool InternalNameSplit(string before, string after) =>
+        before.Length > 0 && after.Length > 0 && !char.IsWhiteSpace(before[^1]) && !char.IsWhiteSpace(after[0])
+        && NameSplit(ThaiTail(before), ThaiHead(after));
 
     private static readonly Lazy<HashSet<string>> ThaiLexicon = new(() =>
     {
@@ -181,7 +197,7 @@ internal static class SubtitleLayout
         string head = left.TrimEnd(Spaces);
         int cut = head.Length;
         while (cut > 0 && !char.IsWhiteSpace(head[cut - 1]) && !char.IsPunctuation(head[cut - 1])) cut--;
-        if (ClauseOpeners.Contains(head[cut..]) && words[end + 1].TrimStart() is [var next, ..] && !char.IsPunctuation(next))
+        if ((OpenerRun(ThaiTail(words[end].TrimEnd(Spaces))) || OpenerRun(head[cut..])) && words[end + 1].TrimStart() is [var next, ..] && !char.IsPunctuation(next))
             pair = Math.Max(pair, .2);
         left = left[(left.LastIndexOfAny(Spaces) + 1)..];
         if (right.IndexOfAny(Spaces) is var space and >= 0) right = right[..space];
@@ -492,6 +508,19 @@ internal static class SubtitleLayout
         Require(BreakPenalty("วัน", "นี้") == 1 && BreakPenalty("เอา", "ล่ะ ") == 1 && BreakPenalty("ที่", "บ้าน") == 1
             && BreakPenalty("ล่ะ ", "วัน") == 0 && BreakPenalty("บ้าง?", "คิด") == 0 && BreakPenalty("บ้าน", "หลัง") < .1,
             "Thai lines must not open on a particle or close on a linking word; spaces and punctuation break freely.");
+        foreach (var words in new[] {
+            new[] { "งานนั้น ", "ฉัน", "จะ", "เป็นคนทำเองค่ะ" },
+            new[] { "แต่", "ถ้า", "เดิน" }, new[] { "แต่ถ้า", "เดิน" },
+            new[] { "ก็", "คง", "จะ", "เดิน" }, new[] { "ก็คงจะ", "เดิน" },
+            new[] { "ก็", "จะ", "เดิน" }, new[] { "ก็จะ", "เดิน" },
+            new[] { "ต้อง", "เดิน" } })
+            Require(BreakPenalty(words, words.Length - 2) is >= .2 and < .5, "A final or composed opener leans on its clause.");
+        Require(BreakPenalty(new[] { "งานนั้น ", "ฉัน", "จะ", "เดิน" }, 0) == 0
+            && BreakPenalty(new[] { "1 จุด", "เท่านั้น" }, 0) < .2
+            && BreakPenalty(new[] { "ยามาโร่ ", "ริวสึเกะ", "รู้จัก" }, 1) < .2
+            && BreakPenalty(new[] { "ตอนนี้", "ยังเดิน" }, 0) < .2
+            && BreakPenalty(new[] { "จะ!", "เดิน" }, 0) == 0,
+            "Complete phrases and terminal punctuation do not inherit opener costs.");
         Require(BreakPenalty("คุณ", "ไฮ") == 1 && BreakPenalty("โยชิตะ", "คุง") == 1 && BreakPenalty("คุณ", "แม่") < 1
             && BreakPenalty(new[] { "ใช่", "ไหม? ", "ต้อง", "เก็บ", "ไว้" }, 2) >= .2 && BreakPenalty(new[] { "ใช่", "ไหม? ", "ต้อง", "เก็บ", "ไว้" }, 1) == 0,
             "An honorific leans on its name, and a clause's first word does not end a line.");

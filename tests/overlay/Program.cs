@@ -330,6 +330,18 @@ internal static partial class Program
         Require(SubtitleLayout.BreakPenalty("นากาซึ", "มากิ") >= 1 && SubtitleLayout.BreakPenalty("ชิโระ", "ฮิโกะ") >= 1
             && SubtitleLayout.BreakPenalty("ภูเขา", "จิเซะ") < 1 && SubtitleLayout.BreakPenalty("อิวาโนะ", "ฮิเมะ") < 1,
             "A line must not split a transliterated name, yet may break beside one or after its possessive โนะ.");
+        string[] nameWords = ["คิรา", "อุจิ", "คุง"];
+        double NameWidth(string value)
+        {
+            text.Text = value;
+            text.Measure(new System.Windows.Size(double.PositiveInfinity, double.PositiveInfinity));
+            return text.DesiredSize.Width;
+        }
+        double nameWidth = Math.Max(NameWidth("คิราอุจิ"), NameWidth("อุจิคุง")) + 1;
+        Require(NameWidth("คิราอุจิคุง") > nameWidth
+            && SubtitleOverlay.WrapWords(text, nameWords, nameWidth)
+            && text.Text.Replace("\r", "") == "คิราอุจิ\nคุง",
+            "At equal adjusted line count, keep the name intact before its honorific.");
         string[] quoted = { "ชื่อ ", "\"โค", "จิกิ\" ", "ซึ่ง" }, bracketed = { "ธง ", "(ขบวน", "ศพ) ", "ไว้" };
         Require(SubtitleLayout.BreakPenalty(quoted, 1) >= 1 && SubtitleLayout.BreakPenalty(bracketed, 1) >= 1
             && SubtitleLayout.BreakPenalty(quoted, 0) < 1 && SubtitleLayout.BreakPenalty(quoted, 2) < 1

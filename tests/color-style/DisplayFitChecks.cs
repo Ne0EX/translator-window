@@ -46,6 +46,28 @@ internal static partial class Program
             Role: LetteringRole.Banner), style, "โอฮายโย!!", new Rect(0, 0, 102, 186), 18, 1, new[] { "โอ", "ฮาย", "โย!!" }, default)!;
         Require(portrait.Fits && portrait.Text.Split('\n').Length == 3,
             $"A portrait one-word shout stacks on its syllables: {portrait.Text.Replace('\n', '|')} at {portrait.FontSize:F1}.");
+        var portraitTwo = DisplayFootprint.Fit(new SourceStyleEvidence(LetterHeight: 40, Footprint: new Rect(0, 0, 102, 186),
+            Role: LetteringRole.Banner), style, "โอฮายโย!!", new Rect(0, 0, 102, 186), 18, 1,
+            new[] { "โอฮาย", "โย!!" }, default)!;
+        Require(portraitTwo.Fits && portrait.FontSize > portraitTwo.FontSize,
+            "The portrait stack improves a successful completed two-row control.");
+        foreach (double dpi in new[] { 1d, 1.5 })
+        {
+            var phraseEvidence = new SourceStyleEvidence(LetterHeight: 40, Footprint: new Rect(0, 0, 102, 186),
+                Role: LetteringRole.Banner, Vertical: false);
+            var phrase = DisplayFootprint.Fit(phraseEvidence, style, "จะแต่งงานหรือไม่?", phraseEvidence.Footprint!.Value,
+                18, 1, new[] { "จะ", "แต่งงาน", "หรือไม่?" }, default, dpi, boundaryCosts: new[] { .2, .05 })!;
+            Require(phrase.Fits && phrase.Text == "จะแต่งงาน\nหรือไม่?" && phrase.PixelsPerDip == dpi,
+                "An ordinary phrase keeps the cleaner two-row fit after native-DPI completion.");
+        }
+        var narrowEvidence = new SourceStyleEvidence(LetterHeight: 40, Footprint: new Rect(0, 0, 40, 100),
+            Role: LetteringRole.Banner, Vertical: false);
+        var narrow = DisplayFootprint.Fit(narrowEvidence, style, "กากากากากา", narrowEvidence.Footprint!.Value,
+            18, 1, new[] { "กากา", "กากา", "กา" }, default)!;
+        var narrowVertical = DisplayFootprint.Fit(narrowEvidence with { Vertical = true }, style, "กากากากากา",
+            narrowEvidence.Footprint!.Value, 18, 1, new[] { "กากา", "กากา", "กา" }, default)!;
+        Require(!narrow.Fits && narrowVertical.Fits && narrowVertical.Text.Split('\n').Length == 3,
+            "Portrait-only wrap3 cannot rescue a legacy abstention; vertical stacking still can.");
         var paddedColumn = DisplayFootprint.Fit(new SourceStyleEvidence(LetterHeight: 40,
             Footprint: new Rect(15, 0, 90, 280), Role: LetteringRole.Title), style, "กา กา กา",
             new Rect(0, 0, 150, 280), 18, 1, new[] { "กา ", "กา ", "กา" }, default)!;
