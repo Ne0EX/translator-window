@@ -4970,8 +4970,12 @@ public sealed class SubtitleOverlay : Window
                      at = value.IndexOf(unit, at + unit.Length, StringComparison.Ordinal))
                     breakPositions.RemoveWhere(inside => inside > at && inside < at + unit.Length);
             // LATTE: never inside a morpheme (graders' splits had no accepted break there); its softer tiers are BreakPenalty costs.
-            if (ThaiWordSegmenter.Tiers(value) is { } tiers)
+            // A caption that is one morpheme alone (a title, name or sound like โค|ชิกิ, โอ|ซาก้า) may still stack by syllable,
+            // as its vertical source does, instead of shrinking onto one line.
+            if (ThaiWordSegmenter.Tiers(value) is { } tiers && !OneMorpheme(value, tiers))
                 breakPositions.RemoveWhere(at => at > 0 && at < value.Length && tiers[at] == ThaiWordSegmenter.InsideMorpheme);
+            // A consonant silenced by the thanthakhat closes the syllable before it; it never opens a line (ฮัม|ม์, คัน|ท์คู).
+            breakPositions.RemoveWhere(at => at > 0 && Silenced(value, at));
             var starts = new List<int> { 0 };
             int previous = IcuBreakFirst(iterator);
             bool sawWord = false;
@@ -5114,6 +5118,25 @@ public sealed class SubtitleOverlay : Window
             else syllables.Add((unit, vowel, Closed(unit), !vowel));
         }
         return syllables.Select(syllable => syllable.Text).ToArray();
+    }
+
+    // Every break between the first and last letter falls inside one LATTE morpheme.
+    private static bool OneMorpheme(string value, byte[] tiers)
+    {
+        int first = 0, last = value.Length;
+        while (first < last && !char.IsLetter(value[first])) first++;
+        while (last > first && !char.IsLetterOrDigit(value[last - 1]) && CharUnicodeInfo.GetUnicodeCategory(value[last - 1]) != UnicodeCategory.NonSpacingMark) last--;
+        if (last - first < 2) return false;
+        for (int at = first + 1; at < last; at++)
+            if (tiers[at] != ThaiWordSegmenter.InsideMorpheme) return false;
+        return true;
+    }
+
+    private static bool Silenced(string value, int at)
+    {
+        for (int next = at + 1; next < value.Length && CharUnicodeInfo.GetUnicodeCategory(value[next]) == UnicodeCategory.NonSpacingMark; next++)
+            if (value[next] == '์') return true;
+        return false;
     }
 
     internal static double LineBreakPenalty(string value, string wrapped, string[]? words = null,
