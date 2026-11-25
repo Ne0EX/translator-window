@@ -1200,6 +1200,32 @@ def check_visual_neck_regressions():
 
 
 
+def check_empty_mixed_lettering():
+    import cv2
+    import numpy as np
+    import worker
+
+    # TY view 19: a 116x142 detector box with a glyph beside enclosed white space,
+    # plus open-paper lettering below. The enclosed support contains no glyph ink.
+    image = np.full((200, 160, 3), 255, np.uint8)
+    image[35:105, 35:125] = 225
+    image[40:100, 40:120] = 255
+    image[60:74, 40:54] = 0
+    image[115:131, 66:77] = 0
+    seed = dict(x=25, y=20, width=116, height=142)
+    for rotate in (False, True):
+        source = cv2.rotate(image, cv2.ROTATE_90_CLOCKWISE) if rotate else image
+        region = dict(x=38, y=25, width=142, height=116) if rotate else seed
+        blocks = worker.visual_regions(source, [region])
+        for block in blocks:
+            x, y, w, h = (block[key] for key in ('x', 'y', 'width', 'height'))
+            assert all(type(value) is int for value in (x, y, w, h)), block
+            assert w > 0 and h > 0 and x >= 0 and y >= 0, block
+            assert x+w <= source.shape[1] and y+h <= source.shape[0], block
+        assert without_source_evidence(blocks) == [region], blocks
+    print('PASS: empty mixed-paper lettering retains the detector box within the progress coordinate contract.')
+
+
 def check_mixed_visual_blocks():
     import cv2
     import numpy as np
@@ -2715,6 +2741,7 @@ def main():
         check_visual_blocks()
         check_visual_neck_regressions()
         check_mixed_visual_blocks()
+        check_empty_mixed_lettering()
         check_membership_matrix()
         check_paragraph_refinement()
         check_narrow_container()

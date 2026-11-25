@@ -1714,6 +1714,9 @@ def paper_pieces(image, region, labels, x0, y0):
                 inside = support[y-y0:y-y0+height, x-x0:x-x0+width]
                 lettering = (image[y:y+height, x:x+width].min(axis=2) < 220) & (inside != 0)
                 bx, by, bw, bh = cv2.boundingRect(np.uint8(lettering))
+                # Adjacent enclosed paper can own a glyph without containing any of its ink.
+                if bw <= 0 or bh <= 0:
+                    return None
                 child = dict(region, x=x+bx, y=y+by, width=bw, height=bh)
                 # Stanza spacing is not another balloon: mixed recovery requires an outline-supported neck.
                 pieces.extend(visual_regions(image, [child], _paper_clip=(x0, y0, support, True),
