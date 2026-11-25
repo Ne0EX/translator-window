@@ -1166,13 +1166,20 @@ def check_visual_neck_regressions():
     tailed = np.zeros((500, 320), np.uint8)
     cv2.fillPoly(tailed, [np.array([(40, 20), (220, 20), (220, 240), (140, 240), (150, 300),
         (120, 350), (260, 410), (125, 375), (100, 450), (20, 420), (20, 210), (40, 200), (20, 160)], np.int32)], 255)
+    panel = np.zeros((440, 430), np.uint8)
+    cv2.fillPoly(panel, [np.array([(80, 40), (80, 255), (105, 268), (155, 240), (183, 203),
+        (178, 279), (220, 310), (374, 376), (374, 40), (203, 40), (186, 61), (173, 40)], np.int32)], 255)
     for silhouette, seed, glyphs, expected in (
         (narrow, dict(x=115, y=85, width=155, height=310), [(250, 90, 15, 90), (120, 310, 15, 80)],
          [(250, 90, 15, 90), (120, 310, 15, 80)]),
         (tailed, dict(x=55, y=55, width=115, height=300),
          [(left, top, 12, 15) for left in (90, 120, 150) for top in (60, 85, 110, 135)]
          + [(left, top, 12, 15) for left in (60, 80, 100) for top in (260, 285, 310, 335)],
-         [(90, 60, 72, 90), (60, 260, 52, 90)])):
+         [(90, 60, 72, 90), (60, 260, 52, 90)]),
+        (panel, dict(x=110, y=60, width=221, height=227),
+         [(111, top, 20, 18) for top in (68, 98, 128, 158, 188)]
+         + [(left, top, 20, 18) for left in (252, 292) for top in (76, 106, 136, 166, 196, 226, 256)],
+         [(252, 76, 60, 198), (111, 68, 20, 138)])):
         image = np.full((*silhouette.shape, 3), 100, np.uint8)
         image[silhouette != 0] = 0
         image[cv2.erode(silhouette, np.ones((5, 5), np.uint8)) != 0] = 255
@@ -1191,6 +1198,89 @@ def check_visual_neck_regressions():
             assert np.array_equal(source, original)
     print('PASS: narrow observed necks and qualified paragraphs behind a tail keep ordered source blocks at two scales.')
 
+
+
+def check_mixed_visual_blocks():
+    import cv2
+    import numpy as np
+    import worker
+
+    # Open narration beside a closed, three-lobe balloon in one detector box.
+    image = np.full((800, 650, 3), 255, np.uint8)
+    support = np.zeros(image.shape[:2], np.uint8)
+    for center in ((460, 170), (380, 370), (300, 570)):
+        cv2.ellipse(support, center, (85, 125), 0, 0, 360, 255, -1)
+    image[support != 0] = 0
+    image[cv2.erode(support, np.ones((5, 5), np.uint8)) != 0] = 255
+    expected = [(445, 115, 30, 93), (365, 315, 30, 93), (285, 515, 30, 93)]
+    for x, y, w, h in expected + [(100, 115, 30, 93)]:
+        for top in range(y, y+h, 25):
+            image[top:top+18, x:x+w] = 0
+    seed = dict(x=90, y=105, width=400, height=520)
+    original = image.copy()
+    blocks = worker.visual_regions(image, [seed])
+    joined = [block for block in blocks if block.get('passageId')]
+    assert len(joined) == 3, blocks
+    assert [tuple(block[key] for key in ('x', 'y', 'width', 'height')) for block in joined] == expected
+    residual = [block for block in blocks if not block.get('passageId')]
+    assert len(residual) == 1 and residual[0]['x'] == 100, blocks
+    assert residual[0]['sourceEvidenceBounds'][0] <= seed['x']
+    assert np.array_equal(image, original)
+    for source in (np.full_like(image, 255), image.copy()):
+        source[100:650, 80:150] = 255
+        for left, top in ((90, 120), (120, 155)):
+            for row in range(top, top+300, 30):
+                source[row:row+18, left:left+18] = 0
+        narration = dict(x=85, y=110, width=65, height=360)
+        assert without_source_evidence(worker.visual_regions(source, [narration])) == [narration]
+    print('PASS: mixed closed lobes retain open narration separately; genuine open/staggered narration stays independent.')
+
+
+def check_visual_sources(root):
+    """Optional private, saved-pixel regressions; no detection, recognition or model calls."""
+    import cv2
+    import numpy as np
+    import worker
+
+    # Hand-annotated lettering areas in the marked sources, independent of emitted child bounds.
+    cases = [
+        (10, (1547, 1306, 236, 191), [(1650, 1310, 133, 187), (1547, 1310, 78, 85)]),
+        (12, (703, 308, 174, 253), [(845, 308, 32, 130), (703, 400, 135, 161)]),
+        (14, (2375, 1364, 221, 227), [(2510, 1370, 86, 221), (2375, 1364, 38, 150)]),
+        (17, (1012, 1441, 398, 260), [(1330, 1441, 80, 260), (1150, 1441, 120, 240), (1012, 1500, 78, 195)]),
+        (16, (2765, 273, 320, 741), [(3020, 300, 60, 290), (2920, 420, 80, 280), (2795, 750, 122, 264)]),
+    ]
+    for view, seed, areas in cases:
+        path = root / f'trial-{view+1:02}' / f'view-{view:02}.captured-view.png'
+        image = cv2.imread(str(path))
+        assert image is not None, path
+        for scale in (1, 2) if view == 14 else (1,):
+            source = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_NEAREST)
+            bounds = dict(zip(('x', 'y', 'width', 'height'), (v*scale for v in seed)))
+            blocks = worker.visual_regions(source, [bounds])
+            joined = [block for block in blocks if block.get('passageId')]
+            assert len(joined) == len(areas), (view, scale, blocks)
+            assert len({block['passageId'] for block in joined}) == 1
+            assert [block['passageOrder'] for block in joined] == list(range(len(areas)))
+            assert all(block['passageCount'] == len(areas) and block['membershipConfidence'] == 'Confirmed' for block in joined)
+            for block, area in zip(joined, areas):
+                x, y, w, h = [v*scale for v in area]
+                bx, by, bw, bh = (block[key] for key in ('x', 'y', 'width', 'height'))
+                assert x-25*scale <= bx and y-25*scale <= by and bx+bw <= x+w+25*scale and by+bh <= y+h+25*scale, (view, block, area)
+                ink = source[y:y+h, x:x+w].min(axis=2) < 220
+                covered = np.zeros_like(ink)
+                covered[max(0, by-y):min(h, by-y+bh), max(0, bx-x):min(w, bx-x+bw)] = True
+                assert not np.any(ink & ~covered), (view, 'lost lettering/punctuation', np.count_nonzero(ink & ~covered))
+            if view == 16:
+                residual = [block for block in blocks if not block.get('passageId')]
+                assert len(residual) == 1 and residual[0]['sourceEvidenceBounds'] == [2445, 0, 960, 1334]
+                # Face starts to the right of the residual and below the middle lobe.
+                face = (3005, 710, 95, 130)
+                assert all(not (b['x'] < face[0]+face[2] and b['x']+b['width'] > face[0]
+                               and b['y'] < face[1]+face[3] and b['y']+b['height'] > face[1]) for b in blocks)
+                narration = dict(x=2675, y=330, width=120, height=400)
+                assert without_source_evidence(worker.visual_regions(image, [narration])) == [narration]
+        print(f'PASS: saved v{view} ordered lobes, complete annotated lettering, passage identity and local recognition crops.')
 
 def membership_source_cases():
     """Authored source geometry/order, independent of detector/recognizer output."""
@@ -2582,7 +2672,11 @@ def main():
     parser.add_argument("--unload-gpu-check", action="store_true")
     parser.add_argument("--check-ownership", action="store_true")
     parser.add_argument("--check-cleaning", action="store_true")
+    parser.add_argument("--visual-source-check", type=Path)
     args = parser.parse_args()
+    if args.visual_source_check:
+        check_visual_sources(args.visual_source_check)
+        return
     if args.check_cleaning:
         check_cleaning()
         return
@@ -2620,6 +2714,7 @@ def main():
         check_missing_lobe_lettering()
         check_visual_blocks()
         check_visual_neck_regressions()
+        check_mixed_visual_blocks()
         check_membership_matrix()
         check_paragraph_refinement()
         check_narrow_container()

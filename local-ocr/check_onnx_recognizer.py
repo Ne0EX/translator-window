@@ -167,8 +167,9 @@ def check_encoder_provider_options():
         recognizer._create_session("encoder.onnx", None, ["CPUExecutionProvider"], encoder=True)
     finally:
         ort.InferenceSession = original
-    assert calls[0][1]["provider_options"] == [{"cudnn_conv_algo_search": "HEURISTIC"}, {}]
-    assert "provider_options" not in calls[1][1] and "provider_options" not in calls[2][1]
+    assert calls[0][1]["provider_options"] == [{"arena_extend_strategy": "kSameAsRequested", "cudnn_conv_algo_search": "HEURISTIC"}, {}]
+    assert calls[1][1]["provider_options"] == [{"arena_extend_strategy": "kSameAsRequested"}, {}]
+    assert "provider_options" not in calls[2][1]
 
 
 def check_cuda_dll_loading():

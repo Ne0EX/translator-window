@@ -1561,14 +1561,15 @@ def wide_gap(gaps):
 assert wide_gap([(0, 8), (20, 27), (40, 72), (90, 97)]) and not wide_gap([(0, 8), (20, 28), (40, 47)])
 
 
-def column_sides(ink, distance, total):
+def column_sides(ink, distance, total, offset=False):
     """The lettering split by whole columns at a cut: each column goes to the side most of its ink lies on. None unless the
     columns form two runs (one lobe's columns, then the other's), each of two full columns at least (a sentence's short
-    first or last line in one balloon is a single column) and a real share of the lettering."""
+    first or last line in one balloon is a single column) and a real share of the lettering. With corroborating contour
+    notches, an offset single column may qualify when both ends step by at least a glyph and a half."""
     edges = np.flatnonzero(np.diff(np.r_[False, ink.any(axis=0), False]))
     columns = list(zip(edges[::2], edges[1::2]))
     signs = [np.mean(distance[:, a:b][ink[:, a:b]]) > 0 for a, b in columns]
-    if len(columns) < 4 or sum(first != second for first, second in zip(signs, signs[1:])) != 1:
+    if len(columns) < (3 if offset else 4) or sum(first != second for first, second in zip(signs, signs[1:])) != 1:
         return None
     glyph = float(np.median([b - a for a, b in columns]))
     # The cut may clip a glyph at a column's end; a stroke longer than a glyph across it is lettering bridging the neck.
@@ -1576,13 +1577,20 @@ def column_sides(ink, distance, total):
     crossing = np.unique(labels[ink & (np.abs(distance) <= 2)])
     if any(max(stats[label, 2], stats[label, 3]) > 1.5 * glyph for label in crossing if label):
         return None
-    if any(sum(b - a >= .65 * glyph for (a, b), sign in zip(columns, signs) if sign == side) < 2 for side in (True, False)):
+    counts = [sum(b - a >= .65 * glyph for (a, b), sign in zip(columns, signs) if sign == side) for side in (True, False)]
+    if min(counts) < (1 if offset else 2):
         return None
     positive = np.zeros_like(ink)
     for (a, b), sign in zip(columns, signs):
         positive[:, a:b] = sign
     sides = (ink & positive, ink & ~positive)
-    return sides if all(np.count_nonzero(side) >= total * .15 for side in sides) else None
+    if offset:
+        bounds = [cv2.boundingRect(np.uint8(side)) for side in sides]
+        if (min(counts) != 1 or max(counts) < 2
+                or min(abs(bounds[0][1]-bounds[1][1]),
+                       abs(bounds[0][1]+bounds[0][3]-bounds[1][1]-bounds[1][3])) < 1.5*glyph):
+            return None
+    return sides if all(np.count_nonzero(side) >= total * (.1 if offset else .15) for side in sides) else None
 
 
 def stepped_columns(ink):
@@ -1693,6 +1701,28 @@ def paper_pieces(image, region, labels, x0, y0):
     # Only balloons count: each piece of paper is closed (it does not run off the searched area) and far larger than its
     # lettering, each piece holds at least a glyph's extent, and together they hold most of the lettering.
     border = set(np.unique(np.concatenate([labels[0], labels[-1], labels[:, 0], labels[:, -1]])).tolist())
+    # Mixed detector boxes retain open-paper lettering separately; a rejected neighbour cannot veto a closed balloon.
+    closed = [label for label, group in groups.items() if label not in border
+              and np.count_nonzero(labels == label) >= 3*sum(blob[4] for blob in group)]
+    if closed and any(label in border for label in groups):
+        pieces = []
+        for label, group in owners.items():
+            if label in closed:
+                support = np.uint8(labels == label)
+                contours, _ = cv2.findContours(support, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                cv2.drawContours(support, contours, -1, 1, cv2.FILLED)
+                inside = support[y-y0:y-y0+height, x-x0:x-x0+width]
+                lettering = (image[y:y+height, x:x+width].min(axis=2) < 220) & (inside != 0)
+                bx, by, bw, bh = cv2.boundingRect(np.uint8(lettering))
+                child = dict(region, x=x+bx, y=y+by, width=bw, height=bh)
+                # Stanza spacing is not another balloon: mixed recovery requires an outline-supported neck.
+                pieces.extend(visual_regions(image, [child], _paper_clip=(x0, y0, support, True),
+                                             _recover=False, _corners=True, _paragraphs=False))
+            else:
+                left, top = min(b[0] for b in group), min(b[1] for b in group)
+                right, bottom = max(b[2] for b in group), max(b[3] for b in group)
+                pieces.append(dict(region, x=int(left), y=int(top), width=int(right-left), height=int(bottom-top)))
+        return sorted(pieces, key=lambda piece: (-piece['x']-piece['width'], piece['y'])) if len(pieces) <= 16 else None
     boxes = []
     for label, group in groups.items():
         left, top = min(b[0] for b in group), min(b[1] for b in group)
@@ -1767,7 +1797,7 @@ def recover_lobe_lettering(image, region, silhouette, x0, y0, regions):
     return dict(region, x=int(left), y=int(top), width=int(right-left), height=int(bottom-top))
 
 
-def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _recover=True, _gray=None):
+def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _recover=True, _gray=None, _paragraphs=True):
     # Crop reductions revisit the same page pixels; one scalar plane preserves every contour decision.
     if not regions:
         return []
@@ -1880,7 +1910,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
                                             and child.get('containerCompleteness') == 'Complete' for child in children):
                     result.extend(children)
                     continue
-        paragraphs = _paragraph_bounds(ink) if source_closed else None
+        paragraphs = _paragraph_bounds(ink) if source_closed and _paragraphs else None
         stepped = source_closed and not paragraphs and stepped_columns(ink)
         if not diagonal:
             # Recognition separators can hide an offset neck inside one former child.
@@ -1910,6 +1940,31 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
             poly = cv2.approxPolyDP(contour, 3, True)[:, 0]
             edges = np.roll(poly, -1, axis=0) - poly
             lengths = np.hypot(*edges.T)
+            # Local notches can disappear behind a hull spanning paper connected to artwork.
+            runs = np.flatnonzero(np.diff(np.r_[False, ink.any(axis=0), False]))
+            glyph = float(np.median(runs[1::2]-runs[::2])) if len(runs) else 0
+            _, _, glyph_stats, _ = cv2.connectedComponentsWithStats(np.uint8(ink))
+            sizes = [max(bw, bh) for _, _, bw, bh, size in glyph_stats[1:]
+                     if size >= 4 and max(bw, bh) <= .6*min(width, height)]
+            if sizes:
+                glyph = min(glyph, float(np.median(sizes)))
+            notch_poly = cv2.approxPolyDP(contour, max(3, .2*glyph), True)[:, 0]
+            notch_edges = np.roll(notch_poly, -1, axis=0)-notch_poly
+            notch_lengths = np.hypot(*notch_edges.T)
+            after = np.roll(notch_edges, -1, axis=0)
+            turns = notch_edges[:, 0]*after[:, 1] - notch_edges[:, 1]*after[:, 0]
+            area = np.sum(poly[:, 0]*np.roll(poly[:, 1], -1) - poly[:, 1]*np.roll(poly[:, 0], -1))
+            chord = np.hypot(*(notch_edges+after).T)
+            depths = np.abs(turns)/np.maximum(1, chord)
+            local = np.roll(notch_poly, -1, axis=0)[(turns*area < 0) & (depths >= max(4, .5*glyph))
+                & (notch_lengths >= .5*glyph) & (np.roll(notch_lengths, -1) >= .5*glyph)]
+            local = [corner for corner in local if y-y0-2*glyph <= corner[1] <= y-y0+height+2*glyph
+                     and x-x0 <= corner[0] <= x-x0+width]
+            # Even scallops are not lobes; new notches still need the cut/ink/pinch proof below.
+            if source_closed and 0 < len(local) <= 6:
+                for corner in local:
+                    if all(np.hypot(*(corner-other)) > max(4, .5*glyph) for other in corners):
+                        corners.append(corner)
             if lengths[np.abs(edges).min(axis=1) <= 2].sum() >= .9*lengths.sum() or len(corners) > 6:
                 paragraphs = None
         if diagonal or _corners or paragraphs or stepped:
@@ -1963,6 +2018,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
                 if columnwise_pass and (candidates or not stepped or steps):
                     break
                 for a, b in steps or [(a, b) for index, a in enumerate(corners) for b in corners[index+1:]]:
+                    offset_column = False
                     dx, dy = b-a
                     length = float(np.hypot(dx, dy))
                     if not steps and not 0 < length <= max(sw, sh)*.7:
@@ -1974,7 +2030,11 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
                     if np.any(ink & (abs(distance) <= (2 if steps else max(2, length*.04)))):
                         # Two lobes whose columns step at the waist: the straight cut clips the lower lobe's first glyphs,
                         # but each whole column lies on one side; the pinch test below still decides.
-                        if columnwise_pass and (columnwise := column_sides(ink, distance, total_ink)) is not None:
+                        columnwise = column_sides(ink, distance, total_ink) if columnwise_pass else None
+                        if columnwise_pass and columnwise is None and source_closed and 2 <= len(corners) <= 6:
+                            columnwise = column_sides(ink, distance, total_ink, offset=True)
+                            offset_column = columnwise is not None
+                        if columnwise is not None:
                             sides = columnwise
                         else:
                             # A line through lettering is a narrower neck that vetoes a wider clear cut only when it
@@ -1998,7 +2058,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
                     spacing = sorted(stop - start for start, stop in gaps)
                     grouped = (len(corners) <= 6 and wide_gap(gaps)
                                and clear_gap >= max(12, 2.5 * spacing[len(spacing) // 2 - (len(spacing) % 2 == 0)]))
-                    if not steps and any(span * (.9 if grouped else .75) < length for span in spans):
+                    if not steps and any(span * (.9 if grouped or offset_column else .75) < length for span in spans):
                         continue
                     lettering = []
                     for side in sides:
@@ -2095,7 +2155,11 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
                     child = dict(zip(('x', 'y', 'width', 'height'), map(int, box)))
                     positive = positive_first if child_index == 0 else not positive_first
                     partition = silhouette & np.uint8(distance_support > 0 if positive else distance_support < 0)
-                    parts = visual_regions(image, [child], _depth+1, (x0, y0, partition, source_closed), _gray=_gray)
+                    # A whole-column cut owns the clipped glyph too, including its punctuation and ruby.
+                    bx, by, bw, bh = box
+                    partition[by-y0:by-y0+bh, bx-x0:bx-x0+bw] = silhouette[by-y0:by-y0+bh, bx-x0:bx-x0+bw]
+                    parts = visual_regions(image, [child], _depth+1, (x0, y0, partition, source_closed),
+                                           _gray=_gray, _corners=not _paragraphs, _paragraphs=_paragraphs)
                     children.extend((part['x'], part['y'], part['width'], part['height']) for part in parts)
                 if len(children) > 16:
                     result.append(region)

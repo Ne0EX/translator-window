@@ -209,6 +209,10 @@ internal static partial class Program
                 {
                     var box = container.Bounds.Drawing;
                     Paint(pixels, fixture.Width, fixture.Height, box, (_, _) => ((byte)18, (byte)18, (byte)18));
+                }
+                foreach (var container in fixture.TextContainers)
+                {
+                    var box = container.Bounds.Drawing;
                     box.Inflate(-3, -3);
                     Paint(pixels, fixture.Width, fixture.Height, box, (_, _) => ((byte)255, (byte)255, (byte)255));
                 }
@@ -312,6 +316,39 @@ internal static partial class Program
             var threeLocal = Publish(three, threeFrame, threeRegions, threeCanonical);
             CheckLocal(threeLocal, threeCanonical);
             var threeSpans = overlay.CanonicalOutcomes.Single().Spans;
+            // Recovered source geometry, with fixed exact-N-line text: this tests placement, not semantic allocation.
+            foreach (var (id, boxes) in new[] {
+                ("help", new[] { new Box(309, 116, 125, 169), new Box(204, 111, 68, 72) }),
+                ("offset", new[] { new Box(347, 104, 26, 119), new Box(203, 198, 129, 152) }),
+                ("command", new[] { new Box(342, 116, 76, 211), new Box(201, 108, 29, 134) }),
+                ("three-speech", new[] { new Box(526, 109, 69, 251), new Box(345, 109, 107, 225), new Box(205, 166, 68, 182) }),
+                ("poem", new[] { new Box(426, 50, 44, 272), new Box(324, 165, 66, 271), new Box(201, 494, 116, 260) })
+            })
+            {
+                // The poem is taller than the check display; scale the entire source geometry together.
+                var sourceBoxes = boxes.Select(box => id == "poem"
+                    ? new Box(box.X, box.Y * 2 / 3, box.Width, box.Height * 2 / 3) : box).ToArray();
+                var recovered = Fixture(boxes.Length) with {
+                    Id = "canonical-recovered-" + id,
+                    Regions = sourceBoxes.Select((box, index) => new RegionFixture("lobe-" + index,
+                        box, "source-" + index, "", "chain", index, boxes.Length)).ToArray(),
+                    TextContainers = sourceBoxes.Select((box, index) => new ContainerFixture("lobe-" + index,
+                        new Box(box.X - (Math.Max(120, box.Width + 24) - box.Width) / 2, box.Y - 12, Math.Max(120, box.Width + 24), box.Height + 24), true)).ToArray()
+                };
+                var recoveredRegions = Regions(recovered);
+                var fixedText = string.Join("\n", new[] { "ช่วยด้วย", "รอก่อน", "กลับมา" }.Take(boxes.Length));
+                var recoveredCanonical = Canonical(recoveredRegions, fixedText);
+                var recoveredResult = Publish(recovered, Frame(recovered), recoveredRegions, recoveredCanonical);
+                CheckLocal(recoveredResult, recoveredCanonical);
+                var captions = recoveredResult.Items.Where(item => item.Kind == "caption").ToArray();
+                for (int index = 0; index < sourceBoxes.Length; index++)
+                {
+                    var caption = captions.Single(item => item.RegionId == "lobe-" + index);
+                    Require(recovered.TextContainers[index].Bounds.Drawing.Contains((caption.DrawnBounds ?? caption.Bounds).Drawing)
+                        && caption.Text!.Replace("\r", "").Replace("\n", "") == fixedText.Split('\n')[index],
+                        id + ": fixed block text must stay in its own lobe, without a junction-crossing line or margin caption.");
+                }
+            }
             var retained = threeRegions.Skip(1).Select(region => region with {
                 VerifiedPassageContext = string.Join("\n", threeRegions.Select((source, order) => $"[{order + 1}] {source.Text}"))
             }).ToArray();
