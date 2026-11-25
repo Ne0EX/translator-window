@@ -1587,6 +1587,7 @@ def column_sides(ink, distance, total, offset=False):
     if offset:
         bounds = [cv2.boundingRect(np.uint8(side)) for side in sides]
         if (min(counts) != 1 or max(counts) < 2
+                or (bounds[0][1]-bounds[1][1]) * (bounds[0][1]+bounds[0][3]-bounds[1][1]-bounds[1][3]) <= 0
                 or min(abs(bounds[0][1]-bounds[1][1]),
                        abs(bounds[0][1]+bounds[0][3]-bounds[1][1]-bounds[1][3])) < 1.5*glyph):
             return None
@@ -1663,7 +1664,7 @@ def _paragraph_bounds(ink):
     return candidates[0] if len(candidates) == 1 else None
 
 
-def paper_pieces(image, region, labels, x0, y0):
+def paper_pieces(image, region, labels, x0, y0, regions=()):
     """One column box over two balloons (a short reply below a line, in its own balloon): each glyph belongs to the paper
     around it, so lettering split between separate balloons is separate regions. None when it is one balloon, or when the
     "paper" is not balloons at all (white inside glyphs on screentone, logos, buttons)."""
@@ -1722,6 +1723,19 @@ def paper_pieces(image, region, labels, x0, y0):
                 pieces.extend(visual_regions(image, [child], _paper_clip=(x0, y0, support, True),
                                              _recover=False, _corners=True, _paragraphs=False))
             else:
+                unclaimed = [blob for blob in group if not any(
+                    (other['x'], other['y'], other['width'], other['height']) != (x, y, width, height)
+                    and blob[0] < other['x']+other['width'] and blob[2] > other['x']
+                    and blob[1] < other['y']+other['height'] and blob[3] > other['y'] for other in regions)]
+                if len(unclaimed) != len(group):
+                    # After assigning known lettering, scattered artwork cannot create a residual caption.
+                    group = unclaimed
+                    glyph_size = float(np.median([max(b[2]-b[0], b[3]-b[1]) for owner in closed for b in groups[owner]]))
+                    body = [b for b in group if .6*glyph_size <= max(b[2]-b[0], b[3]-b[1]) <= 1.5*glyph_size]
+                    if not any(sum(abs((b[axis]+b[axis+2]-a[axis]-a[axis+2])/2) <= .5*glyph_size
+                                   and abs((b[1-axis]+b[3-axis]-a[1-axis]-a[3-axis])/2) <= 3*glyph_size
+                                   for b in body) >= 3 for a in body for axis in (0, 1)):
+                        continue
                 left, top = min(b[0] for b in group), min(b[1] for b in group)
                 right, bottom = max(b[2] for b in group), max(b[3] for b in group)
                 pieces.append(dict(region, x=int(left), y=int(top), width=int(right-left), height=int(bottom-top)))
@@ -1889,12 +1903,12 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
         region = dict(region, sourceEvidenceBounds=[x0, y0, x1-x0, y1-y0])
         if not label or len(set(selected)) != 1:
             # One detector box over lettering in separate balloons (no paper joins them): one region per balloon.
-            if _paper_clip is None and (pieces := paper_pieces(image, region, labels, x0, y0)):
+            if _paper_clip is None and (pieces := paper_pieces(image, region, labels, x0, y0, regions)):
                 result.extend(pieces)
                 continue
             result.append(region)
             continue
-        if diagonal and _paper_clip is None and (pieces := paper_pieces(image, region, labels, x0, y0)):
+        if diagonal and _paper_clip is None and (pieces := paper_pieces(image, region, labels, x0, y0, regions)):
             result.extend(pieces)
             continue
         clipped_view = x0+sx == 0 or y0+sy == 0 or x0+sx+sw == image.shape[1] or y0+sy+sh == image.shape[0]
@@ -1963,8 +1977,8 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
                 & (notch_lengths >= .5*glyph) & (np.roll(notch_lengths, -1) >= .5*glyph)]
             local = [corner for corner in local if y-y0-2*glyph <= corner[1] <= y-y0+height+2*glyph
                      and x-x0 <= corner[0] <= x-x0+width]
-            # Even scallops are not lobes; new notches still need the cut/ink/pinch proof below.
-            if source_closed and 0 < len(local) <= 6:
+            # Preserve proven paragraphs; ordinary recursive partitions introduce artificial notch endpoints.
+            if source_closed and not paragraphs and (_depth == 0 or _corners) and 0 < len(local) <= 6:
                 for corner in local:
                     if all(np.hypot(*(corner-other)) > max(4, .5*glyph) for other in corners):
                         corners.append(corner)

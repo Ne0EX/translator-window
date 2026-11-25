@@ -127,6 +127,17 @@ caption bounds after each view. On memory-constrained hosts, pass one `trial-*`
 directory per process and run processes sequentially; compare the same inputs and
 JIT policy. Check a task's stricter timing limit separately (T18 uses 1.10x).
 
+## Saved split regression controls (model-free)
+
+`local-ocr/check.py --visual-source-check <ty-live-v16-full>` checks the marked
+recoveries plus v07/v15 passage boundaries, the intact v14 white-dog balloon and
+v16 residual ownership from the saved captured-view PNGs.
+`dotnet run --project tests/replay/ReplayCheck.csproj -c Release -- --split-source-check <ty-live-v16-full> --split-baseline <ty-live-v9-full> --diagnostics <output>`
+checks the matching layout boundaries and the lower poem's actual published Thai.
+It retains full-view context, removes the residual proven redundant by the OCR
+control, and treats unavailable saved patches as missing. These checks require
+the private exports; they do not run models or qualify fresh OCR/translation.
+
 ## Sonnet comparison and cache provenance
 
 Use the same build and scene set as the Hy-MT2 run. Set a fresh tag and log:

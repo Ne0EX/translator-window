@@ -1252,6 +1252,15 @@ def check_mixed_visual_blocks():
     assert len(residual) == 1 and residual[0]['x'] == 100, blocks
     assert residual[0]['sourceEvidenceBounds'][0] <= seed['x']
     assert np.array_equal(image, original)
+    known = dict(x=95, y=110, width=40, height=105)
+    owned = worker.visual_regions(image, [seed, known])
+    assert len(owned) == 4 and without_source_evidence([b for b in owned if not b.get('passageId')]) == [known], owned
+    # An independently detected column does not claim another, still-unclaimed narration column.
+    for top in range(315, 408, 25):
+        image[top:top+18, 100:130] = 0
+    unclaimed = worker.visual_regions(image, [seed, known])
+    residual = [b for b in unclaimed if not b.get('passageId') and b['y'] >= 300]
+    assert len(residual) == 1 and residual[0]['x'] == 100 and residual[0]['y'] == 315, unclaimed
     for source in (np.full_like(image, 255), image.copy()):
         source[100:650, 80:150] = 255
         for left, top in ((90, 120), (120, 155)):
@@ -1306,7 +1315,32 @@ def check_visual_sources(root):
                                and b['y'] < face[1]+face[3] and b['y']+b['height'] > face[1]) for b in blocks)
                 narration = dict(x=2675, y=330, width=120, height=400)
                 assert without_source_evidence(worker.visual_regions(image, [narration])) == [narration]
+                known = dict(x=2669, y=322, width=120, height=428)
+                owned = worker.visual_regions(image, [bounds, known])
+                assert len(owned) == 4 and len([b for b in owned if b.get('passageId')]) == 3, owned
+                assert without_source_evidence([b for b in owned if not b.get('passageId')]) == [known], owned
         print(f'PASS: saved v{view} ordered lobes, complete annotated lettering, passage identity and local recognition crops.')
+
+    # V9 boundaries and the unmarked ordinary balloon, from the same saved captured views.
+    for view, seed, expected in [
+        (7, (2367, 338, 315, 246), [(2561, 341, 121, 238), (2370, 342, 105, 224)]),
+        (15, (2112, 326, 453, 301), [(2426, 331, 139, 210), (2287, 334, 66, 271), (2116, 348, 83, 133)]),
+        (15, (2520, 1003, 188, 420), [(2564, 1004, 143, 163), (2521, 1229, 68, 194)]),
+        (14, (1254, 1538, 145, 242), [(1254, 1538, 145, 242)]),
+    ]:
+        image = cv2.imread(str(root / f'trial-{view+1:02}' / f'view-{view:02}.captured-view.png'))
+        bounds = dict(zip(('x', 'y', 'width', 'height'), seed))
+        blocks = worker.visual_regions(image, [bounds])
+        actual = [tuple(b[key] for key in ('x', 'y', 'width', 'height')) for b in blocks]
+        assert actual == expected, (view, actual)
+        if len(expected) > 1:
+            assert [b['passageOrder'] for b in blocks] == list(range(len(expected)))
+            assert all(b['passageCount'] == len(expected) and b['membershipConfidence'] == 'Confirmed' for b in blocks)
+        else:
+            assert not blocks[0].get('passageId'), blocks
+            crop = worker.recognition_parts(image, blocks[0])
+            assert crop, 'The intact ordinary balloon must still reach recognition.'
+        print(f'PASS: saved v{view} negative control {seed}: intact lettering and {len(expected)} visual blocks.')
 
 def membership_source_cases():
     """Authored source geometry/order, independent of detector/recognizer output."""

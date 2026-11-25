@@ -2671,6 +2671,11 @@ public sealed class SubtitleOverlay : Window
             var paperColor = sourceCovers[index]?.Background is { A: > 0 } background ? background : Colors.White;
             var paper = new SolidColorBrush(paperColor);
             paper.Freeze();
+            // Shared passage evidence is not permission to grow a fallback across a lobe's outline.
+            var localSource = source; localSource.Offset(-captureBounds.X, -captureBounds.Y);
+            int paperShade = 0;
+            var paperInterior = Drawing.Rectangle.Empty;
+            bool onPaper = geometryPixels is not null && PaperArea(localSource, out paperShade, out paperInterior);
             // Each width option fixes the wrap width, so the box only grows with the font: every acceptance rule below is
             // monotone in size and a binary search per width finds the largest fitting size. Measurements are shared by tiers.
             var measurements = new Dictionary<(int Size, double Width, bool Grow), (TextBlock Text, Drawing.Rectangle Bounds)?>();
@@ -2708,6 +2713,9 @@ public sealed class SubtitleOverlay : Window
                                 && !CrossesFrameLine(candidate, source, paperColor)) ?? Drawing.Rectangle.Empty;
                     var local = bounds; local.Offset(-captureBounds.X, -captureBounds.Y);
                     if (!bounds.IsEmpty && captureBounds.Contains(bounds) && StaysInPanel(index, bounds)
+                        && (!onPaper || paperInterior.Contains(local)
+                            && ReadablePlacement.PaperEdge(geometryPixels!, captureBounds.Width, captureBounds.Height,
+                                local, localSource, paperShade))
                         && (sourceCovers[index]?.Resolved is not ResolvedCover.FallbackSquare || geometryPixels is null
                             || !ReadablePlacement.CoversOffPage(offPage ??= ReadablePlacement.OffPageColumns(
                                 geometryPixels, captureBounds.Width, captureBounds.Height), local))

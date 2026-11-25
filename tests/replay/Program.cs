@@ -46,6 +46,7 @@ internal static partial class Program
             if (args.Contains("--cleaning-replay-self-check")) { VerifyFrozenCleaningIdentity(); return 0; }
             if (Value(args, "--cleaning-replay") is { } cleaningInput) { RunCleaningReplay(args, cleaningInput); return 0; }
             if (Value(args, "--layout-bench") is { } savedViews) { RunLayoutBench(args, savedViews); return 0; }
+            if (Value(args, "--split-source-check") is { } splitSources) { CheckSplitSources(args, splitSources); return 0; }
             if (Value(args, "--write-fit-proof") is { } fitInputs)
             {
                 WriteFitProof(fitInputs, Value(args, "--fit-proof-out") ?? throw new ArgumentException("--fit-proof-out is required."));
