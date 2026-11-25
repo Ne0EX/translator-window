@@ -1977,8 +1977,8 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
                 & (notch_lengths >= .5*glyph) & (np.roll(notch_lengths, -1) >= .5*glyph)]
             local = [corner for corner in local if y-y0-2*glyph <= corner[1] <= y-y0+height+2*glyph
                      and x-x0 <= corner[0] <= x-x0+width]
-            # Preserve proven paragraphs; ordinary recursive partitions introduce artificial notch endpoints.
-            if source_closed and not paragraphs and (_depth == 0 or _corners) and 0 < len(local) <= 6:
+            # Preserve proven separators; a recursive child with only one hull corner still needs its missing notch.
+            if source_closed and not paragraphs and (_depth == 0 or _corners or len(corners) < 2) and 0 < len(local) <= 6:
                 for corner in local:
                     if all(np.hypot(*(corner-other)) > max(4, .5*glyph) for other in corners):
                         corners.append(corner)

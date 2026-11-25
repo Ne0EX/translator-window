@@ -129,13 +129,15 @@ JIT policy. Check a task's stricter timing limit separately (T18 uses 1.10x).
 
 ## Saved split regression controls (model-free)
 
-`local-ocr/check.py --visual-source-check <ty-live-v16-full>` checks the marked
-recoveries plus v07/v15 passage boundaries, the intact v14 white-dog balloon and
+`local-ocr/check.py --visual-source-check <ty-live-v17-full>` checks the marked
+recoveries plus v07/v15/v17 passage boundaries, the intact v14 white-dog balloon and
 v16 residual ownership from the saved captured-view PNGs.
-`dotnet run --project tests/replay/ReplayCheck.csproj -c Release -- --split-source-check <ty-live-v16-full> --split-baseline <ty-live-v9-full> --diagnostics <output>`
-checks the matching layout boundaries and the lower poem's actual published Thai.
-It retains full-view context, removes the residual proven redundant by the OCR
-control, and treats unavailable saved patches as missing. These checks require
+`dotnet run --project tests/replay/ReplayCheck.csproj -c Release -- --split-source-check <ty-live-v17-full> --split-baseline <ty-live-v9-full> --diagnostics <output>`
+checks the matching layout boundaries and the lower poem's actual published Thai,
+plus local placement of v05 r8, v08 r25/r30/r33 and v23 r16 with both exports' fixed
+Thai, and v08 r13's size and anchoring with fixed V9 text. It retains full-view context, removes the
+proven redundant residual when using older V16 exports, and validates/reuses saved
+cleaning-worker patches (unavailable patches remain missing). These checks require
 the private exports; they do not run models or qualify fresh OCR/translation.
 
 ## Sonnet comparison and cache provenance

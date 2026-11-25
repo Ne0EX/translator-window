@@ -2671,11 +2671,13 @@ public sealed class SubtitleOverlay : Window
             var paperColor = sourceCovers[index]?.Background is { A: > 0 } background ? background : Colors.White;
             var paper = new SolidColorBrush(paperColor);
             paper.Freeze();
-            // Shared passage evidence is not permission to grow a fallback across a lobe's outline.
+            // Confirmed erased lobes keep their outline; open labels and art-backed stickers use clearance instead.
             var localSource = source; localSource.Offset(-captureBounds.X, -captureBounds.Y);
             int paperShade = 0;
             var paperInterior = Drawing.Rectangle.Empty;
-            bool onPaper = geometryPixels is not null && PaperArea(localSource, out paperShade, out paperInterior);
+            bool onPaper = regions[index].ContainerCompleteness == SourceCompleteness.Complete
+                && sourceCovers[index]?.Resolved is ResolvedCover.Erased
+                && geometryPixels is not null && PaperArea(localSource, out paperShade, out paperInterior);
             // Each width option fixes the wrap width, so the box only grows with the font: every acceptance rule below is
             // monotone in size and a binary search per width finds the largest fitting size. Measurements are shared by tiers.
             var measurements = new Dictionary<(int Size, double Width, bool Grow), (TextBlock Text, Drawing.Rectangle Bounds)?>();
