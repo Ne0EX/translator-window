@@ -1271,6 +1271,46 @@ def check_mixed_visual_blocks():
     print('PASS: mixed closed lobes retain open narration separately; genuine open/staggered narration stays independent.')
 
 
+def check_shallow_notches():
+    import cv2
+    import numpy as np
+    import worker
+
+    seed = dict(x=90, y=90, width=220, height=105)
+    lettering = np.zeros((300, 400), bool)
+    for x in (95, 130, 280):
+        for y in (95, 130, 165):
+            lettering[y:y+24, x:x+24] = True
+    lettering[190:193, 282:285] = True  # Punctuation belongs to the right lobe too.
+    for depth in (10, 30, None):
+        image = np.full((300, 400, 3), 100, np.uint8)
+        if depth is None:
+            cv2.ellipse(image, (200, 150), (175, 125), 0, 0, 360, (0, 0, 0), -1)
+            cv2.ellipse(image, (200, 150), (172, 122), 0, 0, 360, (255, 255, 255), -1)
+        else:
+            outline = np.array([(40, 75), (90, 40), (150, 40), (200, 40+depth),
+                (250, 40), (310, 40), (360, 75), (370, 150), (350, 220), (300, 255),
+                (250, 255), (200, 205), (150, 255), (90, 255), (40, 220), (30, 150)], np.int32)
+            cv2.fillPoly(image, [outline], (255, 255, 255))
+            cv2.polylines(image, [outline], True, (0, 0, 0), 3)
+        image[lettering] = 0
+        blocks = worker.visual_regions(image, [seed])
+        assert len(blocks) == (1 if depth is None else 2), (depth, blocks)
+        if depth is None:
+            assert not blocks[0].get('passageId'), blocks
+        else:
+            assert len({b['passageId'] for b in blocks}) == 1
+            assert [b['passageOrder'] for b in blocks] == [0, 1]
+            assert all(b['passageCount'] == 2 and b['membershipConfidence'] == 'Confirmed'
+                       and b['containerCompleteness'] == 'Complete' for b in blocks)
+            assert blocks[0]['x'] > blocks[1]['x']
+        owners = np.zeros(lettering.shape, np.uint8)
+        for b in blocks:
+            owners[b['y']:b['y']+b['height'], b['x']:b['x']+b['width']] += 1
+        assert np.all(owners[lettering] == 1), (depth, 'lost or duplicate lettering/punctuation')
+    print('PASS: shallow/deep opposing notches and single oval preserve ordered, exclusive lettering ownership.')
+
+
 def check_visual_sources(root):
     """Optional private, saved-pixel regressions; no detection, recognition or model calls."""
     import cv2
@@ -1279,6 +1319,7 @@ def check_visual_sources(root):
 
     # Hand-annotated lettering areas in the marked sources, independent of emitted child bounds.
     cases = [
+        (20, (2145, 358, 184, 126), [(2303, 369, 24, 88), (2147, 368, 68, 116)]),
         (10, (1547, 1306, 236, 191), [(1650, 1310, 133, 187), (1547, 1310, 78, 85)]),
         (12, (703, 308, 174, 253), [(845, 308, 32, 130), (703, 400, 135, 161)]),
         (14, (2375, 1364, 221, 227), [(2510, 1370, 86, 221), (2375, 1364, 38, 150)]),
@@ -1292,6 +1333,8 @@ def check_visual_sources(root):
         for scale in (1, 2) if view == 14 else (1,):
             source = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_NEAREST)
             bounds = dict(zip(('x', 'y', 'width', 'height'), (v*scale for v in seed)))
+            if view == 20:
+                bounds['sourceEvidenceBounds'] = [2084, 325, 299, 231]
             blocks = worker.visual_regions(source, [bounds])
             joined = [block for block in blocks if block.get('passageId')]
             assert len(joined) == len(areas), (view, scale, blocks)
@@ -1306,6 +1349,23 @@ def check_visual_sources(root):
                 covered = np.zeros_like(ink)
                 covered[max(0, by-y):min(h, by-y+bh), max(0, bx-x):min(w, bx-x+bw)] = True
                 assert not np.any(ink & ~covered), (view, 'lost lettering/punctuation', np.count_nonzero(ink & ~covered))
+                owners = np.zeros_like(ink, dtype=np.uint8)
+                for other in blocks:
+                    ox, oy, ow, oh = (other[key] for key in ('x', 'y', 'width', 'height'))
+                    left, top = max(0, ox-x), max(0, oy-y)
+                    right, bottom = min(w, ox+ow-x), min(h, oy+oh-y)
+                    if left < right and top < bottom:
+                        owners[top:bottom, left:right] += 1
+                assert np.all(owners[ink] == 1), (view, 'lost or duplicate lettering/punctuation')
+            if view == 20:
+                assert len(blocks) == 2 and all(b['containerCompleteness'] == 'Complete' for b in blocks)
+                assert [tuple(b[key] for key in ('x', 'y', 'width', 'height')) for b in blocks] == areas
+                x, y, w, h = seed
+                ink = source[y:y+h, x:x+w].min(axis=2) < 220
+                owners = np.zeros_like(ink, dtype=np.uint8)
+                for b in blocks:
+                    owners[b['y']-y:b['y']-y+b['height'], b['x']-x:b['x']-x+b['width']] += 1
+                assert np.all(owners[ink] == 1), 'Every native region-11 ink pixel needs exactly one owner.'
             if view == 16:
                 residual = [block for block in blocks if not block.get('passageId')]
                 assert len(residual) == 1 and residual[0]['sourceEvidenceBounds'] == [2445, 0, 960, 1334]
@@ -2775,6 +2835,7 @@ def main():
         check_missing_lobe_lettering()
         check_visual_blocks()
         check_visual_neck_regressions()
+        check_shallow_notches()
         check_mixed_visual_blocks()
         check_empty_mixed_lettering()
         check_membership_matrix()
