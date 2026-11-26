@@ -1973,7 +1973,8 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
             area = np.sum(poly[:, 0]*np.roll(poly[:, 1], -1) - poly[:, 1]*np.roll(poly[:, 0], -1))
             chord = np.hypot(*(notch_edges+after).T)
             depths = np.abs(turns)/np.maximum(1, chord)
-            local = np.roll(notch_poly, -1, axis=0)[(turns*area < 0) & (depths >= max(4, .5*glyph))
+            local = np.roll(notch_poly, -1, axis=0)[(turns*area < 0)
+                & (depths >= max(4, (.25 if source_closed and wide_gap(column_gaps(ink)) else .5)*glyph))
                 & (notch_lengths >= .5*glyph) & (np.roll(notch_lengths, -1) >= .5*glyph)]
             local = [corner for corner in local if y-y0-2*glyph <= corner[1] <= y-y0+height+2*glyph
                      and x-x0 <= corner[0] <= x-x0+width]
