@@ -113,7 +113,7 @@ public static class CaptionStyles
             : gradient is { } pair ? Color.FromRgb((byte)((pair.Top.R + pair.Bottom.R) / 2), (byte)((pair.Top.G + pair.Bottom.G) / 2),
                 (byte)((pair.Top.B + pair.Bottom.B) / 2)) : selected.Foreground;
         var effect = !selected.EffectExplicit && measuredPaint is not null
-            && (evidence.Outlines is { Length: 0 } || evidence.Outlines is null && evidence.Outline is null)
+            && evidence.Outlines is { Length: 0 }
             ? CaptionEffect.None
             : !selected.EffectExplicit && evidence.Outline is not null ? CaptionEffect.Outline : selected.Effect;
         bool outlined = !selected.EffectExplicit && evidence.Outline is not null;

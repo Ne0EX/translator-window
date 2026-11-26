@@ -15,7 +15,7 @@ import urllib.parse
 
 import native_server
 from native_server import NativeServer, NativeServerError
-from worker import THAI_MANGA_GRAMMAR, Translator, serve
+from worker import THAI_MANGA_GRAMMAR, Translator, serve, normalize_emphasis
 
 
 def command(model):
@@ -198,6 +198,31 @@ def check_native_client():
             server.close()
             server.close()
             assert process.terminated
+
+
+def check_emphasis():
+    for raw, expected in [('**word**', 'word'), ('*word*', 'word'), ('__word__', 'word'),
+                          ('before **two words** after', 'before two words after'),
+                          ('**unmatched', '**unmatched'), (r'\*literal\*', r'\*literal\*'),
+                          ('2 * 3 * 4', '2 * 3 * 4'), ('*.txt and *.png', '*.txt and *.png'),
+                          ('foo_bar_baz', 'foo_bar_baz'), ('***ambiguous***', '***ambiguous***')]:
+        assert normalize_emphasis(raw, 'source') == expected, raw
+        assert normalize_emphasis(raw, 'source * marker') == raw
+    class Native:
+        def tokenize(self, text): return [1, 2]
+        def complete_many(self, jobs, **kwargs):
+            for key, _, _ in jobs: yield key, '**word** *next* __last__'
+    for native in (False, True):
+        probe = Translator('unused', 'cpu')
+        probe.engine = Native() if native else Engine('**word** *next* __last__')
+        probe.using_native = native
+        request = {'texts': ['source'], 'source': 'en', 'target': 'th', 'progress': True}
+        for cached in (False, True):
+            events = []
+            result = probe.translate(request, lambda i, text: events.append((i, text)))
+            assert result == ['word next last'] and events == [(0, result[0])]
+        assert probe.translate({**request, 'texts': ['**literal**'], 'target': 'en'}) == ['**literal**']
+    print('PASS: emphasis literals, native/compatibility, cache and progress/final equality.')
 
 
 def check_translator_protocol():
@@ -464,6 +489,7 @@ def main():
 
     check_native_client()
     check_translator_protocol()
+    check_emphasis()
     check_canonical_protocol()
     print('PASS: invalid input stays in sync; native runtime is authenticated and loopback-only; '
           'bounded batches, indexed progress, duplicate/cache mapping, fallback, truncation, close and EOF pass.')
@@ -614,7 +640,7 @@ def check_canonical_protocol():
         def create_completion(self, **options):
             assert options['prompt'] == list(range(self.prompt_size)), 'Different prompt dispatched from checked template'
             self.completions.append(options)
-            return {'choices': [{'finish_reason': self.reason, 'text': 'ข้อความครบทั้งหมด'}]}
+            return {'choices': [{'finish_reason': self.reason, 'text': '**ข้อความครบทั้งหมด**'}]}
     class CanonicalNative:
         def __init__(self): self.calls = []; self.job_timings = {}
         def tokenize(self, text): return [1, 2]
@@ -624,7 +650,7 @@ def check_canonical_protocol():
             self.calls.extend(jobs)
             self.job_timings = {key: {'queueMs': index, 'httpMs': 10, 'promptMs': None,
                                      'predictedMs': 5, 'attempts': 1} for index, (key, _, _) in enumerate(jobs)}
-            for key, prompt, _ in reversed(jobs): yield key, 'ครบ:' + key[-1]
+            for key, prompt, _ in reversed(jobs): yield key, '**ครบ:** ' + key[-1]
         def close(self): pass
     with tempfile.TemporaryDirectory() as directory:
         model = Path(directory)
@@ -640,6 +666,8 @@ def check_canonical_protocol():
         probe.engine, probe.using_native, probe.using_cuda = native, True, True
         events = []
         values = probe.translate(request, lambda index, text, proof: events.append((index, text, proof)))
+        assert all('*' not in text for text in values)
+        assert all(values[index] == text for index, text, _ in events)
         assert [index for index, _, _ in events] == [2, 1, 0]
         assert len(native.calls) == 3 and not probe.cache
         for index, ((key, prompt, output_limit), proof) in enumerate(zip(native.calls, probe.reply_metadata)):
@@ -668,7 +696,7 @@ def check_canonical_protocol():
             def complete_many(self, jobs, grammar=None, strict_completion=False):
                 assert strict_completion
                 self.calls.extend(jobs)
-                for key, _, _ in jobs: yield key, 'ผิด.'
+                for key, _, _ in jobs: yield key, '**ผิด.**'
         sheet_native = SheetNative()
         sheet_probe = Translator(model, 'auto', native_path)
         sheet_probe.engine, sheet_probe.using_native, sheet_probe.using_cuda = sheet_native, True, True

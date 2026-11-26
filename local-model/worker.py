@@ -27,6 +27,15 @@ THAI_MANGA_GRAMMAR_REVISION = 'thai-manga-v4'
 THAI_MANGA_GRAMMAR = r'root ::= [^\u00c0-\u024f\u0300-\u036f\u1e00-\u1eff\u3000-\u303f\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]+'
 
 
+def normalize_emphasis(text, source):
+    # Source punctuation makes ownership ambiguous; escaped and unmatched markers stay literal.
+    if '*' in source or '_' in source:
+        return text
+    pattern = r'(?<![\w\\*_])(?P<mark>\*\*|__|\*)(?P<body>[^\s*_\\](?:[^*_\\\n]*?[^\s*_\\])?)(?P=mark)(?![\w*_])'
+    return re.sub(pattern, lambda match: match['body'] if any(c.isalpha() for c in match['body'])
+                  else match[0], text)
+
+
 class Translator:
     def __init__(self, model_path, device, native_path=None):
         self.model_path = Path(model_path).resolve()
@@ -355,6 +364,8 @@ class Translator:
         emitted = set()
 
         def publish_key(key, translated):
+            if isinstance(translated, str) and source != target:
+                translated = normalize_emphasis(translated, key[-1])
             if isinstance(translated, str) and target == 'th' and not key[-3]:
                 translated = vocabulary.edit(translated, key[-1] if source == 'ja' else '', key[-2] if source == 'ja' else '')
             if canonical and (not isinstance(translated, str) or not translated.strip() or len(translated) > 16000):
