@@ -59,6 +59,14 @@ internal static partial class Program
             var guarded = SourceCover.TryCreate(pixels, width, height, width * 4, text, Rectangle.Inflate(text, 4, 4));
             Require(guarded is not null && guarded.Apply(pixels, width, height, width * 4)[(42 * width + 95) * 4] == 30,
                 "An isolated unowned mark beside the box must survive complete paper treatment.");
+            var borderingArt = new Rectangle(122, 190, width - 122, height - 190);
+            Paint(borderingArt, 30);
+            var restricted = SourceCover.TryCreate(pixels, width, height, width * 4, text, Rectangle.Inflate(text, 4, 4));
+            Require(restricted is not null, "Bordering art must not discard independently qualified local lettering support.");
+            var restrictedOutput = restricted!.Apply(pixels, width, height, width * 4);
+            for (int y = borderingArt.Top; y < borderingArt.Bottom; y++) for (int x = borderingArt.Left; x < borderingArt.Right; x++)
+                Require(restrictedOutput.AsSpan((y * width + x) * 4, 4).SequenceEqual(pixels.AsSpan((y * width + x) * 4, 4)),
+                    "Restricted lettering support must exclude detached bordering art.");
             Console.WriteLine("PASS paper-column pixels: " + scenario);
             for (int y = 0; y < height; y++) Paint(new Rectangle(80, y, 1, 1), 0);
             Require(SourceCover.TryCreate(pixels, width, height, width * 4, text, Rectangle.Inflate(text, 4, 4)) is null,

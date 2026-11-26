@@ -78,7 +78,7 @@ internal static partial class Program
                 : scenario == "fringe-neighbor" ? new[] { source, new Drawing.Rectangle(75, 100, 6, 12) } : new[] { source };
             sources = sources.Select(area => { area.Offset(origin); return area; }).ToArray();
 
-            (Brush Patch, Drawing.Rectangle Bounds, Brush Caption, Color Background, SourceCoverPlan? Plan, bool Complete, ResolvedCover Resolved, Drawing.Rectangle PaintBounds) Cover(RegionCover cover)
+            (Brush Patch, Drawing.Rectangle Bounds, Brush Caption, Color Background, SourceCoverPlan? Plan, bool Complete, ResolvedCover Resolved, Drawing.Rectangle PaintBounds, bool ClosedContainer) Cover(RegionCover cover)
             {
                 var overlay = new SubtitleOverlay { Opacity = 0, ShowActivated = false };
                 try
@@ -92,7 +92,7 @@ internal static partial class Program
                         Activator.CreateInstance(typeof(SubtitleOverlay).GetNestedType("RenderWorkBudget", BindingFlags.NonPublic)!,
                             new object[] { (long)width * height, sources.Length }), default(System.Threading.CancellationToken), null, null, null, null });
                     Require(result is not null, "The synthetic ordinary source must produce a cover: " + scenario);
-                    return ((Brush, Drawing.Rectangle, Brush, Color, SourceCoverPlan?, bool, ResolvedCover, Drawing.Rectangle))result!;
+                    return ((Brush, Drawing.Rectangle, Brush, Color, SourceCoverPlan?, bool, ResolvedCover, Drawing.Rectangle, bool))result!;
                 }
                 finally { overlay.Close(); }
             }

@@ -2,6 +2,7 @@ using System;
 using System.Linq;
 using System.Reflection;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using Translumo.Local;
@@ -48,7 +49,7 @@ internal static partial class Program
                         new object[] { (long)width * height, sources.Length }), default(System.Threading.CancellationToken), null, null, null, null });
                 Require(result is not null, scenario + ": native OCR must produce a cover without worker parts.");
                 var cover = ((Brush Patch, Drawing.Rectangle Bounds, Brush Caption, Color Background,
-                    SourceCoverPlan? Plan, bool Complete, ResolvedCover Resolved, Drawing.Rectangle PaintBounds))result!;
+                    SourceCoverPlan? Plan, bool Complete, ResolvedCover Resolved, Drawing.Rectangle PaintBounds, bool ClosedContainer))result!;
                 var visual = new DrawingVisual();
                 using (var dc = visual.RenderOpen())
                     dc.DrawRectangle(cover.Patch, null, new Rect(cover.Bounds.X, cover.Bounds.Y, cover.Bounds.Width, cover.Bounds.Height));
@@ -73,6 +74,22 @@ internal static partial class Program
                     Require(output[(85 * width + x) * 4] == 255, scenario + ": composed cover must erase the complete owned extent.");
                 }
                 Require(output[3] == 0, "The paper cover must remain bounded.");
+                if (scenario != "neighbor")
+                {
+                    overlay.Render(capture, new[] { new TextRegion("ordinary", source,
+                        TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation,
+                        MembershipConfidence: PassageMembershipConfidence.Confirmed) }, new[] { "\u0e41\u0e1a\u0e1a\u0e19\u0e31\u0e49\u0e19\u0e40\u0e2b\u0e23\u0e2d" },
+                        SubtitleStyle.Overwrite, 6, frame, japaneseToThai: true);
+                    var children = ((Canvas)overlay.Content).Children.OfType<Border>().ToArray();
+                    var caption = children.Single(child => child.Child is TextBlock && child.Uid != "association-badge");
+                    var text = (TextBlock)caption.Child;
+                    Require(!children.Any(child => child.Uid == "association-badge"), scenario + ": keep source association on-page.");
+                    Require(text.FontSize >= 16 && caption.Width >= 80 && text.Text.Split('\n').Select(line => line.Trim()).SequenceEqual(new[] { "\u0e41\u0e1a\u0e1a\u0e19\u0e31\u0e49\u0e19", "\u0e40\u0e2b\u0e23\u0e2d" }),
+                        scenario + $": clean paper must retain practical caption size/width/breaks: {text.FontSize}, {caption.Width}, {text.Text}.");
+                    Require(Canvas.GetLeft(caption) >= 0 && Canvas.GetTop(caption) >= 0
+                        && Canvas.GetLeft(caption) + caption.Width <= width && Canvas.GetTop(caption) + caption.Height <= height,
+                        scenario + ": the composed caption stays in-page.");
+                }
                 Console.WriteLine("PASS no-coverParts paper-column pixels: " + scenario);
             }
             finally { overlay.Close(); }

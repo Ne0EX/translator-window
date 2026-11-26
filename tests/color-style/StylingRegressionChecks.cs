@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Windows;
@@ -52,6 +52,23 @@ internal static partial class Program
             "Sparse dark art cannot be averaged away when qualifying an unoutlined caption's actual background.");
         Require(CaptionStyles.OnCover(unoutlined, Colors.Gray, backgroundUnevenness: 100, minimumContrast: 100).Effect == CaptionEffect.None,
             "Proven minimum pixel contrast takes precedence over a textured-ground estimate.");
+        var glyph = new RectangleGeometry(new Rect(10, 10, 30, 60));
+        foreach (string pattern in new[] { "plain", "stripes", "sparse", "outside", "smooth" })
+        {
+            var groundPixels = new byte[80 * 80 * 4];
+            for (int y = 0; y < 80; y++) for (int x = 0; x < 80; x++)
+            {
+                bool mark = pattern == "stripes" && x % 6 < 3 || pattern == "sparse" && y == 40
+                    || pattern == "outside" && x == 65;
+                byte shade = pattern == "smooth" ? (byte)(150 + x) : mark ? (byte)128 : (byte)255;
+                SetMeasuredPixel(groundPixels, y * 80 + x, Color.FromRgb(shade, shade, shade));
+            }
+            bool interference = CaptionStyles.StructuralInterference(groundPixels, 80, 80, glyph, 1, 1, Colors.Black);
+            bool expected = pattern is "stripes" or "sparse";
+            Require(interference == expected, pattern + ": only structural edges near glyphs qualify as interference on high-contrast ground.");
+            Require(CaptionStyles.OnCover(darkPlain, Colors.White, minimumContrast: 100, structuralInterference: interference).Effect
+                == (expected ? CaptionEffect.Outline : CaptionEffect.None), "Structural interference is independent of minimum luminance contrast.");
+        }
         var random = new Random(619);
         for (int i = 0; i < 10000; i++)
         {
@@ -73,6 +90,37 @@ internal static partial class Program
         Require(traits is { StrokeEm: > 0, Contrast: not null, Outlines.Length: 0 },
             "Source-minus-cleaned lettering provides weight, contrast and absent-outline evidence without accent lines or ownership.");
         Require(traits!.Contrast <= 1.25, "Equal horizontal and vertical strokes must not acquire false serif contrast from intersections.");
+        foreach (int thickness in new[] { 1, 2 })
+        {
+            var thinHalo = MeasurementRaster(outline: thickness);
+            var grayClean = new byte[thinHalo.Pixels.Length];
+            for (int i = 0; i < thinHalo.Labels.Length; i++)
+            {
+                SetMeasuredPixel(grayClean, i, Colors.Gray);
+                SetMeasuredPixel(thinHalo.Pixels, i, thinHalo.Labels[i] == 1 ? Colors.Black : thinHalo.Labels[i] == 2 ? Colors.White : Colors.Gray);
+            }
+            var thinTraits = SourceStyleMeasurements.MeasureLineTraits(thinHalo.Pixels, grayClean, thinHalo.Width, thinHalo.Height,
+                new System.Drawing.Rectangle(4, 4, thinHalo.Width - 8, thinHalo.Height - 8), false, out _,
+                characterCount: 4, referenceCellPixels: 54);
+            Require(thinTraits?.Foreground is not null && thinTraits.Outlines is not { Length: 0 },
+                $"A thin near-contour halo must not be declared absent by unchanged farther ground: width={thickness}, {thinTraits}.");
+        }
+        var softWhite = MeasurementRaster();
+        var magentaClean = new byte[softWhite.Pixels.Length];
+        var outside = SourceStyleMeasurements.Distance(softWhite.Labels.Select(label => label != 1).ToArray(),
+            softWhite.Width, softWhite.Height, default);
+        for (int i = 0; i < softWhite.Labels.Length; i++)
+        {
+            var ground = Color.FromRgb(170, 30, 80);
+            SetMeasuredPixel(magentaClean, i, ground);
+            SetMeasuredPixel(softWhite.Pixels, i, softWhite.Labels[i] == 1 ? Colors.White
+                : BlendMeasured(ground, Colors.White, outside[i] < 1 ? .5 : outside[i] < 2 ? .1 : 0));
+        }
+        var softTraits = SourceStyleMeasurements.MeasureLineTraits(softWhite.Pixels, magentaClean, softWhite.Width, softWhite.Height,
+            new System.Drawing.Rectangle(4, 4, softWhite.Width - 8, softWhite.Height - 8), false, out _,
+            characterCount: 4, referenceCellPixels: 54);
+        Require(softTraits is { Outlines.Length: 0, Foreground: { R: 255, G: 255, B: 255 } },
+            "A resolved antialiased white-to-coloured-ground transition stays unoutlined.");
         var joinedHalo = MeasurementRaster(outline: 3);
         var haloClean = new byte[joinedHalo.Pixels.Length];
         for (int i = 0; i < joinedHalo.Labels.Length; i++)

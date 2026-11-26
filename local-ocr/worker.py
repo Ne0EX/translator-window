@@ -1814,6 +1814,28 @@ def recover_lobe_lettering(image, region, silhouette, x0, y0, regions):
     return dict(region, x=int(left), y=int(top), width=int(right-left), height=int(bottom-top))
 
 
+def finite_neck_components(silhouette, a, b, sides, offset, whole_columns=False):
+    """A finite contour cut must separate the paper supporting both lettering groups."""
+    import cv2
+    import numpy as np
+    cut = np.uint8(silhouette).copy()
+    cv2.line(cut, tuple(map(int, a)), tuple(map(int, b)), 0, 3)
+    _, labels = cv2.connectedComponents(cut, connectivity=8)
+    x, y = offset
+    owners = []
+    for side in sides:
+        yy, xx = np.nonzero(side)
+        support = labels[yy+y, xx+x]
+        counts = np.bincount(support)
+        counts[0] = 0
+        owner = int(counts.argmax())
+        # The corroborated stepped-column path may retain a glyph clipped by the neck.
+        if not owner or (counts[owner] < len(support) * .85 if whole_columns else np.count_nonzero(counts) != 1):
+            return None
+        owners.append(owner)
+    return (labels == owners[0], labels == owners[1]) if owners[0] != owners[1] else None
+
+
 def ink_crosses_segment(ink, across, along, length, tolerance):
     """A tail's extended line cannot veto a separate, valid neck."""
     import numpy as np
@@ -2065,9 +2087,15 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
                             # divides the lettering; one that clips a column's last glyph runs from a corner to a tail.
                             along_ink = ((xx+x-x0-a[0])*dx + (yy+y-y0-a[1])*dy)/length
                             tolerance = 2 if steps else max(2, length*.04)
-                            if ink_crosses_segment(ink, distance, along_ink, length, tolerance) and all(np.count_nonzero(side) >= total_ink*.15 for side in sides):
+                            if (ink_crosses_segment(ink, distance, along_ink, length, tolerance)
+                                    and all(np.count_nonzero(side) >= total_ink*.15 for side in sides)
+                                    and (steps or finite_neck_components(silhouette, a, b, sides, (x-x0, y-y0)) is not None)):
                                 shortest_neck = min(shortest_neck, length)
                             continue
+                    components = None if steps else finite_neck_components(
+                        silhouette, a, b, sides, (x-x0, y-y0), whole_columns=columnwise_pass)
+                    if not steps and components is None:
+                        continue
                     shortest_neck = min(shortest_neck, length)
                     # A neck pinches: each lobe is wider along the cut than the cut itself. Two columns of one
                     # balloon (a thought cloud's scallops give it concave corners) only have a full-height gap.
@@ -2107,7 +2135,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
                     shortest_clear = min(shortest_clear, length)
                     if lettering not in candidates:
                         candidates.append(lettering)
-                        candidate_lines.append((a, b, positive_first))
+                        candidate_lines.append((a, b, positive_first, length, components))
                         # A step cut that leaves box-shaped pieces beats one that leaves an L.
                         candidate_pinch.append(sum(np.count_nonzero(side) / (np.ptp(paper_x[side])+1) / (np.ptp(paper_y[side])+1)
                                                    for side in (across > 0, across < 0)) if steps else min(spans) / length)
@@ -2174,13 +2202,14 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
             # A nested neck may expose a third lobe; recognition cuts alone cannot.
             if candidates and shortest_clear == shortest_neck and _depth < 4:
                 children = []
-                a, b, positive_first = candidate_lines[best]
+                a, b, positive_first, cut_length, components = candidate_lines[best]
                 yy_support, xx_support = np.indices(silhouette.shape)
                 distance_support = (xx_support-a[0])*(b[1]-a[1]) - (yy_support-a[1])*(b[0]-a[0])
                 for child_index, box in enumerate(lettering):
                     child = dict(zip(('x', 'y', 'width', 'height'), map(int, box)))
                     positive = positive_first if child_index == 0 else not positive_first
-                    partition = silhouette & np.uint8(distance_support > 0 if positive else distance_support < 0)
+                    partition = silhouette & np.uint8(components[0 if positive else 1] if components is not None
+                                                      else distance_support > 0 if positive else distance_support < 0)
                     # A whole-column cut owns the clipped glyph too, including its punctuation and ruby.
                     bx, by, bw, bh = box
                     partition[by-y0:by-y0+bh, bx-x0:bx-x0+bw] = silhouette[by-y0:by-y0+bh, bx-x0:bx-x0+bw]

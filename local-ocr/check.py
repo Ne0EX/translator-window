@@ -1284,6 +1284,12 @@ def check_shallow_notches():
         assert worker.ink_crosses_segment(ink, across, np.array([8, 9, 10, 11])*scale, 16*scale, 2*scale), 'A finite neck crossed by lettering must still veto a wider cut.'
         assert worker.ink_crosses_segment(ink, across, np.full(4, 18*scale), 16*scale, 2*scale), 'Keep the endpoint tolerance.'
         assert not worker.ink_crosses_segment(ink, across, np.full(4, 19*scale), 16*scale, 2*scale), 'Stop beyond the endpoint tolerance.'
+    paper = np.ones((100, 100), np.uint8)
+    left = np.zeros_like(paper, bool); left[20:40, 20:30] = True
+    right = np.zeros_like(paper, bool); right[20:40, 70:80] = True
+    for a, b in (([50, 60], [50, 99]), ([50, 0], [50, 10])):
+        assert worker.finite_neck_components(paper, a, b, (left, right), (0, 0)) is None, 'Art concavity below or above narration does not divide its paper.'
+    assert worker.finite_neck_components(paper, [50, 0], [50, 99], (left, right), (0, 0)) is not None
     seed = dict(x=90, y=90, width=220, height=105)
     lettering = np.zeros((300, 400), bool)
     for x in (95, 130, 280):
@@ -1397,6 +1403,7 @@ def check_visual_sources(root):
         (15, (2112, 326, 453, 301), [(2426, 331, 139, 210), (2287, 334, 66, 271), (2116, 348, 83, 133)]),
         (15, (2520, 1003, 188, 420), [(2564, 1004, 143, 163), (2521, 1229, 68, 194)]),
         (14, (1254, 1538, 145, 242), [(1254, 1538, 145, 242)]),
+        (22, (2575, 877, 144, 198), [(2575, 877, 144, 198)]),
     ]:
         image = cv2.imread(str(root / f'trial-{view+1:02}' / f'view-{view:02}.captured-view.png'))
         bounds = dict(zip(('x', 'y', 'width', 'height'), seed))

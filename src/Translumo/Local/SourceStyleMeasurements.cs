@@ -622,27 +622,28 @@ internal static class SourceStyleMeasurements
         if (measureOutlineAbsence)
         {
             var outside = Distance(mask.Select(value => !value).ToArray(), width, height, token);
-            var ring = Enumerable.Range(0, mask.Length).Where(i => outside[i] >= 2 && outside[i] <= 3 && excluded?[i] != true).ToArray();
-            absentOutline = ring.Length >= 64 && ring.Count(i => DeltaE(At(source, i), At(clean, i)) < 3) >= ring.Length * .9;
-            if (!absentOutline && ring.Length >= 64)
+            // Absence needs the near transition as well as the far ground; a connected halo is not proof.
+            absentOutline = true;
+            foreach (int band in new[] { 1, 2, 3 })
             {
-                // Reconstruction may shift ground colour; a halo joined to paper still differs from the cleaned ground beneath it.
-                var ground = new bool[mask.Length];
-                var modes = ring.GroupBy(i => { var color = At(source, i); return (color.R >> 4, color.G >> 4, color.B >> 4); })
-                    .OrderByDescending(group => group.Count()).Take(5);
-                foreach (var ringMode in modes)
-                {
-                    Color color = MedianColor(ringMode.Select(i => At(source, i)));
-                    if (DeltaE(color, ink) < 20) continue;
-                    var plane = Enumerable.Range(0, mask.Length).Select(i => !mask[i] && Within(At(source, i), color, 12)).ToArray();
-                    foreach (var component in Components(plane, width, height, token))
-                        if (component.Bounds.Left == 0 || component.Bounds.Top == 0 || component.Bounds.Right == width || component.Bounds.Bottom == height)
-                        {
-                            Color cleanedGround = MedianColor(component.Pixels.Select(i => At(clean, i)));
-                            foreach (int i in component.Pixels) ground[i] = Within(At(clean, i), cleanedGround, 12);
-                        }
-                }
-                absentOutline = ring.Count(i => ground[i] || DeltaE(At(source, i), At(clean, i)) < 3) >= ring.Length * .9;
+                var ring = Enumerable.Range(0, mask.Length)
+                    .Where(i => outside[i] >= band - .5 && outside[i] < band + .5 && excluded?[i] != true).ToArray();
+                absentOutline &= ring.Length >= 64 && ring.Count(i => ResolvedTransition(i, band)) >= ring.Length * .9;
+            }
+            bool ResolvedTransition(int index, int band)
+            {
+                var actual = At(source, index); var ground = At(clean, index);
+                if (Within(actual, ground, 3)) return true;
+                double dr = ink.R - ground.R, dg = ink.G - ground.G, db = ink.B - ground.B;
+                double span = dr * dr + dg * dg + db * db;
+                if (span == 0 || DeltaE(ink, ground) < 20) return false;
+                double alpha = ((actual.R - ground.R) * dr + (actual.G - ground.G) * dg + (actual.B - ground.B) * db) / span;
+                // Antialiasing must approach ground, not overshoot it as a contrasting halo does.
+                if (alpha < -.05 || alpha > (band == 1 ? .9 : band == 2 ? .3 : .15)) return false;
+                alpha = Math.Clamp(alpha, 0, 1);
+                var blend = Color.FromRgb((byte)Math.Round(ground.R + alpha * dr),
+                    (byte)Math.Round(ground.G + alpha * dg), (byte)Math.Round(ground.B + alpha * db));
+                return Within(actual, blend, 12);
             }
         }
         var traits = new SourceStyleEvidence(Foreground: ink, Fill: new Paint(new[] { ink }, 0),

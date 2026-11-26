@@ -1228,7 +1228,7 @@ public static class SourceCover
     // Lettering printed on open, uniform paper (no balloon) with furigana or dots beside the detected box.
     // Edge sampling fails there because the ruby sits in the sample strips; judge the paper from a wider ring instead.
     private static SourceCoverPlan? TryCreatePlainPaper(byte[] pixels, int width, int height, int stride,
-        Rectangle text, SourceCoverPlan? sampled, CancellationToken token)
+        Rectangle text, SourceCoverPlan? sampled, CancellationToken token, bool localSupport = false)
     {
         int margin = Math.Max(16, Math.Min(text.Width, text.Height) / 4);
         var area = Rectangle.Intersect(Rectangle.Inflate(text, margin, margin), new Rectangle(0, 0, width, height));
@@ -1251,6 +1251,7 @@ public static class SourceCover
         var captionArea = sampled?.FootprintBounds ?? Rectangle.Intersect(Rectangle.Inflate(text, Math.Max(margin, text.Width / 2), margin), new Rectangle(0, 0, width, height));
         int annotationReach = margin + Math.Max(6, Math.Min(text.Width, text.Height) / 2) / 2;
         area = Rectangle.Intersect(Rectangle.Inflate(text, annotationReach + margin, annotationReach + margin), new Rectangle(0, 0, width, height));
+        if (localSupport) area = captionArea;
         if (!IsWithinBudget(area)) area = ringArea;
 
         int length = checked(area.Width * area.Height);
@@ -1306,7 +1307,8 @@ public static class SourceCover
             if (!touchesText && !ruby)
             {
                 // A bordering art field is not open paper, even when a narrow inner ring happens to be clear.
-                if (edge && component.Width > small && component.Height > small) return null;
+                if (!localSupport && edge && component.Width > small && component.Height > small)
+                    return TryCreatePlainPaper(pixels, width, height, stride, text, sampled, token, localSupport: true);
                 for (int i = 0; i < tail; i++) protectedInk[queue[i]] = true;
                 continue;
             }

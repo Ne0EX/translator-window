@@ -254,7 +254,7 @@ public sealed class SubtitleOverlay : Window
     private Drawing.Rectangle maskCapture;
     private readonly Dictionary<Drawing.Rectangle, Brush> maskCache = new();
     private readonly Dictionary<(Drawing.Rectangle Source, Drawing.Rectangle Mask),
-        (Brush Patch, Drawing.Rectangle Bounds, Brush Caption, Color Background, SourceCoverPlan? Plan, bool LetteringComplete, ResolvedCover Resolved, Drawing.Rectangle PaintBounds)?> sourceCoverCache = new();
+        (Brush Patch, Drawing.Rectangle Bounds, Brush Caption, Color Background, SourceCoverPlan? Plan, bool LetteringComplete, ResolvedCover Resolved, Drawing.Rectangle PaintBounds, bool ClosedContainer)?> sourceCoverCache = new();
     private readonly Dictionary<Drawing.Rectangle, (ErasedLettering? Value, Brush? Brush)> erasedCache = new();
     private object? erasedFrame;
 
@@ -2126,6 +2126,7 @@ public sealed class SubtitleOverlay : Window
                                 : ReadablePlacement.Underlay(underlay!,
                                     bounds.Width, bounds.Height, new Drawing.Rectangle(0, 0, bounds.Width, bounds.Height));
                             double? minimumContrast = null;
+                            bool structuralInterference = false;
                             if (underlay is not null && final.Effect == CaptionEffect.None && final.Paint is { Inner: null })
                             {
                                 // A mean can hide narrow art strokes crossing the translated lettering.
@@ -2134,11 +2135,21 @@ public sealed class SubtitleOverlay : Window
                                 for (int at = 0; at < underlay.Length; at += 4)
                                     minimumContrast = Math.Min(minimumContrast.Value, Math.Abs(ink - (.299 * underlay[at + 2] + .587 * underlay[at + 1] + .114 * underlay[at])));
                             }
+                            if (underlay is not null && text is OutlinedTextBlock outlined && final.Effect == CaptionEffect.None)
+                            {
+                                var groundSlot = new Size(bounds.Width * scaleX, bounds.Height * scaleY);
+                                border.Measure(groundSlot);
+                                border.Arrange(new Rect(new Point(), groundSlot));
+                                var glyphs = new GeometryGroup { Transform = (Transform)outlined.TransformToAncestor(border) };
+                                glyphs.Children.Add(outlined.BuildTextGeometry());
+                                structuralInterference = CaptionStyles.StructuralInterference(underlay, bounds.Width, bounds.Height,
+                                    glyphs, scaleX, scaleY, final.Foreground);
+                            }
                             byte shade = (byte)Math.Clamp(Math.Round(ground.Mean), 0, 255);
                             var contrastInput = final;
                             final = uncertainPatch ? CaptionStyles.OnBackground(final, Color.FromRgb(shade, shade, shade))
                                 : CaptionStyles.OnCover(final, Color.FromRgb(shade, shade, shade),
-                                    preparedCaptions.Evidence[owner]?.PatchEvidence == true, ground.Unevenness, minimumContrast);
+                                    preparedCaptions.Evidence[owner]?.PatchEvidence == true, ground.Unevenness, minimumContrast, structuralInterference);
                             contrastAdjusted = final != contrastInput;
                         }
                         // The placement pass already established readable base colours for unstyled captions.
@@ -2243,7 +2254,7 @@ public sealed class SubtitleOverlay : Window
                 }
             }
         }
-        var sourceCovers = new (Brush Patch, Drawing.Rectangle Bounds, Brush Caption, Color Background, SourceCoverPlan? Plan, bool LetteringComplete, ResolvedCover Resolved, Drawing.Rectangle PaintBounds)?[masks.Length];
+        var sourceCovers = new (Brush Patch, Drawing.Rectangle Bounds, Brush Caption, Color Background, SourceCoverPlan? Plan, bool LetteringComplete, ResolvedCover Resolved, Drawing.Rectangle PaintBounds, bool ClosedContainer)?[masks.Length];
         var displayStyles = new DisplayLettering?[sources.Length];
         var sourceDisplayStyles = new DisplayLettering?[sources.Length];
         var letterHeights = new Dictionary<int, double>();
@@ -2428,7 +2439,7 @@ public sealed class SubtitleOverlay : Window
             if (anchors.TryGetValue(key, out var known)) return known;
             var source = sources[index];
             var center = new Drawing.Point(source.Left + source.Width / 2, source.Top + source.Height / 2);
-            var anchor = area != source && sourceCovers[index]?.Plan is { Classification: SourceCoverClass.Plain } plan
+            var anchor = area != source && sourceCovers[index] is { ClosedContainer: true, Plan: { Classification: SourceCoverClass.Plain } plan }
                 ? ContourAnchor(new[] { plan }, area, captureBounds, center, workBudget.SampleBackgroundRow, cancellationToken,
                     maximumShift: Math.Max(source.Width, source.Height) / 4) : center;
             PlacementTrace?.Invoke($"region={index} anchor source={center} contour={sourceCovers[index]?.Plan?.Classification} area={area} target={anchor}");
@@ -2438,7 +2449,7 @@ public sealed class SubtitleOverlay : Window
         {
             if (captions is null || indices.Length < 2 || regions[indices[0]].SourceEvidenceBounds is null
                 || indices.Select(index => regions[index].SourceEvidenceBounds).Distinct().Count() != 1
-                || indices.Any(index => sourceCovers[index] is not { Plan.Classification: SourceCoverClass.Plain })) return captions;
+                || indices.Any(index => sourceCovers[index] is not { ClosedContainer: true, Plan.Classification: SourceCoverClass.Plain })) return captions;
             var covers = indices.Select(index => sourceCovers[index]!.Value.Plan!).ToArray();
             var area = indices.Select(index => sourceCovers[index]!.Value.Bounds).Aggregate(Drawing.Rectangle.Union);
             var union = captions.Select(caption => caption.Bounds).Aggregate(Drawing.Rectangle.Union);
@@ -2614,7 +2625,7 @@ public sealed class SubtitleOverlay : Window
 
         bool Roomy(int index, PlannedCaption caption)
         {
-            if (sourceCovers[index] is not { Plan.Classification: SourceCoverClass.Plain } cover || !cover.Bounds.Contains(sources[index])) return false;
+            if (sourceCovers[index] is not { ClosedContainer: true, Plan.Classification: SourceCoverClass.Plain } cover || !cover.Bounds.Contains(sources[index])) return false;
             var area = SubtitleLayout.ContainerArea(sources[index], cover.Bounds, sources);
             return area != sources[index] && area.Height > area.Width
                 && 4L * caption.Bounds.Width * caption.Bounds.Height < (long)area.Width * area.Height;
@@ -2818,7 +2829,7 @@ public sealed class SubtitleOverlay : Window
             // outline stops the flood near the lettering, and that fit wraps the Thai a few letters a line. A balloon with no
             // fit at all (its passage's group plan failed) sets plain Thai within the interior its flood measured.
             Drawing.Rectangle? balloonInterior = null;
-            if (sourceCovers[index] is { Plan: { Classification: SourceCoverClass.Plain } } cover && cover.Bounds.Contains(source)
+            if (sourceCovers[index] is { ClosedContainer: true, Plan: { Classification: SourceCoverClass.Plain } } cover && cover.Bounds.Contains(source)
                 && (rule = Frame(
                     new Drawing.Rectangle(cover.Bounds.X - captureBounds.X, cover.Bounds.Y - captureBounds.Y, cover.Bounds.Width, cover.Bounds.Height))) is null
                 && Balloon(cover.Bounds, source)
@@ -2852,7 +2863,7 @@ public sealed class SubtitleOverlay : Window
                 interior = flooded;
                 paper = (int)Math.Round(0.299 * balloonPaper.R + 0.587 * balloonPaper.G + 0.114 * balloonPaper.B);
             }
-            if (onPaper && sourceCovers[index] is { Plan.Classification: SourceCoverClass.Plain } qualified
+            if (onPaper && sourceCovers[index] is { ClosedContainer: true, Plan.Classification: SourceCoverClass.Plain } qualified
                 && qualified.Bounds.Contains(source) && Balloon(qualified.Bounds, source))
             {
                 var qualifiedInterior = qualified.Bounds;
@@ -3149,7 +3160,7 @@ public sealed class SubtitleOverlay : Window
             // A fit inside the source's own balloon is the ideal and is kept as is, unless it shrank or broke into a
             // column. A wide open area around lettering (a shirt, the sky) is not a balloon: a fit there competes with a
             // box like any other placement.
-            if (fitted is not null && sourceCovers[index] is { Plan: { Classification: SourceCoverClass.Plain } } own
+            if (fitted is not null && sourceCovers[index] is { ClosedContainer: true, Plan: { Classification: SourceCoverClass.Plain } } own
                 && own.Bounds.Contains(source) && Drawing.Rectangle.Inflate(own.Bounds, 2, 2).Contains(fitted.Bounds)
                 && Balloon(own.Bounds, source) && Shape(fitted) < .4) return fitted;
             var candidates = new List<(PlannedCaption Caption, (Border Border, Drawing.Rectangle Bounds)? Patch, double Cost)>();
@@ -3338,7 +3349,7 @@ public sealed class SubtitleOverlay : Window
                 || sourceCover is { Plan: not null, LetteringComplete: false }) return null;
             var plan = sourceCover?.Plan;
             string value = canonicalValue ?? (japaneseToThai ? SafeThaiTranslation(translations[index]) : translations[index]);
-            var area = plan?.Classification == SourceCoverClass.Plain && sourceCover!.Value.Bounds.Contains(source)
+            var area = sourceCover is { ClosedContainer: true } && plan?.Classification == SourceCoverClass.Plain && sourceCover!.Value.Bounds.Contains(source)
                 ? SubtitleLayout.ContainerArea(source, sourceCover.Value.Bounds, sources) : source;
             bool container = area != source;
             var anchor = Anchor(index, area);
@@ -3461,7 +3472,10 @@ public sealed class SubtitleOverlay : Window
                         var key = (index, candidate, size, text.Text, textHeight);
                         if (!lineCoverFits.TryGetValue(key, out bool fits))
                             lineCoverFits[key] = fits = LinesFitCover(text, candidate, captureBounds, plan, neighbors, scaleX, scaleY,
-                                insetY, workBudget, cancellationToken, measuredHeight: textHeight, widths: widths);
+                                insetY, workBudget, cancellationToken,
+                                plainLine: container ? null : line => BackgroundBrush(line, masks[index], captureBounds, backgroundPixels, frame,
+                                    style, sourceCover?.Caption, sourceCover?.Bounds, sourceCover?.Background,
+                                    workBudget, cancellationToken, plan) is not null, measuredHeight: textHeight, widths: widths);
                         if (fits) background = Brushes.Transparent;
                     }
                     return background is not null;
@@ -3509,7 +3523,7 @@ public sealed class SubtitleOverlay : Window
             var source = sources[i];
             var cover = masks[i];
             var permittedLocalArea = PermittedCaptionArea(source, captureBounds);
-            var placementArea = sourceCovers[i] is { Plan: { Classification: SourceCoverClass.Plain } } interior
+            var placementArea = sourceCovers[i] is { ClosedContainer: true, Plan: { Classification: SourceCoverClass.Plain } } interior
                 && interior.Bounds.Contains(source) ? interior.Bounds : source;
             bool hasContainer = placementArea != source;
             if (hasContainer)
@@ -5375,7 +5389,7 @@ public sealed class SubtitleOverlay : Window
         return brush;
     }
 
-    private (Brush Patch, Drawing.Rectangle Bounds, Brush Caption, Color Background, SourceCoverPlan? Plan, bool LetteringComplete, ResolvedCover Resolved, Drawing.Rectangle PaintBounds)? SourceCoverForFrame(
+    private (Brush Patch, Drawing.Rectangle Bounds, Brush Caption, Color Background, SourceCoverPlan? Plan, bool LetteringComplete, ResolvedCover Resolved, Drawing.Rectangle PaintBounds, bool ClosedContainer)? SourceCoverForFrame(
         TextRegion region, Drawing.Rectangle source, Drawing.Rectangle mask, Drawing.Rectangle capture,
         byte[]? pixels, BitmapSource? frame, Drawing.Rectangle[] sources,
         DisplayLettering?[] displayStyles, DisplayLettering?[] sourceDisplayStyles, RenderWorkBudget workBudget, CancellationToken cancellationToken,
@@ -5390,7 +5404,7 @@ public sealed class SubtitleOverlay : Window
                 sourcePlan.CreatePatch(cancellationToken), area.Width * 4);
             bitmap.Freeze(); var brush = new ImageBrush(bitmap) { Stretch = Stretch.Fill }; brush.Freeze();
             area.Offset(capture.Location);
-            return (brush, area, Brushes.Transparent, plate.Top, sourcePlan, true, new ResolvedCover.Plate(plate.Reason), area);
+            return (brush, area, Brushes.Transparent, plate.Top, sourcePlan, true, new ResolvedCover.Plate(plate.Reason), area, false);
         }
         var key = (source, mask);
         SourceCoverPlan? originalPlan = null;
@@ -5411,12 +5425,12 @@ public sealed class SubtitleOverlay : Window
         if (frame?.IsFrozen == true && !budgetDenied) sourceCoverCache[key] = result;
         return result;
 
-        (Brush Patch, Drawing.Rectangle Bounds, Brush Caption, Color Background, SourceCoverPlan? Plan, bool LetteringComplete, ResolvedCover Resolved, Drawing.Rectangle PaintBounds)? Create()
+        (Brush Patch, Drawing.Rectangle Bounds, Brush Caption, Color Background, SourceCoverPlan? Plan, bool LetteringComplete, ResolvedCover Resolved, Drawing.Rectangle PaintBounds, bool ClosedContainer)? Create()
         {
             if (pixels is null)
             {
                 var plain = MaskBrushForFrame(mask, capture, null, frame, cancellationToken);
-                return (plain, mask, plain, Colors.Transparent, null, false, new ResolvedCover.Erased("paper-mask"), mask);
+                return (plain, mask, plain, Colors.Transparent, null, false, new ResolvedCover.Erased("paper-mask"), mask, false);
             }
 
             var localSource = source;
@@ -5435,7 +5449,7 @@ public sealed class SubtitleOverlay : Window
                     for (int i = 1; i < patches.Count; i++) area = Drawing.Rectangle.Union(area, patches[i].Bounds);
                     Brush displayBrush = patches.Count == 1 ? patches[0].Brush : CompositeBrush(patches, area);
                     area.Offset(capture.Location);
-                    return (displayBrush, area, Brushes.Transparent, Colors.Transparent, null, delivered.Complete, new ResolvedCover.Inpainted(delivered.Complete), area);
+                    return (displayBrush, area, Brushes.Transparent, Colors.Transparent, null, delivered.Complete, new ResolvedCover.Inpainted(delivered.Complete), area, false);
                 }
             }
 
@@ -5627,7 +5641,7 @@ public sealed class SubtitleOverlay : Window
                 coverBounds.Offset(capture.Location);
                 // The caption keeps its own source colors; a rebuilt background is not a backing to contrast with.
                 return (coverBrush, coverBounds, paperMask ?? Brushes.Transparent, Colors.Transparent, null, false,
-                    decisions.MaxBy(CoverPolicy.Severity)!, coverBounds);
+                    decisions.MaxBy(CoverPolicy.Severity)!, coverBounds, false);
             }
 
             if (display is not null && ReferenceEquals(plan, display.Cover))
@@ -5635,7 +5649,7 @@ public sealed class SubtitleOverlay : Window
                 var headingBounds = plan.FootprintBounds;
                 headingBounds.Offset(capture.Location);
                 return (display.Patch(cancellationToken), headingBounds, Brushes.Transparent, display.Outline, plan, true,
-                    new ResolvedCover.Erased("display"), headingBounds);
+                    new ResolvedCover.Erased("display"), headingBounds, false);
             }
             byte[] patch = plan.CreatePatch(cancellationToken);
             if (ErasedFor(pixels, capture, localSource, frame, cancellationToken).Value is { FlatBackground: true } paper)
@@ -5701,7 +5715,7 @@ public sealed class SubtitleOverlay : Window
                     var placementBounds = plan.FootprintBounds;
                     placementBounds.Offset(capture.Location);
                     return (deliveredBrush, placementBounds, Brushes.Transparent, background, plan, letteringComplete,
-                        new ResolvedCover.Inpainted(true), paintBounds);
+                        new ResolvedCover.Inpainted(true), paintBounds, false);
                 }
             }
             var texture = BitmapSource.Create(plan.FootprintBounds.Width, plan.FootprintBounds.Height,
@@ -5712,7 +5726,7 @@ public sealed class SubtitleOverlay : Window
             var bounds = plan.FootprintBounds;
             bounds.Offset(capture.Location);
             return (patchBrush, bounds, Brushes.Transparent, background, plan, letteringComplete,
-                new ResolvedCover.Erased("container"), bounds);
+                new ResolvedCover.Erased("container"), bounds, closedContainer);
         }
     }
 

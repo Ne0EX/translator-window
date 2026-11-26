@@ -246,7 +246,61 @@ public static class CaptionStyles
         return selected;
     }
 
-    internal static CaptionStyleProfile OnCover(CaptionStyleProfile selected, Color background, bool patchEvidence = false, double backgroundUnevenness = 0, double? minimumContrast = null)
+    internal static bool StructuralInterference(byte[] pixels, int width, int height, Geometry glyphs,
+        double scaleX, double scaleY, Color foreground)
+    {
+        // Only abrupt ground edges beside actual glyphs compete with their strokes; smooth colour changes do not.
+        var near = glyphs.GetWidenedPathGeometry(new Pen(Brushes.Black, 4));
+        var visual = new DrawingVisual();
+        using (var context = visual.RenderOpen())
+        {
+            context.PushTransform(new ScaleTransform(1 / scaleX, 1 / scaleY));
+            context.DrawGeometry(Brushes.Black, null, near);
+        }
+        var raster = new System.Windows.Media.Imaging.RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
+        raster.Render(visual);
+        var coverage = new byte[checked(width * height * 4)];
+        raster.CopyPixels(coverage, width * 4, 0);
+        double ink = .299 * foreground.R + .587 * foreground.G + .114 * foreground.B;
+        double Luma(int x, int y) { int at = (y * width + x) * 4; return .299 * pixels[at + 2] + .587 * pixels[at + 1] + .114 * pixels[at]; }
+        var edges = new bool[width * height];
+        int reachX = Math.Max(1, (int)Math.Ceiling(2 / scaleX)), reachY = Math.Max(1, (int)Math.Ceiling(2 / scaleY));
+        for (int y = reachY; y < height - reachY; y++) for (int x = reachX; x < width - reachX; x++)
+        {
+            if (coverage[(y * width + x) * 4 + 3] == 0) continue;
+            double center = Luma(x, y);
+            double change = 0;
+            for (int step = 0; step < 2; step++)
+            {
+                int dx = step == 0 ? 1 : reachX, dy = step == 0 ? 1 : reachY;
+                change = Math.Max(change, Math.Max(Math.Abs(center - Luma(x - dx, y)), Math.Abs(center - Luma(x + dx, y))));
+                change = Math.Max(change, Math.Max(Math.Abs(center - Luma(x, y - dy)), Math.Abs(center - Luma(x, y + dy))));
+            }
+            edges[y * width + x] = change >= 24 && change >= Math.Abs(ink - center) / 4;
+        }
+        // A sparse decorative stroke can cross one glyph; do not average it over the whole caption.
+        int minimum = Math.Max(3, (int)Math.Ceiling(4 / Math.Min(scaleX, scaleY)));
+        var pending = new int[minimum];
+        for (int start = 0; start < edges.Length; start++)
+        {
+            if (!edges[start]) continue;
+            int head = 0, tail = 1; pending[0] = start; edges[start] = false;
+            while (head < tail)
+            {
+                int index = pending[head++];
+                for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++)
+                {
+                    int next = index + dy * width + dx;
+                    if (!edges[next]) continue;
+                    edges[next] = false; pending[tail++] = next;
+                    if (tail == minimum) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    internal static CaptionStyleProfile OnCover(CaptionStyleProfile selected, Color background, bool patchEvidence = false, double backgroundUnevenness = 0, double? minimumContrast = null, bool structuralInterference = false)
     {
         if (selected.RecoveredLettering) return selected;
         if (!selected.AutoStyling || !selected.SourceForegroundQualified || selected.ForegroundExplicit) return selected;
@@ -254,8 +308,8 @@ public static class CaptionStyles
             return OnBackground(selected, background);
         static double Luma(Color c) => .299 * c.R + .587 * c.G + .114 * c.B;
         if (!selected.EffectExplicit && selected.Effect == CaptionEffect.None && selected.Paint is { Inner: null } unoutlined
-            && (minimumContrast is { } actualContrast ? actualContrast < 60
-                : Math.Abs(Luma(selected.Foreground) - Luma(background)) < 60 + 2 * Math.Max(0, backgroundUnevenness)))
+            && (structuralInterference || (minimumContrast is { } actualContrast ? actualContrast < 60
+                : Math.Abs(Luma(selected.Foreground) - Luma(background)) < 60 + 2 * Math.Max(0, backgroundUnevenness))))
         {
             var guardColor = Contrast(selected.Foreground);
             return selected with { Effect = CaptionEffect.Outline, EffectColor = guardColor,
