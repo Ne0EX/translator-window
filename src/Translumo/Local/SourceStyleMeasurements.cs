@@ -339,7 +339,7 @@ internal static class SourceStyleMeasurements
             StrokeEm = weight?.StrokeEm, NormalizedStroke = null, LineRidgeRatios = new double?[] { null },
             WeightClass = weight?.StrokeEm is { } stroke ? ThaiFonts.ClassifyWeight(stroke) : null,
             WeightSource = weight?.StrokeEm is not null ? "patch-columns" : null,
-            Contrast = weight?.Contrast,
+            Contrast = weight?.Contrast ?? paint?.Contrast,
             UnknownReasons = (paint?.UnknownReasons ?? Array.Empty<string>())
                 .Where(reason => !reason.StartsWith("weight:", StringComparison.Ordinal))
                 .Concat(weight is null ? new[] { "weight:columns-unresolved" } : Array.Empty<string>()).ToArray() };

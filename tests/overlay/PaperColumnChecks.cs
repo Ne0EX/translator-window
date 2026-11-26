@@ -14,7 +14,7 @@ internal static partial class Program
         const int width = 180, height = 260;
         var source = new Drawing.Rectangle(70, 40, 24, 180);
         var capture = new Drawing.Rectangle(0, 0, width, height);
-        foreach (string scenario in new[] { "faint-fringe", "detached-ruby", "overlapping-ruby", "contaminated-edge", "neighbor" })
+        foreach (string scenario in new[] { "connected-ruby", "lateral-ruby", "exterior-fringe", "sampled-shortcut", "faint-fringe", "detached-ruby", "overlapping-ruby", "contaminated-edge", "neighbor" })
         {
             var pixels = Enumerable.Repeat((byte)255, width * height * 4).ToArray();
             void Paint(int x0, int y0, int w, int h, byte value)
@@ -22,13 +22,17 @@ internal static partial class Program
                 for (int y = y0; y < y0 + h; y++) for (int x = x0; x < x0 + w; x++)
                     for (int c = 0; c < 3; c++) pixels[(y * width + x) * 4 + c] = value;
             }
-            int rubyX = scenario == "overlapping-ruby" ? 93 : scenario == "contaminated-edge" ? 95 : 98;
+            int rubyX = scenario is "overlapping-ruby" or "connected-ruby" ? 93 : scenario == "lateral-ruby" ? 102 : scenario == "contaminated-edge" ? 95 : 98;
             for (int y = 44; y < 210; y += 24)
             {
                 Paint(69, y - 3, 24, 19, 249);
                 Paint(75, y, 12, 12, 20);
                 if (scenario != "faint-fringe") Paint(rubyX, y, 9, 12, 30);
             }
+            if (scenario == "connected-ruby") Paint(93, 80, 9, 40, 30);
+            if (scenario == "lateral-ruby") Paint(102, 80, 9, 12, 30);
+            if (scenario == "exterior-fringe") Paint(65, 80, 12, 12, 243);
+            if (scenario == "sampled-shortcut") Paint(98, 44, 9, 168, 255);
             var neighbor = new Drawing.Rectangle(98, 44, 9, 12);
             var sources = scenario == "neighbor" ? new[] { source, neighbor } : new[] { source };
             var frame = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, pixels, width * 4);
@@ -51,14 +55,22 @@ internal static partial class Program
                 var bitmap = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
                 bitmap.Render(visual);
                 var output = new byte[pixels.Length]; bitmap.CopyPixels(output, width * 4, 0);
-                for (int y = 41; y < 216; y++) for (int x = 69; x < (scenario == "faint-fringe" ? 94 : rubyX + 9); x++)
+                for (int y = 41; y < 216; y++) for (int x = 69; x < (scenario is "faint-fringe" or "sampled-shortcut" ? 94 : rubyX + 9); x++)
                 {
                     int at = (y * width + x) * 4;
                     if (scenario == "neighbor" && neighbor.Contains(x, y))
                         Require(output[at + 3] == 0, "Neighbor lettering remains excluded from the cover.");
+                    else if (scenario == "lateral-ruby" && output[at + 3] == 0)
+                        Require(pixels[at] == 255 && pixels[at + 1] == 255 && pixels[at + 2] == 255,
+                            "Transparent padding beyond the caption area may expose only unchanged white paper.");
                     else
                         Require(output[at] == 255 && output[at + 1] == 255 && output[at + 2] == 255 && output[at + 3] == 255,
                             scenario + $": no ghost or interpolated smear at {x},{y}.");
+                }
+                if (scenario == "connected-ruby" || scenario == "lateral-ruby" || scenario == "exterior-fringe")
+                {
+                    int x = scenario == "connected-ruby" ? 100 : scenario == "lateral-ruby" ? 110 : 65;
+                    Require(output[(85 * width + x) * 4] == 255, scenario + ": composed cover must erase the complete owned extent.");
                 }
                 Require(output[3] == 0, "The paper cover must remain bounded.");
                 Console.WriteLine("PASS no-coverParts paper-column pixels: " + scenario);

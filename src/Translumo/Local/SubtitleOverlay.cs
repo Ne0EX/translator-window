@@ -1095,7 +1095,7 @@ public sealed class SubtitleOverlay : Window
                         {
                             string? fillKey = knownFill is null ? null : knownFill.AngleDeg.ToString("R", System.Globalization.CultureInfo.InvariantCulture)
                                 + ":" + string.Join(',', knownFill.Stops.Select(color => color.ToString(System.Globalization.CultureInfo.InvariantCulture)));
-                            bool measureOutline = page[i]?.Outline is not null || page[i]?.Outlines is { Length: > 0 };
+                            bool measureOutline = display || page[i]?.Outline is not null || page[i]?.Outlines is { Length: > 0 };
                             var key = (lineProof, sampledWidth, sampledHeight, box, vertical, count, fillKey, referenceCellPixels, measureOutline, recoverFragmentedCells, !display);
                             if (preparation.LineStyles.TryGetValue(key, out var cached)) return cached;
                             preparation.LineAnalysisCount++;

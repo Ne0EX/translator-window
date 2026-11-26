@@ -138,6 +138,23 @@ internal static partial class Program
                 "An ordinary line retains its existing grouping; recovery requires a separately qualified dominant footprint.");
             var measured = SourceStyleMeasurements.MeasureLineTraits(fragmented, blank, w, h, box, vertical,
                 out _, characterCount: 3, referenceCellPixels: 75, recoverFragmentedCells: true);
+            int sw = vertical ? w * 3 / 2 : w, sh = vertical ? h : h * 3 / 2;
+            var stretched = new byte[sw * sh * 4];
+            for (int y = 0; y < sh; y++) for (int x = 0; x < sw; x++)
+                Array.Copy(fragmented, ((vertical ? y : y * 2 / 3) * w + (vertical ? x * 2 / 3 : x)) * 4,
+                    stretched, (y * sw + x) * 4, 4);
+            var wideBox = vertical ? new System.Drawing.Rectangle(box.X * 3 / 2, box.Y, box.Width * 3 / 2, box.Height)
+                : new System.Drawing.Rectangle(box.X, box.Y * 3 / 2, box.Width, box.Height * 3 / 2);
+            var display = SourceStyleMeasurements.MeasureDisplayTraits(stretched,
+                Enumerable.Repeat((byte)255, stretched.Length).ToArray(), sw, sh, wideBox, vertical,
+                default, new bool[sw * sh], 3, null, 75, true, true);
+            Require(display is { StrokeEm: null, Contrast: >= 2, Outlines.Length: 0 },
+                $"Qualified serif paint keeps contrast and absent outline when column weight abstains: {display}.");
+            var serif = display! with { Role = LetteringRole.Title, Footprint = new Rect(0, 0, 640, 160) };
+            Require(ThaiFaceMatcher.Match(selected, serif, "test").Typeface == "Trirong",
+                "Independent contrast must select the serif family with unknown weight.");
+            Require(CaptionStyles.OnCover(CaptionStyles.FromSource(selected, serif), Colors.White).Effect == CaptionEffect.None,
+                "Validated unoutlined serif paint must not acquire a default edge on contrasting paper.");
             Require(measured is { StrokeEm: > 0, Contrast: >= 2 },
                 "Detached hairlines must not pull a neighboring complete glyph into the same character cell: "
                     + string.Join(',', measured?.UnknownReasons ?? Array.Empty<string>()));

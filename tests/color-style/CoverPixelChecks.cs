@@ -13,7 +13,7 @@ internal static partial class Program
     {
         const int width = 180, height = 260;
         var text = new Rectangle(70, 40, 24, 180);
-        foreach (string scenario in new[] { "faint-fringe", "detached-ruby", "overlapping-ruby", "contaminated-edge" })
+        foreach (string scenario in new[] { "connected-ruby", "lateral-ruby", "exterior-fringe", "sampled-shortcut", "faint-fringe", "detached-ruby", "overlapping-ruby", "contaminated-edge" })
         {
             var pixels = Enumerable.Repeat((byte)255, width * height * 4).ToArray();
             void Paint(Rectangle bounds, byte value)
@@ -26,16 +26,39 @@ internal static partial class Program
                 Paint(new Rectangle(69, y - 3, 24, 19), 249);
                 Paint(new Rectangle(75, y, 12, 12), 20);
                 if (scenario != "faint-fringe")
-                    Paint(new Rectangle(scenario == "overlapping-ruby" ? 93 : scenario == "contaminated-edge" ? 95 : 98, y, 9, 12), 30);
+                    Paint(new Rectangle(scenario is "overlapping-ruby" or "connected-ruby" ? 93 : scenario == "lateral-ruby" ? 102 : scenario == "contaminated-edge" ? 95 : 98, y, 9, 12), 30);
             }
+            if (scenario == "connected-ruby") Paint(new Rectangle(93, 80, 9, 40), 30);
+            if (scenario == "lateral-ruby") Paint(new Rectangle(102, 80, 9, 12), 30);
+            if (scenario == "exterior-fringe") Paint(new Rectangle(65, 80, 12, 12), 243);
+            if (scenario == "sampled-shortcut") Paint(new Rectangle(98, 44, 9, 168), 255);
             var plan = SourceCover.TryCreate(pixels, width, height, width * 4, text, Rectangle.Inflate(text, 4, 4));
             Require(plan is { Classification: SourceCoverClass.Plain }, scenario + ": uniform paper must qualify.");
             var output = plan!.Apply(pixels, width, height, width * 4);
+            if (scenario == "connected-ruby" || scenario == "lateral-ruby" || scenario == "exterior-fringe")
+            {
+                int x = scenario == "connected-ruby" ? 100 : scenario == "lateral-ruby" ? 110 : 65;
+                Require(output[(85 * width + x) * 4] == 255, scenario + ": complete owned extent must be erased.");
+            }
             for (int y = 38; y < 222; y++) for (int x = 68; x < (scenario == "faint-fringe" ? 96 : 109); x++)
                 Require(output[(y * width + x) * 4] == 255 && output[(y * width + x) * 4 + 3] == 255,
                     scenario + $": opaque paper must replace faint lettering/ruby without a smear at {x},{y}.");
             Require(output.AsSpan(0, width * 20 * 4).SequenceEqual(pixels.AsSpan(0, width * 20 * 4)),
                 "Painting remains local to the lettering.");
+            if (scenario == "sampled-shortcut")
+            {
+                Paint(new Rectangle(65, 80, 2, 2), 243);
+                Paint(new Rectangle(63, 83, 1, height - 83), 243);
+                var fringe = SourceCover.TryCreate(pixels, width, height, width * 4, text, Rectangle.Inflate(text, 4, 4));
+                Require(fringe is not null, "Fringe growth must not claim a later exterior component.");
+                var cleaned = fringe!.Apply(pixels, width, height, width * 4);
+                Require(cleaned[(80 * width + 65) * 4] == 255 && cleaned[(83 * width + 63) * 4] == 243,
+                    "Clean a bounded detached fringe while preserving the adjacent pale exterior line, including its tip.");
+            }
+            Paint(new Rectangle(95, 42, 1, 1), 30);
+            var guarded = SourceCover.TryCreate(pixels, width, height, width * 4, text, Rectangle.Inflate(text, 4, 4));
+            Require(guarded is not null && guarded.Apply(pixels, width, height, width * 4)[(42 * width + 95) * 4] == 30,
+                "An isolated unowned mark beside the box must survive complete paper treatment.");
             Console.WriteLine("PASS paper-column pixels: " + scenario);
             for (int y = 0; y < height; y++) Paint(new Rectangle(80, y, 1, 1), 0);
             Require(SourceCover.TryCreate(pixels, width, height, width * 4, text, Rectangle.Inflate(text, 4, 4)) is null,

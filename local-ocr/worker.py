@@ -1814,6 +1814,12 @@ def recover_lobe_lettering(image, region, silhouette, x0, y0, regions):
     return dict(region, x=int(left), y=int(top), width=int(right-left), height=int(bottom-top))
 
 
+def ink_crosses_segment(ink, across, along, length, tolerance):
+    """A tail's extended line cannot veto a separate, valid neck."""
+    import numpy as np
+    return np.any(ink & (abs(across) <= tolerance) & (along >= -tolerance) & (along <= length+tolerance))
+
+
 def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _recover=True, _gray=None, _paragraphs=True):
     # Crop reductions revisit the same page pixels; one scalar plane preserves every contour decision.
     if not regions:
@@ -2057,7 +2063,9 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
                         else:
                             # A line through lettering is a narrower neck that vetoes a wider clear cut only when it
                             # divides the lettering; one that clips a column's last glyph runs from a corner to a tail.
-                            if all(np.count_nonzero(side) >= total_ink*.15 for side in sides):
+                            along_ink = ((xx+x-x0-a[0])*dx + (yy+y-y0-a[1])*dy)/length
+                            tolerance = 2 if steps else max(2, length*.04)
+                            if ink_crosses_segment(ink, distance, along_ink, length, tolerance) and all(np.count_nonzero(side) >= total_ink*.15 for side in sides):
                                 shortest_neck = min(shortest_neck, length)
                             continue
                     shortest_neck = min(shortest_neck, length)

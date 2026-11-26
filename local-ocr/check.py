@@ -1276,6 +1276,14 @@ def check_shallow_notches():
     import numpy as np
     import worker
 
+    for scale in (1, 2):
+        ink = np.ones(4, dtype=bool)
+        across = np.array([0, 1, -1, 0]) * scale
+        distant = np.array([168, 200, 250, 309]) * scale
+        assert not worker.ink_crosses_segment(ink, across, distant, 16*scale, 2*scale), 'Adjacent tail corners must not veto a neck using distant lettering.'
+        assert worker.ink_crosses_segment(ink, across, np.array([8, 9, 10, 11])*scale, 16*scale, 2*scale), 'A finite neck crossed by lettering must still veto a wider cut.'
+        assert worker.ink_crosses_segment(ink, across, np.full(4, 18*scale), 16*scale, 2*scale), 'Keep the endpoint tolerance.'
+        assert not worker.ink_crosses_segment(ink, across, np.full(4, 19*scale), 16*scale, 2*scale), 'Stop beyond the endpoint tolerance.'
     seed = dict(x=90, y=90, width=220, height=105)
     lettering = np.zeros((300, 400), bool)
     for x in (95, 130, 280):
@@ -1383,6 +1391,7 @@ def check_visual_sources(root):
 
     # V9 boundaries and the unmarked ordinary balloon, from the same saved captured views.
     for view, seed, expected in [
+        (16, (1477, 1245, 290, 246), [(1620, 1248, 143, 241), (1483, 1272, 29, 112)]),
         (17, (2412, 891, 428, 234), [(2773, 891, 67, 204), (2664, 934, 31, 191), (2416, 906, 181, 211)]),
         (7, (2367, 338, 315, 246), [(2561, 341, 121, 238), (2370, 342, 105, 224)]),
         (15, (2112, 326, 453, 301), [(2426, 331, 139, 210), (2287, 334, 66, 271), (2116, 348, 83, 133)]),
