@@ -51,6 +51,7 @@ internal static partial class Program
             if (args.Contains("--check-measure")) { CheckSourceStyleEvidence(); return; }
             if (args.Length == 2 && args[0] == "--saved-covers") { CheckSavedCovers(args[1]); return; }
             CheckPlainCover();
+            CheckPaperColumns();
             CheckResidueRepair();
             CheckWhitePaperShading();
             CheckSealedGapBubble();

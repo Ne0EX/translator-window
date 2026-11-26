@@ -770,6 +770,7 @@ internal static partial class Program
         CheckCoverPolicy();
         CheckProtectedPatchClipping();
         CheckDeliveredBackground();
+        CheckPaperColumnOverlay();
         CheckSourceBridgedRules();
         CheckRound2();
         SubtitleLayout.SelfCheck();

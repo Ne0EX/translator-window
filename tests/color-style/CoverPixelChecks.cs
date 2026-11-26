@@ -9,6 +9,44 @@ using Translumo.Local;
 
 internal static partial class Program
 {
+    private static void CheckPaperColumns()
+    {
+        const int width = 180, height = 260;
+        var text = new Rectangle(70, 40, 24, 180);
+        foreach (string scenario in new[] { "faint-fringe", "detached-ruby", "overlapping-ruby", "contaminated-edge" })
+        {
+            var pixels = Enumerable.Repeat((byte)255, width * height * 4).ToArray();
+            void Paint(Rectangle bounds, byte value)
+            {
+                for (int y = bounds.Top; y < bounds.Bottom; y++) for (int x = bounds.Left; x < bounds.Right; x++)
+                    for (int c = 0; c < 3; c++) pixels[(y * width + x) * 4 + c] = value;
+            }
+            for (int y = 44; y < 210; y += 24)
+            {
+                Paint(new Rectangle(69, y - 3, 24, 19), 249);
+                Paint(new Rectangle(75, y, 12, 12), 20);
+                if (scenario != "faint-fringe")
+                    Paint(new Rectangle(scenario == "overlapping-ruby" ? 93 : scenario == "contaminated-edge" ? 95 : 98, y, 9, 12), 30);
+            }
+            var plan = SourceCover.TryCreate(pixels, width, height, width * 4, text, Rectangle.Inflate(text, 4, 4));
+            Require(plan is { Classification: SourceCoverClass.Plain }, scenario + ": uniform paper must qualify.");
+            var output = plan!.Apply(pixels, width, height, width * 4);
+            for (int y = 38; y < 222; y++) for (int x = 68; x < (scenario == "faint-fringe" ? 96 : 109); x++)
+                Require(output[(y * width + x) * 4] == 255 && output[(y * width + x) * 4 + 3] == 255,
+                    scenario + $": opaque paper must replace faint lettering/ruby without a smear at {x},{y}.");
+            Require(output.AsSpan(0, width * 20 * 4).SequenceEqual(pixels.AsSpan(0, width * 20 * 4)),
+                "Painting remains local to the lettering.");
+            Console.WriteLine("PASS paper-column pixels: " + scenario);
+            for (int y = 0; y < height; y++) Paint(new Rectangle(80, y, 1, 1), 0);
+            Require(SourceCover.TryCreate(pixels, width, height, width * 4, text, Rectangle.Inflate(text, 4, 4)) is null,
+                "A stroke crossing the column and context must still reject paper qualification.");
+            for (int y = 0; y < height; y++) for (int x = 0; x < width; x++)
+                Paint(new Rectangle(x, y, 1, 1), (byte)((x + y) % 2 == 0 ? 255 : 220));
+            Require(SourceCover.TryCreate(pixels, width, height, width * 4, text, Rectangle.Inflate(text, 4, 4)) is null,
+                "Original screentone pixels must not qualify as uniform paper.");
+        }
+    }
+
     private static void CheckResidueRepair()
     {
         foreach (var ground in new[] { System.Drawing.Color.White, System.Drawing.Color.FromArgb(239, 205, 91) })

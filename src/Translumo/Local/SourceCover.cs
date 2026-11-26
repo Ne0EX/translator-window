@@ -1238,8 +1238,6 @@ public static class SourceCover
             || Math.Max(paper.B, Math.Max(paper.G, paper.R)) - Math.Min(paper.B, Math.Min(paper.G, paper.R)) > 16) return null;
         int Distance(int x, int y) => Math.Max(Math.Abs(Channel(x, y, 0) - paper.B),
             Math.Max(Math.Abs(Channel(x, y, 1) - paper.G), Math.Abs(Channel(x, y, 2) - paper.R)));
-        if (ring.Count(p => Math.Max(Math.Abs(p.B - paper.B), Math.Max(Math.Abs(p.G - paper.G), Math.Abs(p.R - paper.R))) < 24)
-            < ring.Count * 0.85) return null;
         // Clean paper beside free lettering is its caption space, like a balloon interior; it is repainted in the same color.
         var ringArea = area;
         area = Rectangle.Intersect(Rectangle.Inflate(text, Math.Max(margin, text.Width / 2), margin), new Rectangle(0, 0, width, height));
@@ -1252,10 +1250,11 @@ public static class SourceCover
             token.ThrowIfCancellationRequested();
             for (int x = area.Left; x < area.Right; x++) ink[(y - area.Top) * area.Width + x - area.Left] = Distance(x, y) >= 40;
         }
-        var mask = new bool[length];
         var seen = new bool[length];
         var queue = new int[length];
-        int small = Math.Max(6, Math.Min(text.Width, text.Height) / 3), inkInText = 0, rubyComponents = 0;
+        int small = Math.Max(6, Math.Min(text.Width, text.Height) / 2), inkInText = 0, rubyComponents = 0;
+        var footprints = new List<Rectangle> { text };
+        var combined = text;
         for (int start = 0; start < length; start++)
         {
             if (!ink[start] || seen[start]) continue;
@@ -1279,35 +1278,52 @@ public static class SourceCover
                         seen[next] = true; queue[tail++] = next;
                     }
             }
+            var component = new Rectangle(area.Left + minX, area.Top + minY, maxX - minX + 1, maxY - minY + 1);
+            // Ruby belongs to the column even when its inner edge overlaps the OCR box.
+            bool ruby = !edge && component.Width <= small && component.Height <= small
+                && (text.Height > text.Width
+                    ? component.Top >= text.Top && component.Bottom <= text.Bottom
+                        && component.Left >= text.Right - small / 2 && component.Right <= text.Right + margin
+                    : component.Left >= text.Left && component.Right <= text.Right
+                        && component.Bottom <= text.Top + small / 2 && component.Top >= text.Top - margin);
             // Ink from the lettering that runs out of the context is artwork crossing the text: keep the source.
             if (touchesText && edge) return null;
             // Glyphs barely overhang their detected box; a stroke reaching well past it is art drawn through the text.
             int overhang = Math.Max(6, Math.Min(text.Width, text.Height) / 12);
-            if (touchesText && !Rectangle.Inflate(text, overhang, overhang).Contains(
-                    new Rectangle(area.Left + minX, area.Top + minY, maxX - minX + 1, maxY - minY + 1))) return null;
-            bool ruby = !edge && Math.Max(maxX - minX, maxY - minY) + 1 <= small
-                && ringArea.Contains(new Rectangle(area.Left + minX, area.Top + minY, maxX - minX + 1, maxY - minY + 1));
+            if (touchesText && !ruby && !Rectangle.Inflate(text, overhang, overhang).Contains(component)) return null;
             if (!touchesText && !ruby) continue;
             if (!touchesText) rubyComponents++;
-            for (int i = 0; i < tail; i++) mask[queue[i]] = true;
+            footprints.Add(component);
+            combined = Rectangle.Union(combined, component);
             if (touchesText) inkInText += tail;
         }
         if (inkInText < 16 || inkInText > text.Width * text.Height * .55) return null;
         // Furigana is a few marks beside the columns; a dense field of small marks is screentone, not paper.
         long ringPixels = (long)ringArea.Width * ringArea.Height - (long)text.Width * text.Height;
         if (rubyComponents > Math.Max(8, ringPixels / 400)) return null;
-        var lettering = (bool[])mask.Clone();
-        for (int y = 0; y < area.Height; y++)
-            for (int x = 0; x < area.Width; x++)
-            {
-                if (!mask[y * area.Width + x]) continue;
-                for (int dy = -2; dy <= 2; dy++)
-                    for (int dx = -2; dx <= 2; dx++)
-                    {
-                        int nx = x + dx, ny = y + dy;
-                        if (nx >= 0 && ny >= 0 && nx < area.Width && ny < area.Height) lettering[ny * area.Width + nx] = true;
-                    }
-            }
+        // Validate original paper beyond all owned ink, never the ruby-contaminated OCR edges.
+        var sample = Rectangle.Intersect(Rectangle.Inflate(combined, margin, margin), new Rectangle(0, 0, width, height));
+        if (!IsWithinBudget(sample)) return null;
+        var fringe = Rectangle.Inflate(combined, 3, 3);
+        ring.Clear();
+        for (int y = sample.Top; y < sample.Bottom; y++)
+        {
+            token.ThrowIfCancellationRequested();
+            for (int x = sample.Left; x < sample.Right; x++)
+                if (!fringe.Contains(x, y)) ring.Add(((byte)Channel(x, y, 0), (byte)Channel(x, y, 1), (byte)Channel(x, y, 2)));
+        }
+        if (ring.Count < 64) return null;
+        paper = new Pixel(Median(p => p.B), Median(p => p.G), Median(p => p.R));
+        if (ring.Count(p => Math.Max(Math.Abs(p.B - paper.B), Math.Max(Math.Abs(p.G - paper.G), Math.Abs(p.R - paper.R))) <= 8)
+            < ring.Count * .90) return null;
+        var lettering = new bool[length];
+        // Confirmed lettering bounds include pale counters and fringes that have no dark seed.
+        foreach (var footprint in footprints)
+        {
+            var paint = Rectangle.Intersect(Rectangle.Inflate(footprint, 2, 2), area);
+            for (int y = paint.Top; y < paint.Bottom; y++)
+                for (int x = paint.Left; x < paint.Right; x++) lettering[(y - area.Top) * area.Width + x - area.Left] = true;
+        }
         var expanded = (bool[])lettering.Clone();
         for (int y = area.Top; y < area.Bottom; y++)
             for (int x = area.Left; x < area.Right; x++)
