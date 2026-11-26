@@ -326,6 +326,25 @@ internal static class SourceStyleMeasurements
         return measured;
     }
 
+    internal static SourceStyleEvidence? MeasureDisplayTraits(byte[] source, byte[] clean, int width, int height,
+        System.Drawing.Rectangle bounds, bool vertical, CancellationToken token, bool[] excluded,
+        int characterCount, Paint? knownFill, double? referenceCellPixels, bool measureOutlineAbsence, bool recoverFragmentedCells)
+    {
+        var paint = MeasureLineTraits(source, clean, width, height, bounds, vertical, out _, token, excluded,
+            characterCount, knownFill: knownFill, referenceCellPixels: referenceCellPixels,
+            measureOutlineAbsence: measureOutlineAbsence, recoverFragmentedCells: recoverFragmentedCells);
+        // Paint ownership cannot establish weight across merged columns or unresolved sampled strokes.
+        var weight = MeasureBodyTraits(source, clean, width, height, bounds, vertical, token, excluded);
+        return (paint ?? SourceStyleEvidence.Unknown) with {
+            StrokeEm = weight?.StrokeEm, NormalizedStroke = null, LineRidgeRatios = new double?[] { null },
+            WeightClass = weight?.StrokeEm is { } stroke ? ThaiFonts.ClassifyWeight(stroke) : null,
+            WeightSource = weight?.StrokeEm is not null ? "patch-columns" : null,
+            Contrast = weight?.Contrast,
+            UnknownReasons = (paint?.UnknownReasons ?? Array.Empty<string>())
+                .Where(reason => !reason.StartsWith("weight:", StringComparison.Ordinal))
+                .Concat(weight is null ? new[] { "weight:columns-unresolved" } : Array.Empty<string>()).ToArray() };
+    }
+
     internal static SourceStyleEvidence? MeasureBodyTraits(byte[] source, byte[] clean, int width, int height,
         System.Drawing.Rectangle bounds, bool vertical, CancellationToken token, bool[] excluded)
     {
@@ -368,14 +387,15 @@ internal static class SourceStyleMeasurements
             // Body has no display-role cue: unresolved opaque cores must not promote ordinary small dialogue.
             var core = MeasureLineTraitsCore(source, clean, width, height, line, vertical, out _, token, excluded,
                 count, null, null, cell, false, true, false, false);
-            if (core is null || core.UnknownReasons?.Any(reason => reason == "weight:resolution"
+            if (core is null || core.UnknownReasons?.Any(reason => reason is "weight:resolution" or "weight:unstable"
                 || reason.StartsWith("patch-line:", StringComparison.Ordinal)) == true) return null;
             var traits = MeasureLineTraitsCore(source, clean, width, height, line, vertical, out _, token, excluded,
                 count, null, null, cell, true, true, true, false);
             if (traits?.StrokeEm is null) return null;
             measured.Add(traits);
         }
-        if (measured.Count == 0 || measured.Any(item => ThaiFonts.ClassifyWeight(item.StrokeEm!.Value) != ThaiFonts.ClassifyWeight(measured[0].StrokeEm!.Value))) return null;
+        if (measured.Count == 0 || measured.Any(item => ThaiFonts.ClassifyWeight(item.StrokeEm!.Value) != ThaiFonts.ClassifyWeight(measured[0].StrokeEm!.Value))
+            || (measured.Max(item => item.StrokeEm!.Value) - measured.Min(item => item.StrokeEm!.Value)) / measured.Max(item => item.StrokeEm!.Value) > .2) return null;
         return new SourceStyleEvidence(StrokeEm: Median(measured.Select(item => item.StrokeEm!.Value)),
             Contrast: measured.All(item => item.Contrast is not null) ? Median(measured.Select(item => item.Contrast!.Value)) : null,
             Foreground: measured.All(item => item.Foreground is { } color && DeltaE(color, measured[0].Foreground!.Value) <= 10) ? measured[0].Foreground : null,
@@ -870,7 +890,7 @@ internal static class SourceStyleMeasurements
                 lines[^1].Add(glyph);
             }
             var lineHeights = lines.Select(line => line.Select(g => Bounds(g.Pixels.Where(i => fill[i]), width))
-                .Where(bounds => !bounds.IsEmpty).Select(bounds => bounds.Height).ToArray()).ToArray();
+                .Where(bounds => !bounds.IsEmpty).Select(bounds => vertical ? bounds.Width : bounds.Height).ToArray()).ToArray();
             if (lines.Count < 2 || lines.Where((line, i) => line.Count < 3
                 || line.Max(Across) - line.Min(Across) > letterHeight * 1.5
                 || lineHeights[i].Length == 0 || Median(lineHeights[i]) < letterHeight * .7).Any())

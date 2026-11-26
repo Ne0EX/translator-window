@@ -1100,8 +1100,8 @@ public sealed class SubtitleOverlay : Window
                             if (preparation.LineStyles.TryGetValue(key, out var cached)) return cached;
                             preparation.LineAnalysisCount++;
                             var measured = !display ? SourceStyleMeasurements.MeasureBodyTraits(original, clean, sampledWidth, sampledHeight,
-                                box, vertical, token, excluded) : SourceStyleMeasurements.MeasureLineTraits(original, clean, sampledWidth, sampledHeight,
-                                box, vertical, out _, token, excluded, count, knownFill: knownFill, referenceCellPixels: referenceCellPixels,
+                                box, vertical, token, excluded) : SourceStyleMeasurements.MeasureDisplayTraits(original, clean, sampledWidth, sampledHeight,
+                                box, vertical, token, excluded, count, knownFill: knownFill, referenceCellPixels: referenceCellPixels,
                                 measureOutlineAbsence: measureOutline, recoverFragmentedCells: recoverFragmentedCells);
                             if (preparation.LineStyles.Count >= SourceStyleCache.MaxEntries) preparation.LineStyles.Clear();
                             preparation.LineStyles[key] = measured;
@@ -1168,9 +1168,9 @@ public sealed class SubtitleOverlay : Window
                             ? strokes.Order().ElementAt(strokes.Count / 2) : null;
                         if (!display && (strokeEm is null || ThaiFonts.ClassifyWeight(strokeEm.Value) is not (WeightClass.Bold or WeightClass.Black))) continue;
                         patched[i] = (patched[i] ?? SourceStyleEvidence.Unknown) with { LineRidgeRatios = lineRidges.ToArray(),
-                            StrokeEm = strokeEm ?? page[i]?.StrokeEm,
-                            WeightClass = strokeEm is not null ? !display || recoveredWeight ? ThaiFonts.ClassifyWeight(strokeEm.Value) : null : page[i]?.WeightClass,
-                            WeightSource = strokeEm is not null ? display ? "patch-ink" : "patch-body" : lineRidges.Any(value => value is not null) ? "patch-line-ridge" : page[i]?.WeightSource,
+                            StrokeEm = display ? strokeEm : strokeEm ?? page[i]?.StrokeEm,
+                            WeightClass = strokeEm is not null ? !display || recoveredWeight ? ThaiFonts.ClassifyWeight(strokeEm.Value) : null : display ? null : page[i]?.WeightClass,
+                            WeightSource = strokeEm is not null ? display ? "patch-columns" : "patch-body" : display ? null : page[i]?.WeightSource,
                             Contrast = contrasts.Count == lines.Length ? contrasts.Order().ElementAt(contrasts.Count / 2) : page[i]?.Contrast,
                             SampleStride = stride };
                         bool ownedFill = fills.Count == lines.Length

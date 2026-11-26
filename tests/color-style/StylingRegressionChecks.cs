@@ -38,8 +38,8 @@ internal static partial class Program
         var plain = title with { Foreground = Colors.White, Fill = new Paint(new[] { Colors.White }, 0), Outlines = Array.Empty<Stroke>() };
         Require(CaptionStyles.FromSource(selected, plain).Effect == CaptionEffect.None,
             "Measured absent outline must stay absent before the existing background contrast check.");
-        Require(CaptionStyles.FromSource(selected, plain with { Outlines = null }).Effect == CaptionEffect.None,
-            "Qualified fill without source outline evidence starts unoutlined; the actual background decides its guard.");
+        Require(CaptionStyles.FromSource(selected, plain with { Outlines = null }).Effect == selected.Effect,
+            "Unknown outline evidence retains the automatic readability edge.");
         var unoutlined = CaptionStyles.FromSource(selected, plain);
         Require(CaptionStyles.OnCover(unoutlined, Colors.Black).Effect == CaptionEffect.None
             && CaptionStyles.OnCover(unoutlined, Colors.White).Effect == CaptionEffect.Outline,
@@ -183,6 +183,31 @@ internal static partial class Program
                 w, h, new System.Drawing.Rectangle(4, 4, w - 8, h - 8), vertical, default, new bool[w * h]);
             Require(traits?.StrokeEm is { } multi && ThaiFonts.ClassifyWeight(multi) is WeightClass.Bold or WeightClass.Black,
                 "Two text lines must not be merged into one oversized character pitch.");
+            for (int stride = 1; stride <= 2; stride++)
+            foreach (bool ruby in new[] { false, true })
+            foreach (bool texture in new[] { false, true })
+            {
+                int sw = w / stride, sh = h / stride;
+                var sampled = Enumerable.Repeat((byte)255, sw * sh * 4).ToArray();
+                for (int y = 0; y < sh; y++) for (int x = 0; x < sw; x++)
+                {
+                    int sx = x * stride, sy = y * stride;
+                    int across = vertical ? sx : sy, along = vertical ? sy : sx;
+                    bool small = ruby && across >= 42 && across < 46 && along % 12 < 5;
+                    bool dot = texture && sx % 6 == 0 && sy % 6 == 0;
+                    byte ink = columns[(sy * w + sx) * 4];
+                    SetMeasuredPixel(sampled, y * sw + x, small || dot ? Colors.Black : Color.FromRgb(ink, ink, ink));
+                }
+                var display = SourceStyleMeasurements.MeasureDisplayTraits(sampled,
+                    Enumerable.Repeat((byte)255, sampled.Length).ToArray(), sw, sh,
+                    new System.Drawing.Rectangle(2, 2, sw - 4, sh - 4), vertical, default,
+                    new bool[sw * sh], 8, null, null, true, false);
+                Require(display?.StrokeEm is not { } displayStroke || ThaiFonts.ClassifyWeight(displayStroke) is WeightClass.Bold or WeightClass.Black,
+                    $"Columns/ruby/screentone must not fabricate light weight (vertical={vertical}, stride={stride}, ruby={ruby}, texture={texture}): {display?.StrokeEm}.");
+                if (stride == 1 && !texture)
+                    Require(display?.StrokeEm is { } resolved && Math.Abs(resolved - traits!.StrokeEm!.Value) < .001,
+                        "Separated ruby must preserve the agreeing main-column weight.");
+            }
         }
         var selected = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto), new[] { "Leelawadee UI" }) with { AutoStyling = true };
         var body = measured! with { Role = LetteringRole.Body, WeightSource = "patch-body", WeightClass = WeightClass.Bold };
@@ -210,6 +235,10 @@ internal static partial class Program
                 w, h, new System.Drawing.Rectangle(2, 2, w - 4, h - 4), false, default, new bool[w * h]);
             Require(traits?.StrokeEm is not { } em || ThaiFonts.ClassifyWeight(em) is not (WeightClass.Bold or WeightClass.Black),
                 $"Regular {family}/{size} must not acquire heavy emphasis from antialias recovery: {traits?.StrokeEm}.");
+            var display = SourceStyleMeasurements.MeasureDisplayTraits(pixels, Enumerable.Repeat((byte)255, pixels.Length).ToArray(),
+                w, h, new System.Drawing.Rectangle(2, 2, w - 4, h - 4), false, default, new bool[w * h], 6, null, null, true, false);
+            Require(display?.StrokeEm is not { } displayEm || ThaiFonts.ClassifyWeight(displayEm) is not (WeightClass.Bold or WeightClass.Black),
+                $"Light/Mincho display lettering must keep its measured weight or abstain: {family}/{size}.");
         }
     }
 }

@@ -21,7 +21,7 @@ internal static partial class Program
                 new Stroke(Colors.White, .04), new Stroke(Colors.Blue, .04), null, null, Terminal.Rounded) };
 
         (OutlinedTextBlock Text, byte[] Pixels) Render(bool constrained, bool rich, DisplayFit? tag,
-            bool explicitClip = false, bool clipToBounds = false)
+            bool explicitClip = false, bool clipToBounds = false, bool textured = false)
         {
             var text = new OutlinedTextBlock {
                 Text = value, FontFamily = ThaiFonts.Family("Kanit"), FontWeight = FontWeights.Bold,
@@ -34,6 +34,12 @@ internal static partial class Program
             if (rich) text.WithPaint(style); else text.SetStroke(Brushes.Blue, 6);
             if (explicitClip) text.Clip = new RectangleGeometry(new Rect(0, 0, 400, 160));
             var canvas = new Canvas { Width = width, Height = height, Background = Brushes.Gray };
+            if (textured)
+                for (int x = 0; x < width; x += 8)
+                {
+                    var stripe = new Border { Width = 2, Height = height, Background = Brushes.DarkGray };
+                    Canvas.SetLeft(stripe, x); canvas.Children.Add(stripe);
+                }
             FrameworkElement child = constrained ? new Border { Width = 600, Height = 160, Child = text } : text;
             Canvas.SetLeft(child, 20); Canvas.SetTop(child, 20); canvas.Children.Add(child);
             canvas.Measure(new Size(width, height)); canvas.Arrange(new Rect(0, 0, width, height)); canvas.UpdateLayout();
@@ -66,6 +72,34 @@ internal static partial class Program
             Require(VisualTreeHelper.GetClip(bounded.Text) is not null && !bounded.Pixels.SequenceEqual(reference.Pixels),
                 "An explicit ClipToBounds request still clips a successful display fit.");
         }
+        var originalStyle = style;
+        var automatic = style with { AutoStyling = true, Effect = CaptionEffect.Outline, Paint = null,
+            Choices = new CaptionStyleOptions(CaptionRole.Auto) };
+        var source = new SourceStyleEvidence(Role: LetteringRole.Title, Foreground: Colors.Red,
+            Fill: new Paint(new[] { Colors.Red }, 0));
+        foreach (bool textured in new[] { false, true })
+        {
+            style = CaptionStyles.FromSource(automatic, source);
+            Require(style.Paint?.Inner is not null, "Unknown outline evidence retains a rendered readability edge.");
+            var unknown = Render(true, true, fit, textured: textured);
+            Require(unknown.Pixels.SequenceEqual(Render(false, true, fit, textured: textured).Pixels),
+                "The automatic display edge and Thai marks survive the constrained layout on paper and texture.");
+            style = CaptionStyles.FromSource(automatic, source with { Outlines = Array.Empty<Stroke>() });
+            Require(style.Paint?.Inner is null, "Proven absent outline remains absent.");
+            var absent = Render(true, true, fit, textured: textured);
+            Require(!unknown.Pixels.SequenceEqual(absent.Pixels), "Unknown and absent outlines must differ in actual display pixels.");
+            style = CaptionStyles.FromSource(automatic with {
+                Choices = new CaptionStyleOptions(CaptionRole.Auto, Effect: CaptionEffect.None), Effect = CaptionEffect.None }, source);
+            Require(style.Paint?.Inner is null && WhitePixels(Render(true, true, fit, textured: textured).Pixels) == 0,
+                "An explicit no-outline choice overrides unknown source evidence.");
+            style = CaptionStyles.FromSource(automatic with {
+                Choices = new CaptionStyleOptions(CaptionRole.Auto, Effect: CaptionEffect.Outline) }, source with { Outlines = Array.Empty<Stroke>() });
+            Require(style.Paint?.Inner is not null && WhitePixels(Render(true, true, fit, textured: textured).Pixels) > 0,
+                "An explicit outline overrides measured absence.");
+        }
+        static int WhitePixels(byte[] pixels) => Enumerable.Range(0, pixels.Length / 4)
+            .Count(i => pixels[i * 4] > 245 && pixels[i * 4 + 1] > 245 && pixels[i * 4 + 2] > 245);
+        style = originalStyle;
         var profiles = Enumerable.Repeat(style with { DisplayFit = fit with { PixelsPerDip = 1.5 } }, 256).ToArray();
         var held = new PreparedCaptionStyles(Array.Empty<SourceStyleEvidence?>(), profiles,
             Array.Empty<string>(), Array.Empty<CaptionHierarchy>(), Array.Empty<string>());
