@@ -262,6 +262,17 @@ public sealed record TextRegion(string Text, Rectangle Bounds,
     internal static SourceTextDisposition ClassifySourceText(string text, string language)
     {
         if (!IsJapanese(language) || string.IsNullOrWhiteSpace(text)) return SourceTextDisposition.None;
+        bool pauseMarksOnly = true;
+        foreach (var rune in text.EnumerateRunes())
+        {
+            if (Rune.IsWhiteSpace(rune)) continue;
+            // Explicit pause marks plus fullwidth, halfwidth, small and vertical presentation equivalents.
+            if (rune.Value is '.' or '…' or '・' or '･' or '·' or '。' or '．' or '﹒' or '｡' or '︒' or '︙') continue;
+            pauseMarksOnly = false;
+            break;
+        }
+        // Reuse the ASCII "..." kept-source path: preserve marks verbatim, with no caption or erase.
+        if (pauseMarksOnly) return SourceTextDisposition.LatinKept;
         int japanese = 0, characters = 0;
         bool latin = false;
         foreach (var rune in text.EnumerateRunes())

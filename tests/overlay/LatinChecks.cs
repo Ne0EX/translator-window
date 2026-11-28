@@ -86,6 +86,29 @@ internal static partial class Program
         TextRegion Region(string text, Rectangle? bounds = null) => new(text, bounds ?? new(10, 10, 100, 30),
             TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.IndependentDetection,
             MembershipConfidence: PassageMembershipConfidence.Confirmed);
+        var pauseMarks = new[] { ".", "...", "…", "・", "･", "·", "。", "．", "﹒", "｡", "︒", "︙",
+            "\t . … ・ ･ · 。\r\n\u3000" };
+        foreach (string text in pauseMarks)
+        {
+            var source = Region(text);
+            var marks = TextRegion.ClassifySourceText(new[] { source }, "ja-comic");
+            Require(marks[0].KeepOriginal && !TextRegion.TranslationReady(marks)[0]
+                && CanonicalPassages.Bind(marks).IsEmpty, $"Pause marks stay visible without a translation: {text}.");
+            Require(marks[0].Text == source.Text && marks[0].Bounds == source.Bounds
+                && marks[0].ContentRevision == source.ContentRevision
+                && ReferenceEquals(marks, TextRegion.ClassifySourceText(marks, "ja-comic")),
+                "Keeping marks must preserve their exact source, bounds and identity without normalization.");
+            Require(TextRegion.ClassifySourceText(text, "en-comic") == SourceTextDisposition.None,
+                "Pause-mark classification retains the Japanese source-language scope.");
+        }
+        foreach (string text in new[] { "ん", "え", "っ", "が", "あ…", "ホッ", "失敬…", "失敬...",
+                     "・が", "が。", "a・", "1。", "１・", "\U00020000・", "\u3099", "\u309a", "ﾞ", "ﾟ", "ー", "々" })
+        {
+            var lexical = TextRegion.ClassifySourceText(new[] { Region(text, new(10, 10, 2, 2)) }, "ja-comic");
+            Require(!lexical[0].KeepOriginal && TextRegion.TranslationReady(lexical)[0]
+                && CanonicalPassages.Bind(lexical).Single().Source.SourceText == text,
+                $"Lexical text, digits and unsupported marks cannot use the pause-only rule, regardless of size: {text}.");
+        }
         var original = new[] { Region("Next"), Region("Bobが来た"), Region("行く") };
         var times = TextRegion.ClassifySourceText(new[] { Region("12:30〜15:00に"), Region("AM 12:30〜15:00に"),
             Region("12:30〜15:00") }, "ja");
@@ -124,6 +147,14 @@ internal static partial class Program
         Require(pair[1] is { PassageId: null, PassageCount: 1, PassageOrder: 0 }
             && CanonicalPassages.Bind(pair).Single().Source.SourceText == "行く",
             "One remaining Japanese block becomes an independent translatable passage.");
+        var marksAndReply = TextRegion.ClassifySourceText(new[] {
+            grouped[0] with { Text = "・", PassageCount = 2 },
+            grouped[1] with { Text = "が", PassageCount = 2 }
+        }, "ja-comic");
+        Require(marksAndReply[0] is { KeepOriginal: true, PassageId: null }
+            && TextRegion.TranslationReady(marksAndReply).SequenceEqual(new[] { false, true })
+            && CanonicalPassages.Bind(marksAndReply).Single().Source.SourceText == "が",
+            "A kept marks lobe must not suppress or duplicate its joined one-kana reply.");
         foreach (var incomplete in new[] { grouped.Take(2).ToArray(),
                      new[] { grouped[0], grouped[1], grouped[2] with { Text = "", TextCompleteness = SourceCompleteness.Unknown } } })
         {
@@ -147,17 +178,20 @@ internal static partial class Program
             Cover = RegionCover.Single(new CoverPart(new(0, 0, 40, 120), new(-5, -5, 80, 130),
                 new PatchState.Missing(PatchFailure.Disabled)))
         };
-        var observed = TextRegion.ClassifySourceText(new[] { japanese, latin }, "ja");
         var overlay = new SubtitleOverlay();
         try
         {
+            foreach (string keptText in pauseMarks.Prepend("Next"))
             foreach (var role in new[] { CaptionRole.Auto, CaptionRole.Dialogue })
             {
+                var observed = TextRegion.ClassifySourceText(new[] { japanese, latin with { Text = keptText } }, "ja");
                 overlay.Render(new(0, 0, width, height), observed, new[] { "ดี", "must not appear" },
                     SubtitleStyle.Overwrite, 6, frame, japaneseToThai: true,
                     captionStyle: CaptionStyles.ResolveInstalled(new CaptionStyleOptions(role)));
                 var borders = ((Canvas)overlay.Content).Children.OfType<Border>().ToArray();
-                Require(borders.All(border => !Equals(border.Tag, 1)), "Kept Latin has neither a caption nor a cover in Auto or explicit body style.");
+                Require(borders.All(border => !Equals(border.Tag, 1))
+                    && overlay.Outcomes[1] is { Cover: "visible-source", CoverKind: "none", Placement: "latin-kept" },
+                    $"Kept source has neither a caption nor an erase in Auto or explicit body style: {keptText}.");
                 var desktop = Forms.SystemInformation.VirtualScreen;
                 var scale = PresentationSource.FromVisual(overlay)!.CompositionTarget!.TransformFromDevice;
                 foreach (var border in borders)
