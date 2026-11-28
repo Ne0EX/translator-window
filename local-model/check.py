@@ -14,7 +14,7 @@ from unittest import mock
 import urllib.parse
 
 import native_server
-from native_server import NativeServer, NativeServerError
+from native_server import NativeServer, NativeServerError, OutputLimitError
 from worker import THAI_MANGA_GRAMMAR, Translator, serve, normalize_emphasis
 
 
@@ -169,9 +169,23 @@ def check_native_client():
                 try:
                     server._complete('k', 'p', 64)
                     raise AssertionError('A repeated output cap must fail.')
-                except ValueError:
+                except OutputLimitError:
                     pass
             assert penalties == [1.05, 1.3, 1.05, 1.3], penalties
+            for strict in (False, True):
+                with mock.patch.object(server, '_complete', side_effect=OutputLimitError('output limit')), \
+                        mock.patch.object(server, 'close'):
+                    try:
+                        list(server.complete_many([('k', 'p', 64)], strict_completion=strict))
+                        raise AssertionError('Output limit must retain its type through native jobs.')
+                    except OutputLimitError:
+                        pass
+            with mock.patch.object(server, '_request', return_value={'choices': [{'finish_reason': None}]}):
+                try:
+                    server._complete('k', 'p', 64)
+                    raise AssertionError('Malformed completion must remain fatal.')
+                except ValueError as error:
+                    assert not isinstance(error, OutputLimitError)
             finishes = iter(['length', 'stop'])
             def timed_complete(path, body=None, **_):
                 return {'choices': [{'finish_reason': next(finishes), 'message': {'content': 'complete'}}],
@@ -368,6 +382,16 @@ def check_translator_protocol():
     closing = ClosingTranslator()
     serve(closing, io.StringIO(''), io.StringIO())
     assert closing.closed, 'EOF must close the translation engine.'
+    class LimitedTranslator(ClosingTranslator):
+        def translate(self, request, progress):
+            if request.get('limit'):
+                raise OutputLimitError('output limit')
+            return ['complete']
+    replies = io.StringIO()
+    serve(LimitedTranslator(), io.StringIO('{}\n{"limit":true}\n{}\n'), replies)
+    values = [json.loads(line) for line in replies.getvalue().splitlines()]
+    assert values[0]['translations'] == values[2]['translations'] == ['complete']
+    assert values[1] == {'error': 'output limit', 'errorCode': 'output_limit'}
 
     class ServingTranslator(ClosingTranslator):
         parallelism = 4

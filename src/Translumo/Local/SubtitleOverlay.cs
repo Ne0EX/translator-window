@@ -63,7 +63,10 @@ internal enum EraserVerdict { None, Textured, Flat }
 
 internal static class CoverPolicy
 {
-    /// <summary>Only a terminal missing patch falls back to the white square; an eraser that rebuilt flat ground (a dark or
+    internal static bool PlacementGround(bool letteringComplete, ResolvedCover? cover, bool applied, bool containsSource)
+        => applied && (letteringComplete || containsSource && cover is ResolvedCover.Inpainted { Complete: true });
+
+    /// <summary>A missing patch or rejected no-patch classification falls back to the white square; an eraser that rebuilt flat ground (a dark or
     /// grey panel the worker's bright-paper test calls art) is a clean cover and wins over it.</summary>
     internal static ResolvedCover Decide(PatchState patch, bool artFound, EraserVerdict eraser, bool paperMaskAllowed,
         (Drawing.Rectangle Bounds, bool Complete) fallback)
@@ -81,6 +84,8 @@ internal static class CoverPolicy
             return new ResolvedCover.FallbackSquare(fallback.Bounds, reason, fallback.Complete);
         if (eraser != EraserVerdict.None) return new ResolvedCover.Erased("eraser");
         if (paperMaskAllowed) return new ResolvedCover.Erased("paper-mask");
+        if (patch is PatchState.NotNeeded)
+            return new ResolvedCover.FallbackSquare(fallback.Bounds, PatchFailure.Rejected, fallback.Complete);
         return new ResolvedCover.None(patch is PatchState.Pending ? "pending" : "no-cover");
     }
 
@@ -150,6 +155,7 @@ internal static class CoverPolicy
     // A region reports its worst part, including art clipped into a detected core.
     internal static int Severity(ResolvedCover cover) => cover switch
     {
+        ResolvedCover.None => 6,
         ResolvedCover.FallbackSquare { Complete: false } => 5, ResolvedCover.FallbackSquare => 4,
         ResolvedCover.Inpainted { Complete: false } => 3,
         ResolvedCover.Inpainted => 2, ResolvedCover.Erased => 1, _ => 0
@@ -837,6 +843,13 @@ public sealed class SubtitleOverlay : Window
             token.ThrowIfCancellationRequested();
             var region = regions[i];
             var source = region.Bounds; source.Offset(maskCapture.Location);
+            if (region.Cover.Parts.All(part => part.Patch is PatchState.NotNeeded)
+                && captionSources[i] == source && captionPassages[i] == (region.PassageId, region.PassageOrder,
+                    region.PassageCount, region.ContentRevision, region.Cover)
+                && sourceCoverCache.Any(pair => pair.Key.Source == source
+                    && pair.Value is { Resolved: ResolvedCover.Erased } cover
+                    && (cover.LetteringComplete || cover.Bounds.Contains(source))))
+            { unused.Add(i); continue; }
             if (captionSources[i] == source && captionPassages[i] == (region.PassageId, region.PassageOrder,
                     region.PassageCount, region.ContentRevision, region.Cover)
                 && Outcomes.Count == regions.Count && Outcomes[i] is { Placement: "source-preserved",
@@ -2641,6 +2654,14 @@ public sealed class SubtitleOverlay : Window
         // Readable source keeps its translation on the page: an opaque paper-colored caption over the whole source
         // lettering, at the source's scale, before any side-text fallback. Other text and captions stay untouched.
         int stickerTier = -1;
+        bool AppliedCover(int index) => visuals.Any(visual => visual.Border.Child is null && Equals(visual.Border.Tag, index));
+        bool CompleteAppliedCover(int index) => CoverPolicy.PlacementGround(sourceCovers[index]?.LetteringComplete == true,
+            sourceCovers[index]?.Resolved, AppliedCover(index), sourceCovers[index]?.PaintBounds.Contains(sources[index]) == true);
+        bool ResolvedAppliedCover(int index) => AppliedCover(index) && sourceCovers[index] is { } cover
+            && (cover.LetteringComplete || cover.Resolved is ResolvedCover.Inpainted { Complete: true }
+                or ResolvedCover.FallbackSquare { Complete: true }
+                || cover.Resolved is ResolvedCover.Erased && cover.Bounds.Contains(sources[index]));
+
         PlannedCaption? Sticker(int index, string value)
         {
             var source = sources[index];
@@ -2785,8 +2806,9 @@ public sealed class SubtitleOverlay : Window
                 PlacementTrace?.Invoke($"region={index} sticker selected tier={tier} floor={floor} grow={grow} size={chosenSize} bounds={chosenBounds} lines={text.Text.Replace('\n', '|')}");
                 stickerTier = tier;
                 return new(new Border { Tag = index,
-                    Background = tier == 0 && sourceCovers[index] is { Plan.Classification: SourceCoverClass.Plain }
-                        ? paper : Brushes.Transparent,
+                    Background = !ResolvedAppliedCover(index) ? Brushes.White
+                        : tier == 0 && sourceCovers[index] is { Plan.Classification: SourceCoverClass.Plain }
+                            ? paper : Brushes.Transparent,
                     Padding = new Thickness(4 * scaleX, 4 * scaleY, 4 * scaleX, 4 * scaleY), Child = text }, chosenBounds, chosenSize, text.Text);
             }
             return null;
@@ -2903,11 +2925,8 @@ public sealed class SubtitleOverlay : Window
             bool paintable = rule is not null && MostlyPaper(Drawing.Rectangle.Inflate(seedScreen, 6, 6), seedScreen, Colors.White);
             bool erased = sourceCovers[index] is { } placementCover && placementCover.Bounds.Contains(source)
                 && visuals.Any(visual => visual.Border.Child is null && Equals(visual.Border.Tag, index));
-            // A qualified cover erases the whole lettering even where its footprint sits inside the detected box. On a dimmed
-            // page the cover analysis (raw pixels) cannot qualify a balloon, so a complete inpaint stands in for it.
-            if (onPaper && !((sourceCovers[index] is { LetteringComplete: true }
-                    || dim > 1 && sourceCovers[index]?.Resolved is ResolvedCover.Inpainted { Complete: true })
-                && visuals.Any(visual => visual.Border.Child is null && Equals(visual.Border.Tag, index)))) return null;
+            // A complete applied reconstruction supplies placement ground independently of screen dimming.
+            if (onPaper && !CompleteAppliedCover(index)) return null;
             if (onPaper) erased = true;
             int rulePixels = rule?.Thickness ?? Math.Max(1, (int)Math.Round(1.5 / scaleX));
             // The Thai centres where the source lettering centred, as the reader asked: a column read from its top left the
@@ -4669,7 +4688,6 @@ public sealed class SubtitleOverlay : Window
                 continue;
             }
             cancellationToken.ThrowIfCancellationRequested();
-            visuals.AddRange(placed);
             var badges = new List<(Border Border, Drawing.Rectangle Bounds)>();
             foreach (int leader in readingOrder)
             foreach (int i in canonicalGroups?.GetValueOrDefault(leader) ?? new[] { leader })
@@ -4677,9 +4695,16 @@ public sealed class SubtitleOverlay : Window
                 cancellationToken.ThrowIfCancellationRequested();
                 var source = sources[i];
                 var badge = Badge(numbers[leader], i);
-                var badgeBounds = BadgeBounds(source);
+                var badgePosition = PlaceBadge(source, capture,
+                    visuals.Concat(badges).Where(item => item.Border.Uid == "association-badge").Select(item => item.Bounds).ToArray());
+                if (badgePosition is not { } badgeBounds) { fits = false; failedIndex = i; break; }
                 badges.Add((badge, badgeBounds));
-                if (i == leader && captionCache.TryGetValue(i, out var cached))
+            }
+            if (!fits) continue;
+            foreach (var (badge, badgeBounds) in badges)
+            {
+                int i = (int)badge.Tag;
+                if (readingOrder.Contains(i) && captionCache.TryGetValue(i, out var cached))
                 {
                     var marginCaption = placed.Single(item => Equals(item.Border.Tag, i));
                     captionCache[i] = cached with { Caption = marginCaption.Border, Bounds = marginCaption.Bounds,
@@ -4687,6 +4712,7 @@ public sealed class SubtitleOverlay : Window
                         DisplayText = ((TextBlock)marginCaption.Border.Child).Text };
                 }
             }
+            visuals.AddRange(placed);
             visuals.AddRange(badges);
             rollbackChildren ??= canvas.Children.Cast<UIElement>().ToArray();
             canvas.Children.Clear();
@@ -4729,6 +4755,15 @@ public sealed class SubtitleOverlay : Window
 
     private static Drawing.Rectangle BadgeBounds(Drawing.Rectangle source) => new(source.Left, source.Top,
         Math.Min(source.Width, 24), Math.Min(source.Height, 24));
+
+    internal static Drawing.Rectangle? PlaceBadge(Drawing.Rectangle source, Drawing.Rectangle capture,
+        Drawing.Rectangle[] reserved)
+    {
+        var anchor = BadgeBounds(source);
+        if (capture.Contains(anchor) && !reserved.Any(anchor.IntersectsWith)) return anchor;
+        return SubtitleLayout.Place(source, anchor.Size, capture, reserved, false, 1)
+            ?? SubtitleLayout.Place(source, anchor.Size, capture, reserved, true, 1);
+    }
 
     private static Border Badge(int number, int sourceIndex)
     {
@@ -5563,7 +5598,6 @@ public sealed class SubtitleOverlay : Window
                 if (exclusions is not null)
                 {
                     plan = plan.Excluding(exclusions, workBudget.SampleBackgroundRow, cancellationToken);
-                    if (plan is null) return null;
                 }
 
                 bool Conflicts(Drawing.Rectangle other, SourceCoverPlan? otherCover)

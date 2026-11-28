@@ -64,7 +64,8 @@ internal static partial class Program
         foreach (var (patch, art, eraser, paperMask, expected) in new (PatchState, bool, EraserVerdict, bool, ResolvedCover)[] {
                      (notNeeded, false, EraserVerdict.Textured, false, new ResolvedCover.Erased("eraser")),
                      (notNeeded, false, EraserVerdict.None, true, new ResolvedCover.Erased("paper-mask")),
-                     (notNeeded, false, EraserVerdict.None, false, new ResolvedCover.None("no-cover")),
+                     (notNeeded, false, EraserVerdict.None, false,
+                         new ResolvedCover.FallbackSquare(fallback.Bounds, PatchFailure.Rejected, true)),
                      (pending, false, EraserVerdict.Textured, false, new ResolvedCover.Erased("eraser")),
                      (pending, false, EraserVerdict.None, false, new ResolvedCover.None("pending")),
                      (delivered, true, EraserVerdict.Textured, false, new ResolvedCover.Inpainted()),
@@ -81,7 +82,7 @@ internal static partial class Program
             var decided = CoverPolicy.Decide(patch, art, eraser, paperMask, fallback);
             Require(decided == expected, $"Cover for {patch} art={art} eraser={eraser} paperMask={paperMask}: expected {expected}, got {decided}.");
         }
-        foreach (var patch in new PatchState[] { notNeeded, pending })
+        foreach (var patch in new PatchState[] { pending })
             foreach (var eraser in Enum.GetValues<EraserVerdict>())
                 foreach (bool paperMask in new[] { false, true })
                     Require(CoverPolicy.Decide(patch, false, eraser, paperMask, fallback) is not ResolvedCover.FallbackSquare,
@@ -706,6 +707,7 @@ internal static partial class Program
     {
         SetProcessDpiAwarenessContext(new nint(-4));
         ThaiFontChecks.Run();
+        CheckReconstructionAndBadges();
         if (args.Contains("--check-delivered-background")) { CheckDeliveredBackground(); return; }
         if (args.Contains("--check-paint-ownership")) { CheckPaintedTextOwnership(); return; }
         if (args.Contains("--check-source-bridged-rules")) { CheckSourceBridgedRules(); CheckHeadingPanel(); return; }

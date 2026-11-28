@@ -212,6 +212,7 @@ public sealed class LiveTranslationSession
         int processedVersion = -1;
         int resultMismatchRetries = 0;
         BitmapSource? retryLimitFrame = null;
+        bool outputLimitFrame = false;
         Rectangle[] retryLimitRegions = Array.Empty<Rectangle>();
         Rectangle[] retryLimitTextRegions = Array.Empty<Rectangle>();
         Task<TranslatedFrame?>? pending = null;
@@ -291,7 +292,7 @@ public sealed class LiveTranslationSession
             if (navigationEpisodeActive) return;
             navigationEpisodeActive = true;
             resultMismatchRetries = 0;
-            retryLimitFrame = null;
+            if (!outputLimitFrame) retryLimitFrame = null;
             _version++;
             changedAt = Environment.TickCount64;
             quietCapturedFrames = 0;
@@ -347,6 +348,7 @@ public sealed class LiveTranslationSession
                     {
                         try { await pending; }
                         catch (OperationCanceledException) when (!token.IsCancellationRequested) { }
+                        catch (LocalTranslator.OutputLimitException) when (!token.IsCancellationRequested) { }
                         finally { EndPending(); }
                     }
                 }
@@ -655,6 +657,23 @@ public sealed class LiveTranslationSession
                             TranslatedFrame? result = null;
                             try { result = await pending; }
                             catch (OperationCanceledException) when (!token.IsCancellationRequested) { }
+                            catch (LocalTranslator.OutputLimitException error) when (!token.IsCancellationRequested)
+                            {
+                                if (processedVersion == _version)
+                                {
+                                    // Block this source until it changes; never retain partial request publication.
+                                    retryLimitFrame = pendingFrame is null ? Snapshot(bitmap) : Snapshot(pendingFrame);
+                                    outputLimitFrame = true;
+                                    retryLimitRegions = new[] { new Rectangle(0, 0, retryLimitFrame.PixelWidth, retryLimitFrame.PixelHeight) };
+                                    retryLimitTextRegions = retryLimitRegions;
+                                    stableTranslation = motionTranslation = recognizedFrame = acceptedLayer = null;
+                                    stableRegions = null;
+                                    captionFrameHashes.Clear();
+                                    _overlay.Clear();
+                                    TraceFlicker("translation-output-limit");
+                                    _status(error.Message + " Watching for source changes.");
+                                }
+                            }
                             finally { EndPending(); }
                             bool resultMatches = result is not null && result.Version == _version
                                 && RegionsMatch(bitmap, result.RegionFingerprints);
@@ -824,6 +843,7 @@ public sealed class LiveTranslationSession
                             && Environment.TickCount64 - changedAt >= 160)
                         {
                             processedVersion = _version;
+                            outputLimitFrame = false;
                             pendingCancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
                             lastScanStarted = Environment.TickCount64;
                             lastScanHash = hash;
@@ -878,6 +898,7 @@ public sealed class LiveTranslationSession
                 {
                     try { await pending; }
                     catch (OperationCanceledException) when (token.IsCancellationRequested || pendingCancellation?.IsCancellationRequested == true) { }
+                    catch (LocalTranslator.OutputLimitException) { }
                 }
             }
             finally

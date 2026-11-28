@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 import sys
 
-from native_server import NativeServer, NativeServerError
+from native_server import NativeServer, NativeServerError, OutputLimitError
 import names
 import vocabulary
 
@@ -166,8 +166,10 @@ class Translator:
     def _legacy_result(response):
         try:
             choice = response['choices'][0]
+            if choice.get('finish_reason') == 'length':
+                raise OutputLimitError('Translation reached its output limit; select a smaller text region.')
             if choice.get('finish_reason') != 'stop':
-                raise ValueError('Translation reached its output limit; select a smaller text region.')
+                raise ValueError('The local model returned an invalid finish reason.')
             translated = choice['message']['content'].strip()
         except (KeyError, IndexError, TypeError, AttributeError) as error:
             raise ValueError('The local model returned an invalid translation.') from error
@@ -456,6 +458,8 @@ def serve(translator, input_stream, output_stream):
                     reply['activeConfigurationIdentity'] = translator._configuration_identity()
             except Exception as error:
                 reply = {'error': str(error)}
+                if isinstance(error, OutputLimitError):
+                    reply['errorCode'] = 'output_limit'
             print(json.dumps(reply, ensure_ascii=False), file=output_stream, flush=True)
     finally:
         translator.close()

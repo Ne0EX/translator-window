@@ -29,6 +29,7 @@ internal static class Program
             try
             {
                 if (args.Contains("--style-scroll-only")) StyleScrollChecks.Run();
+                else if (args.Contains("--output-limit-only")) await CheckOutputLimit();
                 else if (args.Contains("--accent-mapping-only")) await AccentMappingChecks.Run();
                 else if (args.Contains("--preparation-targets-only")) await CheckPreparationTargets();
                 else if (args.Contains("--repeated-preparation-only")) await CheckRepeatedPassagePreparation();
@@ -52,8 +53,50 @@ internal static class Program
         };
         app.Run();
     }
+    static async Task CheckOutputLimit()
+    {
+        var overlay = new SubtitleOverlay();
+        var statuses = new List<string>();
+        using var cancellation = new CancellationTokenSource();
+        using var navigation = new NavigationInputObserver();
+        ScreenCapture.Marker = 1;
+        var run = new LiveTranslationSession(new LocalTranslator(), overlay, statuses.Add, null, navigation)
+            .RunAsync(() => new Rectangle(80, 60, 600, 300), "ja", "th",
+                SubtitleStyle.Overwrite, 6, cancellation.Token, hideOriginals: true);
+        try
+        {
+            await Until(() => statuses.Any(status => status.Contains("translated blocks")), run);
+            LocalTranslator.OutputLimit = true;
+            ScreenCapture.Marker = 2;
+            await Until(() => statuses.Any(status => status.Contains("output limit")), run);
+            int requests = LocalTranslator.RequestBatches.Count;
+            navigation.SignalForTest();
+            navigation.ReleaseForTest();
+            await Task.Delay(1400);
+            Require(!run.IsCompleted && LocalTranslator.RequestBatches.Count == requests
+                && ((Canvas)overlay.Content).Children.Count == 0,
+                "Output limit must clear stale/partial captions and wait without retrying the unchanged frame.");
+            LocalTranslator.OutputLimit = false;
+            navigation.SignalForTest();
+            ScreenCapture.Marker = 3;
+            navigation.ReleaseForTest();
+            await Until(() => ((Canvas)overlay.Content).Children.OfType<Border>()
+                .Any(border => border.Child is TextBlock text && text.Text.Contains("Recovered caption")), run);
+            Require(!run.IsCompleted, "Navigation after an output limit must retain the active watcher.");
+            Console.WriteLine("PASS output limit: success/failure/navigation/success, no unchanged retry or stale caption.");
+        }
+        finally
+        {
+            LocalTranslator.OutputLimit = false;
+            cancellation.Cancel();
+            try { await run; } catch (OperationCanceledException) { }
+            overlay.Close();
+        }
+    }
+
     static async Task Check()
     {
+        await CheckOutputLimit();
         await ModelWarmupChecks.Run();
         StyleScrollChecks.Run();
         await AccentMappingChecks.Run();
@@ -2311,6 +2354,8 @@ namespace Translumo.Local
 
     public sealed class LocalTranslator
     {
+        public sealed class OutputLimitException(string message) : InvalidOperationException(message);
+        public static bool OutputLimit;
         internal Action<string, object?>? StageTrace { get; set; }
         public LocalTranslator() { }
         public LocalTranslator(string pythonPath, string workerPath, string modelPath) { }
@@ -2385,6 +2430,12 @@ namespace Translumo.Local
             }
             for (int index = 0; index < translations.Length; index++)
             {
+                if (OutputLimit)
+                {
+                    await progress(index, "Earlier completed passage");
+                    await Task.Delay(150, token);
+                    throw new OutputLimitException("Translation reached its output limit.");
+                }
                 if (index == 1 && texts[0] == "7-0" && ResumeAfterFailedProgress is { } retryGate)
                 {
                     await Task.Delay(120, token); // Pass the session's 100 ms progressive-render throttle.

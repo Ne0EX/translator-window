@@ -168,7 +168,8 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
         var pending = regions.SelectMany((region, owner) => region.Cover.Parts.Select((part, index) =>
             (Region: region, Owner: owner, Part: part, Index: index)))
             .Where(item => !item.Region.KeepOriginal && !string.IsNullOrWhiteSpace(item.Region.Text)
-                && item.Part.Patch is PatchState.Pending or PatchState.Missing).ToArray();
+                && (item.Part.Patch is PatchState.Pending or PatchState.Missing
+                    || item.Part.Patch is PatchState.NotNeeded && unused is not null && !unused.Contains(item.Owner))).ToArray();
         if (pending.Length == 0) return regions;
         Rectangle Absolute(Rectangle box, Rectangle owner) => new(box.X + owner.X, box.Y + owner.Y, box.Width, box.Height);
         // Overlapping requests can have text-based protection exceptions in the worker; keep those requests intact.
@@ -192,12 +193,12 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
         }).ToArray();
         var protectedRegions = new List<Rectangle>();
         protectedRegions.AddRange(skipped.Select(item => Absolute(item.Part.Core, item.Region.Bounds)));
-        foreach (var region in regions)
+        foreach (var (region, owner) in regions.Select((region, owner) => (region, owner)))
         {
             if (region.KeepOriginal || region.Cover.Parts.Count == 0 || string.IsNullOrWhiteSpace(region.Text))
                 protectedRegions.Add(region.Bounds);
-            else foreach (var part in region.Cover.Parts)
-                if (part.Patch is not (PatchState.Pending or PatchState.Missing))
+            else foreach (var (part, index) in region.Cover.Parts.Select((part, index) => (part, index)))
+                if (!work.Any(item => item.Owner == owner && item.Index == index))
                     protectedRegions.Add(Absolute(part.Lettering, region.Bounds));
         }
         var stageTrace = BeginStageTrace("inpaint");

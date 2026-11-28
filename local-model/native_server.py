@@ -18,6 +18,10 @@ import urllib.request
 
 RETRY_REPEAT_PENALTY = 1.3
 
+class OutputLimitError(ValueError):
+    """A complete translation was not produced within this request's output budget."""
+
+
 class NativeServerError(RuntimeError):
     pass
 
@@ -188,8 +192,10 @@ class NativeServer:
             if choice.get('finish_reason') == 'length' and repeat_penalty < RETRY_REPEAT_PENALTY:
                 # A greedy decode that hits the cap is almost always looping; one stricter retry ends most loops.
                 return self._complete(key, prompt, max_tokens, grammar, RETRY_REPEAT_PENALTY, timing)
+            if choice.get('finish_reason') == 'length':
+                raise OutputLimitError('Translation reached its output limit; select a smaller text region.')
             if choice.get('finish_reason') != 'stop':
-                raise ValueError('Translation reached its output limit; select a smaller text region.')
+                raise ValueError('Native translation server returned an invalid finish reason.')
             translated = choice['message']['content'].strip()
         except (KeyError, IndexError, TypeError, AttributeError) as error:
             raise NativeServerError('Native translation server returned an invalid response.') from error
@@ -218,7 +224,7 @@ class NativeServer:
                     self.close()
                     for pending in futures:
                         pending.cancel()
-                    if strict_completion and isinstance(error, ValueError):
+                    if isinstance(error, OutputLimitError) or strict_completion and isinstance(error, ValueError):
                         raise
                     raise NativeServerError(f'Native translation failed: {error}') from error
         finally:
