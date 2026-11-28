@@ -1024,9 +1024,10 @@ def reconcile_known_regions(regions, known, width, height, strip_scope=None, chr
             continue
         detector_index = hits[0]
         box = boxes[detector_index]
-        if len(detector_hits[detector_index]) == 1 and (guard[0] <= box[0] and guard[1] <= box[1]
+        if (not regions[detector_index].get('_ownershipReconciled')
+                and len(detector_hits[detector_index]) == 1 and (guard[0] <= box[0] and guard[1] <= box[1]
                 and box[0] + box[2] <= guard[0] + guard[2]
-                and box[1] + box[3] <= guard[1] + guard[3]):
+                and box[1] + box[3] <= guard[1] + guard[3])):
             claimed[detector_index] = item
 
     output = []
@@ -1175,6 +1176,112 @@ def contain_lettering(region):
     if (right - left) * (bottom - top) > 2_000_000:
         return {**region, 'sourceEvidenceBounds': [x, y, w, h]}
     return {**region, 'sourceEvidenceBounds': [left, top, right - left, bottom - top]}
+
+
+def reconcile_lettering_owners(image, regions):
+    """Resolve duplicate views of a closed passage before any region identity is published."""
+    keys = ('x', 'y', 'width', 'height')
+    groups = {}
+    for index, region in enumerate(regions):
+        bounds = region.get('sourceEvidenceBounds')
+        if bounds is not None:
+            groups.setdefault(tuple(bounds), []).append(index)
+    output = list(regions)
+    removed = set()
+    for bounds, indices in groups.items():
+        members = [i for i in indices if regions[i].get('passageId')
+                   and regions[i].get('membershipConfidence') == 'Confirmed'
+                   and regions[i].get('containerCompleteness') == 'Complete']
+        if not members or len(indices) < 2:
+            continue
+        x, y, w, h = bounds
+        left, top = max(0, x-4), max(0, y-4)
+        right, bottom = min(image.shape[1], x+w+4), min(image.shape[0], y+h+4)
+        if (right-left)*(bottom-top) > 2_000_000:
+            continue
+        gray = image[top:bottom, left:right].min(axis=2)
+        paper = cv2.morphologyEx(np.uint8(gray >= 232), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(paper)
+        # Equal evidence bounds only nominate a candidate; re-observe the actual closed paper.
+        matches = [label for label, (px, py, pw, ph, _) in enumerate(stats[1:], 1)
+                   if (left+px, top+py, pw, ph) == bounds
+                   and px > 0 and py > 0 and px+pw < right-left and py+ph < bottom-top]
+        if len(matches) != 1:
+            continue
+        inside = np.uint8(labels == matches[0])
+        contours, _ = cv2.findContours(inside, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(inside, contours, -1, 1, cv2.FILLED)
+        _, glyphs, components, _ = cv2.connectedComponentsWithStats(np.uint8(gray < 220))
+        outside = np.bincount(glyphs[inside == 0], minlength=len(components))
+        eligible = set(np.flatnonzero(outside == 0)) - {0}
+        owned = {}
+        for index in indices:
+            bx, by, bw, bh = (regions[index][key] for key in keys)
+            owned[index] = set(np.unique(glyphs[max(0, by-top):by+bh-top, max(0, bx-left):bx+bw-left])) - {0}
+        if any(not ids <= eligible for ids in owned.values()):
+            continue
+        survivors = []
+        transfers = {}
+        for index in members + [i for i in indices if i not in members]:
+            shared = [i for i in survivors if len(owned[i] & owned[index]) >= 2
+                      and (owned[i] <= owned[index] or owned[index] <= owned[i])
+                      and (not regions[index].get('passageId')
+                           or regions[index].get('passageOrder') == regions[i].get('passageOrder'))]
+            if len(shared) == 1:
+                transfers[index] = shared[0]
+            else:
+                survivors.append(index)
+        if not transfers:
+            continue
+        # Do not partially remove another passage: every member must have a proven counterpart.
+        donor_passages = {regions[i].get('passageId') for i in transfers} - {None}
+        if any(any(i not in transfers for i in indices if regions[i].get('passageId') == passage)
+               and any(regions[i].get('passageId') != passage for i in survivors)
+               for passage in donor_passages):
+            continue
+        assignments = {i: set(owned[i]) for i in survivors}
+        if any(assignments[a] & assignments[b] for n, a in enumerate(survivors) for b in survivors[n+1:]):
+            continue
+        for donor, target in transfers.items():
+            assignments[target].update(owned[donor])
+        if any(assignments[a] & assignments[b] for n, a in enumerate(survivors) for b in survivors[n+1:]):
+            continue
+        # Recover detached terminal strokes only along an already owned line, within half a glyph cell.
+        claimed = set().union(*assignments.values())
+        seeds_by_owner = {i: set(seeds) for i, seeds in assignments.items()}
+        scale = float(np.median([max(components[c][2:4]) for c in claimed])) if claimed else 0
+        for component in eligible:
+            if component in claimed:
+                continue
+            cx, cy, cw, ch, area = components[component]
+            if (area < 4 or max(cw, ch) > scale/2 or min(cw, ch) < .75*max(cw, ch)
+                    or area < .65*cw*ch):
+                continue
+            neighbors = set()
+            for owner, seeds in assignments.items():
+                aligned_gaps = []
+                for seed in seeds_by_owner[owner]:
+                    sx, sy, sw, sh, _ = components[seed]
+                    aligned = max(cx, sx) < min(cx+cw, sx+sw)
+                    gap = max(cy-(sy+sh), sy-(cy+ch), 0)
+                    if aligned:
+                        aligned_gaps.append(gap)
+                if (len(aligned_gaps) >= 2 and min(aligned_gaps) <= scale/2
+                        and sorted(aligned_gaps)[1] <= 2*scale):
+                    neighbors.add(owner)
+            if len(neighbors) == 1:
+                assignments[next(iter(neighbors))].add(component)
+        changed = {target for target in transfers.values()}
+        for index in changed:
+            boxes = components[list(assignments[index]), :4]
+            x0, y0 = boxes[:, :2].min(axis=0)
+            x1, y1 = (boxes[:, :2]+boxes[:, 2:]).max(axis=0)
+            region = {key: value for key, value in regions[index].items()
+                      if key not in ('text', 'accentLines', 'ownership', 'cleaningMaskRef')}
+            output[index] = contain_lettering(dict(region, x=int(left+x0), y=int(top+y0),
+                width=int(x1-x0), height=int(y1-y0), _ownershipReconciled=True))
+        removed.update(transfers)
+    return [region for index, region in enumerate(output) if index not in removed]
 
 
 def annotate_source_evidence(image, regions):
@@ -3018,6 +3125,7 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
                 regions += sibling_boxes(image,regions)
             regions = split_chart_regions(image, regions)
             regions = visual_regions(image, regions)
+            regions = reconcile_lettering_owners(image, regions)
         strip_scope = getattr(detector, 'strip_scope', reading_scope)
         validated_known, _ = reconcile_known_regions([], known, image.shape[1], image.shape[0]) if known else ((), 0)
         regions = keep_strip_regions(regions, strip_scope, validated_known,
@@ -3037,6 +3145,8 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
     regions, reused = reconcile_known_regions(regions, known, width, height, strip_scope,
                                                chrome_bands if not inpaint_only and reading_scope is None else None,
                                                verified_titles)
+    for region in regions:
+        region.pop('_ownershipReconciled', None)
     validate_passages(regions)
     classify_patch_need(image, regions)
     if inpaint_only:
