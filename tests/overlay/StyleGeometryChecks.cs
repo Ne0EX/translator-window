@@ -141,6 +141,22 @@ internal static partial class Program
             Require(overlay.UnusedInpainting(frame, changed, heavy, default).Count == 0, "Heavy lettering retains the full inpaint path.");
             var otherFrame = frame.Clone(); otherFrame.Freeze();
             Require(overlay.UnusedInpainting(otherFrame, changed, ordinary, default).Count == 0, "A cover proof cannot authorize another frame.");
+            var noPatch = changed.Select(region => region with { Cover = new RegionCover(region.Cover.Parts
+                .Select(part => part with { Patch = new PatchState.NotNeeded() }).ToArray()) }).ToArray();
+            var qualified = Prepare(overlay, noPatch);
+            overlay.RenderPrepared(new Rectangle(0, 0, width, height), noPatch, targets, SubtitleStyle.Overwrite,
+                qualified.Evidence, 5, frame, captionStyle: profile, preparedCaptions: qualified, schedulePreparation: false);
+            Require(overlay.UnusedInpainting(frame, noPatch, qualified, default).SetEquals(new[] { 0, 1 }),
+                "Renderer-qualified NotNeeded covers must retain their no-reconstruction classification.");
+            var overlapping = noPatch.ToArray();
+            overlapping[1] = overlapping[1] with { Bounds = new Rectangle(115, 75, 50, 90) };
+            var rejected = Prepare(overlay, overlapping);
+            overlay.RenderPrepared(new Rectangle(0, 0, width, height), overlapping, targets, SubtitleStyle.Overwrite,
+                rejected.Evidence, 5, frame, captionStyle: profile, preparedCaptions: rejected, schedulePreparation: false);
+            Require(!overlay.UnusedInpainting(frame, overlapping, rejected, default).Contains(0),
+                "An overlapping neighbor rejecting the renderer's erase must escalate NotNeeded to reconstruction.");
+            Require(overlay.Outcomes[0].Placement != "local" || overlay.Outcomes[0].CoverKind != "none",
+                "An overlap rejection must never publish a successful bare local overwrite.");
             var moved = changed.ToArray(); moved[1] = moved[1] with { Bounds = new Rectangle(329, 75, 50, 90) };
             var freshNeighbors = Prepare(overlay, moved);
             Require(!ReferenceEquals(freshNeighbors.Evidence[0], reused.Evidence[0]), "A changed neighbour must invalidate the exclusion proof.");
