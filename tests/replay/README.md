@@ -22,6 +22,17 @@ and `models/tessdata`; no GPU or model inference runs. It checks the old no-gate
 failure, accepted-cover skips, neighbor protection, delivered and terminal pixels,
 saved-patch rerender parity, pending Latin, and strict saved-state validation.
 
+Run `ReplayCheck.dll --reconstruction-memory-check --root <product-root> --diagnostics <output>`
+to repeat that fake-worker fixture at 3840x2088 through both render passes with
+one shared OCR wrapper. It prints managed heap and process private bytes after
+full GC for every view, verifies identical fixed-text output, and fails if peak
+private bytes grow by more than 128 MiB over 30 views after three warmups.
+`--memory-views N` changes the measured count for diagnosis. This requires a
+primary display large enough for the synthetic view, like other full-size replays.
+Both per-view windows close and drain pending dispatcher work: without a message
+loop, WPF's queued `PostContentRendered` operation retains each closed overlay
+and its frame/style pixel buffers. No forced collection is added to processing.
+
 Auto passage checks preserve ordered child metadata, require one caption per
 lobe at a common body size, compare shuffled result order and progressive
 completion, and retain the original lettering when a whole passage cannot fit.

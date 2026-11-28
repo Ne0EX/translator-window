@@ -42,7 +42,7 @@ internal static partial class Program
         try
         {
             _reading = args.Contains("--reading") ? ParseReading(Value(args, "--reading") ?? "") : null;
-            if (args.Contains("--reconstruction-check")) { CheckReconstruction(args); return 0; }
+            if (args.Contains("--reconstruction-check") || args.Contains("--reconstruction-memory-check")) { CheckReconstruction(args); return 0; }
             if (args.Contains("--title-verify-self-check")) { VerifyKeptTitle(); return 0; }
             if (args.Contains("--cleaning-replay-self-check")) { VerifyFrozenCleaningIdentity(); return 0; }
             if (Value(args, "--cleaning-replay") is { } cleaningInput) { RunCleaningReplay(args, cleaningInput); return 0; }
@@ -2506,7 +2506,7 @@ internal static partial class Program
             string hash = Convert.ToHexString(SHA256.HashData(Pixels(rendered)));
             return new ReplayResult(items, hash, rendered, outcomes, pendingSnapshot, exportedStyles?.Export(regions));
         }
-        finally { overlay.Close(); }
+        finally { CloseReplayOverlay(overlay); }
     }
 
     private static void VerifyKeptTitle()

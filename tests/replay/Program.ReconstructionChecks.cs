@@ -17,7 +17,8 @@ internal static partial class Program
         string worker = Path.Combine(AppContext.BaseDirectory, "fixtures", "reconstruction-worker.py");
         string model = Path.Combine(output, "fake-model"); File.WriteAllText(model, "no model");
         string requests = Path.Combine(output, "requests.jsonl"); File.WriteAllText(requests, "");
-        const int width = 600, height = 300;
+        bool memory = args.Contains("--reconstruction-memory-check");
+        int width = memory ? 3840 : 600, height = memory ? 2088 : 300;
         var source = new byte[width * height * 4];
         var clean = new byte[source.Length];
         for (int y = 0; y < height; y++) for (int x = 0; x < width; x++)
@@ -64,6 +65,11 @@ internal static partial class Program
         var fixture = new ReplayCase(input.Id, "reconstruction", width, height, 96, 1, "ja-comic", "th", "private", fixtures, [], [], []);
         using var ocr = new SpatialOcr(Path.Combine(root, "models/tessdata"), Path.Combine(root, ".venv/Scripts/python.exe"),
             worker, model, new ReadingSessionOptions(true, false));
+        if (memory)
+        {
+            CheckReconstructionMemory(args, output, source, regions, translations, input, fixture, ocr);
+            return;
+        }
         string? response = null; ocr.CleaningDiagnostics = value => response = value;
         var legacy = ocr.InpaintFrameAsync(bitmap, regions, default).GetAwaiter().GetResult();
         var before = Replay(fixture, frame, observedRegions: legacy, reading: ocr.Reading);

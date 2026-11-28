@@ -7,6 +7,13 @@ using Drawing = System.Drawing;
 
 internal static partial class Program
 {
+    private static void CloseReplayOverlay(SubtitleOverlay overlay)
+    {
+        overlay.Close();
+        // The synchronous replay has no message loop to release WPF's queued PostContentRendered window reference.
+        overlay.Dispatcher.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+    }
+
     // Offline replays inspect the completed layout, including worker-side preparation.
     private static PreparedCaptionStyles RenderComplete(SubtitleOverlay overlay, Drawing.Rectangle captureBounds,
         IReadOnlyList<TextRegion> regions, IReadOnlyList<string> translations, SubtitleStyle style,

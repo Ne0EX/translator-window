@@ -28,7 +28,7 @@ internal static partial class Program
             _processingMeasurement?.Record("inpainting-gate", new { regions = regions.Count, unused = unused.Count });
             return (ocr.InpaintFrameAsync(bitmap, regions, token, unused).GetAwaiter().GetResult(), count);
         }
-        finally { overlay.Close(); }
+        finally { CloseReplayOverlay(overlay); }
     }
 
     // Report the same owner count as SpatialOcr's multipart/overlap gate, including terminal failures.
