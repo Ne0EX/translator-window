@@ -378,14 +378,29 @@ internal static class LetteringEraser
                         if (x + dx >= 0 && x + dx < w && y + dy >= 0 && y + dy < h) fringe[(y + dy) * w + x + dx] = true;
             protectedArt = fringe;
             int protectedInk = 0;
-            for (int y = Math.Max(0, text.Top - bounds.Top); y < Math.Min(h, text.Bottom - bounds.Top); y++)
+            int tx0 = Math.Max(0, text.Left - bounds.Left), tx1 = Math.Min(w, text.Right - bounds.Left);
+            int ty0 = Math.Max(0, text.Top - bounds.Top), ty1 = Math.Min(h, text.Bottom - bounds.Top);
+            bool Held(int x, int y) => protectedArt[y * w + x] && (ink[y * w + x] != 0 || releasedInk![y * w + x] != 0);
+            // A straight stroke that enters the text box on one side and leaves it on the other is a drawn line (frame,
+            // rule, post), not a glyph: only protected ink that ends inside the box counts as absorbed lettering.
+            var crossing = new bool[w * h];
+            for (int y = ty0; y < ty1; y++)
+                for (int x = 0, start = 0; x <= w; x++)
+                    if (x == w || !Held(x, y))
+                    {
+                        if (start < tx0 && x > tx1) for (int k = tx0; k < tx1; k++) crossing[y * w + k] = true;
+                        start = x + 1;
+                    }
+            for (int x = tx0; x < tx1; x++)
             {
                 token.ThrowIfCancellationRequested();
-                for (int x = Math.Max(0, text.Left - bounds.Left); x < Math.Min(w, text.Right - bounds.Left); x++)
-                {
-                    int i = y * w + x;
-                    if (protectedArt[i] && (ink[i] != 0 || releasedInk![i] != 0)) protectedInk++;
-                }
+                for (int y = 0, start = 0; y <= h; y++)
+                    if (y == h || !Held(x, y))
+                    {
+                        if (!(start < ty0 && y > ty1))
+                            for (int k = Math.Max(start, ty0); k < Math.Min(y, ty1); k++) if (!crossing[k * w + x]) protectedInk++;
+                        start = y + 1;
+                    }
             }
             // Flat paper is not proof of removal when edge protection retains substantial lettering support.
             if (protectedInk >= 24 && protectedInk * 4 > insideBefore) return null;
