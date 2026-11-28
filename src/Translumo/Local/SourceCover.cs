@@ -644,14 +644,21 @@ public static class SourceCover
         // Recover complete glyph-sized components, never a clipped strip of a contour or exterior artwork.
         int letteringFringe = Math.Clamp(Math.Min(text.Width, text.Height) / 8, 6, 16);
         var owners = letteringAreas is { Count: > 0 } ? letteringAreas : new[] { text };
-        if (!reserveFlood(count)) return null;
-        var recoverySeen = new bool[count];
-        if (whitePaper) PrepareExteriorPaper();
+        bool[]? recoverySeen = null;
         for (int y = Math.Max(bounds.Top, text.Top - letteringFringe); y < Math.Min(bounds.Bottom, text.Bottom + letteringFringe); y++)
         for (int x = Math.Max(bounds.Left, text.Left); x < Math.Min(bounds.Right, text.Right); x++)
         {
             int seed = (y - search.Top) * search.Width + x - search.Left;
-            if (recoverySeen[seed] || inside[seed]) continue;
+            if (inside[seed] || recoverySeen?[seed] == true) continue;
+            int sourceAt = (y * width + x) * 4;
+            if (MatchesFill(pixels[sourceAt], pixels[sourceAt + 1], pixels[sourceAt + 2])) continue;
+            if (recoverySeen is null)
+            {
+                // Fully enclosed lettering needs no recovery flood or additional page budget.
+                if (!reserveFlood(count)) return null;
+                recoverySeen = new bool[count];
+                if (whitePaper) PrepareExteriorPaper();
+            }
             head = tail = 0;
             int left = x, right = x, top = y, bottom = y;
             RecoverVisit(x, y);

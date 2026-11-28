@@ -17,6 +17,7 @@ internal static partial class Program
     private static bool CheckHalos(string[] args)
     {
         if (args.Length == 2 && args[0] == "--halo-covers") { CheckSavedHalos(args[1]); return true; }
+        CheckOpenPaperHalo();
         foreach (bool tinted in new[] { false, true })
         foreach (bool transpose in new[] { false, true })
         {
@@ -96,6 +97,45 @@ internal static partial class Program
         CheckSparseNoiseResidue();
         Console.WriteLine("PASS halos: sampled white/tinted paper, both axes, external fringe, neighbors, crossing art, contaminated strips and gradient control.");
         return args.Contains("--check-halos");
+    }
+
+    private static void CheckOpenPaperHalo()
+    {
+        const int width = 1200, height = 1000;
+        var pixels = new byte[width * height * 4];
+        for (int y = 0; y < height; y++) for (int x = 0; x < width; x++)
+        {
+            double radius = Math.Pow((x - 600d) / 120, 2) + Math.Pow((y - 620d) / 220, 2);
+            int at = (y * width + x) * 4;
+            pixels[at] = radius > 1 ? (byte)90 : radius >= .97 ? (byte)18 : (byte)255;
+            pixels[at + 1] = radius > 1 ? (byte)120 : pixels[at];
+            pixels[at + 2] = radius > 1 ? (byte)150 : pixels[at];
+            pixels[at + 3] = 255;
+        }
+        void Paint(Rectangle area, byte shade)
+        {
+            for (int y = area.Top; y < area.Bottom; y++) for (int x = area.Left; x < area.Right; x++)
+                for (int c = 0; c < 3; c++) pixels[(y * width + x) * 4 + c] = shade;
+        }
+        foreach (int y in new[] { 642, 682, 742 }) foreach (int x in new[] { 551, 611 })
+        {
+            Paint(new Rectangle(x, y, 8, 17), 238);
+            Paint(new Rectangle(x + 3, y + 3, 2, 11), 18);
+        }
+        Paint(new Rectangle(597, 470, 3, 12), 18);
+        Paint(new Rectangle(596, 0, 8, 420), 255);
+        var text = new Rectangle(550, 620, 100, 150);
+        var footprint = SourceCover.TryCreate(pixels, width, height, width * 4, text, Rectangle.Inflate(text, 6, 6));
+        Require(footprint is not null, "Open paper must still qualify a lettering footprint.");
+        bool open = false;
+        var bubble = SourceCover.TryCreateBubble(pixels, width, height, text, new Rectangle(400, 0, 400, 900),
+            footprint, new[] { text, new Rectangle(580, 460, 40, 40) }, _ => true, default,
+            observedOpenPaper: () => open = true);
+        Require(bubble is null && open, "A corridor to the capture edge must supply open-paper evidence, never a closed container.");
+        var after = footprint!.Apply(pixels, width, height, width * 4);
+        Require(after[(750 * width + 552) * 4] == 255, "Open-paper fallback must remove the owned glyph fringe.");
+        Require(after[(475 * width + 598) * 4] == 18, "Open-paper fallback must preserve distant pending lettering.");
+        Console.WriteLine($"OPEN PAPER: container=null, observedOpen={open}, fringe={pixels[(750 * width + 552) * 4]}->{after[(750 * width + 552) * 4]}");
     }
 
     // Read private source and frozen cover files in place; never export their pixels.

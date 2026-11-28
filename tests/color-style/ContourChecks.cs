@@ -30,7 +30,7 @@ internal static partial class Program
     {
         const int width = 180, height = 220;
         var failures = new System.Collections.Generic.List<string>();
-        foreach (string name in new[] { "crown", "arc", "foliage", "edge-glyph-ruby", "joined-gap", "footprint-contour" })
+        foreach (string name in new[] { "enclosed-budget", "crown", "arc", "foliage", "edge-glyph-ruby", "joined-gap", "footprint-contour" })
         {
             int previousFailures = failures.Count;
             var pixels = Enumerable.Repeat((byte)255, width * height * 4).ToArray();
@@ -87,8 +87,10 @@ internal static partial class Program
                 japanese = Glyph("\u65e5", 24, 70, 200);
                 ruby = Glyph("\u306b\u3061", 8, 110, 65);
             }
+            int charged = 0;
             var plan = SourceCover.TryCreateBubble(pixels, width, height, owner,
-                new Rectangle(0, 0, width, height), null, owners, _ => true, default);
+                new Rectangle(0, 0, width, height), null, owners,
+                count => (charged += count) <= (name == "enclosed-budget" ? width * height : int.MaxValue), default);
             Require(plan is not null, name + ": container must remain available for local lettering.");
             if (name == "footprint-contour")
             {

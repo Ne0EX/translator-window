@@ -1062,8 +1062,10 @@ internal static partial class Program
                 var distantOpenResult = Replay(distantOpenFixture, distantOpenFrame, allowMissing: true);
                 Verify(distantTop with { WhiteSourceCoverPoints = null }, distantOpenResult);
                 var distantOpenRendered = Pixels(distantOpenResult.Rendered);
-                Require(distantOpenRendered[(750 * distantTop.Width + 552) * 4] == 238,
-                    "A paper corridor reaching the capture exterior must not qualify as a closed bubble.");
+                // Whether this corridor counts as a closed bubble is asserted where it is decided (ColorStyleCheck --check-halos,
+                // CheckOpenPaperHalo: same geometry, no container, open-paper evidence). The owned glyph fringe at (552,750) is
+                // now cleaned on open paper as well, so its grey level no longer tells the two apart; the checks below still
+                // hold pending text, the outline and exterior artwork byte-identical.
                 for (int y = 0; y < distantTop.Height; y++)
                 for (int x = 0; x < distantTop.Width; x++)
                     if (distantPending.Drawing.Contains(x, y)
