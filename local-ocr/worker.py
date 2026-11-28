@@ -1445,6 +1445,75 @@ def recognition_crops(image, region):
     return [crop for crop, _ in recognition_parts(image, region)]
 
 
+def reading_parts(image, region):
+    """Bound recognition resolution without changing visual blocks or passage evidence."""
+    # shortcut: axis-aligned vertical units only; extend after slanted/horizontal extraction is measured.
+    parts = recognition_parts(image, region)
+    if len(parts) != 1 or parts[0][1] is None or not region.get('vertical', False):
+        return parts
+    x, y, width, height = (region[key] for key in ('x', 'y', 'width', 'height'))
+    if width*height > RECOGNITION_TRANSFORM_PIXELS:
+        return parts
+    crop = image[y:y+height, x:x+width]
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    threshold, _ = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    if np.median(gray) <= threshold:
+        return parts
+    _, _, stats, _ = cv2.connectedComponentsWithStats(np.uint8(gray <= threshold))
+    stats = stats[1:]
+    if not len(stats):
+        return parts
+    extents = np.maximum(stats[:, 2], stats[:, 3])
+    order = np.argsort(extents)
+    cell = float(extents[order[np.searchsorted(np.cumsum(stats[order, 4]), stats[:, 4].sum()/2)]])
+    base = [s for s in stats if cell/2 <= s[2] <= cell*2 and cell/4 <= s[3] <= cell*2]
+    # Keep about eight character cells along the 224-pixel input; shorter reads lose useful context.
+    if cell < 8 or len(base) < 4 or height/cell < 8:
+        return parts
+    boxes = [(x, y, width, height)]
+    occupied = np.zeros(width, bool)
+    for left, top, w, h, area in base:
+        occupied[left:left+w] = True
+    edges = np.flatnonzero(np.diff(np.r_[0, occupied, 0]))
+    bands = list(zip(edges[::2], edges[1::2]))
+    if len(bands) > 1 and width/cell >= 8:
+        cuts = [0] + [int((b+c)//2) for (a, b), (c, d) in zip(bands, bands[1:])] + [width]
+        if (all(b-a >= cell/2 for a, b in bands)
+                and not any(left < cut < left+w for left, top, w, h, area in stats for cut in cuts[1:-1])):
+            boxes = [(x+a, y, b-a, height) for a, b in reversed(list(zip(cuts, cuts[1:])))]
+    elif len(bands) == 1 and width < cell*2:
+        occupied = np.zeros(height, bool)
+        for left, top, w, h, area in base:
+            occupied[top:top+h] = True
+        # Ruby and disconnected strokes also own pixels; a base-only valley is not a safe cut.
+        clear = ~occupied & np.all(gray > threshold, axis=1)
+        edges = np.flatnonzero(np.diff(np.r_[0, clear, 0]))
+        gaps = [(a, b) for a, b in zip(edges[::2], edges[1::2])
+                if b-a >= 2 and a >= cell*2 and height-b >= cell*2]
+        def between_glyphs(gap):
+            a, b = gap
+            above = a - (np.flatnonzero(~occupied[:a])[-1]+1 if (~occupied[:a]).any() else 0)
+            below = (np.flatnonzero(~occupied[b:])[0] if (~occupied[b:]).any() else height-b)
+            return max(above, below) >= cell/2 or above+b-a+below > cell
+        gaps = [gap for gap in gaps if between_glyphs(gap)]
+        if gaps:
+            a, b = min(gaps, key=lambda gap: abs(sum(gap)/2-height/2))
+            cut = int((a+b)//2)
+            boxes = [(x, y, width, cut), (x, y+cut, width, height-cut)]
+    # Below one 16-pixel encoder patch per cell, margin changes cannot recover an unresolved mixed unit.
+    if len(boxes) == 1 and height/cell > 14:
+        return parts
+    padded = cv2.cvtColor(parts[0][0], cv2.COLOR_BGR2GRAY)
+    border = np.r_[padded[:8].ravel(), padded[-8:].ravel(), padded[8:-8, :8].ravel(), padded[8:-8, -8:].ravel()]
+    # Clean paper is useful context; a substantial non-paper margin admits neighboring ink/texture.
+    margin = 2 if np.percentile(border, 25) < 232 else 8
+    return [(image[max(0, top-(margin if top == y else 0)):
+                   min(image.shape[0], top+h+(margin if top+h == y+height else 0)),
+                   max(0, left-(margin if left == x else 0)):
+                   min(image.shape[1], left+w+(margin if left+w == x+width else 0))],
+             (left, top, w, h)) for left, top, w, h in boxes]
+
+
 def title_letters(text):
     return ''.join(ch for ch in unicodedata.normalize('NFKC', text) if ch.isalnum())
 
@@ -2481,7 +2550,7 @@ def prepare_recognition_images(crops):
 
 
 def recognition_images(image, region):
-    return prepare_recognition_images(recognition_crops(image, region))
+    return prepare_recognition_images([crop for crop, _ in reading_parts(image, region)])
 
 
 def page_candidate_texts(image, regions, recognizer):
@@ -3171,17 +3240,25 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
         heights = [min(region['width'], region['height']) for region in regions]
         median_height = float(np.median(heights)) if heights else 0
         held = []
-        batch_size = 8 if progress else 32  # At most two crops per region; recognizer accepts 64.
+        batch_size = 8 if progress else 32
         for offset in range(0, len(pending), batch_size):
             if stop is not None and stop.is_set():
                 raise Cancelled()
             batch = pending[offset:offset + batch_size]
             # Later crops cannot help this batch; keep its pixels and ordering unchanged while starting it sooner.
-            line_parts = [recognition_parts(image, region) for _, region in batch]
+            line_parts = [reading_parts(image, region) for _, region in batch]
             groups = [prepare_recognition_images([crop for crop, _ in group]) for group in line_parts]
-            texts = recognizer.recognize([crop for group in groups for crop in group])
-            if len(texts) != sum(map(len, groups)) or any(not isinstance(text, str) for text in texts):
-                raise ValueError("Local manga recognizer returned invalid text.")
+            crops = [crop for group in groups for crop in group]
+            texts = []
+            for crop_offset in range(0, len(crops), 64):
+                if stop is not None and stop.is_set():
+                    raise Cancelled()
+                chunk = crops[crop_offset:crop_offset+64]
+                reads = recognizer.recognize(chunk)
+                if (not isinstance(reads, (list, tuple)) or len(reads) != len(chunk)
+                        or any(not isinstance(text, str) for text in reads)):
+                    raise ValueError("Local manga recognizer returned invalid text.")
+                texts.extend(reads)
             recognized = []
             cursor = 0
             for ((index, region), group, boxes) in zip(batch, groups, line_parts):

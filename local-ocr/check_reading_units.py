@@ -42,7 +42,7 @@ def run(root):
         events = []
         result = worker.process_image(source, 'ja', None, Detector(), Recognizer, True,
                                       lambda event: events.append(deepcopy(event)))
-        counts = [len(worker.recognition_parts(source, region)) for region in result['regions']]
+        counts = [len(worker.reading_parts(source, region)) for region in result['regions']]
         passed = counts == expected if expected is not None else len(counts) == 1 and counts[0] > 1
         print(f'{"PASS" if passed else "FAIL"} Sen {trial}/{view:02} {name}: '
               f'crops per owner {counts}; required {expected or "one owner with header and body crops"}')
