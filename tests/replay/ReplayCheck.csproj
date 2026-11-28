@@ -12,5 +12,6 @@
     <Compile Include="../LetteringInspection.cs" />
     <ProjectReference Include="../../src/Translumo/Translumo.csproj" />
     <Content Include="fixtures/cases.json" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="fixtures/reconstruction-worker.py" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>
