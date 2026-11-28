@@ -2420,7 +2420,7 @@ public sealed class SubtitleOverlay : Window
             text.Text = wrapped;
             return true;
         }
-        var frameLines = new Dictionary<(Drawing.Rectangle Bounds, Drawing.Rectangle Source, Color Paper), bool>();
+        var frameLines = new Dictionary<(Drawing.Rectangle Bounds, Drawing.Rectangle Source, Color Paper, bool Grey), bool>();
         var outsideRules = new Dictionary<(Drawing.Rectangle Area, Drawing.Rectangle Own), bool>();
         var candidateBackgrounds = new Dictionary<(int Index, Drawing.Rectangle Bounds), Brush?>();
         var lineCoverFits = new Dictionary<(int Index, Drawing.Rectangle Bounds, double Size, string Text, double Height), bool>();
@@ -2666,7 +2666,9 @@ public sealed class SubtitleOverlay : Window
         PlannedCaption? Sticker(int index, string value)
         {
             var source = sources[index];
-            var anchor = sourceCovers[index] is { Resolved: ResolvedCover.FallbackSquare } fallback ? fallback.Bounds : source;
+            // A fitted fallback square for a missing patch still anchors its caption; a rejected no-patch cover does not.
+            var anchor = sourceCovers[index] is { Resolved: ResolvedCover.FallbackSquare } fallback && !UnqualifiedFallback(index)
+                ? fallback.Bounds : source;
             if (string.IsNullOrWhiteSpace(value) || value.Length > MaxCaptionLength || source.Width <= 0 || source.Height <= 0) return null;
             var appearance = CaptionAppearance(regionStyles[index],
                 sourceCovers[index] is { Plan.Classification: SourceCoverClass.Plain } paperCover ? paperCover.Background : null);
@@ -2676,7 +2678,7 @@ public sealed class SubtitleOverlay : Window
             var others = OtherPlacementObstacles(index).Concat(placed)
                 .Concat(autoPlans.Where(plan => plan.Key != index && plan.Value is not null).Select(plan => plan.Value!.Bounds)).ToArray();
             int maximumWidth = int.MaxValue;
-            if (sourceCovers[index]?.Resolved is ResolvedCover.FallbackSquare)
+            if (sourceCovers[index]?.Resolved is ResolvedCover.FallbackSquare fitted && (fitted.Complete || !UnqualifiedFallback(index)))
             {
                 int centerX = anchor.Left + anchor.Width / 2, centerY = anchor.Top + anchor.Height / 2;
                 var minimum = new Drawing.Rectangle(centerX - source.Width / 2, centerY - source.Height / 2, source.Width, source.Height);
@@ -2741,14 +2743,14 @@ public sealed class SubtitleOverlay : Window
                     {
                         if ((long)w * h > 8L * source.Width * source.Height) return measurements[(size, widthDip, grow)] = null;
                         bounds = SubtitleLayout.Place(source, new Drawing.Size(w, h), evidence, others, false, 6,
-                            candidate => candidate.Contains(source) && !CrossesFrameLine(candidate, source, paperColor)) ?? Drawing.Rectangle.Empty;
+                            candidate => candidate.Contains(source) && !CrossesFrameLine(candidate, source, paperColor, grey: false)) ?? Drawing.Rectangle.Empty;
                     }
                     // A neighboring title can block the centered sticker while leaving a local fit at the same size.
                     if (!grow && others.Any(other => other.IntersectsWith(bounds)))
                         bounds = SubtitleLayout.Place(source, new Drawing.Size(w, h), evidence, others, false, 6,
                             candidate => candidate.Contains(source) && StaysInPanel(index, candidate)
                                 && BodyStaysOnPage(index, candidate)
-                                && !CrossesFrameLine(candidate, source, paperColor)) ?? Drawing.Rectangle.Empty;
+                                && !CrossesFrameLine(candidate, source, paperColor, grey: false)) ?? Drawing.Rectangle.Empty;
                     var local = bounds; local.Offset(-captureBounds.X, -captureBounds.Y);
                     if (!bounds.IsEmpty && captureBounds.Contains(bounds) && StaysInPanel(index, bounds)
                         && (!onPaper || paperInterior.Contains(local)
@@ -2763,17 +2765,27 @@ public sealed class SubtitleOverlay : Window
                 return measurements[(size, widthDip, grow)] = result;
             }
             bool printLike = PrintLike(source, paperColor);
-            bool Accept(int tier, Drawing.Rectangle bounds)
+            bool Accept(int tier, Drawing.Rectangle bounds, TextBlock text)
             {
+                // Transparent stickers paint only their centred text and outline, not the source-sized allocation.
+                var paint = bounds;
+                if (ResolvedAppliedCover(index))
+                {
+                    int w = Math.Min(bounds.Width, (int)Math.Ceiling((text.DesiredSize.Width + 2 * PaintPadding((int)text.FontSize)) / scaleX));
+                    int h = Math.Min(bounds.Height, (int)Math.Ceiling((text.DesiredSize.Height + 2 * PaintPadding((int)text.FontSize)) / scaleY));
+                    paint = new Drawing.Rectangle(bounds.Left + (bounds.Width - w) / 2, bounds.Top + (bounds.Height - h) / 2, w, h);
+                }
                 bool accepted = tier switch {
                 0 => printLike && (source.Contains(bounds) || MostlyPaper(bounds, source, paperColor))
-                    && !CrossesFrameLine(bounds, source, paperColor),
+                    && !CrossesFrameLine(paint, source, paperColor),
                 // Over art, first keep the Thai near its lettering, then let it grow; a drawn rule never runs through text.
                 1 => Drawing.Rectangle.Inflate(source, source.Width / 8, source.Height / 8).Contains(bounds)
-                    && !CrossesFrameLine(bounds, source, paperColor),
-                2 => !CrossesFrameLine(bounds, source, paperColor),
+                    && !CrossesFrameLine(paint, source, paperColor),
+                2 => !CrossesFrameLine(bounds, source, paperColor, grey: false)
+                    && (!CrossesFrameLine(paint, source, paperColor) || SameTextArea(index, bounds)),
                 // Last resort: anywhere on the page; the caller weighs a rule through it against other treatments.
-                _ => true };
+                _ => !printLike || !CrossesFrameLine(bounds, source, paperColor, grey: false)
+                    && (!CrossesFrameLine(paint, source, paperColor) || SameTextArea(index, bounds)) };
                 if (!accepted) PlacementTrace?.Invoke($"region={index} sticker tier={tier} bounds={bounds} rejected=tier-clearance");
                 return accepted;
             }
@@ -2798,7 +2810,7 @@ public sealed class SubtitleOverlay : Window
                     while (low <= high)
                     {
                         int size = (low + high + 1) / 2;
-                        if (Measure(size, factor, grow) is { } candidate && Accept(tier, candidate.Bounds))
+                        if (Measure(size, factor, grow) is { } candidate && Accept(tier, candidate.Bounds, candidate.Text))
                         {
                             best = (size, candidate.Text, candidate.Bounds);
                             low = size + 1;
@@ -2916,10 +2928,6 @@ public sealed class SubtitleOverlay : Window
             target = Math.Clamp(Math.Round(target), 12, 40);
             if (interiorSize is { } sharedSize) target = sharedSize;
             int floor = interiorSize is not null ? (int)target : (int)Math.Max(12, Math.Ceiling(target * .8));
-            // A measured rule can require the existing minimum size to keep the complete caption in its enclosure.
-            if (interiorSize is null && onPaper && CrossesGreyRule(geometryPixels, width, height,
-                    Drawing.Rectangle.Inflate(local, local.Width / 2, local.Height / 2), local,
-                    workBudget.SampleBackgroundRow, cancellationToken, greyRuleMemo ??= new byte[2 * width * height])) floor = 12;
             var appearance = CaptionAppearance(regionStyles[index], onPaper || rule is not null ? Colors.White : null);
             bool automaticStyle = !regionStyles[index].ForegroundExplicit && !regionStyles[index].EffectExplicit;
             bool thai = value.Any(character => character is >= '฀' and <= '๿');
@@ -2999,6 +3007,10 @@ public sealed class SubtitleOverlay : Window
                             if ((long)box.Width * box.Height > 8L * seed.Width * seed.Height) continue;
                             // Even over erased lettering, the Thai stays where the source was: the box covers its center.
                             if (!box.Contains(local.Left + local.Width / 2, local.Top + local.Height / 2)) continue;
+                            // A nearby rule alone is insufficient: the measured source-scale caption must cross it.
+                            if (interiorSize is null && onPaper && size >= target * .8
+                                && CrossesGreyRule(geometryPixels, width, height, box, local,
+                                    workBudget.SampleBackgroundRow, cancellationToken, greyRuleMemo ??= new byte[2 * width * height])) floor = 12;
                             if (!lettering.IsEmpty && !box.Contains(lettering) || box.Left < 0 || box.Top < 0 || box.Right > width || box.Bottom > height
                                 || otherSources.Any(other => other.IntersectsWith(box)) || otherPlaced.Any(other => other.IntersectsWith(box))
                                 || ReadablePlacement.CoversOffPage(offPage, box)) continue;
@@ -3132,6 +3144,15 @@ public sealed class SubtitleOverlay : Window
         }
 
         // Lines of a few visible glyphs read as a broken column.
+        bool SameTextArea(int index, Drawing.Rectangle bounds)
+        {
+            if (sourceCovers[index] is { Plan.Classification: SourceCoverClass.Plain } cover)
+                return cover.Bounds.Contains(bounds);
+            var area = regions[index].SourceEvidenceBounds ?? regions[index].Bounds;
+            area.Offset(captureBounds.Location);
+            return area.Contains(bounds);
+        }
+
         static double Narrow(string wrapped)
         {
             var lines = wrapped.Split('\n');
@@ -3157,6 +3178,11 @@ public sealed class SubtitleOverlay : Window
             return pitches.Length == 0 ? double.MaxValue : pitches[pitches.Length / 2];
         }
         double? pagePitch = null;
+
+        // V20 turns a rejected "no patch needed" cover into a fallback square. Unlike the square for a missing patch it
+        // is clipped by neighbouring boxes and unproven as paper, so it neither centres the caption nor paints unchecked.
+        bool UnqualifiedFallback(int index) => sourceCovers[index]?.Resolved is ResolvedCover.FallbackSquare
+            && regions[index].Cover.Parts.All(part => part.Patch is PatchState.NotNeeded);
 
         bool CenteredOnCover(int index, Drawing.Rectangle bounds)
             => sourceCovers[index] is { } cover
@@ -3228,7 +3254,11 @@ public sealed class SubtitleOverlay : Window
                         fittedSize: fitted is null ? null : target,
                         interiorSize: fitted is not null
                             && sourceCovers[index] is { Plan.Classification: SourceCoverClass.Plain } ? fitted.FontSize : null) is { } box)
-                    candidates.Add(box);
+                    // Reflow may clear a thin rule, but a tiny block must not displace a readable local caption.
+                    if (candidates.Count == 0 || !SameTextArea(index, candidates[0].Caption.Bounds)
+                        || box.Caption.FontSize >= candidates[0].Caption.FontSize * .75
+                        || CrossesFrameLine(candidates[0].Caption.Bounds, source, Colors.White, grey: false))
+                        candidates.Add(box);
             // A short label from a vertical column reads as up to three horizontal lines. When no such fit keeps 80% of
             // the page size clear of rules and the page edge, it is set as a syllable stack within the column's height,
             // or failing that turned 90° inside its frame.
@@ -3241,22 +3271,22 @@ public sealed class SubtitleOverlay : Window
             if (candidates.Count == 0) return null;
             var best = candidates.MinBy(candidate => candidate.Cost);
             // shortcut: when no centred fit clears neighbours, retain the existing placement until margin policy changes.
-            if (sourceCovers[index]?.Resolved is ResolvedCover.FallbackSquare && !CenteredOnCover(index, best.Caption.Bounds)
-                && Sticker(index, value) is { } centered) return centered;
+            if (sourceCovers[index]?.Resolved is ResolvedCover.FallbackSquare && !UnqualifiedFallback(index)
+                && !CenteredOnCover(index, best.Caption.Bounds) && Sticker(index, value) is { } centered) return centered;
             if (best.Patch is { } chosenPatch) stickerPatches[index] = chosenPatch;
             return best.Caption;
         }
 
         // Panel borders and frame rules are long straight dark runs; a caption growing over art must stay inside its panel.
-        bool CrossesFrameLine(Drawing.Rectangle bounds, Drawing.Rectangle source, Color paper)
+        bool CrossesFrameLine(Drawing.Rectangle bounds, Drawing.Rectangle source, Color paper, bool grey = true)
         {
-            var key = (bounds, source, paper);
+            var key = (bounds, source, paper, grey);
             if (!frameLines.TryGetValue(key, out bool crosses))
-                frameLines[key] = crosses = ScanFrameLine(bounds, source, paper);
+                frameLines[key] = crosses = ScanFrameLine(bounds, source, paper, grey);
             return crosses;
         }
 
-        bool ScanFrameLine(Drawing.Rectangle bounds, Drawing.Rectangle source, Color paper)
+        bool ScanFrameLine(Drawing.Rectangle bounds, Drawing.Rectangle source, Color paper, bool grey)
         {
             paper = ReadablePlacement.Brightened(paper, dim);
             using var timing = MeasuredWork?.Time("frameLines");
@@ -3291,7 +3321,7 @@ public sealed class SubtitleOverlay : Window
             workBudget.SampleBackgroundRow(sampled);
             var localBounds = bounds; localBounds.Offset(-captureBounds.X, -captureBounds.Y);
             var localSource = source; localSource.Offset(-captureBounds.X, -captureBounds.Y);
-            return CrossesGreyRule(geometryPixels, captureBounds.Width, captureBounds.Height,
+            return grey && CrossesGreyRule(geometryPixels, captureBounds.Width, captureBounds.Height,
                 localBounds, localSource, workBudget.SampleBackgroundRow, cancellationToken,
                 greyRuleMemo ??= new byte[2 * captureBounds.Width * captureBounds.Height]);
         }
@@ -3927,7 +3957,7 @@ public sealed class SubtitleOverlay : Window
             }
             // A fit broken into a narrow column (an open balloon whose flood stopped near the lettering) competes with the
             // other treatments, like an auto fit; a roomy fit stays as it is.
-            if (style == SubtitleStyle.Overwrite && sourceCovers[i]?.Resolved is ResolvedCover.FallbackSquare
+            if (style == SubtitleStyle.Overwrite && sourceCovers[i]?.Resolved is ResolvedCover.FallbackSquare && !UnqualifiedFallback(i)
                 && !canonicalByRegion.ContainsKey(i) && (position is not { } currentBounds || !CenteredOnCover(i, currentBounds))
                 && Sticker(i, translation) is { } centeredFallback)
             {
@@ -4038,6 +4068,9 @@ public sealed class SubtitleOverlay : Window
                     bareStyle = adjusted;
                 }
                 if (bare) BaseBare(border, text, bareStyle);
+                // Styling cannot turn an unresolved source cover into bare Thai over the original lettering.
+                if (!ResolvedAppliedCover(index) && regions[index].Cover.Parts.Count > 0
+                    && regions[index].Cover.Parts.All(part => part.Patch is PatchState.NotNeeded)) border.Background = Brushes.White;
             }
         if (backgroundPixels is not null) EnsureReadable(visuals, backgroundPixels, captureBounds,
             (index, bounds) => index >= 0 && index < regionStyles.Length && !regionStyles[index].ForegroundExplicit
@@ -4186,7 +4219,7 @@ public sealed class SubtitleOverlay : Window
                     if (nearBlackGround.Contains(index)) evidence.Add("near-black-ground");
                 }
                 return new CaptionOutcome(cover, placement, styleNotes[index], decided?.Kind ?? "none", decided?.Cause,
-                    decided is not (ResolvedCover.FallbackSquare { Complete: false } or ResolvedCover.Inpainted { Complete: false }), branch,
+                    decided is not (null or ResolvedCover.None or ResolvedCover.FallbackSquare { Complete: false } or ResolvedCover.Inpainted { Complete: false }), branch,
                     evidence.Count == 0 ? null : string.Join(";", evidence), FinalMaskKind(regions[index], measured[index]), measured[index], appliedProfiles[index].Match,
                     regionStyles[index].DisplayFit);
             }).ToArray();
@@ -5738,6 +5771,22 @@ public sealed class SubtitleOverlay : Window
                             && CanUseLegacyMonochromeCover(source, mask, capture, pixels, cancellationToken),
                         CoverPolicy.Fallback(lettering, core, new Drawing.Rectangle(0, 0, capture.Width, capture.Height), others));
                     if (decision is ResolvedCover.Inpainted) decision = new ResolvedCover.Inpainted(artArea.Complete);
+                    // Rejection is not paper evidence; only the qualified lettering mask may conceal source pixels.
+                    if (decision is ResolvedCover.FallbackSquare square && part.Patch is PatchState.NotNeeded)
+                    {
+                        var safe = footprint is { Classification: SourceCoverClass.Plain }
+                            ? footprint.Within(square.Bounds, workBudget.SampleBackgroundRow, cancellationToken)
+                                ?.Excluding(others.Select(other => (other, (SourceCoverPlan?)null)).ToArray(),
+                                    workBudget.SampleBackgroundRow, cancellationToken) : null;
+                        if (safe is not null)
+                        {
+                            var safePatch = BitmapSource.Create(safe.FootprintBounds.Width, safe.FootprintBounds.Height, 96, 96,
+                                PixelFormats.Bgra32, null, safe.CreatePatch(cancellationToken), safe.FootprintBounds.Width * 4);
+                            safePatch.Freeze();
+                            fills.Add((new ImageBrush(safePatch) { Stretch = Stretch.Fill }, safe.FootprintBounds));
+                        }
+                        decision = new ResolvedCover.None("unsafe-fallback");
+                    }
                     decisions.Add(decision);
                     switch (decision)
                     {
@@ -5746,7 +5795,7 @@ public sealed class SubtitleOverlay : Window
                             var safeMask = paperArea.Bounds; safeMask.Offset(capture.Location);
                             fills.Add((paperMask = MaskBrushForFrame(safeMask, capture, pixels, frame, cancellationToken), paperArea.Bounds)); break;
                         case ResolvedCover.Inpainted: fills.Add((PatchBrush(art!.Value.Image, art.Value.Bounds, artArea.Bounds), artArea.Bounds)); break;
-                        case ResolvedCover.FallbackSquare { Bounds.IsEmpty: false } square: fills.Add((Brushes.White, square.Bounds)); break;
+                        case ResolvedCover.FallbackSquare { Bounds.IsEmpty: false } fallback: fills.Add((Brushes.White, fallback.Bounds)); break;
                     }
                 }
                 if (fills.Count == 0) return null;
