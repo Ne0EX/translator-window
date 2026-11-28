@@ -708,6 +708,8 @@ internal static partial class Program
         SetProcessDpiAwarenessContext(new nint(-4));
         ThaiFontChecks.Run();
         CheckReconstructionAndBadges();
+        if (args.Contains("--grey-rule-evidence")) { CheckGreyRuleEvidence(args[Array.IndexOf(args, "--grey-rule-evidence") + 1]); return; }
+        if (args.Contains("--check-grey-rules")) { CheckGreyRules(); return; }
         if (args.Contains("--check-delivered-background")) { CheckDeliveredBackground(); return; }
         if (args.Contains("--check-paint-ownership")) { CheckPaintedTextOwnership(); return; }
         if (args.Contains("--check-source-bridged-rules")) { CheckSourceBridgedRules(); CheckHeadingPanel(); return; }
@@ -774,6 +776,7 @@ internal static partial class Program
         CheckDeliveredBackground();
         CheckPaperColumnOverlay();
         CheckSourceBridgedRules();
+        CheckGreyRules();
         CheckRound2();
         SubtitleLayout.SelfCheck();
         ReadablePlacement.SelfCheck();

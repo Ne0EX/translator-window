@@ -2713,6 +2713,8 @@ public sealed class SubtitleOverlay : Window
             // Each width option fixes the wrap width, so the box only grows with the font: every acceptance rule below is
             // monotone in size and a binary search per width finds the largest fitting size. Measurements are shared by tiers.
             var measurements = new Dictionary<(int Size, double Width, bool Grow), (TextBlock Text, Drawing.Rectangle Bounds)?>();
+            // BaseBare's outline reaches size / 8 beyond the glyph; reserve its full paint plus antialiasing.
+            double PaintPadding(int size) => Math.Max(4, Math.Ceiling(size / 8d + 1));
             (TextBlock Text, Drawing.Rectangle Bounds)? Measure(int size, double factor, bool grow)
             {
                 double widthDip = Math.Min((grow ? evidence.Width : maximumWidth) * scaleX,
@@ -2726,12 +2728,13 @@ public sealed class SubtitleOverlay : Window
                     TextWrapping = TextWrapping.NoWrap, TextAlignment = TextAlignment.Center,
                     VerticalAlignment = VerticalAlignment.Center }.WithPaint(regionStyles[index]);
                 (TextBlock, Drawing.Rectangle)? result = null;
-                if (Wrap(text, words, Math.Max(1, widthDip - 8),
+                double paintPadding = PaintPadding(size);
+                if (Wrap(text, words, Math.Max(1, widthDip - 2 * paintPadding),
                     Widths(size, appearance.Font, appearance.Weight, thai)))
                 {
                     text.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
-                    int w = Math.Max(source.Width, (int)Math.Ceiling((text.DesiredSize.Width + 8) / scaleX));
-                    int h = Math.Max(source.Height, (int)Math.Ceiling((text.DesiredSize.Height + 8) / scaleY));
+                    int w = Math.Max(source.Width, (int)Math.Ceiling((text.DesiredSize.Width + 2 * paintPadding) / scaleX));
+                    int h = Math.Max(source.Height, (int)Math.Ceiling((text.DesiredSize.Height + 2 * paintPadding) / scaleY));
                     var bounds = new Drawing.Rectangle(anchor.Left + anchor.Width / 2 - w / 2, anchor.Top + anchor.Height / 2 - h / 2, w, h);
                     if (grow)
                     {
@@ -2762,7 +2765,8 @@ public sealed class SubtitleOverlay : Window
             bool Accept(int tier, Drawing.Rectangle bounds)
             {
                 bool accepted = tier switch {
-                0 => printLike && (source.Contains(bounds) || MostlyPaper(bounds, source, paperColor)),
+                0 => printLike && (source.Contains(bounds) || MostlyPaper(bounds, source, paperColor))
+                    && !CrossesFrameLine(bounds, source, paperColor),
                 // Over art, first keep the Thai near its lettering, then let it grow; a drawn rule never runs through text.
                 1 => Drawing.Rectangle.Inflate(source, source.Width / 8, source.Height / 8).Contains(bounds)
                     && !CrossesFrameLine(bounds, source, paperColor),
@@ -2809,7 +2813,7 @@ public sealed class SubtitleOverlay : Window
                     Background = !ResolvedAppliedCover(index) ? Brushes.White
                         : tier == 0 && sourceCovers[index] is { Plan.Classification: SourceCoverClass.Plain }
                             ? paper : Brushes.Transparent,
-                    Padding = new Thickness(4 * scaleX, 4 * scaleY, 4 * scaleX, 4 * scaleY), Child = text }, chosenBounds, chosenSize, text.Text);
+                    Padding = new Thickness(PaintPadding(chosenSize)), Child = text }, chosenBounds, chosenSize, text.Text);
             }
             return null;
         }
@@ -2911,6 +2915,10 @@ public sealed class SubtitleOverlay : Window
             target = Math.Clamp(Math.Round(target), 12, 40);
             if (interiorSize is { } sharedSize) target = sharedSize;
             int floor = interiorSize is not null ? (int)target : (int)Math.Max(12, Math.Ceiling(target * .8));
+            // A measured rule can require the existing minimum size to keep the complete caption in its enclosure.
+            if (interiorSize is null && onPaper && CrossesGreyRule(geometryPixels, width, height,
+                    Drawing.Rectangle.Inflate(local, local.Width / 2, local.Height / 2), local,
+                    workBudget.SampleBackgroundRow, cancellationToken)) floor = 12;
             var appearance = CaptionAppearance(regionStyles[index], onPaper || rule is not null ? Colors.White : null);
             bool automaticStyle = !regionStyles[index].ForegroundExplicit && !regionStyles[index].EffectExplicit;
             bool thai = value.Any(character => character is >= '฀' and <= '๿');
@@ -3280,7 +3288,10 @@ public sealed class SubtitleOverlay : Window
                     { workBudget.SampleBackgroundRow(sampled); return true; }
             }
             workBudget.SampleBackgroundRow(sampled);
-            return false;
+            var localBounds = bounds; localBounds.Offset(-captureBounds.X, -captureBounds.Y);
+            var localSource = source; localSource.Offset(-captureBounds.X, -captureBounds.Y);
+            return CrossesGreyRule(geometryPixels, captureBounds.Width, captureBounds.Height,
+                localBounds, localSource, workBudget.SampleBackgroundRow, cancellationToken);
         }
 
         // Printed lettering on paper is bimodal (paper or ink): its only midtones are antialiasing beside ink strokes.
@@ -4378,6 +4389,63 @@ public sealed class SubtitleOverlay : Window
                 FileSha256 = ThaiFonts.Faces.FirstOrDefault(face => face.Family == profile.Typeface
                     && face.Weight == profile.Weight.ToOpenTypeWeight())?.Sha256,
                 AbstainReason = reason, Fit = "fixed-slot-fallback" } : null };
+    }
+
+    internal static bool CrossesGreyRule(byte[] pixels, int width, int height, Drawing.Rectangle bounds,
+        Drawing.Rectangle source, Action<int> sample, CancellationToken token)
+    {
+        bounds.Intersect(new Drawing.Rectangle(7, 7, width - 14, height - 14));
+        if (bounds.Width <= 0 || bounds.Height <= 0) return false;
+        int sampled = 0;
+        int Shade(int x, int y)
+        {
+            sampled++;
+            int at = (y * width + x) * 4;
+            return (pixels[at] + pixels[at + 1] + pixels[at + 2]) / 3;
+        }
+        try
+        {
+            foreach (bool vertical in new[] { true, false })
+            {
+                int first = vertical ? bounds.Left : bounds.Top, last = vertical ? bounds.Right : bounds.Bottom;
+                int start = vertical ? bounds.Top : bounds.Left, end = vertical ? bounds.Bottom : bounds.Right;
+                int need = Math.Max(Math.Max(40, 2 * Math.Min(source.Width, source.Height)), (end - start) * 6 / 10);
+                if (end - start < need) continue;
+                for (int across = first; across < last; across++)
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (vertical ? across >= source.Left && across < source.Right : across >= source.Top && across < source.Bottom) continue;
+                    int count = 0, span = 0, gap = 0;
+                    for (int along = start; along < end; along++)
+                    {
+                        int At(int offset) => vertical ? Shade(across + offset, along) : Shade(along, across + offset);
+                        // Measure the whole thin stroke against both paper flanks, including its antialiased edges.
+                        int before = At(-7), after = At(7), ink = At(0), left = 0, right = 0;
+                        // Nearby lettering can contaminate a far flank; look for paper between it and the rule.
+                        if (Math.Max(before, after) - ink >= 48)
+                            for (int offset = 1; offset < 7 && Math.Min(before, after) - ink < 48; offset++)
+                            {
+                                before = Math.Max(before, At(-offset)); after = Math.Max(after, At(offset));
+                            }
+                        int paper = Math.Min(before, after);
+                        if (paper - ink >= 48)
+                        {
+                            while (left > -6 && paper - At(left - 1) >= 24) left--;
+                            while (right < 6 && paper - At(right + 1) >= 24) right++;
+                        }
+                        bool thin = paper - ink >= 48 && right - left < 6;
+                        if (thin)
+                        {
+                            count++; span += gap + 1; gap = 0;
+                            if (count >= need && count >= span * .85) return true;
+                        }
+                        else if (++gap > 3) { count = span = gap = 0; }
+                    }
+                }
+            }
+            return false;
+        }
+        finally { sample(sampled); }
     }
 
     // Use the same outward radii, joins and halo offsets as OutlinedTextBlock.DrawLayers.
