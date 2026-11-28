@@ -101,6 +101,27 @@ internal static class LetteringEraser
         if (includeOuterHalo) area = Rectangle.Intersect(Rectangle.Intersect(Rectangle.Inflate(lettering, radius, radius), reference.Bounds), patchBounds);
         var boundaryConnected = new bool[checked(support.Width * support.Height)];
         var pending = new Queue<int>();
+        // Transparent openings reaching the patch/context edge are excluded contours, not enclosed residue holes.
+        var open = new bool[length];
+        var patchContext = Rectangle.Intersect(patchBounds, support);
+        void Open(int x, int y)
+        {
+            if (!patchContext.Contains(x, y)) return;
+            int index = (y - support.Top) * support.Width + x - support.Left;
+            if (open[index] || patch[((y - patchBounds.Top) * patchBounds.Width + x - patchBounds.Left) * 4 + 3] != 0) return;
+            open[index] = true; pending.Enqueue(index);
+        }
+        for (int x = patchContext.Left; x < patchContext.Right; x++)
+        { Open(x, patchContext.Top); Open(x, patchContext.Bottom - 1); }
+        for (int y = patchContext.Top; y < patchContext.Bottom; y++)
+        { Open(patchContext.Left, y); Open(patchContext.Right - 1, y); }
+        int openVisited = 0;
+        while (pending.Count > 0)
+        {
+            if ((openVisited++ & 255) == 0) token.ThrowIfCancellationRequested();
+            int index = pending.Dequeue(), x = index % support.Width + support.Left, y = index / support.Width + support.Top;
+            Open(x - 1, y); Open(x + 1, y); Open(x, y - 1); Open(x, y + 1);
+        }
         void Protect(int x, int y)
         {
             int index = (y - support.Y) * support.Width + x - support.X;
@@ -132,7 +153,7 @@ internal static class LetteringEraser
             for (int x = area.Left; x < area.Right; x++)
             {
                 int index = (y - support.Y) * support.Width + x - support.X;
-                if (distance[index] > radius || boundaryConnected[index] || crossing[index]) continue;
+                if (distance[index] > radius || boundaryConnected[index] || crossing[index] || open[index]) continue;
                 bool protectedPixel = false;
                 foreach (var bounds in protectedAreas) if (bounds.Contains(x, y)) { protectedPixel = true; break; }
                 if (protectedPixel) continue;

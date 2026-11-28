@@ -13,6 +13,8 @@ public sealed class SourceCoverPlan
     private readonly Rectangle image;
     private readonly bool[] mask;
     private readonly byte[] reconstruction;
+    private IReadOnlyList<(Rectangle Area, SourceCoverPlan? Cover)> Exclusions { get; init; }
+        = Array.Empty<(Rectangle, SourceCoverPlan?)>();
 
     internal SourceCoverPlan(SourceCoverClass classification, Rectangle image, Rectangle permittedArea,
         Rectangle footprintBounds, bool[] mask, byte[] reconstruction, int coveredPixelCount)
@@ -227,8 +229,10 @@ public sealed class SourceCoverPlan
                 covered++;
             }
         }
-        return new SourceCoverPlan(Classification, image, PermittedArea,
+        var result = new SourceCoverPlan(Classification, image, PermittedArea,
             FootprintBounds, combined, reconstruction, covered) { ClippedLettering = ClippedLettering };
+        // A sampled footprint cannot reclaim a contour or neighboring passage explicitly excluded from this plan.
+        return Exclusions.Count == 0 ? result : result.Excluding(Exclusions, sampleRow, cancellationToken) ?? this;
 
         void Visit(int index)
         {
@@ -264,7 +268,8 @@ public sealed class SourceCoverPlan
             }
         }
         return covered == 0 ? null : new SourceCoverPlan(Classification, image, PermittedArea,
-            FootprintBounds, clipped, reconstruction, covered) { ClippedLettering = ClippedLettering };
+            FootprintBounds, clipped, reconstruction, covered)
+            { ClippedLettering = ClippedLettering, Exclusions = Exclusions.Concat(areas).ToArray() };
     }
 
     internal SourceCoverPlan? Within(Rectangle area, Action<int> sampleRow, CancellationToken token)
@@ -286,7 +291,7 @@ public sealed class SourceCoverPlan
             }
         }
         return covered == 0 ? null : new SourceCoverPlan(Classification, image, PermittedArea,
-            bounds, clipped, reconstruction, covered) { ClippedLettering = ClippedLettering };
+            bounds, clipped, reconstruction, covered) { ClippedLettering = ClippedLettering, Exclusions = Exclusions };
     }
 
     /// <summary>Bounds of covered pixels that visibly differ from the reconstruction: the source lettering to replace.</summary>
@@ -672,9 +677,10 @@ public static class SourceCover
             }
             if (tail < 4) continue;
             var component = Rectangle.FromLTRB(left, top, right + 1, bottom + 1);
+            // Contained strokes can span a whole narrow text column; the glyph-size bound applies to protruding ink.
             bool supported = owners.Any(owner => owner.IntersectsWith(text) && owner.IntersectsWith(component)
                 && Rectangle.Inflate(owner, letteringFringe, letteringFringe).Contains(component)
-                && Math.Max(component.Width, component.Height) <= Math.Min(owner.Width, owner.Height));
+                && (owner.Contains(component) || Math.Max(component.Width, component.Height) <= Math.Min(owner.Width, owner.Height)));
             if (!supported) continue;
             for (int n = 0; n < tail; n++)
             {

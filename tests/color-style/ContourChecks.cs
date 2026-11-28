@@ -28,6 +28,7 @@ internal static partial class Program
 
     private static void Synthetic()
     {
+        CheckNotchedBubbleLettering();
         const int width = 180, height = 220;
         var failures = new System.Collections.Generic.List<string>();
         foreach (string name in new[] { "enclosed-budget", "crown", "arc", "foliage", "edge-glyph-ruby", "joined-gap", "footprint-contour" })
@@ -149,6 +150,72 @@ internal static partial class Program
             }
         }
         Require(failures.Count == 0, string.Join("\n", failures));
+    }
+
+    private static void CheckNotchedBubbleLettering()
+    {
+        const int width = 600, height = 420;
+        var pixels = Enumerable.Repeat((byte)248, width * height * 4).ToArray();
+        for (int i = 3; i < pixels.Length; i += 4) pixels[i] = 255;
+        var owner = new Rectangle(260, 155, 72, 92);
+        for (int y = 105; y < 300; y++) for (int x = 220; x < 375; x++)
+        {
+            double radius = Math.Pow((x - 297.5) / 77.5, 2) + Math.Pow((y - 202.5) / 97.5, 2);
+            if (radius >= .94 && radius <= 1) Set(x, y, 18, 18, 18);
+            else if (radius < .94) Set(x, y, 242, 237, 238);
+        }
+        for (int x = owner.Left + 4; x < owner.Right - 3; x += 8)
+            Fill(new Rectangle(x, owner.Top + 5, 3, owner.Height - 10), 18);
+        Fill(new Rectangle(291, 123, 4, 12), 18);
+        Fill(new Rectangle(291, 272, 4, 12), 223);
+        for (int y = 184; y < 194; y++) for (int x = 220; x < 326; x++)
+            if (Math.Pow((x - 297.5) / 77.5, 2) + Math.Pow((y - 202.5) / 97.5, 2) < .94
+                && pixels[(y * width + x) * 4] != 18) Set(x, y, 255, 255, 255);
+        Set(269, 187, 213, 221, 227); Set(277, 190, 232, 236, 219);
+        for (int y = 105; y <= 210; y++) for (int x = 248; x <= 330; x++)
+        {
+            double t = Math.Clamp(((x - 260d) * 55 + (y - 105d) * 100) / 13025, 0, 1);
+            double distance = Math.Sqrt(Math.Pow(x - (260 + t * 55), 2) + Math.Pow(y - (105 + t * 100), 2));
+            if (distance < 7)
+            {
+                byte shade = distance < 4 ? (byte)255 : (byte)218;
+                Set(x, y, shade, shade, shade);
+            }
+        }
+        var footprint = SourceCover.TryCreate(pixels, width, height, width * 4, owner, Rectangle.Inflate(owner, 6, 6));
+        var plan = SourceCover.TryCreateBubble(pixels, width, height, owner, Rectangle.Inflate(owner, 96, 96),
+            footprint, new[] { owner }, _ => true, default);
+        Require(plan is not null, "A notched closed bubble must retain its container.");
+        foreach (var point in new[] { new Point(284, 159), new Point(303, 173), new Point(312, 189), new Point(316, 209) })
+            Require(!plan!.Covers(point.X, point.Y), $"The pale notch must remain outside the container at {point}.");
+        if (footprint is not null) plan = plan!.IncludeFootprint(footprint, owner, _ => { }, default);
+        var output = plan!.Apply(pixels, width, height, width * 4);
+        foreach (var box in new[] { owner, new Rectangle(291, 123, 4, 12), new Rectangle(291, 272, 4, 12) })
+            for (int y = box.Top; y < box.Bottom; y++) for (int x = box.Left; x < box.Right; x++)
+                if (pixels[(y * width + x) * 4] is 18 or 223)
+                    Require(output[(y * width + x) * 4] == 255, $"Notched bubble lettering remains at {x},{y}.");
+        foreach (var point in new[] { new Point(284, 159), new Point(303, 173), new Point(312, 189), new Point(316, 209) })
+            Require(output[(point.Y * width + point.X) * 4] == 218, $"The pale notch must survive footprint inclusion at {point}.");
+        var paper = LetteringEraser.Erase(pixels, width, height, owner, default);
+        Require(paper is { FlatBackground: true }, "The notched bubble must exercise final residue repair.");
+        var patch = LetteringEraser.RepairResidue(pixels, width, owner, plan.FootprintBounds, plan.CreatePatch(),
+            paper!, false, Array.Empty<Rectangle>(), default);
+        foreach (var point in new[] { new Point(284, 159), new Point(303, 173), new Point(312, 189), new Point(316, 209) })
+        {
+            int at = ((point.Y - plan.FootprintBounds.Top) * plan.FootprintBounds.Width + point.X - plan.FootprintBounds.Left) * 4;
+            Require(patch[at + 3] == 0, $"Final residue repair must preserve the transparent contour at {point}.");
+        }
+        Console.WriteLine("PASS enclosed notched bubble: complete lettering removal and pale contour preservation.");
+
+        void Fill(Rectangle area, byte shade)
+        {
+            for (int y = area.Top; y < area.Bottom; y++) for (int x = area.Left; x < area.Right; x++) Set(x, y, shade, shade, shade);
+        }
+        void Set(int x, int y, byte b, byte g, byte r)
+        {
+            int at = (y * width + x) * 4;
+            pixels[at] = b; pixels[at + 1] = g; pixels[at + 2] = r;
+        }
     }
 
     // Manifest boxes are [x,y,width,height]; images are read in place and never exported.
