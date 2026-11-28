@@ -185,7 +185,9 @@ try {
             for ($screen = 0; $screen -lt [int]$parts[1]; $screen++) {
                 $before = (Complete)
                 New-Item -ItemType File -Force (Join-Path $evidence "request") | Out-Null
-                $until = (Get-Date).AddSeconds($(if ($screen -eq 0) { 75 } else { 40 }))
+                # LIVE_QA_SCREEN_WAIT overrides the 40 s per-screen wait for slow pages; report the value used with the timings.
+                $screenWait = if ($env:LIVE_QA_SCREEN_WAIT) { [int]$env:LIVE_QA_SCREEN_WAIT } else { 40 }
+                $until = (Get-Date).AddSeconds($(if ($screen -eq 0) { [Math]::Max(75, $screenWait) } else { $screenWait }))
                 # A 'restored' export consumes the request; ask again so the rescan's complete view is kept too.
                 while ((Get-Date) -lt $until -and (Complete) -eq $before) {
                     # The app may be deleting the request at this moment; retry on the next poll.
