@@ -28,6 +28,7 @@ internal static partial class Program
     {
         try
         {
+            if (CheckHalos(args)) return;
             CheckRecoveredLettering();
             if (args.Contains("--styling-regressions")) { CheckStylingRegressions(); return; }
             CheckStylingRegressions();

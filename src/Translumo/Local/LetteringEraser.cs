@@ -22,38 +22,99 @@ internal static class LetteringEraser
 
     internal static byte[] RepairResidue(byte[] source, int width, Rectangle lettering,
         Rectangle patchBounds, byte[] patch, ErasedLettering reference, bool preserveUnchanged,
-        IReadOnlyList<Rectangle> protectedAreas, CancellationToken token)
+        IReadOnlyList<Rectangle> protectedAreas, CancellationToken token, bool includeOuterHalo = false)
     {
         if (!reference.FlatBackground) return patch;
         var qualified = Rectangle.Intersect(lettering, reference.Bounds);
         var area = Rectangle.Intersect(qualified, patchBounds);
         if (area.Width <= 0 || area.Height <= 0) return patch;
         token.ThrowIfCancellationRequested();
-        // Follow art beyond the tight OCR box, ignoring only the noise measured on its independently qualified paper.
-        // Exact paper has a zero noise floor, so even a faint crossing line remains protected.
-        var support = reference.Bounds;
+        // Context must extend beyond the halo to distinguish crossing strokes from noise bridges.
+        var support = Rectangle.Intersect(Rectangle.Inflate(reference.Bounds, 16, 16),
+            new Rectangle(0, 0, width, source.Length / 4 / width));
+        int Ground(int y, int channel) => reference.BackgroundRows is { } rows
+            ? rows[Math.Clamp(y - reference.Bounds.Top, 0, reference.Bounds.Height - 1) * 3 + channel]
+            : channel == 0 ? reference.Background.B : channel == 1 ? reference.Background.G : reference.Background.R;
+        int length = checked(support.Width * support.Height);
+        var contrast = new int[length];
+        var distance = new int[length];
+        var strokeWidths = new List<int>();
+        for (int y = 0; y < support.Height; y++) for (int x = 0; x < support.Width; x++)
+        {
+            int i = y * support.Width + x, original = ((y + support.Top) * width + x + support.Left) * 4;
+            for (int c = 0; c < 3; c++) contrast[i] = Math.Max(contrast[i], Math.Abs(source[original + c] - Ground(y + support.Top, c)));
+            distance[i] = lettering.Contains(x + support.Left, y + support.Top) && contrast[i] >= 40 ? 0 : length;
+        }
+        var widths = new int[length];
+        for (int axis = 0; axis < 2; axis++)
+        {
+            int lines = axis == 0 ? support.Height : support.Width, count = axis == 0 ? support.Width : support.Height;
+            for (int line = 0; line < lines; line++)
+            {
+                token.ThrowIfCancellationRequested();
+                int Index(int position) => axis == 0 ? line * support.Width + position : position * support.Width + line;
+                for (int start = 0; start < count; start++)
+                {
+                    if (distance[Index(start)] != 0) continue;
+                    int end = start + 1;
+                    while (end < count && distance[Index(end)] == 0) end++;
+                    for (int p = start; p < end; p++)
+                        if (axis == 0) widths[Index(p)] = end - start;
+                        else strokeWidths.Add(Math.Min(widths[Index(p)], end - start));
+                    start = end - 1;
+                }
+            }
+        }
+        if (strokeWidths.Count == 0) return patch;
+        strokeWidths.Sort();
+        int radius = Math.Clamp(strokeWidths[strokeWidths.Count / 2] * 2, 3, 8);
+        // Chessboard distance bounds cleanup by measured glyph support, including detached antialiasing.
+        for (int pass = 0; pass < 2; pass++)
+            for (int n = 0; n < length; n++)
+            {
+                if ((n & 1023) == 0) token.ThrowIfCancellationRequested();
+                int i = pass == 0 ? n : length - 1 - n, x = i % support.Width, y = i / support.Width;
+                for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++)
+                    if (x + dx >= 0 && x + dx < support.Width && y + dy >= 0 && y + dy < support.Height)
+                        distance[i] = Math.Min(distance[i], distance[(y + dy) * support.Width + x + dx] + 1);
+            }
+        var crossing = new bool[length];
+        // A noise bridge ending at a halo is not a stroke continuing through it on both sides.
+        for (int axis = 0; axis < 2; axis++)
+        {
+            int lines = axis == 0 ? support.Height : support.Width, count = axis == 0 ? support.Width : support.Height;
+            for (int line = 0; line < lines; line++)
+            {
+                token.ThrowIfCancellationRequested();
+                int Index(int position) => axis == 0 ? line * support.Width + position : position * support.Width + line;
+                for (int start = 0; start < count; start++)
+                {
+                    if (contrast[Index(start)] <= reference.PaperNoise) continue;
+                    int end = start + 1;
+                    while (end < count && contrast[Index(end)] > reference.PaperNoise) end++;
+                    if (end - start >= radius * 2 + 1 && distance[Index(start)] > radius && distance[Index(end - 1)] > radius)
+                        for (int p = start; p < end; p++) crossing[Index(p)] = true;
+                    start = end - 1;
+                }
+            }
+        }
+        if (includeOuterHalo) area = Rectangle.Intersect(Rectangle.Intersect(Rectangle.Inflate(lettering, radius, radius), reference.Bounds), patchBounds);
         var boundaryConnected = new bool[checked(support.Width * support.Height)];
         var pending = new Queue<int>();
         void Protect(int x, int y)
         {
             int index = (y - support.Y) * support.Width + x - support.X;
             if (boundaryConnected[index]) return;
-            int original = (y * width + x) * 4;
-            int row = (y - support.Y) * 3;
-            int blue = reference.BackgroundRows?[row] ?? reference.Background.B;
-            int green = reference.BackgroundRows?[row + 1] ?? reference.Background.G;
-            int red = reference.BackgroundRows?[row + 2] ?? reference.Background.R;
-            if (Math.Max(Math.Abs(source[original] - blue), Math.Max(Math.Abs(source[original + 1] - green),
-                Math.Abs(source[original + 2] - red))) <= reference.PaperNoise) return;
+            if (contrast[index] < 40) return;
             boundaryConnected[index] = true;
             pending.Enqueue(index);
         }
-        for (int x = support.Left; x < support.Right; x++)
-        { Protect(x, support.Top); Protect(x, support.Bottom - 1); }
-        for (int y = support.Top; y < support.Bottom; y++)
+        for (int x = reference.Bounds.Left; x < reference.Bounds.Right; x++)
+        { Protect(x, reference.Bounds.Top); Protect(x, reference.Bounds.Bottom - 1); }
+        for (int y = reference.Bounds.Top; y < reference.Bounds.Bottom; y++)
         {
             token.ThrowIfCancellationRequested();
-            Protect(support.Left, y); Protect(support.Right - 1, y);
+            Protect(reference.Bounds.Left, y); Protect(reference.Bounds.Right - 1, y);
         }
         int visited = 0;
         while (pending.Count > 0)
@@ -70,19 +131,19 @@ internal static class LetteringEraser
             token.ThrowIfCancellationRequested();
             for (int x = area.Left; x < area.Right; x++)
             {
-                if (boundaryConnected[(y - support.Y) * support.Width + x - support.X]) continue;
+                int index = (y - support.Y) * support.Width + x - support.X;
+                if (distance[index] > radius || boundaryConnected[index] || crossing[index]) continue;
                 bool protectedPixel = false;
                 foreach (var bounds in protectedAreas) if (bounds.Contains(x, y)) { protectedPixel = true; break; }
                 if (protectedPixel) continue;
                 int original = (y * width + x) * 4;
                 int target = ((y - patchBounds.Y) * patchBounds.Width + x - patchBounds.X) * 4;
-                int expected = ((y - reference.Bounds.Y) * reference.Bounds.Width + x - reference.Bounds.X) * 4;
                 if (patch[target + 3] is not (0 or 255)) continue;
                 bool residual = false, changed = false, matchesSource = true;
                 int sourceContrast = 0;
                 for (int channel = 0; channel < 3; channel++)
                 {
-                    int ground = reference.Patch[expected + channel];
+                    int ground = Ground(y, channel);
                     int ink = source[original + channel] - ground;
                     int clean = (patch[target + 3] == 0 ? source[original + channel] : patch[target + channel]) - ground;
                     sourceContrast = Math.Max(sourceContrast, Math.Abs(ink));
@@ -95,7 +156,8 @@ internal static class LetteringEraser
                 // Ring noise cannot distinguish faint artwork from paper; only source ink above it is repairable.
                 if (!residual || !matchesSource || sourceContrast <= reference.PaperNoise || preserveUnchanged && !changed) continue;
                 repaired ??= (byte[])patch.Clone();
-                reference.Patch.AsSpan(expected, 4).CopyTo(repaired.AsSpan(target, 4));
+                for (int c = 0; c < 3; c++) repaired[target + c] = (byte)Ground(y, c);
+                repaired[target + 3] = 255;
             }
         }
         return repaired ?? patch;

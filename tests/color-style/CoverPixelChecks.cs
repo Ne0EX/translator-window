@@ -80,6 +80,7 @@ internal static partial class Program
 
     private static void CheckResidueRepair()
     {
+        CheckSparseNoiseResidue();
         foreach (var ground in new[] { System.Drawing.Color.White, System.Drawing.Color.FromArgb(239, 205, 91) })
         foreach (int noise in new[] { 0, 1, 4, 6, 8 })
         {
@@ -152,6 +153,47 @@ internal static partial class Program
             Require(restored[glyph] == ground.B && restored[halo] == source[halo],
                 "Patch residue must clear changed source strokes while unchanged protected pixels remain intact.");
         }
+    }
+
+    private static void CheckSparseNoiseResidue()
+    {
+        var failures = new System.Collections.Generic.List<string>();
+        foreach (string crossingArt in new[] { "attenuated", "continuous", "none" })
+        {
+            var source = Frame((_, _) => System.Drawing.Color.White);
+            DrawLettering(source, System.Drawing.Color.Black);
+            for (int y = 18; y < 28; y++) for (int x = 26; x < 48; x++)
+                if (source[(y * Width + x) * 4] == 255)
+                    Set(source, x, y, System.Drawing.Color.FromArgb(243, 243, 243));
+            // Sparse nonuniform noise joins the accepted glyph's halo to the context edge.
+            for (int x = 0; x < 26; x++)
+            {
+                int value = 255 - (1 + x % 8);
+                Set(source, x, 17, System.Drawing.Color.FromArgb(value, value, value));
+            }
+            if (crossingArt != "none")
+                for (int y = 0; y < Height; y++)
+                {
+                    int shade = crossingArt == "attenuated" && y is 19 or 29 ? 254 : 249;
+                    Set(source, 24, y, System.Drawing.Color.FromArgb(shade, shade, shade));
+                }
+            var reference = LetteringEraser.Erase(source, Width, Height, TextRegion, default);
+            Require(reference is { FlatBackground: true, PaperNoise: 0 },
+                "Sparse noise must reproduce independently qualified paper with a zero measured noise floor.");
+            var repaired = LetteringEraser.RepairResidue(source, Width, TextRegion,
+                new Rectangle(0, 0, Width, Height), (byte[])source.Clone(), reference!, false,
+                Array.Empty<Rectangle>(), default);
+            int damaged = 0, ghosts = 0;
+            if (crossingArt != "none")
+                for (int y = 0; y < Height; y++)
+                    if (!repaired.AsSpan((y * Width + 24) * 4, 4).SequenceEqual(source.AsSpan((y * Width + 24) * 4, 4))) damaged++;
+            for (int y = 18; y < 28; y++) for (int x = 26; x < 48; x++)
+                if (source[(y * Width + x) * 4] == 243 && repaired[(y * Width + x) * 4] != 255) ghosts++;
+            Console.WriteLine($"B1 sparse-noise/{crossingArt}: ghost-pixels={ghosts}, damaged-art={damaged}");
+            if (damaged != 0) failures.Add(crossingArt + ": six-level crossing art must survive sparse-noise halo repair, including antialiased weak points.");
+            if (ghosts != 0) failures.Add(crossingArt + ": sparse nonuniform 1-8-level noise must not protect the accepted lettering's wide halo.");
+        }
+        Require(failures.Count == 0, string.Join(Environment.NewLine, failures));
     }
 
     private static void CheckUnclaimedContainerInk()
@@ -499,6 +541,52 @@ internal static partial class Program
             int[] r = item.GetProperty("region").EnumerateArray().Select(n => n.GetInt32()).ToArray();
             var region = new Rectangle(r[0], r[1], r[2], r[3]);
             var area = new Rectangle(0, 0, width, height);
+            if (item.GetProperty("kind").GetString() == "residue")
+            {
+                // Probe only residue repair against a frozen cover; this does not replay caption publication.
+                string coverPath = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(manifest)!, item.GetProperty("cover").GetString()!));
+                var cover = new FormatConvertedBitmap(new BitmapImage(new Uri(coverPath)), PixelFormats.Bgra32, null, 0);
+                Require(cover.PixelWidth == width && cover.PixelHeight == height, name + ": source/cover dimensions must agree.");
+                var before = new byte[pixels.Length]; cover.CopyPixels(before, width * 4, 0);
+                var paper = LetteringEraser.Erase(pixels, width, height, region, default);
+                Require(paper is { FlatBackground: true }, name + ": saved residue probe requires independently qualified paper.");
+                var exclusions = item.GetProperty("exclusions").EnumerateArray().Select(box =>
+                {
+                    var b = box.EnumerateArray().Select(n => n.GetInt32()).ToArray();
+                    return new Rectangle(b[0], b[1], b[2], b[3]);
+                }).ToArray();
+                var after = LetteringEraser.RepairResidue(pixels, width, region, area, before, paper!, false, exclusions, default);
+                int Ghosts(byte[] output)
+                {
+                    int count = 0;
+                    for (int y = region.Top; y < region.Bottom; y++) for (int x = region.Left; x < region.Right; x++)
+                    {
+                        int at = (y * width + x) * 4;
+                        int shade = (output[at] + output[at + 1] + output[at + 2]) / 3;
+                        if (shade >= 192 && shade < 255 && output.AsSpan(at, 3).SequenceEqual(pixels.AsSpan(at, 3))) count++;
+                    }
+                    return count;
+                }
+                int Damage(byte[] output)
+                {
+                    int count = 0;
+                    foreach (var box in item.GetProperty("art").EnumerateArray())
+                    {
+                        var b = box.EnumerateArray().Select(n => n.GetInt32()).ToArray();
+                        for (int y = b[1]; y < b[3]; y++) for (int x = b[0]; x < b[2]; x++)
+                        {
+                            int at = (y * width + x) * 4;
+                            if (pixels[at] <= 215 && pixels[at + 1] <= 215 && pixels[at + 2] <= 215
+                                && output[at] >= 240 && output[at + 1] >= 240 && output[at + 2] >= 240) count++;
+                        }
+                    }
+                    return count;
+                }
+                string artDamage = item.GetProperty("art").GetArrayLength() == 0 ? "unannotated" : $"{Damage(before)}->{Damage(after)}";
+                Console.WriteLine($"RESIDUE {name}: unchanged-pale={Ghosts(before)}->{Ghosts(after)}, damaged-art={artDamage}, paper-noise={paper!.PaperNoise}");
+                Require(Damage(after) <= Damage(before), name + ": residue repair must not increase annotated art damage.");
+                continue;
+            }
             var mask = Rectangle.Intersect(area, Rectangle.Inflate(region, 6, 6));
             var footprint = SourceCover.TryCreate(pixels, width, height, width * 4, region, mask);
             var search = Rectangle.Intersect(area, Rectangle.Inflate(region, Math.Max(96, Math.Max(region.Width, region.Height)), Math.Max(96, region.Height)));
