@@ -13,6 +13,8 @@ namespace Translumo.Local;
 
 public sealed partial class LocalTranslator : IDisposable
 {
+    public sealed class OutputLimitException(string message) : InvalidOperationException(message);
+
     private readonly string _pythonPath;
     private readonly string _workerPath;
     private readonly string _modelPath;
@@ -158,6 +160,9 @@ public sealed partial class LocalTranslator : IDisposable
             if (root.TryGetProperty("error", out var error))
             {
                 string? detail = error.ValueKind == JsonValueKind.String ? error.GetString() : null;
+                if (detail is not null && root.TryGetProperty("errorCode", out var code)
+                    && code.ValueKind == JsonValueKind.String && code.GetString() == "output_limit")
+                    throw new OutputLimitException("Local translation: " + detail);
                 throw new InvalidOperationException("Local translation: " + (detail ?? "unknown worker error"));
             }
             if (root.TryGetProperty("translations", out var final))

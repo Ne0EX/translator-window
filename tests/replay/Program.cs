@@ -2146,6 +2146,7 @@ internal static partial class Program
         }
         layoutClock.Stop();
         _processingMeasurement?.End("processing", true);
+        _processingMeasurement?.Record("source-coverage", SourceCoverage(fixture));
         _processingMeasurement?.Record("renderer-result", new { captionCount = result.Items.Count(item => item.Kind == "caption"), fonts = result.Items.Where(item => item.Kind == "caption").Select(item => new { item.Typeface, item.FontWeight, item.FontSize }).Distinct().ToArray() });
         if (diagnostics is not null) WriteDiagnostics(diagnostics, fixture, frame, result, "complete-processing");
         // Joined passage members carry no per-region text; their captions together must show the whole passage.
@@ -2522,7 +2523,67 @@ internal static partial class Program
         try { Verify(fixture with { Regions = new[] { region with { TitleUnreadable = false } } }, empty); }
         catch (InvalidOperationException) { missingRejected = true; }
         Require(missingRejected, "A translated region must still require a caption.");
+        foreach (var ineligible in new[] {
+            region with { TitleUnreadable = false, TextCompleteness = SourceCompleteness.Incomplete },
+            region with { TitleUnreadable = false, PassageId = "joined", PassageCount = 2,
+                MembershipConfidence = PassageMembershipConfidence.Unknown }
+        })
+        {
+            var sourceFixture = fixture with { Regions = new[] { ineligible } };
+            Verify(sourceFixture, empty);
+            foreach (string kind in new[] { "caption", "cover" })
+            {
+                bool rejected = false;
+                try { Verify(sourceFixture, empty with { Items = new[] {
+                    new SceneItem(kind, region.Id, region.Bounds, "x", Array.Empty<string>(), "", "", 12, "", "", null) } }); }
+                catch (InvalidOperationException) { rejected = true; }
+                Require(rejected, "Source-ineligible text must reject captions and covers.");
+            }
+            using var coverage = JsonDocument.Parse(JsonSerializer.Serialize(SourceCoverage(sourceFixture)));
+            Require(coverage.RootElement.GetProperty("sourceIneligibleRegions").GetInt32() == 1,
+                "Source-ineligible text must remain counted separately.");
+        }
+        var left = new SceneItem("caption", "left", new Box(10, 20, 175, 124), "x", Array.Empty<string>(), "", "", 12, "", "", null);
+        var right = left with { RegionId = "right", Bounds = new Box(184, 0, 164, 328),
+            GlyphGeometry = new GlyphGeometry(new HardFootprint(194.43, 10, 140, 300, 0), 12, false, 12, false) };
+        Require(!PaintedCollision(left, right), "Overlapping hosts with separated hard glyphs must not collide.");
+        Require(PaintedCollision(left, right with { GlyphGeometry = null }), "Missing geometry must retain conservative rectangles.");
+        Require(PaintedCollision(left, right with { Background = "#FFFFFFFF" }), "Opaque backing overlap must fail.");
+        Require(PaintedCollision(left, right with { GlyphGeometry = right.GlyphGeometry with {
+            HardFootprint = new HardFootprint(184, 10, 140, 300, 0) } }), "Real hard glyph overlap must fail.");
     }
+
+    private static bool[] TranslationEligibility(ReplayCase fixture) => TextRegion.TranslationReady(
+        fixture.Regions.Select(region => new TextRegion(region.RecognizedText, region.Bounds.Drawing,
+            region.PassageId, region.PassageOrder, region.PassageCount, region.TextCompleteness, region.ContainerCompleteness,
+            region.MembershipEvidence, region.MembershipConfidence, region.SourceAssociationId, region.SourceEvidenceBounds?.Drawing)).ToArray());
+
+    private static object SourceCoverage(ReplayCase fixture)
+    {
+        var eligible = TranslationEligibility(fixture);
+        int kept = fixture.Regions.Count(region => region.LatinDisposition == "latin-kept" || region.TitleUnreadable);
+        int ineligible = fixture.Regions.Where((region, index) => !eligible[index]
+            && region.LatinDisposition != "latin-kept" && !region.TitleUnreadable).Count();
+        return new { totalRegions = fixture.Regions.Length, sourceIneligibleRegions = ineligible,
+            keptSourceRegions = kept, translationEligibleRegions = fixture.Regions.Length - kept - ineligible };
+    }
+
+    private static Geometry PaintedGeometry(SceneItem item)
+    {
+        var box = item.Bounds;
+        var host = new RectangleGeometry(new Rect(box.X, box.Y, box.Width, box.Height));
+        if (item.GlyphGeometry is not { HardFootprint: var hard }) return host;
+        var glyph = new RectangleGeometry(new Rect(hard.X, hard.Y, hard.Width, hard.Height)) {
+            Transform = new RotateTransform(hard.AngleDeg, hard.X + hard.Width / 2, hard.Y + hard.Height / 2)
+        };
+        // Unknown or visible backing remains an obstacle, including translucent reading cards.
+        if (string.IsNullOrEmpty(item.Background) || item.Background == "#00FFFFFF" || item.Background == "#00000000") return glyph;
+        return Geometry.Combine(host, glyph, GeometryCombineMode.Union, null);
+    }
+
+    private static bool PaintedCollision(SceneItem first, SceneItem second) =>
+        Geometry.Combine(PaintedGeometry(first), PaintedGeometry(second), GeometryCombineMode.Intersect, null)
+            .GetArea() > 0;
 
     private static void Verify(ReplayCase fixture, ReplayResult result)
     {
@@ -2548,12 +2609,21 @@ internal static partial class Program
         var image = new Drawing.Rectangle(0, 0, fixture.Width, fixture.Height);
         Require(result.Items.All(item => image.Contains(item.Bounds.Drawing)),
             $"{fixture.Id}: caption layer escaped the captured view.");
-        foreach (var region in fixture.Regions)
+        var eligible = TranslationEligibility(fixture);
+        for (int regionIndex = 0; regionIndex < fixture.Regions.Length; regionIndex++)
         {
+            var region = fixture.Regions[regionIndex];
             if (region.LatinDisposition == "latin-kept" || region.TitleUnreadable)
             {
                 Require(!result.Items.Any(item => item.RegionId == region.Id && item.Kind is "caption" or "cover"),
                     $"{fixture.Id}/{region.Id}: kept source acquired a caption or cover.");
+                continue;
+            }
+            if (!eligible[regionIndex])
+            {
+                Require(string.IsNullOrEmpty(region.Translation)
+                    && !result.Items.Any(item => item.RegionId == region.Id && item.Kind is "caption" or "cover"),
+                    $"{fixture.Id}/{region.Id}: source-ineligible region acquired a translation, caption or cover.");
                 continue;
             }
             var caption = result.Items.SingleOrDefault(item => item.Kind == "caption" && item.RegionId == region.Id);
@@ -2584,11 +2654,11 @@ internal static partial class Program
         }
         var captions = result.Items.Where(item => item.Kind == "caption").ToArray();
         Require(!captions.Where((caption, index) => captions.Skip(index + 1)
-                .Any(other => caption.Bounds.Drawing.IntersectsWith(other.Bounds.Drawing))).Any(),
+                .Any(other => PaintedCollision(caption, other))).Any(),
             $"{fixture.Id}: captions collided.");
         var labels = result.Items.Where(item => item.Kind is "caption" or "association-badge").ToArray();
         Require(!labels.Where((label, index) => labels.Skip(index + 1)
-                .Any(other => label.Bounds.Drawing.IntersectsWith(other.Bounds.Drawing))).Any(),
+                .Any(other => PaintedCollision(label, other))).Any(),
             $"{fixture.Id}: an association badge collided with a caption or badge.");
         Require(result.Items.Where(item => item.Kind == "association-badge").All(badge => captions.Any(caption
                 => caption.RegionId == badge.RegionId && caption.FallbackReason == "readable-margin")),
@@ -2639,6 +2709,7 @@ internal static partial class Program
             fixture.SourceLanguage,
             fixture.TargetLanguage,
             regions = fixture.Regions,
+            sourceCoverage = SourceCoverage(fixture),
             layoutOutcomes = result.Outcomes,
             preparedStyling = result.PreparedStyling,
             semanticAccuracy = "unreviewed",
@@ -2999,6 +3070,16 @@ internal static partial class Program
     private static GlyphGeometry GlyphGeometryFor(OutlinedTextBlock text, Border border, Box box, Matrix scale, DisplayFit fit)
     {
         Rect hard = text.HardLetteringBounds();
+        if (text.Effect is System.Windows.Media.Effects.DropShadowEffect shadow)
+        {
+            var effect = hard;
+            effect.Inflate(shadow.BlurRadius, shadow.BlurRadius);
+            double angle = shadow.Direction * Math.PI / 180;
+            effect.Offset(Math.Cos(angle) * shadow.ShadowDepth, -Math.Sin(angle) * shadow.ShadowDepth);
+            hard.Union(effect);
+        }
+        else if (text.Effect is System.Windows.Media.Effects.BlurEffect blur)
+            hard.Inflate(blur.Radius, blur.Radius);
         GeneralTransform actual = text.TransformToAncestor(border);
         Point origin = actual.Transform(new Point()), x = actual.Transform(new Point(1, 0)), y = actual.Transform(new Point(0, 1));
         var matrix = new Matrix(x.X - origin.X, x.Y - origin.Y, y.X - origin.X, y.Y - origin.Y, origin.X, origin.Y);

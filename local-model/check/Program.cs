@@ -80,6 +80,9 @@ for line in sys.stdin:
     elif texts == ["worker-error"]:
         print(json.dumps({"error": "forced error"}), flush=True)
         continue
+    elif texts == ["output-limit"]:
+        print(json.dumps({"error": "Translation reached its output limit", "errorCode": "output_limit"}), flush=True)
+        continue
     elif texts == ["legacy-final"]:
         print(json.dumps({"translations": translations}), flush=True)
         continue
@@ -116,6 +119,16 @@ for line in sys.stdin:
     lock (progressOrder)
         if (!progressOrder.SequenceEqual(new[] { 2, 0, 1 }))
             throw new Exception("Out-of-order progress was not delivered by requested index.");
+
+    try {
+        await translator.TranslateAsync(new[] { "output-limit" }, "ja", "th", default);
+        throw new Exception("Output limit was accepted as a complete translation.");
+    } catch (LocalTranslator.OutputLimitException) { }
+    string recovered = (await translator.TranslateAsync(new[] { "recovered" }, "ja", "th", default))[0];
+    int recoveredPid = int.Parse(recovered.Split('|')[1]);
+    if (recoveredPid == workerPid) throw new Exception("Output-limit request state was not reset.");
+    workerPid = recoveredPid;
+    Console.WriteLine("PASS: typed output-limit rejection and fresh-worker recovery.");
 
     string? canceledProgress = null;
     using (var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(150)))
