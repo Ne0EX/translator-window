@@ -1675,17 +1675,38 @@ public static class SourceCover
             }
         }
         mask = expanded;
+        // Use independently qualified paper for owned ink; fringe-contaminated flank strips are not paper evidence.
+        // Even a shallow coherent ramp must retain its sampled reconstruction.
+        bool IsRamp(Pixel[] values) => Difference(values[0], values[^1]) > 0
+            && Enumerable.Range(1, values.Length - 1).All(i => Difference(values[i - 1], values[i])
+                + Difference(values[i], values[^1]) == Difference(values[i - 1], values[^1]));
+        bool sampledRamp = IsRamp(left) || IsRamp(right)
+            || Enumerable.Range(0, textRegion.Height).All(row => Difference(left[row], right[row]) > 0);
+        if (classification == SourceCoverClass.Plain && !sampledRamp && stride == width * 4
+            && LetteringEraser.Erase(sourceBgra32, width, height, textRegion, cancellationToken, requireFlat: true)
+                is { BackgroundRows: null } paper)
+        {
+            var original = new byte[reconstruction.Length];
+            for (int y = permittedArea.Top; y < permittedArea.Bottom; y++)
+                sourceBgra32.AsSpan(y * stride + permittedArea.Left * 4, permittedArea.Width * 4)
+                    .CopyTo(original.AsSpan((y - permittedArea.Top) * permittedArea.Width * 4));
+            reconstruction = LetteringEraser.RepairResidue(sourceBgra32, width, textRegion, permittedArea,
+                original, paper, false, Array.Empty<Rectangle>(), cancellationToken, includeOuterHalo: true);
+            for (int i = 0; i < mask.Length; i++)
+                mask[i] = !original.AsSpan(i * 4, 3).SequenceEqual(reconstruction.AsSpan(i * 4, 3));
+        }
         int covered = 0, minX = textRegion.Right, minY = textRegion.Bottom, maxX = textRegion.Left, maxY = textRegion.Top;
-        for (int y = textRegion.Top; y < textRegion.Bottom; y++)
+        for (int y = permittedArea.Top; y < permittedArea.Bottom; y++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            for (int x = textRegion.Left; x < textRegion.Right; x++)
+            for (int x = permittedArea.Left; x < permittedArea.Right; x++)
                 if (mask[(y - permittedArea.Top) * permittedArea.Width + x - permittedArea.Left])
                 {
                     covered++; minX = Math.Min(minX, x); minY = Math.Min(minY, y);
                     maxX = Math.Max(maxX, x); maxY = Math.Max(maxY, y);
                 }
         }
+        if (covered == 0) return null;
         return new SourceCoverPlan(classification, image, permittedArea,
             Rectangle.FromLTRB(minX, minY, maxX + 1, maxY + 1), mask, reconstruction, covered);
 

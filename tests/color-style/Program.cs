@@ -29,6 +29,7 @@ internal static partial class Program
         try
         {
             if (CheckContours(args)) return;
+            if (CheckHalos(args)) return;
             CheckRecoveredLettering();
             if (args.Contains("--styling-regressions")) { CheckStylingRegressions(); return; }
             CheckStylingRegressions();
