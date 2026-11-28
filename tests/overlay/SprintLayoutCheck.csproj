@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+    <UseWPF>true</UseWPF><UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable><ImplicitUsings>disable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <StartupObject>SprintLayoutChecks</StartupObject>
+    <AssemblyName>ReplayCheck</AssemblyName>
+    <ApplicationManifest>../../src/Translumo/app.manifest</ApplicationManifest>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Translumo/Translumo.csproj" />
+    <Compile Include="../replay/*.cs" />
+    <Compile Include="../LetteringInspection.cs" />
+    <Compile Include="SprintLayoutChecks.csx" />
+  </ItemGroup>
+</Project>

@@ -2722,7 +2722,7 @@ public sealed class SubtitleOverlay : Window
             {
                 double widthDip = Math.Min((grow ? evidence.Width : maximumWidth) * scaleX,
                     Math.Max(source.Width * scaleX, Math.Max(source.Width, source.Height) * scaleX * factor / 3));
-                if (measurements.TryGetValue((size, widthDip, grow), out var known)) return known;
+                if (factor >= 0 && measurements.TryGetValue((size, widthDip, grow), out var cached)) return cached;
                 cancellationToken.ThrowIfCancellationRequested();
                 workBudget.CheckPlacement();
                 var text = new OutlinedTextBlock { Text = value, FontFamily = appearance.Font, FontWeight = appearance.Weight,
@@ -2732,6 +2732,20 @@ public sealed class SubtitleOverlay : Window
                     VerticalAlignment = VerticalAlignment.Center }.WithPaint(regionStyles[index]);
                 (TextBlock, Drawing.Rectangle)? result = null;
                 double paintPadding = PaintPadding(size);
+                var localRoom = sourceCovers[index] is { ClosedContainer: true } container
+                    ? container.Bounds : PermittedCaptionArea(source, captureBounds);
+                if (factor < 0)
+                {
+                    // A legal Thai word may be wider than every source-column width tried above.
+                    widthDip = Math.Ceiling(words.Max(word => new FormattedText(word,
+                        text.Language.GetEquivalentCulture(), text.FlowDirection,
+                        new Typeface(text.FontFamily, text.FontStyle, text.FontWeight, text.FontStretch),
+                        size, text.Foreground, VisualTreeHelper.GetDpi(text).PixelsPerDip).WidthIncludingTrailingWhitespace)
+                        + RichHorizontalPadding(text)) + 2 * paintPadding;
+                    PlacementTrace?.Invoke($"region={index} sticker minimum-word size={size} width={widthDip / scaleX} room={localRoom} words={string.Join('|', words)}");
+                    if (widthDip > Math.Min(maximumWidth, localRoom.Width) * scaleX) return null;
+                }
+                if (measurements.TryGetValue((size, widthDip, grow), out var known)) return known;
                 if (Wrap(text, words, Math.Max(1, widthDip - 2 * paintPadding),
                     Widths(size, appearance.Font, appearance.Weight, thai)))
                 {
@@ -2753,6 +2767,7 @@ public sealed class SubtitleOverlay : Window
                                 && !CrossesFrameLine(candidate, source, paperColor, grey: false)) ?? Drawing.Rectangle.Empty;
                     var local = bounds; local.Offset(-captureBounds.X, -captureBounds.Y);
                     if (!bounds.IsEmpty && captureBounds.Contains(bounds) && StaysInPanel(index, bounds)
+                        && (factor >= 0 || localRoom.Contains(bounds))
                         && (!onPaper || paperInterior.Contains(local)
                             && ReadablePlacement.PaperEdge(geometryPixels!, captureBounds.Width, captureBounds.Height,
                                 local, localSource, paperShade))
@@ -2760,7 +2775,7 @@ public sealed class SubtitleOverlay : Window
                             || !ReadablePlacement.CoversOffPage(offPage ??= ReadablePlacement.OffPageColumns(
                                 geometryPixels, captureBounds.Width, captureBounds.Height), local))
                         && !others.Any(other => other.IntersectsWith(bounds))) result = (text, bounds);
-                    if (result is null) PlacementTrace?.Invoke($"region={index} sticker size={size} bounds={bounds} rejected=obstacle-or-panel");
+                    if (result is null) PlacementTrace?.Invoke($"region={index} sticker size={size} bounds={bounds} rejected=obstacle-or-panel paper={onPaper} interior={paperInterior}");
                 }
                 return measurements[(size, widthDip, grow)] = result;
             }
@@ -2798,14 +2813,19 @@ public sealed class SubtitleOverlay : Window
                 .Concat(new[] { 0, 1, 2 }.Select(tier => (12, tier, false))).Append((pageFloor, 3, false)).Append((12, 3, false)).Distinct();
             // Large free labels try page-sized lettering within their evidence before accepting a tiny column.
             if (largeLabel) attempts = attempts.Prepend(((int)Math.Max(12, Math.Round(pageBody)), 2, true));
+            PlannedCaption? winner = null;
+            TextBlock? winningText = null;
+            double winningCost = double.PositiveInfinity;
+            int winningTier = -1;
             foreach (var (floor, tier, grow) in attempts)
             {
                 largest = Math.Max(largest, floor);
                 if (tier == 0 && !printLike) continue;
                 (int Size, TextBlock Text, Drawing.Rectangle Bounds)? best = null;
                 // Last, the source's own width: a tall column wedged between balloons may only fit inside its footprint.
-                foreach (double factor in new[] { 1.0, 1.5, 2.0, 2.5, 3.0, 0.0 })
+                foreach (double factor in new[] { 1.0, 1.5, 2.0, 2.5, 3.0, 0.0, -1.0 })
                 {
+                    if (factor < 0 && (best is not null || winner is not null || !thai)) continue;
                     int low = Math.Max(floor, (best?.Size ?? 11) + 1), high = largest;
                     while (low <= high)
                     {
@@ -2821,14 +2841,28 @@ public sealed class SubtitleOverlay : Window
                 if (best is not { } chosen) continue;
                 var (chosenSize, text, chosenBounds) = chosen;
                 PlacementTrace?.Invoke($"region={index} sticker selected tier={tier} floor={floor} grow={grow} size={chosenSize} bounds={chosenBounds} lines={text.Text.Replace('\n', '|')}");
-                stickerTier = tier;
-                return new(new Border { Tag = index,
+                var caption = new PlannedCaption(new Border { Tag = index,
                     Background = !ResolvedAppliedCover(index) ? Brushes.White
                         : tier == 0 && sourceCovers[index] is { Plan.Classification: SourceCoverClass.Plain }
                             ? paper : Brushes.Transparent,
-                    Padding = new Thickness(PaintPadding(chosenSize)), Child = text }, chosenBounds, chosenSize, text.Text);
+                    Padding = new Thickness(PaintPadding(chosenSize)) }, chosenBounds, chosenSize, text.Text);
+                double cost = 4 * Math.Max(0, sourceScale - chosenSize) / sourceScale + StickerCost(index, caption, tier)
+                    // An opaque expansion also paints over unowned source pixels, even when its glyphs clear a rule.
+                    + (!ResolvedAppliedCover(index) && !source.Contains(chosenBounds) ? 3 : 0)
+                    + (sourceCovers[index] is { ClosedContainer: true, Plan.Classification: SourceCoverClass.Plain }
+                        && !SameTextArea(index, chosenBounds) ? 3 : 0);
+                PlacementTrace?.Invoke($"region={index} sticker candidate tier={tier} size={chosenSize} cost={cost}");
+                if (cost < winningCost)
+                {
+                    winner = caption;
+                    winningText = text;
+                    winningCost = cost;
+                    winningTier = tier;
+                }
             }
-            return null;
+            stickerTier = winningTier;
+            if (winner is not null) winner.Caption.Child = winningText;
+            return winner;
         }
 
         // A genuine narration frame is redrawn; free lettering uses the same fit with a transparent background.
@@ -3179,6 +3213,26 @@ public sealed class SubtitleOverlay : Window
         }
         double? pagePitch = null;
 
+        bool Ruled(int index, PlannedCaption caption)
+        {
+            if (geometryPixels is null) return false;
+            var area = caption.Bounds; area.Offset(-captureBounds.X, -captureBounds.Y);
+            var own = sources[index]; own.Offset(-captureBounds.X, -captureBounds.Y);
+            offPage ??= ReadablePlacement.OffPageColumns(geometryPixels, captureBounds.Width, captureBounds.Height);
+            return RuleThroughOutside(area, own) || ReadablePlacement.CoversOffPage(offPage, area);
+        }
+
+        double StickerCost(int index, PlannedCaption caption, int tier)
+        {
+            double cost = (tier == 0 ? .2 : .6) + (Ruled(index, caption) ? 3 : 0);
+            if (tier > 0 && geometryPixels is not null)
+            {
+                var under = caption.Bounds; under.Offset(-captureBounds.X, -captureBounds.Y);
+                if (ReadablePlacement.Underlay(geometryPixels, captureBounds.Width, captureBounds.Height, under).Unevenness > 40) cost += 1;
+            }
+            return cost;
+        }
+
         // V20 turns a rejected "no patch needed" cover into a fallback square. Unlike the square for a missing patch it
         // is clipped by neighbouring boxes and unproven as paper, so it neither centres the caption nor paints unchecked.
         bool UnqualifiedFallback(int index) => sourceCovers[index]?.Resolved is ResolvedCover.FallbackSquare
@@ -3227,26 +3281,12 @@ public sealed class SubtitleOverlay : Window
             // A drawn rule through the text area, or text off the page, costs more than any box: the box wins wherever
             // one fits, and the old placement remains only when nothing else keeps the caption on the page. The source
             // lettering is excluded from the rule test: a column of kanji can align like a rule.
-            bool Ruled(PlannedCaption caption)
-            {
-                if (geometryPixels is null) return false;
-                var area = caption.Bounds; area.Offset(-captureBounds.X, -captureBounds.Y);
-                var own = source; own.Offset(-captureBounds.X, -captureBounds.Y);
-                offPage ??= ReadablePlacement.OffPageColumns(geometryPixels, captureBounds.Width, captureBounds.Height);
-                return RuleThroughOutside(area, own) || ReadablePlacement.CoversOffPage(offPage, area);
-            }
             const double RuledCost = 3;
-            if (fitted is not null) candidates.Add((fitted, null, Shape(fitted) + ReadablePlacement.OffCentre(fitted.Bounds, source) + (Ruled(fitted) ? RuledCost : 0)));
+            if (fitted is not null) candidates.Add((fitted, null, Shape(fitted) + ReadablePlacement.OffCentre(fitted.Bounds, source) + (Ruled(index, fitted) ? RuledCost : 0)));
             else if (Sticker(index, value) is { } sticker)
             {
                 (Border, Drawing.Rectangle)? patch = stickerPatches.TryGetValue(index, out var made) ? made : null;
-                double cost = Shape(sticker) + (stickerTier == 0 ? .2 : .6);
-                if (stickerTier > 0 && geometryPixels is not null)
-                {
-                    var under = sticker.Bounds; under.Offset(-captureBounds.X, -captureBounds.Y);
-                    if (ReadablePlacement.Underlay(geometryPixels, captureBounds.Width, captureBounds.Height, under).Unevenness > 40) cost += 1;
-                }
-                candidates.Add((sticker, patch, cost + (Ruled(sticker) ? RuledCost : 0)));
+                candidates.Add((sticker, patch, Shape(sticker) + StickerCost(index, sticker, stickerTier)));
             }
             // A box costs at least .4, so a good fit never pays for measuring one.
             if (candidates.Count == 0 || candidates[0].Cost >= .4)
