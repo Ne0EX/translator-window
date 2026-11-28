@@ -5,6 +5,23 @@ This check replays redistribution-safe synthetic captured views through the real
 translations, renders every case twice, and compares geometry, line breaks,
 font sizes, colors, and output pixels.
 
+Sequential processing prepares and renders its first covers before consulting
+`UnusedInpainting`, then reconstructs rejected covers and rerenders the result.
+The existing `inpaint-outcomes` event includes `reconstructionRegions` (distinct
+owners sent through the second-pass gate, including terminal failures).
+
+`--layout-bench` loads a view's sibling `.cleaning-worker.json` when present and
+validates delivered patches against the saved core, text, lettering and mask
+reference through `InpaintedArt.Accept`. Without that file, delivered parts remain
+explicitly `ArtUnavailable`. Pending parts are accepted only for kept Latin text;
+pending translatable parts still reject the final-view benchmark.
+
+Run `ReplayCheck.dll --reconstruction-check --root <product-root> --diagnostics <output>`
+for the model-free fake-worker bridge. The root supplies `.venv/Scripts/python.exe`
+and `models/tessdata`; no GPU or model inference runs. It checks the old no-gate
+failure, accepted-cover skips, neighbor protection, delivered and terminal pixels,
+saved-patch rerender parity, pending Latin, and strict saved-state validation.
+
 Auto passage checks preserve ordered child metadata, require one caption per
 lobe at a common body size, compare shuffled result order and progressive
 completion, and retain the original lettering when a whole passage cannot fit.

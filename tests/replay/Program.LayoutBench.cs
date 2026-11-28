@@ -36,8 +36,7 @@ internal static partial class Program
             "The deterministic digest includes size and text, not just region IDs.");
     }
 
-    // Saved exports omit canonical translations and patch bytes. Freeze each published lobe's text;
-    // delivered patches remain unavailable. This measures placement, not distribution or inpainting.
+    // Freeze each published lobe's text and rehydrate worker patches; no model or redistribution runs.
     private static void RunLayoutBench(string[] args, string savedViews)
     {
         string sceneRoot = Value(args, "--layout-scenes") ?? throw new ArgumentException("--layout-scenes is required.");
@@ -64,7 +63,7 @@ internal static partial class Program
             schemaVersion = 1, commit, assembly, reading = _reading,
             tieredCompilation = Environment.GetEnvironmentVariable("DOTNET_TieredCompilation"),
             inputs = paths.Select(ProcessingFileIdentity), samples, warmupsPerView = 1, profilesPerView = 1,
-            limitations = "Fixed published lobe text; no canonical redistribution or saved inpainting patches. New overlay per iteration; no raster export. Cleanup and profiling outside timing.",
+            limitations = "Fixed published lobe text; no canonical redistribution. Saved worker patches validated when present; absent patches remain ArtUnavailable. New overlay per iteration; no raster export. Cleanup and profiling outside timing.",
             views = results, coverageFailures, qualityAssessmentRequired = results.Any(view => view.Gained.Length > 0), succeeded, failure
         }, _jsonOptions));
         WriteReport(false, "Incomplete benchmark");
@@ -86,17 +85,11 @@ internal static partial class Program
                 PixelFormats.Bgra32, null, Pixels(decoded), decoded.PixelWidth * 4);
             frame.Freeze();
             Require(root.GetProperty("dpi").GetDouble() == scene.Dpi, "Saved view and scene DPI differ.");
-            var observed = TextRegion.ClassifySourceText(regions.Select(region => new TextRegion(region.RecognizedText, region.Bounds.Drawing,
-                region.PassageId, region.PassageOrder, region.PassageCount, region.TextCompleteness, region.ContainerCompleteness,
-                region.MembershipEvidence, region.MembershipConfidence, region.SourceAssociationId, region.SourceEvidenceBounds?.Drawing) {
-                Cover = new RegionCover((region.CoverParts ?? Array.Empty<CoverPartFixture>()).Select(part => new CoverPart(
-                    part.Core.Drawing, part.Lettering.Drawing, part.PatchState switch {
-                        "NotNeeded" => (PatchState)new PatchState.NotNeeded(),
-                        "Missing" => new PatchState.Missing(Enum.Parse<PatchFailure>(part.Failure!)),
-                        "Delivered" => new PatchState.Missing(PatchFailure.ArtUnavailable),
-                        _ => throw new InvalidDataException("A saved final view must have completed patch states.")
-                    })).ToArray())
-            }).ToArray(), scene.SourceLanguage).ToArray();
+            using var bitmap = new System.Drawing.Bitmap(image);
+            string cleaningPath = Path.ChangeExtension(path, ".cleaning-worker.json");
+            using var cleaning = File.Exists(cleaningPath) ? JsonDocument.Parse(File.ReadAllText(cleaningPath)) : null;
+            InpaintedArt.Clear();
+            var observed = RestoreSavedRegions(regions, bitmap, scene.SourceLanguage, cleaning?.RootElement);
             regions = regions.Select((region, index) => region with {
                 PassageId = observed[index].PassageId, PassageOrder = observed[index].PassageOrder,
                 PassageCount = observed[index].PassageCount, MembershipEvidence = observed[index].MembershipEvidence,

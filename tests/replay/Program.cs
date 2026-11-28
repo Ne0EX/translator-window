@@ -42,6 +42,7 @@ internal static partial class Program
         try
         {
             _reading = args.Contains("--reading") ? ParseReading(Value(args, "--reading") ?? "") : null;
+            if (args.Contains("--reconstruction-check")) { CheckReconstruction(args); return 0; }
             if (args.Contains("--title-verify-self-check")) { VerifyKeptTitle(); return 0; }
             if (args.Contains("--cleaning-replay-self-check")) { VerifyFrozenCleaningIdentity(); return 0; }
             if (Value(args, "--cleaning-replay") is { } cleaningInput) { RunCleaningReplay(args, cleaningInput); return 0; }
@@ -2081,9 +2082,12 @@ internal static partial class Program
             _processingMeasurement?.Begin("inpaint-call");
             try
             {
-                regions = ocr.InpaintFrameAsync(bitmap, regions, cancellation.Token).GetAwaiter().GetResult();
+                int reconstructionRegions;
+                (regions, reconstructionRegions) = ReconstructAfterRender(bitmap, frame, regions, translations,
+                    canonical, input, ocr, cancellation.Token);
                 _processingMeasurement?.End("inpaint-call", true);
                 _processingMeasurement?.Record("inpaint-outcomes", new {
+                    reconstructionRegions,
                     delivered = regions.SelectMany(region => region.Cover.Parts).Count(part => part.Patch is PatchState.Delivered),
                     missing = regions.SelectMany(region => region.Cover.Parts).Select(part => part.Patch).OfType<PatchState.Missing>()
                         .GroupBy(patch => patch.Reason).Select(group => new { reason = group.Key.ToString(), count = group.Count() }).ToArray()
