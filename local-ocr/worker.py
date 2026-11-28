@@ -1669,9 +1669,9 @@ def paper_pieces(image, region, labels, x0, y0, regions=()):
     around it, so lettering split between separate balloons is separate regions. None when it is one balloon, or when the
     "paper" is not balloons at all (white inside glyphs on screentone, logos, buttons)."""
     x, y, width, height = (region[key] for key in ('x', 'y', 'width', 'height'))
-    _, _, blob_stats, _ = cv2.connectedComponentsWithStats(np.uint8(image[y:y+height, x:x+width].min(axis=2) < 220))
-    owners, glyph_ink = {}, 0
-    for bx, by, bw, bh, area in blob_stats[1:]:
+    _, blob_labels, blob_stats, _ = cv2.connectedComponentsWithStats(np.uint8(image[y:y+height, x:x+width].min(axis=2) < 220))
+    owners, glyph_ink, components = {}, 0, {}
+    for component, (bx, by, bw, bh, area) in enumerate(blob_stats[1:], 1):
         if max(bw, bh) > .6*min(width, height) or area < 4:
             continue  # balloon outlines and art lines, not glyphs
         around = labels[max(0, y-y0+by-3):y-y0+by+bh+3, max(0, x-x0+bx-3):x-x0+bx+bw+3].ravel()
@@ -1683,6 +1683,7 @@ def paper_pieces(image, region, labels, x0, y0, regions=()):
             shares = np.bincount(papered)
             if shares.max() >= .9*len(papered):
                 owners.setdefault(int(shares.argmax()), []).append((x+bx, y+by, x+bx+bw, y+by+bh, area))
+                components.setdefault((x+bx, y+by, x+bx+bw, y+by+bh, area), []).append(component)
     total = sum(blob[4] for group in owners.values() for blob in group)
     groups = {label: group for label, group in owners.items() if sum(blob[4] for blob in group) >= max(16, total*.1)}
     if len(groups) < 2:
@@ -1707,9 +1708,20 @@ def paper_pieces(image, region, labels, x0, y0, regions=()):
     # closed paper too, but it holds only scraps of that glyph: it is not a balloon and must not split the lettering.
     def glyph_extent(group):
         return min(max(b[2] for b in group)-min(b[0] for b in group), max(b[3] for b in group)-min(b[1] for b in group))
+    # Paper around a glyph's bounding box is not proof the glyph is inside that paper. A balloon contains every pixel of
+    # the glyphs assigned to it within its own outline; a white pocket in the art behind display lettering, or the halo
+    # round part of an outlined column, does not, and must not divide that lettering.
+    def contains_its_lettering(label, group):
+        support = np.uint8(labels == label)
+        contours, _ = cv2.findContours(support, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(support, contours, -1, 1, cv2.FILLED)
+        inside = support[y-y0:y-y0+height, x-x0:x-x0+width]
+        ids = [component for blob in group for component in components.get(blob, ())]
+        return not np.any(np.isin(blob_labels, ids) & (inside == 0))
     closed = [label for label, group in groups.items() if label not in border
               and np.count_nonzero(labels == label) >= 3*sum(blob[4] for blob in group)
-              and glyph_extent(group) >= .6*glyph]
+              and glyph_extent(group) >= .6*glyph
+              and contains_its_lettering(label, group)]
     if closed and any(label in border for label in groups):
         pieces = []
         for label, group in owners.items():
