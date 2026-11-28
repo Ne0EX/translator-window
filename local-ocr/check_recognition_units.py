@@ -58,6 +58,19 @@ def check_geometry():
     column[148:152, 20:46] = 0
     parts = worker.reading_parts(column, dict(x=18, y=8, width=30, height=250, vertical=True))
     assert all(not 130 < box[1] < 152 for _, box in parts)
+    # Narrow paragraphs can still crush character height below 12 pixels at the encoder.
+    for rows, expected in ((12, 1), (24, 3)):
+        paragraph = np.full((rows*24+4, 110, 3), 255, np.uint8)
+        for left in (4, 40, 76):
+            for top in range(2, rows*24, 24):
+                paragraph[top:top+20, left:left+20] = 0
+                paragraph[top:top+6, left+22:left+27] = 0
+        region = dict(x=0, y=0, width=110, height=len(paragraph), vertical=True)
+        parts = worker.reading_parts(paragraph, region)
+        assert len(parts) == expected, (rows, [box for _, box in parts])
+        check_cover(paragraph, region, parts, margin=8)
+        for _, (left, top, width, height) in parts:
+            assert left == 0 or np.all(paragraph[:, left] == 255), 'Keep ruby with its column.'
     print('PASS: ordered columns retain ruby and every source pixel; uncertain seams abstain; source geometry unchanged.')
 
 

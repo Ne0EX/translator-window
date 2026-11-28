@@ -1220,6 +1220,27 @@ def reconcile_lettering_owners(image, regions):
             owned[index] = set(np.unique(glyphs[max(0, by-top):by+bh-top, max(0, bx-left):bx+bw-left])) - {0}
         if any(not ids <= eligible for ids in owned.values()):
             continue
+        # A detector envelope can include the frame and therefore have different paper evidence.
+        # Remove it only when its complete interior ink is already owned by one disjoint passage.
+        if (len(members) >= 2 and len({regions[i]['passageId'] for i in members}) == 1
+                and all(owned[a].isdisjoint(owned[b]) for n, a in enumerate(members) for b in members[n+1:])):
+            lettering = set().union(*(owned[i] for i in members))
+            frame = {i for i, (cx, cy, cw, ch, _) in enumerate(components)
+                     if i and cx < x-left and cy < y-top
+                     and cx+cw > x+w-left and cy+ch > y+h-top}
+            for index, region in enumerate(regions):
+                if index in indices or index in removed or region.get('passageId'):
+                    continue
+                bx, by, bw, bh = (region[key] for key in keys)
+                if not (x <= bx and y <= by and bx+bw <= x+w and by+bh <= y+h):
+                    continue
+                if not all(bx <= regions[i]['x'] and by <= regions[i]['y']
+                           and bx+bw >= regions[i]['x']+regions[i]['width']
+                           and by+bh >= regions[i]['y']+regions[i]['height'] for i in members):
+                    continue
+                ids = set(np.unique(glyphs[by-top:by+bh-top, bx-left:bx+bw-left])) - {0}
+                if len(lettering) >= 2 and ids & eligible == lettering and ids - eligible <= frame:
+                    removed.add(index)
         survivors = []
         transfers = {}
         for index in members + [i for i in indices if i not in members]:
@@ -1476,7 +1497,8 @@ def reading_parts(image, region):
         occupied[left:left+w] = True
     edges = np.flatnonzero(np.diff(np.r_[0, occupied, 0]))
     bands = list(zip(edges[::2], edges[1::2]))
-    if len(bands) > 1 and width/cell >= 8:
+    # Include narrow paragraphs whose character cells shrink below 12 pixels in the 224px encoder.
+    if len(bands) > 1 and (width/cell >= 8 or 224*cell/max(width+16, height+16) < 12):
         cuts = [0] + [int((b+c)//2) for (a, b), (c, d) in zip(bands, bands[1:])] + [width]
         if (all(b-a >= cell/2 for a, b in bands)
                 and not any(left < cut < left+w for left, top, w, h, area in stats for cut in cuts[1:-1])):

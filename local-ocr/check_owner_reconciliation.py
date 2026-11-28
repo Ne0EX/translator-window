@@ -97,6 +97,22 @@ def run(root):
               f'unowned glyph pixels {np.count_nonzero(annotation & (old_coverage == 0))} -> {missing}; '
               f'duplicate glyph pixels {np.count_nonzero(annotation & (old_coverage > 1))} -> {duplicate}; '
               'ordered passage, cache invalidation and detected/progressive/final inventories agree.')
+        if trial == 100:
+            # Fresh detector retains a broad frame-touching envelope beside the two children.
+            children = [r for r in worker.visual_regions(source, [dict(zip(KEYS, inputs[1]), vertical=True)])
+                        if r.get('passageId')]
+            broad = dict(zip(KEYS, inputs[0]), vertical=True,
+                         sourceEvidenceBounds=[1076, 17, 1105, 1154], containerCompleteness='Unknown')
+            fresh = [broad] + children
+            assert worker.reconcile_lettering_owners(source, fresh) == children
+            # Removing a child or adding independent interior ink must preserve the envelope.
+            assert worker.reconcile_lettering_owners(source, fresh[:2]) == fresh[:2]
+            extra = source.copy()
+            extra[590:596, 1640:1646] = 0
+            assert worker.reconcile_lettering_owners(extra, fresh) == fresh
+            assert worker.reconcile_lettering_owners(source, children) == children
+            print('PASS Sen 100 fresh envelope: distinct paper evidence, complete unique child ink; '
+                  'missing child and additional lettering abstain.')
     for name, trial, view in [('ty', 4, 3), ('ty', 6, 5), ('ty', 17, 16), ('ty', 19, 18), ('kj', 10, 9)]:
         path = root / f'out-v22n/{name}/trial-{trial:02}/view-{view:02}'
         saved = json.loads(path.with_suffix('.json').read_text(encoding='utf-8-sig'))
