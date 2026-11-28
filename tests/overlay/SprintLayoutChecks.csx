@@ -21,6 +21,7 @@ internal static partial class Program
     // Private captures stay outside the repository; restore and validate their real patches with the replay harness.
     internal static void CheckSavedLayout(string[] args)
     {
+        if (args.Length == 2 && args[0] == "--check-tiny-balloon") { CheckTinyBalloon(args[1]); return; }
         if (args.Length == 1 && args[0] == "--check-word-obstruction") { CheckWordObstruction(); return; }
         if (args.Length == 2 && args[0] == "--check-open-bubble") { CheckOpenBubble(args[1]); return; }
         string path = args[0], scenePath = args[1], output = args[2];
@@ -75,6 +76,93 @@ internal static partial class Program
                 $"r{index}: caption must stay within the capture.");
         }
         Console.WriteLine("PASS frozen overlay coverage, text, readable size and capture containment.");
+    }
+
+    private static void CheckTinyBalloon(string output)
+    {
+        const int width = 640, height = 400;
+        var source = new Box(297, 166, 26, 58);
+        var control = new Box(452, 160, 70, 90);
+        var visual = new System.Windows.Media.DrawingVisual();
+        using (var dc = visual.RenderOpen())
+        {
+            dc.DrawRectangle(Brushes.White, null, new System.Windows.Rect(0, 0, width, height));
+            foreach (var (bounds, rx, ry) in new[] { (source, 20d, 40d), (control, 65d, 95d) })
+            {
+                dc.DrawEllipse(Brushes.White, new Pen(Brushes.Black, 2),
+                    new System.Windows.Point(bounds.X + bounds.Width / 2d, bounds.Y + bounds.Height / 2d), rx, ry);
+                dc.DrawText(new FormattedText("失敬", System.Globalization.CultureInfo.GetCultureInfo("ja-JP"),
+                    System.Windows.FlowDirection.LeftToRight, new Typeface("Yu Gothic"), 12, Brushes.Black, 1),
+                    new System.Windows.Point(bounds.X, bounds.Y + 18));
+            }
+        }
+        var frame = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
+        frame.Render(visual); frame.Freeze();
+        var regions = new[] {
+            new RegionFixture("tiny", source, "失敬", "ขอโทษด้วยครับ…", TextCompleteness: SourceCompleteness.Complete,
+                ContainerCompleteness: SourceCompleteness.Complete),
+            new RegionFixture("fits", control, "失敬", "ขอโทษ", TextCompleteness: SourceCompleteness.Complete,
+                ContainerCompleteness: SourceCompleteness.Complete) };
+        var fixture = new ReplayCase("tiny-balloon", "frozen-overlay", width, height, 96, 1,
+            "ja-comic", "th", "local-capture", regions, Array.Empty<ContainerFixture>(),
+            Array.Empty<ProtectedFixture>(), Array.Empty<PassageFixture>(), AutoStyle: true);
+        var trace = new System.Collections.Generic.List<string>();
+        var before = Replay(fixture with { Regions = new[] { regions[0] with { Translation = "" }, regions[1] } },
+            frame, allowMissing: true, reading: ParseReading("best"));
+        var after = Replay(fixture, frame, reading: ParseReading("best"), placementTrace: trace.Add);
+        WriteDiagnostics(output, fixture, frame, after, "tiny-balloon");
+        File.WriteAllLines(Path.Combine(output, "placement.txt"), trace);
+        var caption = after.Items.SingleOrDefault(item => item.Kind == "caption" && item.RegionId == "tiny");
+        Require(caption is not null && after.Outcomes[0].Placement == "local", "A tiny real balloon must receive its caption locally.");
+        Require(trace.Any(line => line.Contains("region=0 local-overflow")), "The fixture must exercise the final overflow tier.");
+        Require(caption!.FontSize >= 16 && caption.Treatment == "caption-outline" && caption.Background == "#00FFFFFF",
+            "Overflow keeps the body floor and contrasting free-text outline, without a white box.");
+        Require(string.Concat(caption.Text!.Where(c => !char.IsWhiteSpace(c))) == regions[0].Translation,
+            "Overflow must keep the entire translation.");
+        Require(Math.Abs(caption.Bounds.X + caption.Bounds.Width / 2d - source.X - source.Width / 2d) <= 1
+            && Math.Abs(caption.Bounds.Y + caption.Bounds.Height / 2d - source.Y - source.Height / 2d) <= 1,
+            "An unobstructed overflow caption stays centered on its source.");
+        Require(!caption.Bounds.Drawing.IntersectsWith(control.Drawing)
+            && new System.Drawing.Rectangle(0, 0, width, height).Contains(caption.Bounds.Drawing),
+            "Overflow must avoid neighboring source text and stay in the capture.");
+        var fitting = after.Items.Single(item => item.Kind == "caption" && item.RegionId == "fits");
+        Require(!caption.Bounds.Drawing.IntersectsWith(fitting.Bounds.Drawing), "Overflow must avoid existing captions.");
+        Require(JsonSerializer.Serialize(fitting) == JsonSerializer.Serialize(before.Items.Single(item => item.Kind == "caption" && item.RegionId == "fits")),
+            "A fitting caption must remain byte-identical when the overflow caption is added.");
+        var neighbor = new RegionFixture("pending", new Box(265, 160, 26, 72), "未訳", "",
+            TextCompleteness: SourceCompleteness.Complete);
+        var blocked = fixture with { Id = "tiny-balloon-obstructed", Regions = regions.Append(neighbor).ToArray() };
+        var shifted = Replay(blocked, frame, allowMissing: true, reading: ParseReading("best"));
+        WriteDiagnostics(output, blocked, frame, shifted, "tiny-balloon");
+        var moved = shifted.Items.Single(item => item.Kind == "caption" && item.RegionId == "tiny");
+        Require(shifted.Outcomes[0].Placement == "local" && moved.FontSize >= 16
+            && !moved.Bounds.Drawing.IntersectsWith(neighbor.Bounds.Drawing)
+            && !moved.Bounds.Drawing.IntersectsWith(fitting.Bounds.Drawing)
+            && moved.Bounds.Drawing.IntersectsWith(source.Drawing),
+            "A blocked center must move only locally, preserving the neighbor and existing caption.");
+        var crowded = fixture with { Id = "tiny-balloon-crowded", Regions = regions.Concat(new[] {
+            neighbor with { Bounds = new Box(0, 0, source.X, height) },
+            neighbor with { Id = "right", Bounds = new Box(source.X + source.Width, 0, width - source.X - source.Width, height) },
+            neighbor with { Id = "top", Bounds = new Box(source.X, 0, source.Width, source.Y) },
+            neighbor with { Id = "bottom", Bounds = new Box(source.X, source.Y + source.Height, source.Width, height - source.Y - source.Height) }
+        }).ToArray() };
+        var conflict = Replay(crowded, frame, allowMissing: true, reading: ParseReading("best"));
+        WriteDiagnostics(output, crowded, frame, conflict, "tiny-balloon");
+        Require(conflict.Items.Any(item => item.Kind == "caption" && item.RegionId == "tiny")
+            && conflict.Outcomes[0].Style.Contains("local-overflow:unavoidable-text-overlap"),
+            "An impossible collision must retain the translation and explicitly report the overlap.");
+        int cropLeft = source.X - 12;
+        var edgeFrame = new CroppedBitmap(frame, new System.Windows.Int32Rect(cropLeft, 0, width - cropLeft, height));
+        edgeFrame.Freeze();
+        var edgeFixture = fixture with { Id = "tiny-balloon-edge", Width = width - cropLeft,
+            Regions = regions.Select(region => region with { Bounds = region.Bounds with { X = region.Bounds.X - cropLeft } }).ToArray() };
+        var edge = Replay(edgeFixture, edgeFrame, reading: ParseReading("best"));
+        WriteDiagnostics(output, edgeFixture, edgeFrame, edge, "tiny-balloon");
+        var edgeCaption = edge.Items.Single(item => item.Kind == "caption" && item.RegionId == "tiny");
+        Require(edge.Outcomes[0].Placement == "local" && edgeCaption.FontSize >= 16
+            && new System.Drawing.Rectangle(0, 0, edgeFixture.Width, height).Contains(edgeCaption.Bounds.Drawing),
+            "A tiny balloon near the capture edge must remain readable and fully inside the capture.");
+        Console.WriteLine($"PASS tiny balloon: size={caption.FontSize}, bounds={caption.Bounds}; fitting caption identical.");
     }
 
     private static void CheckWordObstruction()

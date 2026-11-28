@@ -4044,6 +4044,97 @@ public sealed class SubtitleOverlay : Window
             else captionCache.Remove(i);
         }
 
+        // Even an existing margin fit stays unchanged; only a failed final placement unlocks balloon overflow.
+        var existingMargins = marginIndices.Where(index => !canonicalFallbacks.Values.Any(members => members.Contains(index)))
+            .Concat(canonicalFallbacks.Keys).ToArray();
+        bool existingMarginFits = existingMargins.Length > 0
+            && TryRenderThaiMargin(captureBounds, masks, sources,
+                translations.Select((value, index) => canonicalValues.GetValueOrDefault(index, value)).ToArray(), existingMargins,
+                backgroundPixels!, frame, desktop, scaleX, scaleY, visuals, regionStyles, regions,
+                workBudget, cancellationToken, out _, canonicalFallbacks, canonicalByRegion, dryRun: true);
+        foreach (int index in existingMarginFits ? Array.Empty<int>() : marginIndices.ToArray())
+        {
+            if (canonicalByRegion.ContainsKey(index) || style != SubtitleStyle.Overwrite || frame is null
+                || sourceCovers[index] is not { ClosedContainer: true, Plan.Classification: SourceCoverClass.Plain }) continue;
+            string value = japaneseToThai ? SafeThaiTranslation(translations[index]) : translations[index];
+            if (string.IsNullOrWhiteSpace(value) || value.Length > MaxCaptionLength) continue;
+            var source = sources[index];
+            bool thai = value.Any(character => character is >= '\u0e00' and <= '\u0e7f');
+            var words = thai ? Words(value) : value.Split(' ').Select((word, at) => at == 0 ? word : " " + word).ToArray();
+            if (words.Length == 0) continue;
+            // Use the existing default body target (16 DIP), never the 12-DIP emergency size over art.
+            double size = Math.Max(16, Math.Ceiling(16 * scaleY));
+            var foreground = regionStyles[index].Foreground;
+            var bareStyle = regionStyles[index] with { Effect = CaptionEffect.Outline,
+                EffectColor = .299 * foreground.R + .587 * foreground.G + .114 * foreground.B < 145 ? Colors.White : Colors.Black, EffectRatio = 0,
+                Paint = null, Gradient = null };
+            var appearance = CaptionAppearance(bareStyle);
+            double pad = Math.Ceiling(size / 8 + 1);
+            double MeasureWord(string word) => new FormattedText(word,
+                System.Globalization.CultureInfo.GetCultureInfo(thai ? "th-TH" : "en-US"), FlowDirection.LeftToRight,
+                new Typeface(appearance.Font, FontStyles.Normal, appearance.Weight, FontStretches.Normal),
+                size, appearance.Foreground, VisualTreeHelper.GetDpi(this).PixelsPerDip).WidthIncludingTrailingWhitespace;
+            double minimum = words.Max(MeasureWord), total = words.Sum(MeasureWord);
+            var blockers = sources.Where((_, at) => at != index).Concat(placed).ToArray();
+            PlannedCaption? best = null;
+            (long Overlap, bool Shifted, double Primary, double Secondary, double Distance) bestCost = (long.MaxValue, true, double.MaxValue, double.MaxValue, double.MaxValue);
+            foreach (double width in Enumerable.Range(1, words.Length).Select(lines => Math.Ceiling(Math.Max(minimum, total / lines)))
+                         .Append(Math.Ceiling(minimum)).Append(captureBounds.Width * scaleX - 2 * pad).Distinct())
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                workBudget.CheckPlacement();
+                var text = new OutlinedTextBlock { FontFamily = appearance.Font, FontWeight = appearance.Weight,
+                    FontSize = size, Language = XmlLanguage.GetLanguage(thai ? "th-TH" : "en-US"),
+                    Foreground = appearance.Foreground, TextWrapping = TextWrapping.NoWrap,
+                    TextAlignment = TextAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+                var border = new Border { Tag = index, Child = text, Padding = new Thickness(pad) };
+                BaseBare(border, text, bareStyle);
+                if (!Wrap(text, words, width, Widths(size, appearance.Font, appearance.Weight, thai))) continue;
+                text.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                int w = (int)Math.Ceiling((text.DesiredSize.Width + 2 * pad) / scaleX);
+                int h = (int)Math.Ceiling((text.DesiredSize.Height + 2 * pad) / scaleY);
+                if (w > captureBounds.Width || h > captureBounds.Height) continue;
+                int x = source.Left + (source.Width - w) / 2, y = source.Top + (source.Height - h) / 2;
+                // Both axes matter: two neighbors can leave only a diagonal opening beside the source.
+                var xs = blockers.SelectMany(other => new[] { other.Left - w, other.Right }).Prepend(x)
+                    .Select(left => Math.Clamp(left, captureBounds.Left, captureBounds.Right - w))
+                    .Where(left => left < source.Right && left + w > source.Left).Distinct();
+                var ys = blockers.SelectMany(other => new[] { other.Top - h, other.Bottom }).Prepend(y)
+                    .Select(top => Math.Clamp(top, captureBounds.Top, captureBounds.Bottom - h))
+                    .Where(top => top < source.Bottom && top + h > source.Top).Distinct();
+                foreach (var point in xs.SelectMany(left => ys.Select(top => new Drawing.Point(left, top))))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    workBudget.CheckPlacement();
+                    var bounds = new Drawing.Rectangle(point.X, point.Y, w, h);
+                    if (!bounds.IntersectsWith(source)) continue;
+                    long overlap = blockers.Sum(other => { var intersection = Drawing.Rectangle.Intersect(other, bounds);
+                        return (long)intersection.Width * intersection.Height; });
+                    var local = bounds; local.Offset(-captureBounds.X, -captureBounds.Y);
+                    var own = source; own.Offset(-captureBounds.X, -captureBounds.Y);
+                    double art = geometryPixels is null ? 0 : ReadablePlacement.Detail(geometryPixels,
+                        captureBounds.Width, captureBounds.Height, local, own) * w * h;
+                    var container = sourceCovers[index] is { ClosedContainer: true } closed ? closed.Bounds : source;
+                    var inside = Drawing.Rectangle.Intersect(container, bounds);
+                    long spill = (long)w * h - (long)inside.Width * inside.Height;
+                    bool shifted = point.X != x || point.Y != y;
+                    var cost = (overlap, shifted, shifted ? art : spill, shifted ? spill : art,
+                        Math.Pow(point.X - x, 2) + Math.Pow(point.Y - y, 2));
+                    if (cost.CompareTo(bestCost) >= 0) continue;
+                    bestCost = cost;
+                    best = new PlannedCaption(border, bounds, size, text.Text);
+                }
+            }
+            if (best is null) continue;
+            regionStyles[index] = bareStyle;
+            styleNotes[index] += bestCost.Overlap == 0 ? ";local-overflow" : ";local-overflow:unavoidable-text-overlap";
+            PlacementTrace?.Invoke($"region={index} local-overflow size={size} bounds={best.Bounds} overlap={bestCost.Overlap} shifted={bestCost.Shifted} lines={best.Text.Replace('\n', '|')}");
+            placed.Add(best.Bounds);
+            visuals.Add((best.Caption, best.Bounds));
+            marginIndices.Remove(index);
+            captionCache.Remove(index);
+        }
+
         bool OnPaper(int index, Drawing.Rectangle bounds) => sourceCovers[index] is
             { Plan.Classification: SourceCoverClass.Plain } own && Drawing.Rectangle.Inflate(own.Bounds, 2, 2).Contains(bounds);
         var nearBlackGround = new HashSet<int>();
@@ -4763,7 +4854,7 @@ public sealed class SubtitleOverlay : Window
         IReadOnlyList<CaptionStyleProfile> regionStyles, IReadOnlyList<TextRegion> regions,
         RenderWorkBudget workBudget, CancellationToken cancellationToken, out int failedIndex,
         IReadOnlyDictionary<int, int[]>? canonicalGroups = null,
-        IReadOnlyDictionary<int, CanonicalPassageResult>? canonicalOwners = null)
+        IReadOnlyDictionary<int, CanonicalPassageResult>? canonicalOwners = null, bool dryRun = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
         failedIndex = overflow[0];
@@ -4854,6 +4945,7 @@ public sealed class SubtitleOverlay : Window
                 badges.Add((badge, badgeBounds));
             }
             if (!fits) continue;
+            if (dryRun) return true;
             foreach (var (badge, badgeBounds) in badges)
             {
                 int i = (int)badge.Tag;
