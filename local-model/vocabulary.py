@@ -101,6 +101,9 @@ def self_check():
     assert edit('ฉันทำได้ค่ะ', 'わたしがやる') == 'ฉันทำได้ค่ะ', 'a female speaker keeps her particles'
     assert edit('ฉันไม่รู้ครับ!', 'あたし知らないわよ!') == 'ฉันไม่รู้!' and edit('ไปนะครับ', '行くのよ!') == 'ไปนะ'
     assert edit('ผมไม่รู้ครับ', '僕は知らない') == 'ผมไม่รู้ครับ', 'a male speaker keeps his particles'
+    # A short kana term must not fire inside a longer word: どいてっ (move aside) is not いてっ (ouch).
+    assert not any(term == 'いてっ' for term, _ in matches('そこどいてっ')), matches('そこどいてっ')
+    assert ('いてっ', 'โอ๊ย') in matches('いてっ!') and ('いてっ', 'โอ๊ย') in matches('あ、いてっ')
 
 
 
