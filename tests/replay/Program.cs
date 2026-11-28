@@ -42,6 +42,7 @@ internal static partial class Program
         try
         {
             _reading = args.Contains("--reading") ? ParseReading(Value(args, "--reading") ?? "") : null;
+            if (args.Contains("--recorded-translation-check")) { VerifyRecordedTranslation(args); return 0; }
             if (args.Contains("--reconstruction-check") || args.Contains("--reconstruction-memory-check")) { CheckReconstruction(args); return 0; }
             if (args.Contains("--title-verify-self-check")) { VerifyKeptTitle(); return 0; }
             if (args.Contains("--cleaning-replay-self-check")) { VerifyFrozenCleaningIdentity(); return 0; }
@@ -2022,6 +2023,7 @@ internal static partial class Program
                     bindings.Select(binding => binding.Source.Scope).ToArray(), input.SourceLanguage, input.TargetLanguage);
                 _processingMeasurement?.TranslationCompleted();
                 _processingMeasurement?.Inventory("progressive-complete");
+                RecordTranslationRuntime(translator);
             }
             finally
             {
@@ -2076,7 +2078,7 @@ internal static partial class Program
         }
         _processingMeasurement?.End("translation-call", true);
         _processingMeasurement?.TranslationCompleted();
-        _processingMeasurement?.Record("translation-runtime", new { observedParallelism = translator.Parallelism, nativeModeObserved = translator.Parallelism == 4 && _processingMeasurement.NativeChildObserved ? (bool?)true : null });
+        RecordTranslationRuntime(translator);
         if (ocr.Reading.Inpainting)
         {
             _processingMeasurement?.Begin("inpaint-call");
