@@ -3003,6 +3003,10 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
                                                verified_titles)
     validate_passages(regions)
     classify_patch_need(image, regions)
+    if inpaint_only:
+        # The renderer asks only for regions it could not cover itself; bright paper around them is no reason to refuse.
+        for region in regions:
+            region["needsPatch"] = True
     if ownership or cleaning_masks:
         attach([region for region in regions if "text" in region])
     if progress and not inpaint_only:
