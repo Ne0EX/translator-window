@@ -2100,6 +2100,7 @@ public sealed class SubtitleOverlay : Window
         double dim = backgroundPixels is null ? 1 : ReadablePlacement.DimFactor(backgroundPixels, captureBounds.Width,
             captureBounds.Height, sources.Select(source => { source.Offset(-captureBounds.X, -captureBounds.Y); return source; }).ToArray());
         var geometryPixels = backgroundPixels is null ? null : ReadablePlacement.Brightened(backgroundPixels, dim);
+        byte[]? greyRuleMemo = null;
         if (dim > 1) PlacementTrace?.Invoke($"page dimmed factor={dim:F2}");
         var regionStyles = preparedCaptions.LayoutProfiles?.ToArray() ?? preparedCaptions.Profiles;
         var appliedProfiles = preparedCaptions.Profiles.ToArray();
@@ -2918,7 +2919,7 @@ public sealed class SubtitleOverlay : Window
             // A measured rule can require the existing minimum size to keep the complete caption in its enclosure.
             if (interiorSize is null && onPaper && CrossesGreyRule(geometryPixels, width, height,
                     Drawing.Rectangle.Inflate(local, local.Width / 2, local.Height / 2), local,
-                    workBudget.SampleBackgroundRow, cancellationToken)) floor = 12;
+                    workBudget.SampleBackgroundRow, cancellationToken, greyRuleMemo ??= new byte[2 * width * height])) floor = 12;
             var appearance = CaptionAppearance(regionStyles[index], onPaper || rule is not null ? Colors.White : null);
             bool automaticStyle = !regionStyles[index].ForegroundExplicit && !regionStyles[index].EffectExplicit;
             bool thai = value.Any(character => character is >= '฀' and <= '๿');
@@ -3291,7 +3292,8 @@ public sealed class SubtitleOverlay : Window
             var localBounds = bounds; localBounds.Offset(-captureBounds.X, -captureBounds.Y);
             var localSource = source; localSource.Offset(-captureBounds.X, -captureBounds.Y);
             return CrossesGreyRule(geometryPixels, captureBounds.Width, captureBounds.Height,
-                localBounds, localSource, workBudget.SampleBackgroundRow, cancellationToken);
+                localBounds, localSource, workBudget.SampleBackgroundRow, cancellationToken,
+                greyRuleMemo ??= new byte[2 * captureBounds.Width * captureBounds.Height]);
         }
 
         // Printed lettering on paper is bimodal (paper or ink): its only midtones are antialiasing beside ink strokes.
@@ -4392,8 +4394,11 @@ public sealed class SubtitleOverlay : Window
     }
 
     internal static bool CrossesGreyRule(byte[] pixels, int width, int height, Drawing.Rectangle bounds,
-        Drawing.Rectangle source, Action<int> sample, CancellationToken token)
+        Drawing.Rectangle source, Action<int> sample, CancellationToken token, byte[]? memo = null)
     {
+        // memo: per-page answer for each pixel and direction (0 unknown, 1 not a thin rule, 2 thin rule), so the many
+        // candidate boxes tried over the same area sample the page once instead of once per candidate.
+        if (memo is not null && memo.Length != 2 * width * height) memo = null;
         bounds.Intersect(new Drawing.Rectangle(7, 7, width - 14, height - 14));
         if (bounds.Width <= 0 || bounds.Height <= 0) return false;
         int sampled = 0;
@@ -4418,6 +4423,11 @@ public sealed class SubtitleOverlay : Window
                     int count = 0, span = 0, gap = 0;
                     for (int along = start; along < end; along++)
                     {
+                        int key = (vertical ? 0 : width * height) + (vertical ? along * width + across : across * width + along);
+                        bool thin;
+                        if (memo is not null && memo[key] != 0) thin = memo[key] == 2;
+                        else
+                        {
                         int At(int offset) => vertical ? Shade(across + offset, along) : Shade(along, across + offset);
                         // Measure the whole thin stroke against both paper flanks, including its antialiased edges.
                         int before = At(-7), after = At(7), ink = At(0), left = 0, right = 0;
@@ -4433,7 +4443,9 @@ public sealed class SubtitleOverlay : Window
                             while (left > -6 && paper - At(left - 1) >= 24) left--;
                             while (right < 6 && paper - At(right + 1) >= 24) right++;
                         }
-                        bool thin = paper - ink >= 48 && right - left < 6;
+                        thin = paper - ink >= 48 && right - left < 6;
+                        if (memo is not null) memo[key] = (byte)(thin ? 2 : 1);
+                        }
                         if (thin)
                         {
                             count++; span += gap + 1; gap = 0;

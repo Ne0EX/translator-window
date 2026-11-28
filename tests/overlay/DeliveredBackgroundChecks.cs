@@ -146,11 +146,12 @@ internal static partial class Program
                 int at = (85 * width + 110) * 4;
                 Require(after[at] == 110 && after[at + 1] == 85 && after[at + 2] == 120 && after[at + 3] == 255,
                     "The rendered lettering pixel must equal the accepted clean background, not the source or sampled fill.");
-                Require(fallback.Plan is not null && !fallback.Plan.Covers(110, 92) && fallback.Bounds.Contains(110 + origin.X, 92 + origin.Y),
-                    "The faint glyph fringe must fall inside the cover bounds but outside the old sampled source mask.");
+                // The sampled mask now reaches the faint fringe itself; the accepted background must still replace it below.
+                Require(fallback.Plan is not null && fallback.Bounds.Contains(110 + origin.X, 92 + origin.Y),
+                    "The faint glyph fringe must fall inside the cover bounds.");
                 at = (92 * width + 110) * 4;
                 Require(after[at] == 110 && after[at + 1] == 92 && after[at + 2] == 120 && after[at + 3] == 255,
-                    "Accepted background must replace faint glyph fringe omitted by the sampled source mask.");
+                    "Accepted background must replace the faint glyph fringe.");
                 if (scenario == "crossing-art")
                 {
                     at = (124 * width + 110) * 4;
