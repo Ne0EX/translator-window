@@ -2784,8 +2784,8 @@ public sealed class SubtitleOverlay : Window
                 2 => !CrossesFrameLine(bounds, source, paperColor, grey: false)
                     && (!CrossesFrameLine(paint, source, paperColor) || SameTextArea(index, bounds)),
                 // Last resort: anywhere on the page; the caller weighs a rule through it against other treatments.
-                _ => !printLike || !CrossesFrameLine(bounds, source, paperColor, grey: false)
-                    && (!CrossesFrameLine(paint, source, paperColor) || SameTextArea(index, bounds)) };
+                // The last tier never refuses: readable text is translated in place rather than left as Japanese.
+                _ => true };
                 if (!accepted) PlacementTrace?.Invoke($"region={index} sticker tier={tier} bounds={bounds} rejected=tier-clearance");
                 return accepted;
             }
