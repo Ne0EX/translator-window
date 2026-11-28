@@ -334,8 +334,7 @@ internal static class LetteringEraser
         }
         if (flat)
         {
-            if (inkCount < 12) Array.Clear(protectedArt);
-            else if (releasedPolarities == 3)
+            if (inkCount >= 12 && releasedPolarities == 3)
             {
                 int dark = 0, light = 0;
                 foreach (sbyte sign in ink) { if (sign < 0) dark++; else if (sign > 0) light++; }
@@ -378,6 +377,18 @@ internal static class LetteringEraser
                     for (int dy = -2; dy <= 2; dy++) for (int dx = -2; dx <= 2; dx++)
                         if (x + dx >= 0 && x + dx < w && y + dy >= 0 && y + dy < h) fringe[(y + dy) * w + x + dx] = true;
             protectedArt = fringe;
+            int protectedInk = 0;
+            for (int y = Math.Max(0, text.Top - bounds.Top); y < Math.Min(h, text.Bottom - bounds.Top); y++)
+            {
+                token.ThrowIfCancellationRequested();
+                for (int x = Math.Max(0, text.Left - bounds.Left); x < Math.Min(w, text.Right - bounds.Left); x++)
+                {
+                    int i = y * w + x;
+                    if (protectedArt[i] && (ink[i] != 0 || releasedInk![i] != 0)) protectedInk++;
+                }
+            }
+            // Flat paper is not proof of removal when edge protection retains substantial lettering support.
+            if (protectedInk >= 24 && protectedInk * 4 > insideBefore) return null;
         }
         // Busy background (speed lines, hatching, tone through the lettering): the glyphs cannot be separated from the art.
         // Clean the whole text box with the smooth background rebuilt from its ring instead, so no Japanese survives

@@ -361,6 +361,7 @@ internal static partial class Program
 
     private static void CheckEdgeLetteringAndArt()
     {
+        CheckProtectedLettering();
         var text = new Rectangle(23, 16, 34, 24);
         byte[] source = Frame((x, y) => x < 14 || x >= 66 || y < 8 || y >= 42
             ? System.Drawing.Color.Black : System.Drawing.Color.White);
@@ -446,6 +447,44 @@ internal static partial class Program
             "A flat rebuild must erase glyphs and preserve edge-connected art inside the text rectangle.");
     }
 
+    private static void CheckProtectedLettering()
+    {
+        foreach (string scenario in new[] { "underline", "all-connected", "edge-outline", "crossing-line", "faint-art" })
+        {
+            var source = Frame((x, y) => System.Drawing.Color.White);
+            DrawLettering(source, System.Drawing.Color.Black);
+            if (scenario is "underline" or "all-connected")
+                for (int x = 0; x < (scenario == "underline" ? 50 : Width); x++) Set(source, x, 29, System.Drawing.Color.Black);
+            if (scenario == "edge-outline")
+                for (int y = 20; y < 29; y++) for (int x = 20; x < 49; x++)
+                    if (x == 20 || x == 48 || y == 20 || y == 28) Set(source, x, y, System.Drawing.Color.Black);
+            if (scenario is "crossing-line" or "faint-art")
+                for (int x = 0; x < Width; x++) Set(source, x, 16,
+                    scenario == "faint-art" ? System.Drawing.Color.FromArgb(249, 249, 249) : System.Drawing.Color.Black);
+            foreach (bool requireFlat in new[] { false, true })
+            {
+                var erased = LetteringEraser.Erase(source, Width, Height, TextRegion, default, requireFlat);
+                if (scenario is "underline" or "all-connected" or "edge-outline")
+                {
+                    Require(erased is null, scenario + ": protecting most source glyphs must reject erasure, even on flat paper.");
+                    continue;
+                }
+                Require(erased is { FlatBackground: true }, scenario + ": unrelated crossing art must retain a qualified paper reference.");
+                if (scenario == "crossing-line")
+                    for (int x = TextRegion.Left; x < TextRegion.Right; x++)
+                        Require(erased!.Patch[((16 - erased.Bounds.Y) * erased.Bounds.Width + x - erased.Bounds.X) * 4] == 0,
+                            "The flat eraser itself must preserve the unrelated crossing line.");
+                var repaired = LetteringEraser.RepairResidue(source, Width, TextRegion,
+                    new Rectangle(0, 0, Width, Height), (byte[])source.Clone(), erased!, false, Array.Empty<Rectangle>(), default);
+                for (int x = 0; x < Width; x++)
+                    Require(repaired.AsSpan((16 * Width + x) * 4, 4).SequenceEqual(source.AsSpan((16 * Width + x) * 4, 4)),
+                        scenario + ": crossing artwork must remain byte-identical.");
+                Require(repaired[(24 * Width + 35) * 4] == 255, scenario + ": independent glyphs must be removed.");
+            }
+            Console.WriteLine("PASS protected-lettering pixels: " + scenario);
+        }
+    }
+
     // Private saved pixels stay outside the repository; the manifest carries independent ink/art samples.
     private static void CheckSavedCovers(string manifest)
     {
@@ -477,7 +516,12 @@ internal static partial class Program
             Console.WriteLine($"{name}: footprint={footprint?.FootprintBounds}, container={container?.FootprintBounds}, complete={container?.ContainsLettering(pixels, width, region, _ => { }, default, true)}, eraser-flat={erased?.FlatBackground}, ink={style.Foreground}");
             byte[] result = (byte[])pixels.Clone();
             string kind = item.GetProperty("kind").GetString()!;
-            Require(kind is "container" or "eraser" or "polarity", name + ": unknown saved-pixel check kind.");
+            Require(kind is "container" or "eraser" or "eraser-rejected" or "polarity", name + ": unknown saved-pixel check kind.");
+            if (kind == "eraser-rejected")
+            {
+                Require(erased is null, name + ": protected lettering must reject erasure.");
+                continue;
+            }
             if (kind == "container")
             {
                 Require(container is not null && container.ContainsLettering(pixels, width, region, _ => { }, default, true),
