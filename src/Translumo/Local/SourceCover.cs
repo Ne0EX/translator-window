@@ -649,25 +649,26 @@ public static class SourceCover
         // Recover complete glyph-sized components, never a clipped strip of a contour or exterior artwork.
         int letteringFringe = Math.Clamp(Math.Min(text.Width, text.Height) / 8, 6, 16);
         var owners = letteringAreas is { Count: > 0 } ? letteringAreas : new[] { text };
+        var recoveryArea = Rectangle.Intersect(bounds, Rectangle.Inflate(text, letteringFringe, letteringFringe));
         bool[]? recoverySeen = null;
-        for (int y = Math.Max(bounds.Top, text.Top - letteringFringe); y < Math.Min(bounds.Bottom, text.Bottom + letteringFringe); y++)
-        for (int x = Math.Max(bounds.Left, text.Left); x < Math.Min(bounds.Right, text.Right); x++)
+        bool recoveryExhausted = false;
+        for (int y = recoveryArea.Top; y < recoveryArea.Bottom && !recoveryExhausted; y++)
+        for (int x = Math.Max(bounds.Left, text.Left); x < Math.Min(bounds.Right, text.Right) && !recoveryExhausted; x++)
         {
             int seed = (y - search.Top) * search.Width + x - search.Left;
-            if (inside[seed] || recoverySeen?[seed] == true) continue;
+            if (inside[seed] || recoverySeen?[(y - recoveryArea.Top) * recoveryArea.Width + x - recoveryArea.Left] == true) continue;
             int sourceAt = (y * width + x) * 4;
             if (MatchesFill(pixels[sourceAt], pixels[sourceAt + 1], pixels[sourceAt + 2])) continue;
             if (recoverySeen is null)
             {
-                // Fully enclosed lettering needs no recovery flood or additional page budget.
-                if (!reserveFlood(count)) return null;
-                recoverySeen = new bool[count];
+                recoverySeen = new bool[recoveryArea.Width * recoveryArea.Height];
                 if (whitePaper) PrepareExteriorPaper();
             }
             head = tail = 0;
             int left = x, right = x, top = y, bottom = y;
+            bool clipped = false;
             RecoverVisit(x, y);
-            while (head < tail)
+            while (head < tail && !recoveryExhausted)
             {
                 if ((head & 255) == 0) cancellationToken.ThrowIfCancellationRequested();
                 int index = pending[head++], px = index % search.Width + search.Left, py = index / search.Width + search.Top;
@@ -675,7 +676,8 @@ public static class SourceCover
                 top = Math.Min(top, py); bottom = Math.Max(bottom, py);
                 for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) RecoverVisit(px + dx, py + dy);
             }
-            if (tail < 4) continue;
+            // Optional recovery must not discard the qualified contour or claim a partially examined component.
+            if (recoveryExhausted || clipped || tail < 4) continue;
             var component = Rectangle.FromLTRB(left, top, right + 1, bottom + 1);
             // Contained strokes can span a whole narrow text column; the glyph-size bound applies to protruding ink.
             bool supported = owners.Any(owner => owner.IntersectsWith(text) && owner.IntersectsWith(component)
@@ -694,9 +696,12 @@ public static class SourceCover
             void RecoverVisit(int px, int py)
             {
                 if (!bounds.Contains(px, py)) return;
+                if (!recoveryArea.Contains(px, py)) { clipped = true; return; }
                 int index = (py - search.Top) * search.Width + px - search.Left;
-                if (recoverySeen[index] || inside[index]) return;
-                recoverySeen[index] = true;
+                int local = (py - recoveryArea.Top) * recoveryArea.Width + px - recoveryArea.Left;
+                if (recoverySeen[local] || inside[index] || recoveryExhausted) return;
+                if (!reserveFlood(1)) { recoveryExhausted = true; return; }
+                recoverySeen[local] = true;
                 int at = (py * width + px) * 4;
                 if (!MatchesFill(pixels[at], pixels[at + 1], pixels[at + 2])) pending[tail++] = index;
             }
@@ -717,7 +722,7 @@ public static class SourceCover
         int supportChecks = 0;
         int[]? rowSpans = null, columnSpans = null;
         foreach (var component in components.Where(c => c.Owner < 0))
-            if (!SupportedStem(component.Bounds, component.Pixels)) PreserveUnclaimed(component.Bounds);
+            if (!SupportedStem(component.Bounds, component.Pixels) && !TerminalDot(component.Bounds)) PreserveUnclaimed(component.Bounds);
         // OCR corners can cross the exterior of offset joined bubbles; only the qualified contour is painted.
         // Neutral near-white paper uses white reconstruction; retain the sampled color for qualification and tinted fills.
         var reconstructionFill = whitePaper ? new Pixel(255, 255, 255) : fill;
@@ -754,6 +759,15 @@ public static class SourceCover
 
         static bool Stem(Rectangle area, int pixels) => Math.Max(area.Width, area.Height) >= 2.5 * Math.Min(area.Width, area.Height)
             && pixels >= .8 * area.Width * area.Height;
+
+        bool TerminalDot(Rectangle dot) => components.Any(stem => stem.Owner >= 0
+            && owners[stem.Owner].IntersectsWith(text)
+            && Rectangle.Inflate(owners[stem.Owner], letteringFringe, letteringFringe).Contains(dot)
+            && stem.Bounds.Height >= 1.5 * stem.Bounds.Width
+            && dot.Width <= stem.Bounds.Width && dot.Height <= stem.Bounds.Height / 2
+            && dot.Top >= stem.Bounds.Bottom && dot.Top - stem.Bounds.Bottom <= Math.Max(3, dot.Height)
+            && Math.Abs(dot.Left + dot.Right - stem.Bounds.Left - stem.Bounds.Right) <= 2 * stem.Bounds.Width
+            && stem.Bounds.Bottom >= owners[stem.Owner].Bottom - letteringFringe);
 
         List<(Rectangle Bounds, int Owner)> StrokeAnchors()
         {
@@ -1704,9 +1718,10 @@ public static class SourceCover
                 sourceBgra32.AsSpan(y * stride + permittedArea.Left * 4, permittedArea.Width * 4)
                     .CopyTo(original.AsSpan((y - permittedArea.Top) * permittedArea.Width * 4));
             reconstruction = LetteringEraser.RepairResidue(sourceBgra32, width, textRegion, permittedArea,
-                original, paper, false, Array.Empty<Rectangle>(), cancellationToken, includeOuterHalo: true);
+                original, paper, false, Array.Empty<Rectangle>(), cancellationToken, includeOuterHalo: true,
+                ownedLettering: mask);
             for (int i = 0; i < mask.Length; i++)
-                mask[i] = !original.AsSpan(i * 4, 3).SequenceEqual(reconstruction.AsSpan(i * 4, 3));
+                mask[i] |= !original.AsSpan(i * 4, 3).SequenceEqual(reconstruction.AsSpan(i * 4, 3));
         }
         int covered = 0, minX = textRegion.Right, minY = textRegion.Bottom, maxX = textRegion.Left, maxY = textRegion.Top;
         for (int y = permittedArea.Top; y < permittedArea.Bottom; y++)

@@ -14,6 +14,7 @@ internal sealed record ErasedLettering(Rectangle Bounds, byte[] Patch, Color Fil
 {
     internal byte[]? BackgroundRows { get; init; }
     internal int PaperNoise { get; init; }
+    internal bool[]? ProtectedInk { get; init; }
 }
 
 internal static class LetteringEraser
@@ -22,7 +23,8 @@ internal static class LetteringEraser
 
     internal static byte[] RepairResidue(byte[] source, int width, Rectangle lettering,
         Rectangle patchBounds, byte[] patch, ErasedLettering reference, bool preserveUnchanged,
-        IReadOnlyList<Rectangle> protectedAreas, CancellationToken token, bool includeOuterHalo = false)
+        IReadOnlyList<Rectangle> protectedAreas, CancellationToken token, bool includeOuterHalo = false,
+        bool[]? ownedLettering = null)
     {
         if (!reference.FlatBackground) return patch;
         var qualified = Rectangle.Intersect(lettering, reference.Bounds);
@@ -92,8 +94,20 @@ internal static class LetteringEraser
                     if (contrast[Index(start)] <= reference.PaperNoise) continue;
                     int end = start + 1;
                     while (end < count && contrast[Index(end)] > reference.PaperNoise) end++;
-                    if (end - start >= radius * 2 + 1 && distance[Index(start)] > radius && distance[Index(end - 1)] > radius)
-                        for (int p = start; p < end; p++) crossing[Index(p)] = true;
+                    int first = axis == 0 ? lettering.Left - support.Left : lettering.Top - support.Top;
+                    int last = axis == 0 ? lettering.Right - support.Left : lettering.Bottom - support.Top;
+                    if (start <= first - radius && end >= last + radius)
+                    {
+                        int before = 0, after = 0;
+                        for (int p = start; p < first; p++) before += contrast[Index(p)];
+                        for (int p = last; p < end; p++) after += contrast[Index(p)];
+                        int continuation = Math.Min(40, Math.Min(before / (first - start), after / (end - last)));
+                        bool continuous = continuation > reference.PaperNoise;
+                        if (continuation < 40) continuation = reference.PaperNoise + 1;
+                        for (int p = first; p < last && continuous; p++) continuous &= contrast[Index(p)] >= continuation;
+                        if (continuous) for (int p = start; p < end; p++)
+                            crossing[Index(p)] = ownedLettering is null || continuation >= 40 || contrast[Index(p)] < 40;
+                    }
                     start = end - 1;
                 }
             }
@@ -101,20 +115,21 @@ internal static class LetteringEraser
         if (includeOuterHalo) area = Rectangle.Intersect(Rectangle.Intersect(Rectangle.Inflate(lettering, radius, radius), reference.Bounds), patchBounds);
         var boundaryConnected = new bool[checked(support.Width * support.Height)];
         var pending = new Queue<int>();
-        // Transparent openings reaching the patch/context edge are excluded contours, not enclosed residue holes.
+        // A cropped patch edge is not contour evidence; trace transparent openings into the surrounding source.
         var open = new bool[length];
         var patchContext = Rectangle.Intersect(patchBounds, support);
         void Open(int x, int y)
         {
-            if (!patchContext.Contains(x, y)) return;
+            if (!support.Contains(x, y)) return;
             int index = (y - support.Top) * support.Width + x - support.Left;
-            if (open[index] || patch[((y - patchBounds.Top) * patchBounds.Width + x - patchBounds.Left) * 4 + 3] != 0) return;
+            if (open[index] || contrast[index] <= reference.PaperNoise
+                || patchContext.Contains(x, y) && patch[((y - patchBounds.Top) * patchBounds.Width + x - patchBounds.Left) * 4 + 3] != 0) return;
             open[index] = true; pending.Enqueue(index);
         }
-        for (int x = patchContext.Left; x < patchContext.Right; x++)
-        { Open(x, patchContext.Top); Open(x, patchContext.Bottom - 1); }
-        for (int y = patchContext.Top; y < patchContext.Bottom; y++)
-        { Open(patchContext.Left, y); Open(patchContext.Right - 1, y); }
+        for (int x = support.Left; x < support.Right; x++)
+        { Open(x, support.Top); Open(x, support.Bottom - 1); }
+        for (int y = support.Top; y < support.Bottom; y++)
+        { Open(support.Left, y); Open(support.Right - 1, y); }
         int openVisited = 0;
         while (pending.Count > 0)
         {
@@ -153,12 +168,17 @@ internal static class LetteringEraser
             for (int x = area.Left; x < area.Right; x++)
             {
                 int index = (y - support.Y) * support.Width + x - support.X;
-                if (distance[index] > radius || boundaryConnected[index] || crossing[index] || open[index]) continue;
+                int target = ((y - patchBounds.Y) * patchBounds.Width + x - patchBounds.X) * 4;
+                bool owned = ownedLettering?[target / 4] == true;
+                bool contour = boundaryConnected[index] && (!owned || reference.ProtectedInk is not { } protectedInk
+                    || protectedInk[(y - reference.Bounds.Top) * reference.Bounds.Width + x - reference.Bounds.Left]);
+                // Refine accepted ownership only with independently continuous artwork, never a halo difference.
+                if ((crossing[index] || contour) && ownedLettering is not null) ownedLettering[target / 4] = false;
+                if (distance[index] > radius || contour || !owned && open[index] || crossing[index]) continue;
                 bool protectedPixel = false;
                 foreach (var bounds in protectedAreas) if (bounds.Contains(x, y)) { protectedPixel = true; break; }
                 if (protectedPixel) continue;
                 int original = (y * width + x) * 4;
-                int target = ((y - patchBounds.Y) * patchBounds.Width + x - patchBounds.X) * 4;
                 if (patch[target + 3] is not (0 or 255)) continue;
                 bool residual = false, changed = false, matchesSource = true;
                 int sourceContrast = 0;
@@ -175,7 +195,7 @@ internal static class LetteringEraser
                 }
                 // Inpaint protection is transported as unchanged source pixels, so those must remain untouched.
                 // Ring noise cannot distinguish faint artwork from paper; only source ink above it is repairable.
-                if (!residual || !matchesSource || sourceContrast <= reference.PaperNoise || preserveUnchanged && !changed) continue;
+                if (!residual || !matchesSource || !owned && sourceContrast <= reference.PaperNoise || preserveUnchanged && !changed) continue;
                 repaired ??= (byte[])patch.Clone();
                 for (int c = 0; c < 3; c++) repaired[target + c] = (byte)Ground(y, c);
                 repaired[target + 3] = 255;
@@ -187,7 +207,7 @@ internal static class LetteringEraser
     internal static ErasedLettering? Erase(byte[] pixels, int width, int height, Rectangle text, CancellationToken token, bool requireFlat = false)
     {
         int margin = Math.Max(3, Math.Min(text.Width, text.Height) / 10);
-        var bounds = Rectangle.Intersect(Rectangle.Inflate(text, margin, margin), new Rectangle(1, 1, width - 2, height - 2));
+        var bounds = Rectangle.Intersect(Rectangle.Inflate(text, margin, margin), new Rectangle(0, 0, width, height));
         if (bounds.Width < 6 || bounds.Height < 6 || (long)bounds.Width * bounds.Height > MaxPixels) return null;
         int w = bounds.Width, h = bounds.Height;
         int At(int x, int y) => (y * width + x) * 4;
@@ -467,11 +487,27 @@ internal static class LetteringEraser
             // A straight stroke that enters the text box on one side and leaves it on the other is a drawn line (frame,
             // rule, post), not a glyph: only protected ink that ends inside the box counts as absorbed lettering.
             var crossing = new bool[w * h];
+            var topReach = new int[w]; var bottomReach = new int[w];
+            for (int x = 0; x < w; x++)
+            {
+                while (topReach[x] < h && Held(x, topReach[x])) topReach[x]++;
+                bottomReach[x] = h;
+                while (bottomReach[x] > 0 && Held(x, bottomReach[x] - 1)) bottomReach[x]--;
+            }
             for (int y = ty0; y < ty1; y++)
                 for (int x = 0, start = 0; x <= w; x++)
                     if (x == w || !Held(x, y))
                     {
                         if (start < tx0 && x > tx1) for (int k = tx0; k < tx1; k++) crossing[y * w + k] = true;
+                        // A frame corner can enter and leave adjacent sides; its dangling glyph branches remain unresolved.
+                        for (int corner = Math.Max(start, tx0); (start == 0) != (x == w) && corner < Math.Min(x, tx1); corner++)
+                        {
+                            if (y >= topReach[corner] && y < bottomReach[corner]) continue;
+                            for (int k = Math.Max(start == 0 ? start : corner, tx0); k < Math.Min(x == w ? x : corner + 1, tx1); k++)
+                                crossing[y * w + k] = true;
+                            int from = y < topReach[corner] ? 0 : y, to = y >= bottomReach[corner] ? h : y + 1;
+                            for (int k = Math.Max(from, ty0); k < Math.Min(to, ty1); k++) crossing[k * w + corner] = true;
+                        }
                         start = x + 1;
                     }
             for (int x = tx0; x < tx1; x++)
@@ -480,11 +516,60 @@ internal static class LetteringEraser
                 for (int y = 0, start = 0; y <= h; y++)
                     if (y == h || !Held(x, y))
                     {
-                        if (!(start < ty0 && y > ty1))
-                            for (int k = Math.Max(start, ty0); k < Math.Min(y, ty1); k++) if (!crossing[k * w + x]) protectedInk++;
+                        if (start < ty0 && y > ty1)
+                            for (int k = ty0; k < ty1; k++) crossing[k * w + x] = true;
                         start = y + 1;
                     }
             }
+            // Removing independently continued rules can detach complete glyphs previously fused to those rules.
+            var separators = (bool[])crossing.Clone();
+            for (int y = 0; y < h; y++) for (int x = 0; x < w; x++)
+                if (crossing[y * w + x])
+                    for (int dy = -2; dy <= 2; dy++) for (int dx = -2; dx <= 2; dx++)
+                        if (x + dx >= 0 && y + dy >= 0 && x + dx < w && y + dy < h)
+                            separators[(y + dy) * w + x + dx] = true;
+            var remaining = new bool[w * h];
+            var component = new List<int>();
+            bool independentLettering = InkInsideText() * 2 >= insideBefore && inkCount >= 12;
+            for (int seed = 0; seed < remaining.Length; seed++)
+            {
+                if (remaining[seed] || !Held(seed % w, seed / w) || separators[seed]) continue;
+                component.Clear(); edgeQueue.Enqueue(seed); remaining[seed] = true;
+                int x0 = w, y0 = h, x1 = 0, y1 = 0;
+                while (edgeQueue.Count > 0)
+                {
+                    int i = edgeQueue.Dequeue(), x = i % w, y = i / w;
+                    component.Add(i); x0 = Math.Min(x0, x); x1 = Math.Max(x1, x); y0 = Math.Min(y0, y); y1 = Math.Max(y1, y);
+                    if (x > 0) Add(i - 1); if (x + 1 < w) Add(i + 1);
+                    if (y > 0) Add(i - w); if (y + 1 < h) Add(i + w);
+                }
+                token.ThrowIfCancellationRequested();
+                var glyph = new Rectangle(bounds.Left + x0, bounds.Top + y0, x1 - x0 + 1, y1 - y0 + 1);
+                bool clipped = inkCount >= 12 && text.Height > text.Width && x0 > 0 && x1 + 1 < w
+                    && (y0 == 0 && bounds.Top == 0 || y1 + 1 == h && bounds.Bottom == height);
+                if (!independentLettering && !clipped || x0 == 0 || x1 + 1 == w || !clipped && (y0 == 0 || y1 + 1 == h) || !text.IntersectsWith(glyph)
+                    || !Rectangle.Inflate(text, margin, margin).Contains(glyph)
+                    || Math.Max(glyph.Width, glyph.Height) > Math.Min(text.Width, text.Height) * (clipped ? 1.5 : 1)
+                    || component.Count < 4 || component.Count > glyph.Width * glyph.Height * .75) continue;
+                foreach (int i in component)
+                {
+                    for (int dy = -2; dy <= 2; dy++) for (int dx = -2; dx <= 2; dx++)
+                    {
+                        int x = i % w + dx, y = i / w + dy;
+                        if (x < 0 || y < 0 || x >= w || y >= h || crossing[y * w + x]) continue;
+                        int at = y * w + x;
+                        protectedArt[at] = false;
+                        if (ink[at] == 0 && releasedInk![at] != 0) { ink[at] = releasedInk[at]; inkCount++; }
+                    }
+                }
+                void Add(int i)
+                {
+                    if (remaining[i] || separators[i] || !Held(i % w, i / w)) return;
+                    remaining[i] = true; edgeQueue.Enqueue(i);
+                }
+            }
+            for (int y = ty0; y < ty1; y++) for (int x = tx0; x < tx1; x++)
+                if (Held(x, y) && !crossing[y * w + x]) protectedInk++;
             // Flat paper is not proof of removal when edge protection retains substantial lettering support.
             if (protectedInk >= 24 && protectedInk * 4 > insideBefore) return null;
         }
@@ -554,7 +639,7 @@ internal static class LetteringEraser
                         whole[i * 4 + c] = (byte)Math.Round(background[i * 3 + c] * t + pixels[at + c] * (1 - t));
                     whole[i * 4 + 3] = 255;
                 }
-            return new(bounds, whole, fill, outline, surround, flat) { BackgroundRows = ramp, PaperNoise = paperNoise };
+            return new(bounds, whole, fill, outline, surround, flat) { BackgroundRows = ramp, PaperNoise = paperNoise, ProtectedInk = protectedArt };
         }
 
         // Replace the lettering and a 2-pixel antialias fringe; every other pixel keeps the source.
@@ -622,6 +707,6 @@ internal static class LetteringEraser
                 for (int c = 0; c < 3; c++) patch[i * 4 + c] = covered[i] ? background[i * 3 + c] : pixels[at + c];
                 patch[i * 4 + 3] = 255;
             }
-        return new(bounds, patch, fill, outline, surround, flat) { BackgroundRows = ramp, PaperNoise = paperNoise };
+        return new(bounds, patch, fill, outline, surround, flat) { BackgroundRows = ramp, PaperNoise = paperNoise, ProtectedInk = protectedArt };
     }
 }
