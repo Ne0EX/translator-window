@@ -67,10 +67,12 @@ internal static partial class Program
         string? response = null; ocr.CleaningDiagnostics = value => response = value;
         var legacy = ocr.InpaintFrameAsync(bitmap, regions, default).GetAwaiter().GetResult();
         var before = Replay(fixture, frame, observedRegions: legacy, reading: ocr.Reading);
-        Require(File.ReadAllLines(requests).Length == 0 && before.Outcomes[1].CoverKind == "fallback-square"
-            && Pixels(before.Rendered)[(88 * width + 290) * 4] == 255,
-            "The old no-gate path must reproduce the rejected NotNeeded white fallback without a worker request.");
-        Console.WriteLine("BEFORE reconstruction: requested=0, rejected-cover=fallback-square, probe=255.");
+        // Without the render gate nothing asks the worker again. A rejected "no patch needed" cover over art is not
+        // proof of paper, so the product paints no unchecked white square there: the artwork pixel stays as captured.
+        Require(File.ReadAllLines(requests).Length == 0 && before.Outcomes[1].CoverKind != "fallback-square"
+            && Pixels(before.Rendered)[(88 * width + 290) * 4] == source[(88 * width + 290) * 4],
+            $"The no-gate path must make no worker request and paint no unchecked white square over art (got requests={File.ReadAllLines(requests).Length}, cover={before.Outcomes[1].CoverKind}/{before.Outcomes[1].CoverReason}, probe={Pixels(before.Rendered)[(88 * width + 290) * 4]}, source={source[(88 * width + 290) * 4]}).");
+        Console.WriteLine("BEFORE reconstruction: requested=0, rejected-cover=unpainted, probe=source.");
         var pending = regions.Take(2).Select(region => region with { Cover = new RegionCover(region.Cover.Parts
             .Select(part => part with { Patch = new PatchState.Pending() }).ToArray()) }).ToArray();
         var skipped = new System.Collections.Generic.HashSet<int> { 0 };
