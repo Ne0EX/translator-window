@@ -13,5 +13,7 @@
     <ProjectReference Include="../../src/Translumo/Translumo.csproj" />
     <Content Include="fixtures/cases.json" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="fixtures/reconstruction-worker.py" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="fixtures/recorded-translation-worker.py" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="fixtures/check-recorded-translation.py" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

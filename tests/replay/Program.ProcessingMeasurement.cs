@@ -22,6 +22,7 @@ internal static partial class Program
     }
     private static void StartProcessingMeasurement(string[] args, string manifest, string root, bool sequence = false)
     {
+        ValidateRecordingEnvironment();
         root = Path.GetFullPath(root);
         _processingMeasurement = new ProcessingMeasurement(new {
             commit = Commit(), commandArguments = args, root,
@@ -122,6 +123,8 @@ internal static partial class Program
             string destination = Path.GetFullPath(path); Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
             File.WriteAllText(destination, JsonSerializer.Serialize(new {
                 schemaVersion = 1, mode = IsSequence ? "complete-processing-sequence-measurement" : "complete-processing-measurement", identity, succeeded = failure is null, failure,
+                translationRuntime = RecordingRuntime(), performanceEligible = RecordingMode is null,
+                timingUse = RecordingMode is null ? "See measurement limitations" : "Diagnostic only: recorded transport, excluded from inference and end-to-end performance claims",
                 sampleCount = SampleCount, events = events.ToArray(), unfinishedStages = active.Keys.ToArray(),
                 unmeasured = new { detectionOnlyMilliseconds = (double?)null, quieting = (double?)null, liveCapture = (double?)null, comparison = (double?)null, scrollVerification = (double?)null, navigationEndToFirstCaption = (double?)null, livePublication = (double?)null, compositorPresentation = (double?)null },
                 limitations = new[] {

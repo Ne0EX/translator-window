@@ -842,6 +842,117 @@ feasible budgets, meaning, source safety or chapter acceptance.
 
 ### Ordered offline warm/cache processing
 
+#### Recorded canonical translations for candidate comparisons
+
+`fixtures/recorded-translation-worker.py` is a QA-only `REPLAY_WORKER`. Record one
+real run, then replay the same whole-passage responses on later candidates. The
+product worker and its four-slot inference are unchanged. Replay imports no model
+runtime and starts no translation child; OCR/reconstruction in a processing run
+still use their normal models. Empty progressive warmup is a no-op. Nonempty
+noncanonical requests fail rather than freezing final lobe strings.
+
+The JSONL store holds a pinned identity header and complete wire request/response
+exchanges. Its per-passage lookup uses ordered source blocks, scope, languages and
+glossary suppression, independent of request batching or completion order. Identity
+pins model bytes, Python/native/compatibility assets, worker implementation, prompt,
+grammar, glossary and output-budget policy. Actual prompt/output/context token
+budgets and all canonical provenance are validated and retained. Model files must
+remain available for hashing in replay; hashing does not load them for inference.
+Use the candidate's real worker path so a changed configuration fails validation.
+Whole canonical text returns through `LocalTranslator` and lobe distribution runs
+again with the candidate's geometry.
+
+Missing keys/stores, changed assets/settings, incomplete responses, invalid budgets
+and conflicting responses for one key fail explicitly (worker exit 2; ReplayCheck
+exits nonzero). There is no model fallback on a replay miss. New OCR/grouping output
+can legitimately require a new recording; do not substitute an old lobe string.
+One writer owns a store. Successful exchanges are flushed before their final reply;
+an interrupted/truncated JSONL fails validation rather than silently losing its tail.
+Record mode can append after validating the same identity; a different response for
+an existing key fails instead of choosing one. Preserve failed-run evidence.
+
+Both modes set report-level `performanceEligible=false`; raw clocks are diagnostic,
+excluded from inference and end-to-end performance comparisons. Replay reports
+`translationRuntime.kind="recorded"`, store SHA256, `observedParallelism=1` and
+`nativeModeObserved=false`. Historical native timing stays in the store but is
+removed from replay protocol proofs. Record mode is labeled `recording-live` and
+retains the real worker's parallelism, with recording overhead disqualifying timing
+claims. These markers also apply to `--processing-progressive`.
+
+PowerShell, from a fully provisioned candidate worktree (use fresh private output
+folders; the record command below runs real models and needs the normal GPU lane):
+
+```powershell
+$repo = 'D:/Codingspace/translater-window'
+$candidate = (Get-Location).Path
+$dotnet = "$repo/.tools/dotnet/dotnet.exe"
+$sprint = "$repo/.cache/implement-spec/qa/sprint-16-20261128"
+$sequence = "$sprint/seq/sen-dev.json"
+$build = "$env:TEMP/recorded-replay-build"
+$record = "$env:TEMP/sen-canonical-record-01"
+$replay = "$env:TEMP/sen-canonical-replay-01"
+$env:DOTNET_TieredCompilation = '0'
+$env:PYTHONIOENCODING = 'utf-8'
+& $dotnet build tests/replay/ReplayCheck.csproj -c Release -o $build -p:UseSharedCompilation=false
+$env:REPLAY_WORKER = "$candidate/tests/replay/fixtures/recorded-translation-worker.py"
+$env:REPLAY_REAL_WORKER = "$candidate/local-model/worker.py"
+$env:REPLAY_MODEL_DIR = "$candidate/models/hy-mt2"
+$env:LOCAL_TRANSLATOR_DEVICE = 'auto'
+$env:REPLAY_RECORDING_STORE = "$record/sen.translation-recording.jsonl"
+$env:REPLAY_RECORDING_MODE = 'record'
+$recordArgs = @($dotnet, "$build/ReplayCheck.dll",
+  '--processing-sequence', $sequence, '--root', $candidate, '--reading', 'best',
+  '--diagnostics', $record, '--processing-report', "$record/report.json")
+& "$candidate/tests/gpu-lane.ps1" @recordArgs
+
+# On a later candidate, rebuild from that worktree and reset $candidate,
+# REPLAY_WORKER, REPLAY_REAL_WORKER and REPLAY_MODEL_DIR to its matching assets.
+# Keep REPLAY_RECORDING_STORE pointing to the original immutable recording.
+$env:REPLAY_RECORDING_MODE = 'replay'
+$replayArgs = @($dotnet, "$build/ReplayCheck.dll",
+  '--processing-sequence', $sequence, '--root', $candidate, '--reading', 'best',
+  '--diagnostics', $replay, '--processing-report', "$replay/report.json")
+& "$candidate/tests/gpu-lane.ps1" @replayArgs
+```
+
+`REPLAY_RECORDING_MODE` and `REPLAY_RECORDING_STORE` are required with this wrapper.
+`REPLAY_REAL_WORKER` defaults to this checkout's `local-model/worker.py`; explicitly
+set it when using a copied build. `REPLAY_MODEL_DIR` uses the existing replay seam.
+`LOCAL_TRANSLATOR_DEVICE` defaults to `auto` and is part of the identity.
+`REPLAY_RECORDING_REVERSE=1` reverses replay progress order for QA only. Unset it
+for normal comparisons. Clear all `REPLAY_*` overrides when returning to live QA.
+
+Import/inspect existing outputs (model-free):
+
+```powershell
+& "$repo/.venv/Scripts/python.exe" tests/replay/fixtures/recorded-translation-worker.py `
+  --import-outputs "$sprint/out-v22n" "$sprint/out-v22t" `
+  --store "$env:TEMP/imported.translation-recording.jsonl"
+```
+
+Import recursively merges `*.translation-recording.jsonl` sidecars, validating all
+identities, response proofs and duplicate keys before creating a fresh store. It
+prints view/report/store counts. Existing exports without complete exchanges are
+rejected: region translations, prepared lobe targets, request hashes and caption
+strings cannot reconstruct the original canonical response. The November 28 V22
+audit found 236 + 54 saved views and 5 + 1 keyed reports, but **zero complete
+exchange stores** in `out-v22n`/`out-v22t`; a fresh real recording is required.
+
+Model-free checks (no GPU lane needed):
+
+```powershell
+& "$repo/.venv/Scripts/python.exe" tests/replay/fixtures/check-recorded-translation.py
+& $dotnet "$build/ReplayCheck.dll" --recorded-translation-check --root $repo
+```
+
+The Python check records a synthetic child, then verifies replay starts no child,
+rebatching/order stability, source/configuration/budget rejection, conflicting
+responses, loud misses and import refusal. The C# check passes recorded replies
+through the real `LocalTranslator`, validates whole-passage associations and lobe
+distribution under both completion orders, exercises empty warmup/misses, and checks
+report markers. These checks establish transport repeatability, not translation
+quality, the Sen-dev acceptance gate or preservation of named artwork crops.
+
 Use `--processing-sequence <json>` instead of `--processing`, with a required
 `--processing-report`. The ordered schema is deliberately small; fixture paths
 resolve relative to the sequence JSON:
