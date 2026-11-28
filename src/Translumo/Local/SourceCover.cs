@@ -641,20 +641,51 @@ public static class SourceCover
         // Charge the closed contour, not the empty corners of its enclosing rectangle.
         bool coloredFrame = !whitePaper && covered >= (long)bounds.Width * bounds.Height * .9;
         bool exteriorPaperReady = false;
-        // Recover edge-attached lettering only inside the measured paper span. The contour itself stays outside it.
+        // Recover complete glyph-sized components, never a clipped strip of a contour or exterior artwork.
         int letteringFringe = Math.Clamp(Math.Min(text.Width, text.Height) / 8, 6, 16);
+        var owners = letteringAreas is { Count: > 0 } ? letteringAreas : new[] { text };
+        if (!reserveFlood(count)) return null;
+        var recoverySeen = new bool[count];
+        if (whitePaper) PrepareExteriorPaper();
         for (int y = Math.Max(bounds.Top, text.Top - letteringFringe); y < Math.Min(bounds.Bottom, text.Bottom + letteringFringe); y++)
+        for (int x = Math.Max(bounds.Left, text.Left); x < Math.Min(bounds.Right, text.Right); x++)
         {
-            int left = bounds.Left, right = bounds.Right - 1;
-            while (left <= right && !inside[(y - search.Top) * search.Width + left - search.Left]) left++;
-            while (right >= left && !inside[(y - search.Top) * search.Width + right - search.Left]) right--;
-            if (!coloredFrame && (left > text.Left || right < text.Right - 1)) continue;
-            for (int x = Math.Max(text.Left, coloredFrame ? bounds.Left : left); x < Math.Min(text.Right, coloredFrame ? bounds.Right : right + 1); x++)
+            int seed = (y - search.Top) * search.Width + x - search.Left;
+            if (recoverySeen[seed] || inside[seed]) continue;
+            head = tail = 0;
+            int left = x, right = x, top = y, bottom = y;
+            RecoverVisit(x, y);
+            while (head < tail)
             {
-                int index = (y - search.Top) * search.Width + x - search.Left;
-                if (inside[index] || whitePaper && BesideExteriorPaper(x, y)) continue;
+                if ((head & 255) == 0) cancellationToken.ThrowIfCancellationRequested();
+                int index = pending[head++], px = index % search.Width + search.Left, py = index / search.Width + search.Top;
+                left = Math.Min(left, px); right = Math.Max(right, px);
+                top = Math.Min(top, py); bottom = Math.Max(bottom, py);
+                for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) RecoverVisit(px + dx, py + dy);
+            }
+            if (tail < 4) continue;
+            var component = Rectangle.FromLTRB(left, top, right + 1, bottom + 1);
+            bool supported = owners.Any(owner => owner.IntersectsWith(text) && owner.IntersectsWith(component)
+                && Rectangle.Inflate(owner, letteringFringe, letteringFringe).Contains(component)
+                && Math.Max(component.Width, component.Height) <= Math.Min(owner.Width, owner.Height));
+            if (!supported) continue;
+            for (int n = 0; n < tail; n++)
+            {
+                int index = pending[n];
+                if (whitePaper && BesideExteriorPaper(index % search.Width + search.Left,
+                    index / search.Width + search.Top)) continue;
                 inside[index] = true; covered++;
                 holes[index] = true; ink++;
+            }
+
+            void RecoverVisit(int px, int py)
+            {
+                if (!bounds.Contains(px, py)) return;
+                int index = (py - search.Top) * search.Width + px - search.Left;
+                if (recoverySeen[index] || inside[index]) return;
+                recoverySeen[index] = true;
+                int at = (py * width + px) * 4;
+                if (!MatchesFill(pixels[at], pixels[at + 1], pixels[at + 2])) pending[tail++] = index;
             }
         }
         var clippedLettering = Rectangle.Empty;
@@ -663,7 +694,6 @@ public static class SourceCover
         if (clippedTop || clippedBottom)
             RecoverClippedLettering();
         var components = new List<(Rectangle Bounds, int Pixels, int Owner)>();
-        var owners = letteringAreas is { Count: > 0 } ? letteringAreas : new[] { text };
         if (!containsText && !coloredFrame || covered > maximumArea || ink < 4 || ink > covered * (coloredFrame ? .5 : .35)
             || HasLargeNonTextComponent(holes, search, bounds, ink, cancellationToken, text, owners,
                 (component, componentPixels, owner) => components.Add((component, componentPixels, owner)))) return null;
@@ -942,8 +972,8 @@ public static class SourceCover
             exteriorPaperReady = true;
             // Separate exterior paper from white counters inside lettering joined to the contour.
             Array.Clear(exterior); head = tail = 0;
-            for (int x = bounds.Left; x < bounds.Right; x++) { ExteriorPaper(x, bounds.Top); ExteriorPaper(x, bounds.Bottom - 1); }
-            for (int y = bounds.Top; y < bounds.Bottom; y++) { ExteriorPaper(bounds.Left, y); ExteriorPaper(bounds.Right - 1, y); }
+            for (int x = bounds.Left; x < bounds.Right; x++) { ExteriorPaper(x, bounds.Top, seed: true); ExteriorPaper(x, bounds.Bottom - 1, seed: true); }
+            for (int y = bounds.Top; y < bounds.Bottom; y++) { ExteriorPaper(bounds.Left, y, seed: true); ExteriorPaper(bounds.Right - 1, y, seed: true); }
             while (head < tail)
             {
                 if ((head & 255) == 0) cancellationToken.ThrowIfCancellationRequested();
@@ -952,18 +982,27 @@ public static class SourceCover
             }
         }
 
-        void ExteriorPaper(int x, int y)
+        void ExteriorPaper(int x, int y, bool seed = false)
         {
             if (!bounds.Contains(x, y)) return;
-            int index = (y - search.Top) * search.Width + x - search.Left, at = (y * width + x) * 4;
+            int index = (y - search.Top) * search.Width + x - search.Left;
             if (exterior[index] || inside[index]) return;
-            // Exterior white highlights may be brighter than the sampled interior paper.
-            int darkest = Math.Min(pixels[at], Math.Min(pixels[at + 1], pixels[at + 2]));
-            bool lightPaper = darkest >= Math.Max(fill.B, Math.Max(fill.G, fill.R))
-                && Math.Max(pixels[at], Math.Max(pixels[at + 1], pixels[at + 2])) - darkest <= 8;
-            bool coloredExterior = Math.Max(pixels[at], Math.Max(pixels[at + 1], pixels[at + 2])) - darkest > 16;
-            if (!lightPaper && !coloredExterior && !MatchesFill(pixels[at], pixels[at + 1], pixels[at + 2])) return;
+            if (!PaperPixel(x, y)) return;
+            // A counter touching the contour's bounding box is exterior only if paper continues beyond that box.
+            if (seed && !(x == bounds.Left && PaperPixel(x - 1, y) || x == bounds.Right - 1 && PaperPixel(x + 1, y)
+                || y == bounds.Top && PaperPixel(x, y - 1) || y == bounds.Bottom - 1 && PaperPixel(x, y + 1))) return;
             exterior[index] = true; pending[tail++] = index;
+
+            bool PaperPixel(int px, int py)
+            {
+                if (!search.Contains(px, py)) return false;
+                int at = (py * width + px) * 4;
+                // Exterior white highlights may be brighter than the sampled interior paper.
+                int darkest = Math.Min(pixels[at], Math.Min(pixels[at + 1], pixels[at + 2]));
+                int spread = Math.Max(pixels[at], Math.Max(pixels[at + 1], pixels[at + 2])) - darkest;
+                return darkest >= Math.Max(fill.B, Math.Max(fill.G, fill.R)) && spread <= 8
+                    || spread > 16 || MatchesFill(pixels[at], pixels[at + 1], pixels[at + 2]);
+            }
         }
 
         bool BesideExteriorPaper(int x, int y)
@@ -1751,6 +1790,13 @@ public static class SourceCover
                         }
                 }
                 int componentWidth = maxX - minX + 1, componentHeight = maxY - minY + 1;
+                if (owner >= 0)
+                {
+                    var ownerArea = letteringAreas is { Count: > 0 } ? letteringAreas[owner] : letteringArea!.Value;
+                    int reach = Math.Min(ownerArea.Width, ownerArea.Height);
+                    if (!Rectangle.Inflate(ownerArea, reach, reach).Contains(
+                        new Rectangle(minX, minY, componentWidth, componentHeight))) owner = -1;
+                }
                 inspectComponent?.Invoke(new Rectangle(minX, minY, componentWidth, componentHeight), count, owner);
                 // ponytail: large disconnected strokes outside the source can be artwork; large neighboring lettering needs segmentation.
                 if (letteringArea is { } lettering && componentWidth >= lettering.Width / 2d
