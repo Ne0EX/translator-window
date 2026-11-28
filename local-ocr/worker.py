@@ -1703,8 +1703,13 @@ def paper_pieces(image, region, labels, x0, y0, regions=()):
     # lettering, each piece holds at least a glyph's extent, and together they hold most of the lettering.
     border = set(np.unique(np.concatenate([labels[0], labels[-1], labels[:, 0], labels[:, -1]])).tolist())
     # Mixed detector boxes retain open-paper lettering separately; a rejected neighbour cannot veto a closed balloon.
+    # A balloon holds at least a glyph's extent of lettering. The white counter inside an outlined display glyph is
+    # closed paper too, but it holds only scraps of that glyph: it is not a balloon and must not split the lettering.
+    def glyph_extent(group):
+        return min(max(b[2] for b in group)-min(b[0] for b in group), max(b[3] for b in group)-min(b[1] for b in group))
     closed = [label for label, group in groups.items() if label not in border
-              and np.count_nonzero(labels == label) >= 3*sum(blob[4] for blob in group)]
+              and np.count_nonzero(labels == label) >= 3*sum(blob[4] for blob in group)
+              and glyph_extent(group) >= .6*glyph]
     if closed and any(label in border for label in groups):
         pieces = []
         for label, group in owners.items():
@@ -1739,6 +1744,25 @@ def paper_pieces(image, region, labels, x0, y0, regions=()):
                 left, top = min(b[0] for b in group), min(b[1] for b in group)
                 right, bottom = max(b[2] for b in group), max(b[3] for b in group)
                 pieces.append(dict(region, x=int(left), y=int(top), width=int(right-left), height=int(bottom-top)))
+        # Each piece holds at least a glyph's extent. A smaller leftover (a stroke or counter of a neighbouring glyph, a
+        # ruby dot) is not a caption of its own: it joins the nearest piece, so its ink is still owned and cleaned once.
+        whole = [piece for piece in pieces if max(piece['width'], piece['height']) >= .6*glyph]
+        if not whole:
+            return None
+        for scrap in pieces:
+            if scrap in whole:
+                continue
+            def gap(piece):
+                dx = max(piece['x']-scrap['x']-scrap['width'], scrap['x']-piece['x']-piece['width'], 0)
+                dy = max(piece['y']-scrap['y']-scrap['height'], scrap['y']-piece['y']-piece['height'], 0)
+                return dx*dx+dy*dy
+            home = min(whole, key=gap)
+            right, bottom = max(home['x']+home['width'], scrap['x']+scrap['width']), max(home['y']+home['height'], scrap['y']+scrap['height'])
+            home['x'], home['y'] = min(home['x'], scrap['x']), min(home['y'], scrap['y'])
+            home['width'], home['height'] = right-home['x'], bottom-home['y']
+        pieces = whole
+        if len(pieces) < 2:
+            return None
         return sorted(pieces, key=lambda piece: (-piece['x']-piece['width'], piece['y'])) if len(pieces) <= 16 else None
     boxes = []
     for label, group in groups.items():
