@@ -9,13 +9,32 @@ using Translumo.Local;
 
 internal static class ModelWarmupChecks
 {
-    internal static async Task Run()
+    private static string FakeInstall()
     {
         string root = Path.Combine(Path.GetTempPath(), "tsuzuki-warmup-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(Path.Combine(root, ".venv", "Scripts"));
         Directory.CreateDirectory(Path.Combine(root, "models", "hy-mt2"));
         File.WriteAllText(Path.Combine(root, ".venv", "Scripts", "python.exe"), "");
         File.WriteAllText(Path.Combine(root, "models", "hy-mt2", "test.gguf"), "");
+        return root;
+    }
+
+    // Holds the real window open over the stand-in workers until it is closed, so tests/window-contract-check.ps1 can drive it.
+    internal static async Task Show()
+    {
+        string root = FakeInstall();
+        ScreenCapture.Marker = 6;   // a page with no text, so a session started here idles until it is stopped
+        var closed = new TaskCompletionSource();
+        var window = new LocalWindow(root, restoreSettings: false);
+        window.Closed += (_, _) => closed.SetResult();
+        window.Show();
+        await closed.Task;
+        Directory.Delete(root, recursive: true);
+    }
+
+    internal static async Task Run()
+    {
+        string root = FakeInstall();
         var window = new LocalWindow(root, restoreSettings: false) { ShowActivated = false, Width = 490, Height = 580 };
         T Field<T>(string name) => (T)typeof(LocalWindow).GetField(name, BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(window)!;
         Task Prepared() => Field<Task>("preparation");
@@ -29,7 +48,7 @@ internal static class ModelWarmupChecks
                 "App load warms the Fast OCR worker before Start.");
             var translator = Field<LocalTranslator>("translator");
             Require(translator.Parallelism == 4, "App load warms the translator before Start.");
-            Field<ComboBox>("readingMode").SelectedIndex = 1;
+            Field<ListBox>("readingMode").SelectedIndex = 1;
             await Prepared();
             var best = Field<SpatialOcr>("preparedOcr");
             Require(fast.Shutdown is not null && translator.Disposed && !ReferenceEquals(fast, best)
@@ -47,10 +66,10 @@ internal static class ModelWarmupChecks
                 "Stop releases the transferred worker without starting a new warmup.");
 
             SpatialOcr.WarmupGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            Field<ComboBox>("readingMode").SelectedIndex = 0;
+            Field<ListBox>("readingMode").SelectedIndex = 0;
             var abandoned = Field<SpatialOcr>("preparedOcr");
-            Field<ComboBox>("readingMode").SelectedIndex = 1;
-            Field<ComboBox>("readingMode").SelectedIndex = 0;
+            Field<ListBox>("readingMode").SelectedIndex = 1;
+            Field<ListBox>("readingMode").SelectedIndex = 0;
             window.Close();
             await Prepared();
             await Task.Delay(30);

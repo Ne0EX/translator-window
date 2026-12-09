@@ -33,6 +33,8 @@
     <Resource Include="Resources\Icons\favicon.ico" />
     <Content Include="Resources/Fonts/Thai/**/*" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <EmbeddedResource Include="Resources/Thai/words_th.txt" LogicalName="Translumo.ThaiWords.txt" />
+    <EmbeddedResource Include="Resources/Paper/grain.png" LogicalName="Translumo.Paper.Grain.png" />
+    <EmbeddedResource Include="Resources/Paper/cloud.png" LogicalName="Translumo.Paper.Cloud.png" />
     <Content Include="..\..\local-model\worker.py" Link="local-model\worker.py" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
   <Import Project="Local\ThaiWordSegmenter.props" />

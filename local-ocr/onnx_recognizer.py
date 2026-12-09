@@ -39,6 +39,20 @@ SHRINK = ort.RunOptions()
 SHRINK.add_run_config_entry("memory.enable_memory_arena_shrinkage", "gpu:0")
 
 
+def preload_cuda_dlls(torch_dlls):
+    """Load the CUDA and cuDNN libraries that ship in the torch wheel, without importing torch."""
+    dll_path = str(torch_dlls)
+    current_path = os.environ.get("PATH", "")
+    if dll_path.casefold() not in (item.casefold() for item in current_path.split(os.pathsep)):
+        os.environ["PATH"] = dll_path + os.pathsep + current_path
+    directory = os.add_dll_directory(dll_path)
+    if hasattr(ort, "preload_dlls"):
+        # ONNX Runtime prints preload diagnostics; stdout is the worker's JSON protocol.
+        with redirect_stdout(sys.stderr):
+            ort.preload_dlls(cuda=True, cudnn=False, directory=dll_path)
+    return directory, ctypes.WinDLL(str(Path(torch_dlls) / "cudnn64_9.dll"))
+
+
 class _BeamHypotheses:
     def __init__(self):
         self.items = []
@@ -98,16 +112,8 @@ class OnnxMangaRecognizer:
         return ["CUDAExecutionProvider", "CPUExecutionProvider"]
 
     def _preload_cuda_dlls(self, torch_dlls):
-        dll_path = str(torch_dlls)
-        current_path = os.environ.get("PATH", "")
-        if dll_path.casefold() not in (item.casefold() for item in current_path.split(os.pathsep)):
-            os.environ["PATH"] = dll_path + os.pathsep + current_path
-        self.dll_directories.append(os.add_dll_directory(dll_path))
-        if hasattr(ort, "preload_dlls"):
-            # ONNX Runtime prints preload diagnostics; stdout is the worker's JSON protocol.
-            with redirect_stdout(sys.stderr):
-                ort.preload_dlls(cuda=True, cudnn=False, directory=dll_path)
-        self.cudnn_dll = ctypes.WinDLL(str(torch_dlls / "cudnn64_9.dll"))
+        directory, self.cudnn_dll = preload_cuda_dlls(torch_dlls)
+        self.dll_directories.append(directory)
 
     def _open_sessions(self, providers):
         self._select_graphs(providers)

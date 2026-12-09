@@ -4,8 +4,9 @@
     <Compile Include="../../src/Translumo/Local/OwnershipMask.cs" /><Compile Include="../../src/Translumo/Local/ReadingSessionOptions.cs"/><Compile Include="../../src/Translumo/Local/LiveTranslationSession.cs"/><Compile Include="../../src/Translumo/Local/ReadingScope.cs"/></ItemGroup>
   <ItemGroup><Compile Include="../../src/Translumo/Local/DisplayLettering.cs"/><Compile Include="../../src/Translumo/Local/CanonicalTranslation.cs"/><Compile Include="../../src/Translumo/Local/SourceStyleEvidence.cs"/><Compile Include="../../src/Translumo/Local/ThaiPassageDistribution.cs"/></ItemGroup>
   <ItemGroup><Compile Include="../../src/Translumo/Local/InlineEmphasis.cs"/></ItemGroup>
-  <ItemGroup><Compile Include="../../src/Translumo/Local/LocalWindow.cs"/><Compile Include="../../src/Translumo/Local/LocalWindowSettings.cs"/><Compile Include="../../src/Translumo/Local/ReadingSeries.cs"/></ItemGroup>
+  <ItemGroup><Compile Include="../../src/Translumo/Local/LocalWindow.cs"/><Compile Include="../../src/Translumo/Local/LocalWindowSettings.cs"/><Compile Include="../../src/Translumo/Local/TranslatorModels.cs"/><Compile Include="../../src/Translumo/Local/LiftGesture.cs"/><Compile Include="../../src/Translumo/Local/Paper.cs"/><Compile Include="../../src/Translumo/Local/ReadingSeries.cs"/></ItemGroup>
   <ItemGroup><EmbeddedResource Include="../../src/Translumo/Resources/Thai/words_th.txt" LogicalName="Translumo.ThaiWords.txt" /></ItemGroup>
+  <ItemGroup><EmbeddedResource Include="../../src/Translumo/Resources/Paper/grain.png" LogicalName="Translumo.Paper.Grain.png" /><EmbeddedResource Include="../../src/Translumo/Resources/Paper/cloud.png" LogicalName="Translumo.Paper.Cloud.png" /></ItemGroup>
   <ItemGroup>
     <Compile Include="../../src/Translumo/Local/SourceStyleMeasurements.cs" />
     <Compile Include="../../src/Translumo/Local/PointedTerminalMeasurements.cs" />

@@ -31,8 +31,7 @@ def check_device_selection():
         worker.Detector(model.name)
     assert cpu.calls == [["CPUExecutionProvider"]], cpu.calls
     auto = Runtime()
-    torch = types.SimpleNamespace(cuda=types.SimpleNamespace(is_available=lambda: True))
-    with tempfile.NamedTemporaryFile() as model, patch.object(worker, "ort", auto),             patch.dict(worker.os.environ, {}, clear=True), patch.dict(sys.modules, {"torch": torch}):
+    with tempfile.NamedTemporaryFile() as model, patch.object(worker, "ort", auto),             patch.dict(worker.os.environ, {}, clear=True), patch.object(worker, "load_cuda_dlls", lambda: True):
         assert worker.Detector(model.name).device == "cuda"
     assert auto.calls[0][0][0] == "CUDAExecutionProvider", auto.calls
 
@@ -50,8 +49,10 @@ def check_device_selection():
         assert detector._run("line_session", ["seg"], None) == ["cpu"] and isinstance(detector.line_session, Cpu)
 
     cuda = Runtime(fail_cuda=True)
-    with patch.dict(sys.modules, {"torch": types.SimpleNamespace(cuda=types.SimpleNamespace(is_available=lambda: True))}):
+    with patch.object(worker, "load_cuda_dlls", lambda: True):
         session = worker.create_session(cuda, "model", None, "cuda")
+    with patch.object(worker, "load_cuda_dlls", lambda: False):
+        assert worker.create_session(Runtime(fail_cuda=True), "model", None, "cuda").providers == ["CPUExecutionProvider"]
     assert len(cuda.calls) == 2 and cuda.calls[1] == ["CPUExecutionProvider"], cuda.calls
     assert session.providers == ["CPUExecutionProvider"]
     print("PASS: detector prefers CUDA, honours LOCAL_OCR_DETECTOR_DEVICE=cpu, and retries CPU after CUDA creation or run fails.")

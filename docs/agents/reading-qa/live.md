@@ -59,6 +59,9 @@ prove that 26 pages were translated.
 
 The offline regression checks are `tests/live-tail-check.ps1` and
 `python tests/composite-video-check.py`; they stub navigation and video rendering.
+`tests/window-contract-check.ps1` runs the driver's set-up, start, status and stop steps
+against the real settings window over stand-in workers, so a renamed control fails there
+and not in a live read.
 
 `record-read.ps1` accepts only `Out`, `Window`, `Flow` and `Mode` (`Fast`, `Best quality` or `Custom`, selected in the settings window before Start; omit it to keep the saved mode). It records the desktop to
 `screen.mkv`, writes `ffmpeg.log`, and runs the driver into `recording/run/`. It asks

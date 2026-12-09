@@ -22,6 +22,7 @@
     <Compile Include="../../src/Translumo/Local/PointedTerminalMeasurements.cs" />
     <Compile Include="../../src/Translumo/Local/BrushDescriptor.cs" />
     <Compile Include="../../src/Translumo/Local/LocalWindowSettings.cs" />
+    <Compile Include="../../src/Translumo/Local/TranslatorModels.cs" />
     <Compile Include="../../src/Translumo/Local/ReadingSessionOptions.cs" />
     <Compile Include="../../src/Translumo/Local/SourceCover.cs" />
     <Compile Include="../../src/Translumo/Local/LetteringEraser.cs" />

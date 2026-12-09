@@ -11,7 +11,7 @@ internal sealed record LocalWindowSettings(string Source, string Target, string 
     int Padding, bool Comics = true, string CaptionRole = "Dialogue", string CaptionTypeface = "Leelawadee UI",
     string CaptionWeight = "Normal", string CaptionForeground = "#FF000000", string CaptionEffect = "Outline", int CaptionStyleVersion = 0,
     int SettingsVersion = 0, string Mode = "Fast", bool CustomInpainting = false, bool CustomAutoStyling = false,
-    bool ModeNoticeShown = false)
+    bool ModeNoticeShown = false, int AreaX = 0, int AreaY = 0, int AreaWidth = 0, int AreaHeight = 0, bool ReuseArea = true, int Capture = 0)
 {
     internal const int CurrentSettingsVersion = 1;
     // Measured 2026-10-26: a 6 GB card (6144 MiB) read a whole chapter in Best at 5.5 GB device peak, no slower than Fast.

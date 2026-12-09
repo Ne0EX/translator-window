@@ -338,8 +338,58 @@ internal static partial class Program
         }
     }
 
+    private static void CheckTranslatorModels()
+    {
+        // The two files measured on a 6 GB card on 2026-12-06: 10.5 s and 26.0 s a screen.
+        var small = TranslatorModels.Estimate(1908528192, 32, 6144);
+        var large = TranslatorModels.Estimate(4624648896, 32, 6144);
+        Require(small is { Fit: TranslatorFit.Fits, Recommended: true, GpuLayers: 99, SecondsPerPage: >= 9 and <= 12 }, $"The 1.8B model must fit a 6 GB card at about 10 s a page: {small}");
+        Require(large is { Fit: TranslatorFit.Slower, Recommended: false, GpuLayers: 99, SecondsPerPage: >= 21 and <= 29 }, $"The 7B model must run slower on a 6 GB card at about 26 s a page: {large}");
+        Require(TranslatorModels.Estimate(4624648896, 32, 12288) is { Fit: TranslatorFit.Fits, Recommended: true }, "The 7B model must fit a 12 GB card.");
+        var split = TranslatorModels.Estimate(4624648896, 32, 4096);
+        Require(split is { Fit: TranslatorFit.MostlyCpu, Recommended: false, GpuLayers: > 0 and < 32 } && split.SecondsPerPage > large.SecondsPerPage, $"A model larger than the card must keep only the layers that fit: {split}");
+        Require(TranslatorModels.Estimate(1908528192, 32, null) is { Fit: TranslatorFit.CpuOnly, Recommended: false, GpuLayers: 0 }, "No readable graphics card means processor only.");
+
+        Require(TranslatorModels.ParseSource("https://huggingface.co/tencent/Hy-MT2-7B-GGUF") == ("tencent/Hy-MT2-7B-GGUF", null)
+            && TranslatorModels.ParseSource(" tencent/Hy-MT2-7B-GGUF ") == ("tencent/Hy-MT2-7B-GGUF", null)
+            && TranslatorModels.ParseSource("https://huggingface.co/tencent/Hy-MT2-7B-GGUF/tree/main") == ("tencent/Hy-MT2-7B-GGUF", null)
+            && TranslatorModels.ParseSource("https://huggingface.co/tencent/Hy-MT2-7B-GGUF/blob/main/Hy-MT2-7B-Q4_K_M.gguf?download=true") == ("tencent/Hy-MT2-7B-GGUF", "Hy-MT2-7B-Q4_K_M.gguf")
+            && TranslatorModels.ParseSource("https://huggingface.co/tencent/Hy-MT2-7B-GGUF/resolve/main/sub/a.gguf") == ("tencent/Hy-MT2-7B-GGUF", "sub/a.gguf"),
+            "Hugging Face links and owner/name must parse to a repository and an optional file.");
+        foreach (string invalid in new[] { "", "hello", "https://example.com/a/b", "https://huggingface.co/onlyowner", "C:/models/a.gguf" })
+            Require(TranslatorModels.ParseSource(invalid) is null, $"Not a model link: {invalid}");
+
+        string folder = Directory.CreateTempSubdirectory("gguf-check").FullName;
+        try
+        {
+            string path = Path.Combine(folder, "model.gguf");
+            using (var writer = new BinaryWriter(File.Create(path)))
+            {
+                void Key(string key, uint type) { var bytes = System.Text.Encoding.UTF8.GetBytes(key); writer.Write((ulong)bytes.Length); writer.Write(bytes); writer.Write(type); }
+                void Text(string text) { var bytes = System.Text.Encoding.UTF8.GetBytes(text); writer.Write((ulong)bytes.Length); writer.Write(bytes); }
+                writer.Write(0x46554747u); writer.Write(3u); writer.Write(0ul); writer.Write(5ul);
+                Key("general.name", 8); Text("ตัวอย่าง");
+                Key("tokenizer.tokens", 9); writer.Write(8u); writer.Write(2ul); Text("a"); Text("bc");
+                Key("tokenizer.scores", 9); writer.Write(6u); writer.Write(3ul); writer.Write(1f); writer.Write(2f); writer.Write(3f);
+                Key("general.alignment", 4); writer.Write(32u);
+                Key("llama.block_count", 4); writer.Write(28u);
+            }
+            Require(TranslatorModels.ReadLayers(path) == 28, "The layer count must be read past strings and arrays in a GGUF header.");
+            File.WriteAllText(path, "not a model");
+            Require(TranslatorModels.ReadLayers(path) == 0 && TranslatorModels.ReadLayers(Path.Combine(folder, "missing.gguf")) == 0, "An unreadable file has no layer count.");
+            string root = Path.Combine(folder, "root");
+            Directory.CreateDirectory(Path.Combine(root, "models", "one")); Directory.CreateDirectory(Path.Combine(root, "models", "two")); Directory.CreateDirectory(Path.Combine(root, "models", "none"));
+            File.WriteAllText(Path.Combine(root, "models", "one", "a.gguf"), "x");
+            File.WriteAllText(Path.Combine(root, "models", "two", "a.gguf"), "x"); File.WriteAllText(Path.Combine(root, "models", "two", "b.gguf"), "x");
+            var installed = TranslatorModels.Installed(root);
+            Require(installed.Count == 1 && installed[0].Name == "a" && installed[0].Bytes == 1, "Only a folder with exactly one GGUF is an installed model.");
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
     private static void CheckReadingSettings()
     {
+        CheckTranslatorModels();
         var defaults = new LocalWindowSettings("ja", "th", "python", "model", true, 6);
         Require(LocalWindowSettings.FirstRunMode(null) == ReadingMode.Fast
             && LocalWindowSettings.FirstRunMode(4096) == ReadingMode.Fast

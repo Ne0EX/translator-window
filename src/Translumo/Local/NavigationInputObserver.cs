@@ -79,6 +79,12 @@ internal sealed class NavigationInputObserver : IDisposable
 
     internal event Action? Navigation;
 
+    /// <summary>F8 held over the page: the keyboard way to lift the translation sheet. The key is only watched, never taken.</summary>
+    internal event Action<bool>? Lift;
+
+    /// <summary>F9 held over the page: the keyboard way to backlight the sheet.</summary>
+    internal event Action<bool>? Backlight;
+
     internal long Generation => Interlocked.Read(ref _generation);
 
     internal bool IsActive => RemainingQuietMilliseconds > 0;
@@ -139,6 +145,12 @@ internal sealed class NavigationInputObserver : IDisposable
 
     private void ProcessKeyboard(RawKeyboard keyboard)
     {
+        if (keyboard.VirtualKey is 0x77 or 0x78)
+        {
+            bool down = (keyboard.Flags & KeyBreak) == 0;
+            if (!down || IsScoped(keyboard: true)) (keyboard.VirtualKey == 0x77 ? Lift : Backlight)?.Invoke(down);
+            return;
+        }
         if ((keyboard.Flags & KeyBreak) != 0 || !IsNavigationKey(keyboard.VirtualKey)
             || !IsScoped(keyboard: true)) return;
         Signal();
@@ -213,6 +225,8 @@ internal sealed class NavigationInputObserver : IDisposable
             _hookAdded = false;
         }
         Navigation = null;
+        Lift = null;
+        Backlight = null;
     }
 
     private void RemoveRegistration()

@@ -40,6 +40,7 @@ internal static class Program
                 else if (args.Contains("--progress-evidence-only")) await CheckProgressEvidence();
                 else if (args.Contains("--reading-scope-only")) await CheckReadingScope();
                 else if (args.Contains("--model-warmup-only")) await ModelWarmupChecks.Run();
+                else if (args.Contains("--show-window")) await ModelWarmupChecks.Show();
                 else if (args.Contains("--delayed-navigation-only")) await CheckDelayedNavigation();
                 else if (args.Contains("--pending-navigation-only")) await CheckPendingNavigation();
                 else if (args.Contains("--progress-queue-only")) await ProgressQueueChecks.Run();
@@ -2286,6 +2287,8 @@ namespace Translumo.Local
         private long _generation;
 
         internal event Action? Navigation;
+        internal event Action<bool>? Lift { add { } remove { } }
+        internal event Action<bool>? Backlight { add { } remove { } }
         internal long Generation => Interlocked.Read(ref _generation);
         internal bool IsActive => _active;
         internal int RemainingQuietMilliseconds => _active ? 20 : 0;
@@ -2625,7 +2628,7 @@ namespace Translumo.Local
     {
         public static Rectangle VirtualBounds => new(0, 0, 3840, 2160);
         public static bool ExcludeFromCapture(nint handle) => true;
-        public static IReadOnlyList<WindowTarget> ListWindows() => Array.Empty<WindowTarget>();
+        public static IReadOnlyList<WindowTarget> ListWindows() => new[] { new WindowTarget(0x7FFF0001, "Local manga source viewer") };
         public static Rectangle? GetWindowBounds(nint handle) => VirtualBounds;
         public static string WindowTitle(nint handle) => "Test";
         internal sealed class Session : IDisposable

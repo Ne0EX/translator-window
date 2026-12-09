@@ -366,6 +366,123 @@ public sealed class SubtitleOverlay : Window
     internal IReadOnlyList<CaptionOutcome> Outcomes { get; private set; } = Array.Empty<CaptionOutcome>();
     internal Action<string>? PlacementTrace { get; set; }
 
+    // Lift: the translation sheet peels up from its bottom edge so the page underneath shows, and lies back on release.
+    internal const int LiftMs = 280, SettleMs = 220;
+    private const double LiftBow = 14;   // the held middle of the edge rises ahead of its corners, like real paper
+    internal static readonly DependencyProperty LiftProgressProperty = DependencyProperty.Register("LiftProgress", typeof(double),
+        typeof(SubtitleOverlay), new PropertyMetadata(0.0, (overlay, _) => ((SubtitleOverlay)overlay).ApplyLift()));
+    internal bool Lifted { get; private set; }
+    private Geometry? exclusion, liftEdge;
+    private Rect sheet;
+
+    // Backlight: the sheet goes faint, as on a light table, so the page and its translation show together.
+    internal const double BacklightOpacity = 0.2;
+    internal bool Backlit { get; private set; }
+
+    internal void Backlight(bool on)
+    {
+        Dispatcher.VerifyAccess();
+        if (on == Backlit) return;
+        Backlit = on;
+        double to = on ? BacklightOpacity : 1;
+        if (!ClientAreaAnimation())
+        {
+            canvas.BeginAnimation(OpacityProperty, null);
+            canvas.Opacity = to;
+            return;
+        }
+        canvas.BeginAnimation(OpacityProperty, new DoubleAnimation(to, TimeSpan.FromMilliseconds(160)));
+    }
+
+    internal void Lift(bool up)
+    {
+        Dispatcher.VerifyAccess();
+        if (up == Lifted) return;
+        Lifted = up;
+        if (up)
+        {
+            // The sheet is as large as the captions on it.
+            sheet = Rect.Empty;
+            foreach (var child in canvas.Children.OfType<FrameworkElement>())
+            {
+                double x = Canvas.GetLeft(child), y = Canvas.GetTop(child);
+                if (!double.IsNaN(x) && !double.IsNaN(y)) sheet.Union(new Rect(x, y, child.ActualWidth, child.ActualHeight));
+            }
+            if (sheet.IsEmpty) sheet = new Rect(0, 0, Math.Max(1, ActualWidth), Math.Max(1, ActualHeight));
+            else sheet.Inflate(40, 28);
+        }
+        double to = up ? 1 : 0;
+        if (!ClientAreaAnimation())
+        {
+            BeginAnimation(LiftProgressProperty, null);
+            SetValue(LiftProgressProperty, to);
+            return;
+        }
+        BeginAnimation(LiftProgressProperty, new DoubleAnimation(to, TimeSpan.FromMilliseconds(up ? LiftMs : SettleMs))
+        { EasingFunction = new CubicEase { EasingMode = up ? EasingMode.EaseOut : EasingMode.EaseInOut } });
+    }
+
+    private void ApplyLift()
+    {
+        double progress = (double)GetValue(LiftProgressProperty);
+        if (progress <= 0) liftEdge = null;
+        else
+        {
+            double edge = sheet.Bottom - progress * (sheet.Height + LiftBow), middle = (sheet.Left + sheet.Right) / 2;
+            var curve = new PathFigure(new Point(sheet.Left, edge),
+                new PathSegment[] { new QuadraticBezierSegment(new Point(middle, edge - 2 * LiftBow), new Point(sheet.Right, edge), true) }, false);
+            liftEdge = new PathGeometry(new[] { curve });
+        }
+        canvas.Clip = LiftClip(progress);
+        InvalidateVisual();
+    }
+
+    // What is still lying on the page: everything above the lifted edge.
+    private Geometry? LiftClip(double progress)
+    {
+        if (progress <= 0) return exclusion;
+        if (progress >= 1) return Geometry.Empty;
+        double edge = sheet.Bottom - progress * (sheet.Height + LiftBow), middle = (sheet.Left + sheet.Right) / 2;
+        double top = Math.Min(sheet.Top, edge - LiftBow) - 1;
+        var lying = new PathGeometry(new[] { new PathFigure(new Point(sheet.Left, edge), new PathSegment[]
+        {
+            new QuadraticBezierSegment(new Point(middle, edge - 2 * LiftBow), new Point(sheet.Right, edge), false),
+            new LineSegment(new Point(sheet.Right, top), false), new LineSegment(new Point(sheet.Left, top), false)
+        }, true) });
+        return exclusion is null ? lying : new CombinedGeometry(GeometryCombineMode.Intersect, exclusion, lying);
+    }
+
+    // The lifted edge: the pale curled lip of the paper catching the light, and its soft shadow on the page below.
+    protected override void OnRender(DrawingContext context)
+    {
+        base.OnRender(context);
+        double progress = (double)GetValue(LiftProgressProperty);
+        if (liftEdge is null || progress >= 1) return;
+        double strength = Math.Min(1, progress * 5) * Math.Min(1, (1 - progress) * 5);
+        // Both fade out toward the corners, where the sheet still touches the page.
+        var ends = new LinearGradientBrush(new GradientStopCollection
+        {
+            new(Colors.Transparent, 0), new(Colors.Black, 0.12), new(Colors.Black, 0.88), new(Colors.Transparent, 1)
+        }, new Point(sheet.Left, 0), new Point(sheet.Right, 0)) { MappingMode = BrushMappingMode.Absolute };
+        context.PushOpacityMask(ends);
+        void Stroke(double offset, double width, Color colour)
+        {
+            context.PushTransform(new TranslateTransform(0, offset));
+            context.DrawGeometry(null, new Pen(new SolidColorBrush(colour), width), liftEdge);
+            context.Pop();
+        }
+        for (int step = 0; step < 14; step++)
+        {
+            double fall = 1 - step / 14.0;
+            Stroke(13 + step * 2, 2.6, Color.FromArgb((byte)(strength * 58 * fall * fall), 0, 0, 0));
+        }
+        byte[] lip = { 250, 236, 214, 188, 150, 96 };
+        for (int step = lip.Length - 1; step >= 0; step--)
+            Stroke(1 + step * 2.2, 2.8, Color.FromArgb((byte)(strength * lip[step]), 252, 250, 244));
+        Stroke(0, 1, Color.FromArgb((byte)(strength * 120), 60, 60, 60));
+        context.Pop();
+    }
+
     public SubtitleOverlay()
     {
         Title = "Local translator subtitles";
@@ -6250,9 +6367,10 @@ public sealed class SubtitleOverlay : Window
             var hole = new RectangleGeometry(new Rect((controls.Left - desktop.X) * transform.Value.M11,
                 (controls.Top - desktop.Y) * transform.Value.M22,
                 (controls.Right - controls.Left) * transform.Value.M11, (controls.Bottom - controls.Top) * transform.Value.M22));
-            canvas.Clip = new CombinedGeometry(GeometryCombineMode.Exclude, clip, hole);
+            exclusion = new CombinedGeometry(GeometryCombineMode.Exclude, clip, hole);
         }
-        else canvas.Clip = clip;
+        else exclusion = clip;
+        canvas.Clip = LiftClip((double)GetValue(LiftProgressProperty));
     }
     private (Drawing.Rectangle Desktop, double ScaleX, double ScaleY) PrepareWindow()
     {

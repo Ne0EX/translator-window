@@ -49,7 +49,9 @@ class NativeServer:
             raise FileNotFoundError(f'Native translation runtime is missing: {self.executable}')
         command = [
             str(self.executable), '--model', str(self.model), '--host', '127.0.0.1',
-            '--port', str(self.port), '--threads', '4', '--n-gpu-layers', '99',
+            '--port', str(self.port), '--threads', '4',
+            # A model larger than the card runs with part of its layers on the CPU.
+            '--n-gpu-layers', str(int(os.environ.get('LOCAL_TRANSLATOR_GPU_LAYERS', '99'))),
             # b11146 cannot unmap offloaded mmap fragments on Windows, so direct
             # reads avoid retaining the full GGUF in the server working set.
             '--load-mode', 'none',

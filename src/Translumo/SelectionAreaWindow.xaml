@@ -9,10 +9,9 @@
     Height="450"
     Activated="Window_Activated"
     AllowsTransparency="True"
-    Background="Black"
+    Background="#4D000000"
     KeyDown="SelectionAreaWindow_OnKeyDown"
     Loaded="SelectionAreaWindow_OnLoaded"
-    Opacity="0.3"
     ResizeMode="NoResize"
     ShowInTaskbar="False"
     WindowState="Maximized"
@@ -27,9 +26,19 @@
         <Canvas>
             <Rectangle
                 x:Name="selectionBox"
+                Opacity="0.3"
                 Stroke="Black"
                 StrokeThickness="1"
                 Visibility="Collapsed" />
         </Canvas>
+        <TextBlock
+            Margin="0,48,0,0"
+            HorizontalAlignment="Center"
+            VerticalAlignment="Top"
+            FontSize="22"
+            FontWeight="SemiBold"
+            Foreground="White"
+            IsHitTestVisible="False"
+            Text="Drag a box around the page. Esc cancels." />
     </Grid>
 </Window>

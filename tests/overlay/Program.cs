@@ -673,7 +673,52 @@ internal static partial class Program
             Render();
             Require(overlay.NewCaptions.Count == 2 && Borders(2).All(Animated) && Borders(3).All(Animated),
                 "After a real clear, the same captions emerge again.");
-            Console.WriteLine("PASS: new captions emerge once, continue across renders, respect reduced motion and rollback, and export settled pixels.");
+            // Lift: the sheet leaves the page and comes back whole; reduced motion makes it immediate.
+            var sheet = (Canvas)overlay.Content;
+            var resting = sheet.Clip;
+            SubtitleOverlay.ClientAreaAnimation = () => false;
+            overlay.Lift(true);
+            Require(overlay.Lifted && sheet.Clip is not null && sheet.Clip.IsEmpty() && !overlay.HasAnimatedProperties, "A lifted sheet shows none of its captions, at once under reduced motion.");
+            overlay.Lift(false);
+            Require(!overlay.Lifted && ReferenceEquals(sheet.Clip, resting), "A released sheet lies back exactly as it was.");
+            SubtitleOverlay.ClientAreaAnimation = () => true;
+            overlay.Lift(true);
+            Require(overlay.HasAnimatedProperties, "With motion allowed the sheet peels up over time.");
+            overlay.Lift(false);
+            SubtitleOverlay.ClientAreaAnimation = () => false;
+            overlay.Backlight(true);
+            Require(overlay.Backlit && sheet.Opacity == SubtitleOverlay.BacklightOpacity && sheet.Children.Count > 0, "A backlit sheet goes faint and keeps its captions.");
+            overlay.Backlight(false);
+            Require(!overlay.Backlit && sheet.Opacity == 1, "Releasing the backlight restores the sheet.");
+            SubtitleOverlay.ClientAreaAnimation = () => true;
+
+            int replayed = 0;
+            bool? asked = null, lit = null;
+            bool shift = false;
+            var pump = System.Windows.Threading.Dispatcher.CurrentDispatcher;
+            using (var gesture = new LiftGesture(0, 0, 0, pump, up => asked = up, on => lit = on) { Replay = () => replayed++, Shift = () => shift })
+            {
+                Require(!gesture.Handle(true, false) && !gesture.Handle(false, false), "A right-click away from the page is left alone.");
+                Require(gesture.Handle(true, true) && gesture.Handle(false, false) && replayed == 1, "A short right-click is passed on once.");
+                pump.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+                Require(asked is null, "A short right-click never lifts the sheet.");
+                Require(gesture.Handle(true, true), "A press over the page is held back until it is known to be a tap or a hold.");
+                System.Threading.Thread.Sleep(LiftGesture.HoldMilliseconds + 150);
+                pump.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+                Require(asked == true, "Holding the right button lifts the sheet.");
+                Require(gesture.Handle(false, false) && replayed == 1, "Releasing a hold is not passed on as a click.");
+                pump.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+                Require(asked == false && lit is null, "Releasing lays the sheet back.");
+                shift = true; asked = null;
+                Require(gesture.Handle(true, true), "A Shift press over the page is held back too.");
+                System.Threading.Thread.Sleep(LiftGesture.HoldMilliseconds + 150);
+                pump.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+                Require(lit == true && asked is null, "Holding with Shift backlights the sheet instead of lifting it.");
+                Require(gesture.Handle(false, false) && replayed == 1, "Releasing a backlight hold is not passed on as a click.");
+                pump.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+                Require(lit == false && asked is null, "Releasing ends the backlight.");
+            }
+            Console.WriteLine("PASS: new captions emerge once, continue across renders, respect reduced motion and rollback, and export settled pixels; the sheet lifts and lies back.");
         }
         finally
         {

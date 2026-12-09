@@ -45,15 +45,15 @@ $Tree = [System.Windows.Automation.TreeScope]
 $errorBox = $A::RootElement.FindAll($Tree::Children, [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { "$($_.Current.Name)" -like "*Application Error*" } | Select-Object -First 1
 if ($errorBox) { throw "Close the '$($errorBox.Current.Name)' window before a live read; it would cover the page and take focus." }
 
-function Find-Window([string]$prefix, [int]$processId, [int]$seconds = 60) {
+function Find-Window([string[]]$prefixes, [int]$processId, [int]$seconds = 60) {
     $deadline = (Get-Date).AddSeconds($seconds)
     while ((Get-Date) -lt $deadline) {
         $hit = $A::RootElement.FindAll($Tree::Children, [System.Windows.Automation.Condition]::TrueCondition) |
-            Where-Object { $_.Current.ProcessId -eq $processId -and "$($_.Current.Name)".StartsWith($prefix) } | Select-Object -First 1
+            Where-Object { $name = "$($_.Current.Name)"; $_.Current.ProcessId -eq $processId -and ($prefixes | Where-Object { $name.StartsWith($_) }) } | Select-Object -First 1
         if ($hit) { return $hit }
         Start-Sleep -Milliseconds 300
     }
-    throw "Window '$prefix' did not appear."
+    throw "Window '$($prefixes -join "' or '")' did not appear."
 }
 function Named($parent, [string]$name, $type = [System.Windows.Automation.ControlType]::Button) {
     $condition = New-Object System.Windows.Automation.AndCondition(
@@ -93,7 +93,41 @@ function Select-Item($combo, [scriptblock]$match) {
     $item.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
     $combo.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern).Collapse()
 }
+function Pick($parent, [string]$list, [string]$item) {
+    (Named (Named $parent $list ([System.Windows.Automation.ControlType]::List)) $item ([System.Windows.Automation.ControlType]::ListItem)).GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+    Start-Sleep -Milliseconds 300
+}
+# Chooses the source window, captions in the balloon and the reading mode. Returns the name of the button that starts the read.
+function Set-Reading($app, [scriptblock]$isSource, [string]$Mode) {
+    # The window can appear before its controls are in the UIA tree; wait up to 30 s for them.
+    $deadline = (Get-Date).AddSeconds(30)
+    if ("$($app.Current.Name)".StartsWith("Tsuzuki")) {
+        # The Tsuzuki window: the choices are lists, the window list refreshes itself, and the options are a second page.
+        while ($true) { try { Pick $app "What to read" "A window"; break } catch { if ((Get-Date) -gt $deadline) { throw }; Start-Sleep -Milliseconds 500 } }
+        Select-Item (Combo $app "Window") $isSource
+        Pick $app "Sections" "Options"
+        Select-Item (Combo $app "Captions") { param($n) $n -eq "In the balloon" }
+        if ($Mode) { Pick $app "Quality" $Mode }
+        Pick $app "Sections" "Read"
+        return "Start reading"
+    }
+    $capture = $null
+    while (-not $capture) {
+        try { $capture = Combo $app "Capture" } catch { if ((Get-Date) -gt $deadline) { throw }; Start-Sleep -Milliseconds 500 }
+    }
+    Select-Item $capture { param($n) $n -eq "Window" }
+    Start-Sleep -Milliseconds 500
+    (Named $app "Refresh").GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    Start-Sleep -Milliseconds 500
+    Select-Item (Window-Combo $app $isSource) $isSource
+    Select-Item (Combo $app "Subtitle style") { param($n) $n -like "*overwrite*" }
+    if ($Mode) { Select-Item (Combo $app "Reading mode") { param($n) $n -eq $Mode } }
+    "Start translation"
+}
 function Status($app) {
+    # The Tsuzuki window marks its status line; an older build's is found by its wording.
+    $marked = $app.FindFirst($Tree::Descendants, (New-Object System.Windows.Automation.PropertyCondition($A::AutomationIdProperty, "Status")))
+    if ($marked) { return $marked.Current.Name }
     ($app.FindAll($Tree::Descendants, (New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty, [System.Windows.Automation.ControlType]::Text))) |
         ForEach-Object { $_.Current.Name } | Where-Object { $_ -match "translated|Translat|Recogniz|caption|text|model|stopped|Watching|Scrolling" -and $_ -notlike "Keep reading*" -and $_ -notin "Start translation", "Stop" } | Select-Object -Last 1)
 }
@@ -134,22 +168,11 @@ try {
             Start-Sleep -Milliseconds 1000
         }
     }
-    $app = Find-Window "Translumo Local" $appProcess.Id
-    # The window can appear before its controls are in the UIA tree; wait up to 30 s for them.
-    $capture = $null; $deadline = (Get-Date).AddSeconds(30)
-    while (-not $capture) {
-        try { $capture = Combo $app "Capture" } catch { if ((Get-Date) -gt $deadline) { throw }; Start-Sleep -Milliseconds 500 }
-    }
-    Select-Item $capture { param($n) $n -eq "Window" }
-    Start-Sleep -Milliseconds 500
-    (Named $app "Refresh").GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-    Start-Sleep -Milliseconds 500
+    $app = Find-Window @("Tsuzuki", "Translumo Local") $appProcess.Id
     $isSource = { param($n) $n -eq $viewerTitle -or (-not $Window -and $n -like "*Local manga source viewer*") }
-    Select-Item (Window-Combo $app $isSource) $isSource
-    Select-Item (Combo $app "Subtitle style") { param($n) $n -like "*overwrite*" }
-    if ($Mode) { Select-Item (Combo $app "Reading mode") { param($n) $n -eq $Mode } }
+    $start = Set-Reading $app $isSource $Mode | Select-Object -Last 1
     New-Item -ItemType File -Force (Join-Path $evidence "request"), (Join-Path $evidence "trace-request") | Out-Null
-    (Named $app "Start translation").GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    (Named $app $start).GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
     Note "started"
     # Keep the controls window off the page; the caption layer is clipped out wherever the controls sit.
     $app.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).SetWindowVisualState([System.Windows.Automation.WindowVisualState]::Minimized)

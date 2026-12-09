@@ -623,11 +623,27 @@ def is_display_band(crop):
             and yellow.mean() >= .025)
 
 
+CUDA_DLLS = []
+
+
+def load_cuda_dlls():
+    """True when the CUDA libraries are loaded. Importing torch for them costs about 0.5 GB of RAM (measured)."""
+    if sys.platform != "win32":
+        import torch
+        return torch.cuda.is_available()
+    if not CUDA_DLLS:
+        from onnx_recognizer import preload_cuda_dlls
+        try:
+            CUDA_DLLS.append(preload_cuda_dlls(Path(sys.prefix) / "Lib/site-packages/torch/lib"))
+        except Exception:
+            return False
+    return True
+
+
 def create_session(runtime, model, options, device):
     providers = ["CPUExecutionProvider"]
     if device == "cuda" and "CUDAExecutionProvider" in runtime.get_available_providers():
-        import torch  # Load the CUDA/cuDNN DLLs bundled with the installed torch wheel.
-        if torch.cuda.is_available():
+        if load_cuda_dlls():
             providers.insert(0, ("CUDAExecutionProvider", {"cudnn_conv_algo_search": "HEURISTIC",
                               "gpu_mem_limit": 2147483648, "arena_extend_strategy": "kSameAsRequested"}))
     try:
@@ -3017,7 +3033,8 @@ def main():
     recognizer = None
     stop = threading.Event()
     path = args.inpainter_model or Path(args.model).resolve().parent.parent / "inpainting" / "lama_large_512px.ckpt"
-    inpainting = Inpainting(path, os.environ.get("LOCAL_OCR_DEVICE", "auto"), stop)
+    # The cleaner can run on the CPU by itself, leaving its VRAM to a larger translator.
+    inpainting = Inpainting(path, os.environ.get("LOCAL_OCR_CLEANER_DEVICE") or os.environ.get("LOCAL_OCR_DEVICE", "auto"), stop)
 
     def get_recognizer():
         nonlocal recognizer
