@@ -598,9 +598,10 @@ public sealed class SubtitleOverlay : Window
             Point a = peeled[seam], b = peeled[(seam + 1) % count], middle = new((a.X + b.X) / 2, (a.Y + b.Y) / 2);
             var free = Enumerable.Range(0, count).Select(i => peeled[(seam + 1 + i) % count]).ToList();
             // Lifted toward the viewer the flap looks shorter than the paper it folds from, and shorter the further the peel goes.
+            // Its depth follows the sheet's size: a fixed depth turns into a thin blade on a page-sized sheet.
             double reach = peeled.Max(Beyond);
             if (reach <= 0) return;
-            double depth = Math.Min(0.6 * reach, 170 - 130 * progress), c = 1 + depth / reach;
+            double depth = Math.Min(0.6 * reach, (0.46 - 0.36 * progress) * Math.Min(rect.Width, rect.Height)), c = 1 + depth / reach;
             Point Mirror(Point point) => point - c * Beyond(point) * normal;
             var flap = Shape(free.Select(Mirror).ToList(), true);
             var matrix = new Matrix(1 - c * normal.X * normal.X, -c * normal.X * normal.Y, -c * normal.X * normal.Y, 1 - c * normal.Y * normal.Y,
@@ -618,7 +619,7 @@ public sealed class SubtitleOverlay : Window
                 Shape(new[] { a, b, b + 26 * normal - 0.12 * (b - a), a + 26 * normal + 0.12 * (b - a) }, true));
             context.Pop();
             // The back of the paper: milky, a little darker away from the fold, with grain and the captions faintly reversed.
-            context.DrawGeometry(Gradient(middle, middle - depth * normal, (0, Color.FromArgb(235, 253, 252, 248)), (1, Color.FromArgb(225, 232, 230, 222))), null, flap);
+            context.DrawGeometry(Gradient(middle, middle - depth * normal, (0, Color.FromArgb(205, 253, 252, 248)), (1, Color.FromArgb(188, 236, 234, 226))), null, flap);
             if (cloud is not null && grain is not null)
             {
                 context.PushClip(flap);
