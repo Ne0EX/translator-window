@@ -74,7 +74,8 @@ Run this setup in the same PowerShell session as the recipes. Use a fresh run na
 $repo = 'D:/Codingspace/translater-window'
 $product = Join-Path $repo '.cache/implement-spec/product'
 $qa = Join-Path $repo '.cache/implement-spec/qa'
-$dotnet = Join-Path $repo '.tools/dotnet/dotnet.exe'
+# SDK 10 sits in .tools/dotnet10 on a machine that keeps SDK 8 in .tools/dotnet for older branches.
+$dotnet = Join-Path $repo $(if (Test-Path (Join-Path $repo '.tools/dotnet10')) { '.tools/dotnet10/dotnet.exe' } else { '.tools/dotnet/dotnet.exe' })
 $python = Join-Path $repo '.venv/Scripts/python.exe'
 $round = 'qa-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
 $evidence = Join-Path $qa $round

@@ -65,7 +65,7 @@ try {
     Await { Present $app 'Stop' } 'Stop cannot be found while a read runs in the minimized window.'
     Await { (Status $app) -like '*watching for text*' } 'The status of a running read cannot be read.'
     (Named $app 'Stop').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-    Await { (Status $app) -eq 'Translation stopped.' } 'Stop did not end the read.'
+    Await { (Status $app) -eq 'Reading stopped.' } 'Stop did not end the read.'
     Await { Present $app $start } 'The start button did not come back after Stop.'
 
     $app.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()

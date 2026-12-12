@@ -40,15 +40,15 @@ internal static class TranslatorModels
             return new(TranslatorFit.CpuOnly, 0, Page(10), false, "No NVIDIA graphics card found. It would run on the processor only, very slowly.");
         double need = file + WorkingMiB, card = total - ReserveMiB;
         if (need + PageReaderMiB + OtherAppsMiB <= card)
-            return new(TranslatorFit.Fits, 99, Page(1), true, $"Fits this PC. About {Page(1)} s a page.");
+            return new(TranslatorFit.Fits, 99, Page(1), true, $"Fits this PC. About {Page(1)}\u00A0s a page.");
         if (need <= card)
             return new(TranslatorFit.Slower, 99, Page(3), false,
-                $"Runs, but it shares the graphics card with the page reader. About {Page(3)} s a page, and it uses most of the free memory.");
+                $"Runs, but it shares the graphics card with the page reader. About {Page(3)}\u00A0s a page, and it uses most of the free memory.");
         // Too large for the card: keep what fits on it and run the rest on the processor. Each layer moved costs speed.
         int count = Math.Max(1, layers), kept = (int)Math.Clamp(Math.Floor((card - WorkingMiB) * count / file), 0, count);
         double slowdown = 1 + 9 * (1 - kept / (double)count);
         return new(TranslatorFit.MostlyCpu, kept, Page(3 * slowdown), false,
-            $"Too large for this graphics card. {count - kept} of {count} layers would run on the processor: about {Page(3 * slowdown)} s a page and {Math.Ceiling(file * (count - kept) / count / 1024)} GB of memory.");
+            $"Too large for this graphics card. {count - kept} of {count} layers would run on the processor: about {Page(3 * slowdown)}\u00A0s a page and {Math.Ceiling(file * (count - kept) / count / 1024)}\u00A0GB of memory.");
     }
 
     /// <summary>The model's layer count from its GGUF header, or 0 when the file is not a readable GGUF.</summary>

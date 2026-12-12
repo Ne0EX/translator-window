@@ -373,12 +373,13 @@ public sealed class SubtitleOverlay : Window
         typeof(SubtitleOverlay), new PropertyMetadata(0.0, (overlay, _) => ((SubtitleOverlay)overlay).ApplyLift()));
     internal bool Lifted { get; private set; }
     private Geometry? exclusion;
-    private Rect sheet;
+    private Rect sheet, watched = Rect.Empty;
     private Peel? peel;
     internal Rect Sheet => sheet;
 
     // Backlight: the sheet goes faint and frosted, as on a light table, so the page and its translation show together.
     internal static double BacklightOpacity { get; set; } = 0.2;
+    internal static double BacklightFrost { get; set; } = 0.1;   // the flat paper veil over the page; grain, cloud and rim stay at any value
     internal static readonly DependencyProperty BacklightProgressProperty = DependencyProperty.Register("BacklightProgress", typeof(double),
         typeof(SubtitleOverlay), new PropertyMetadata(0.0, (overlay, _) => ((SubtitleOverlay)overlay).ApplyBacklight()));
     internal bool Backlit { get; private set; }
@@ -388,7 +389,7 @@ public sealed class SubtitleOverlay : Window
         Dispatcher.VerifyAccess();
         if (on == Backlit) return;
         Backlit = on;
-        // shortcut: the frost is measured when the gesture starts, so captions that change while it is held lie outside it, re-measure on a caption change if readers hold it across pages.
+        // shortcut: the sheet is measured when the gesture starts, so a caption that appears beside the watched area while it is held lies outside the frost, re-measure on a caption change if readers hold it across pages.
         if (on && !Lifted) MeasureSheet();
         double to = on ? 1 : 0;
         if (!ClientAreaAnimation())
@@ -420,11 +421,12 @@ public sealed class SubtitleOverlay : Window
             SetValue(LiftProgressProperty, to);
             return;
         }
+        // Leaving, the sheet speeds up, so the eye sees the corner taken up before the rest sweeps off; coming back it slows into place.
         BeginAnimation(LiftProgressProperty, new DoubleAnimation(to, TimeSpan.FromMilliseconds(up ? LiftMs : SettleMs))
-        { EasingFunction = new CubicEase { EasingMode = up ? EasingMode.EaseOut : EasingMode.EaseInOut } });
+        { EasingFunction = new QuadraticEase { EasingMode = up ? EasingMode.EaseIn : EasingMode.EaseOut } });
     }
 
-    // The sheet is as large as the captions on it.
+    // The sheet lies over everything Tsuzuki watches and under every caption, so it lifts from the corner of the page.
     private void MeasureSheet()
     {
         sheet = Rect.Empty;
@@ -433,8 +435,9 @@ public sealed class SubtitleOverlay : Window
             double x = Canvas.GetLeft(child), y = Canvas.GetTop(child);
             if (!double.IsNaN(x) && !double.IsNaN(y)) sheet.Union(new Rect(x, y, child.ActualWidth, child.ActualHeight));
         }
+        if (!sheet.IsEmpty) sheet.Inflate(40, 28);
+        sheet.Union(watched);
         if (sheet.IsEmpty) sheet = new Rect(0, 0, Math.Max(1, ActualWidth), Math.Max(1, ActualHeight));
-        else sheet.Inflate(40, 28);
     }
 
     private void ApplyLift()
@@ -549,8 +552,8 @@ public sealed class SubtitleOverlay : Window
         byte Alpha(double amount) => (byte)Math.Round(255 * Math.Clamp(amount * fade, 0, 1));
         for (int ring = 3; ring >= 1; ring--)
             context.DrawRoundedRectangle(null, Line(Color.FromArgb(Alpha(0.05 / ring), 40, 40, 36), ring * 2), sheet, 2, 2);
-        // The lighter the captions go, the more frost the page gets; kept thin so the original lettering stays easy to read.
-        context.DrawRoundedRectangle(new SolidColorBrush(Color.FromArgb(Alpha(0.28 * (1 - BacklightOpacity)), paper.R, paper.G, paper.B)), null, sheet, 2, 2);
+        // The veil is kept thin: under it the page's own lettering must stay easy to read.
+        context.DrawRoundedRectangle(new SolidColorBrush(Color.FromArgb(Alpha(BacklightFrost), paper.R, paper.G, paper.B)), null, sheet, 2, 2);
         if (cloud is not null && grain is not null)
         {
             context.PushOpacity(fade);
@@ -571,16 +574,11 @@ public sealed class SubtitleOverlay : Window
     private sealed class Peel : Adorner
     {
         private readonly SubtitleOverlay owner;
-        private readonly VisualBrush ghost;
 
         internal Peel(SubtitleOverlay owner) : base(owner.canvas)
         {
             this.owner = owner;
             IsHitTestVisible = false;
-            // The captions seen through the back of the paper, so the brush shows the whole canvas, not what still lies on the page.
-            ghost = new VisualBrush(owner.canvas) { ViewboxUnits = BrushMappingMode.Absolute, ViewportUnits = BrushMappingMode.Absolute,
-                Viewbox = owner.sheet, Viewport = owner.sheet, Stretch = Stretch.Fill };
-            RenderOptions.SetCachingHint(ghost, CachingHint.Cache);
         }
 
         protected override void OnRender(DrawingContext context)
@@ -604,8 +602,6 @@ public sealed class SubtitleOverlay : Window
             double depth = Math.Min(0.6 * reach, (0.46 - 0.36 * progress) * Math.Min(rect.Width, rect.Height)), c = 1 + depth / reach;
             Point Mirror(Point point) => point - c * Beyond(point) * normal;
             var flap = Shape(free.Select(Mirror).ToList(), true);
-            var matrix = new Matrix(1 - c * normal.X * normal.X, -c * normal.X * normal.Y, -c * normal.X * normal.Y, 1 - c * normal.Y * normal.Y,
-                c * offset * normal.X, c * offset * normal.Y);
 
             if (owner.exclusion is not null) context.PushClip(owner.exclusion);
             double fade = 1 - Math.Clamp((progress - 0.92) / 0.08, 0, 1);
@@ -618,7 +614,7 @@ public sealed class SubtitleOverlay : Window
             context.DrawGeometry(Gradient(middle, middle + 26 * normal, (0, Color.FromArgb(70, 30, 28, 24)), (1, Color.FromArgb(0, 30, 28, 24))), null,
                 Shape(new[] { a, b, b + 26 * normal - 0.12 * (b - a), a + 26 * normal + 0.12 * (b - a) }, true));
             context.Pop();
-            // The back of the paper: milky, a little darker away from the fold, with grain and the captions faintly reversed.
+            // The back of the paper: milky, a little darker away from the fold, with grain.
             context.DrawGeometry(Gradient(middle, middle - depth * normal, (0, Color.FromArgb(205, 253, 252, 248)), (1, Color.FromArgb(188, 236, 234, 226))), null, flap);
             if (cloud is not null && grain is not null)
             {
@@ -629,13 +625,6 @@ public sealed class SubtitleOverlay : Window
                 context.Pop();
                 context.Pop();
             }
-            context.PushClip(flap);
-            context.PushTransform(new MatrixTransform(matrix));
-            context.PushOpacity(0.2);
-            context.DrawRectangle(ghost, null, rect);
-            context.Pop();
-            context.Pop();
-            context.Pop();
             // The soft crest of the fold, and the crisp free edge.
             context.PushClip(new RectangleGeometry(rect));
             context.DrawGeometry(Gradient(middle - 10 * normal, middle + 3 * normal, (0, Color.FromArgb(0, 255, 255, 255)), (0.55, Color.FromArgb(120, 255, 255, 255)),
@@ -2308,6 +2297,7 @@ public sealed class SubtitleOverlay : Window
         }
 
         var (desktop, scaleX, scaleY) = PrepareWindow();
+        watched = new Rect((captureBounds.X - desktop.X) * scaleX, (captureBounds.Y - desktop.Y) * scaleY, captureBounds.Width * scaleX, captureBounds.Height * scaleY);
         bool cacheCaptions = frame?.IsFrozen == true;
         var options = (captureBounds, style, japaneseToThai, scaleX, scaleY, captionStyle);
         if (!ReferenceEquals(calibrationFrame, frame) || captionOptions != options)

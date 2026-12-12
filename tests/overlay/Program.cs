@@ -685,6 +685,9 @@ internal static partial class Program
             // The peel starts at the bottom-right corner and sweeps toward the top-left; what is uncovered is never covered again.
             overlay.Lift(true);
             var area = overlay.Sheet;
+            var toDip = PresentationSource.FromVisual(overlay)!.CompositionTarget!.TransformFromDevice;
+            Require(area.Contains(new Rect((capture.X - desktop.X) * toDip.M11, (capture.Y - desktop.Y) * toDip.M22, capture.Width * toDip.M11, capture.Height * toDip.M22)),
+                "The sheet covers the whole watched area, so it lifts from the corner of the page.");
             Point corner = new(area.Right - 4, area.Bottom - 4), origin = new(area.Left + 4, area.Top + 4);
             bool Lies(Point point) => sheet.Clip!.FillContains(point);
             overlay.SetValue(SubtitleOverlay.LiftProgressProperty, 0.5);
@@ -713,6 +716,22 @@ internal static partial class Program
             SubtitleOverlay.ClientAreaAnimation = () => false;
             overlay.Backlight(true);
             Require(overlay.Backlit && sheet.Opacity == SubtitleOverlay.BacklightOpacity && sheet.Children.Count > 0, "A backlit sheet goes faint and keeps its captions.");
+            // The page's own lettering stays readable under the frost. 46 is the mean level of 22 px lettering on white as a 150%
+            // display shows it; seen through a faded cover and the default frost it must keep the 4.5:1 that WCAG asks of body text.
+            var shot = new RenderTargetBitmap(width, height, 96 / toDip.M11, 96 / toDip.M22, PixelFormats.Pbgra32);
+            overlay.Opacity = 1; overlay.UpdateLayout(); shot.Render(overlay); overlay.Opacity = 0;
+            var frosted = new byte[width * height * 4];
+            shot.CopyPixels(frosted, width * 4, 0);
+            var captions = Layer(settled: false);
+            // The open sheet only: no caption, and clear of the sheet's own edge lines.
+            double veil = 0, glow = 0; int bare = 0;
+            for (int y = 8; y < height - 8; y++)
+                for (int at = (y * width + 8) * 4; at < ((y + 1) * width - 8) * 4; at += 4)
+                    if (captions[at + 3] == 0) { veil += frosted[at + 3] / 255.0; glow += frosted[at + 1] / 255.0; bare++; }
+            veil /= bare; glow /= bare;
+            double Seen(double level) => Math.Pow((glow + (1 - veil) * level / 255 + 0.055) / 1.055, 2.4) + 0.05;
+            double readable = Seen(255) / Seen(46 + (255 - 46) * SubtitleOverlay.BacklightOpacity);
+            Require(veil > 0.05 && readable >= 4.5, $"Under the default frost the page's lettering keeps 4.5:1 (it has {readable:0.00}:1 under a veil of {veil:0.000}).");
             overlay.SetValue(SubtitleOverlay.BacklightProgressProperty, 0.5);
             Require(sheet.Opacity > SubtitleOverlay.BacklightOpacity && sheet.Opacity < 1, "The sheet fades in step with the frost.");
             overlay.SetValue(SubtitleOverlay.BacklightProgressProperty, 1.0);
@@ -746,7 +765,7 @@ internal static partial class Program
                 pump.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
                 Require(lit == false && asked is null, "Releasing ends the backlight.");
             }
-            Console.WriteLine("PASS: new captions emerge once, continue across renders, respect reduced motion and rollback, and export settled pixels; the sheet lifts and lies back.");
+            Console.WriteLine($"PASS: new captions emerge once, continue across renders, respect reduced motion and rollback, and export settled pixels; the sheet lifts and lies back; page lettering under the default frost keeps {readable:0.00}:1 (veil {veil:0.000}).");
         }
         finally
         {

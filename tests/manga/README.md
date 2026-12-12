@@ -16,7 +16,7 @@ Launch it from the checkout root. The GUI executable creates no terminal window.
 If only the cached .NET runtime is installed, set `DOTNET_ROOT` for its app host:
 
 ```powershell
-$env:DOTNET_ROOT = "$PWD/.tools/dotnet"
+$env:DOTNET_ROOT = if (Test-Path "$PWD/.tools/dotnet10") { "$PWD/.tools/dotnet10" } else { "$PWD/.tools/dotnet" }
 Start-Process -FilePath "$PWD/artifacts/source-viewer/MangaCheck.exe" `
   -ArgumentList @("--source-viewer", "--root", "`"$PWD`"", "--pages", "`"$PWD/.cache/implement-spec/local-manga`"") `
   -WindowStyle Normal

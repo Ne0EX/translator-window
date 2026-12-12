@@ -465,9 +465,9 @@ internal static partial class Program
             "v2 settings round-trip without another migration or notice.");
         var alreadyShown = Migrate("""{"ModeNoticeShown":true}""", null);
         Require(!alreadyShown.ShowNotice && alreadyShown.Settings.ModeNoticeShown, "A previously shown notice is not repeated during migration.");
-        var tuned = Migrate("""{"BacklightPercent":35,"LiftHoldMs":400,"LiftMs":150}""", null);
-        Require(absent.Settings is { BacklightPercent: 20, LiftHoldMs: 250, LiftMs: 280 }
-            && tuned.Settings is { BacklightPercent: 35, LiftHoldMs: 400, LiftMs: 150 }
+        var tuned = Migrate("""{"BacklightPercent":35,"LiftHoldMs":400,"LiftMs":150,"BacklightFrostPercent":30}""", null);
+        Require(absent.Settings is { BacklightPercent: 20, LiftHoldMs: 250, LiftMs: 280, BacklightFrostPercent: 10 }
+            && tuned.Settings is { BacklightPercent: 35, LiftHoldMs: 400, LiftMs: 150, BacklightFrostPercent: 30 }
             && JsonSerializer.Deserialize<LocalWindowSettings>(JsonSerializer.Serialize(tuned.Settings)) == tuned.Settings,
             "A settings file from before the Lift and Backlight sliders gets their defaults; tuned values survive.");
         Console.WriteLine("PASS reading settings: migration/presence/versions/notice/session combinations/Custom memory/GPU recommendation.");

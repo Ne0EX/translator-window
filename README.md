@@ -86,6 +86,8 @@ fallback. Ordinary overwrite covers recognized text while translation runs.
 
 ## Build and verify
 
+On a machine that keeps SDK 8 in `.tools\dotnet` for older branches, SDK 10 sits in `.tools\dotnet10`; use that folder in the commands below.
+
 ```powershell
 .\scripts\build.ps1
 .\.venv\Scripts\python.exe local-model/check.py --model models/hy-mt2

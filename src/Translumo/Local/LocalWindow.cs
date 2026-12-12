@@ -69,6 +69,7 @@ public sealed class LocalWindow : Window
     };
     private readonly CheckBox comics = Switch("Manga and webtoon text detection");
     private readonly Slider backlightLevel = new() { Minimum = 5, Maximum = 80, Value = 20, TickFrequency = 5, IsSnapToTickEnabled = true, Width = 200 };
+    private readonly Slider frostLevel = new() { Minimum = 0, Maximum = 40, Value = 10, TickFrequency = 1, IsSnapToTickEnabled = true, Width = 200 };
     private readonly Slider liftHold = new() { Minimum = 100, Maximum = 600, Value = 250, TickFrequency = 10, IsSnapToTickEnabled = true, Width = 200 };
     private readonly Slider liftSpeed = new() { Minimum = 80, Maximum = 600, Value = 280, TickFrequency = 20, IsSnapToTickEnabled = true, Width = 200 };
     private readonly Slider padding = new() { Minimum = 0, Maximum = 30, Value = 6, TickFrequency = 1, IsSnapToTickEnabled = true, Width = 200 };
@@ -80,7 +81,7 @@ public sealed class LocalWindow : Window
     private readonly TextBlock noModels = new() { Text = "No translator model is installed yet. Install one below.", Foreground = Paper.Pencil, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 12, 0, 12) };
     private readonly StackPanel modelOffers = new();
     private readonly TextBlock modelNote = new() { TextWrapping = TextWrapping.Wrap, FontSize = 12, Foreground = Paper.Pencil, Margin = new Thickness(0, 12, 0, 12),
-        Text = "Larger models usually translate better and run slower. Built for Hy-MT2 models; other GGUF files may translate poorly. Links download from huggingface.co under the model's own licence." };
+        Text = "Larger models usually translate better and run slower. Built for Hy-MT2 models; other GGUF files may translate poorly. Links download from huggingface.co under the model's own license." };
     private readonly Task<long?> graphics = Task.Run(LocalWindowSettings.ProbeGpuMiB);
     private CancellationTokenSource? install;
     private readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap, Text = Idle };
@@ -141,7 +142,8 @@ public sealed class LocalWindow : Window
         var readingLabel = Label("Reading"); readingLabel.VerticalAlignment = VerticalAlignment.Center; readingLabel.Margin = new Thickness(0, 0, 16, 0);
         DockPanel.SetDock(readingLabel, Dock.Left); DockPanel.SetDock(change, Dock.Right);
         reading.Children.Add(readingLabel); reading.Children.Add(change); reading.Children.Add(summary);
-        var readNote = LockNote("Settings stay fixed while Tsuzuki reads. Stop to change them.");
+        // Its line stays reserved, so pressing Start does not move the choices under it.
+        var readNote = LockNote("Settings stay fixed while Tsuzuki reads. Stop to change them.", Visibility.Hidden);
         choices.Children.Add(mode); choices.Children.Add(pick);
         choices.Children.Add(new Border { BorderBrush = Paper.Ink, BorderThickness = new Thickness(0, Paper.Hair, 0, Paper.Hair), Margin = new Thickness(0, 16, 0, 0), Child = reading });
 
@@ -192,7 +194,7 @@ public sealed class LocalWindow : Window
         readBody.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(32) });
         readBody.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star), MinWidth = 280 });
         var left = new StackPanel();
-        left.Children.Add(Heading("What are you reading?", new Thickness(0, 0, 0, 24))); left.Children.Add(readNote); left.Children.Add(choices);
+        left.Children.Add(Heading("What are you reading?", default)); left.Children.Add(readNote); left.Children.Add(choices);
         readBody.Children.Add(left); Grid.SetColumn(aside, 2); readBody.Children.Add(aside);
         var read = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Focusable = false, Content = Page(readBody, 1120) };
 
@@ -228,14 +230,14 @@ public sealed class LocalWindow : Window
         var languages = Section("Languages", Row("From", source), Ruled(Row("To", target)));
         var qualitySection = Section("Quality", quality, custom, memoryRow);
         var translatorSection = Section("Translator model", noModels, translators, Ruled(install), modelOffers, Ruled(modelNote));
-        var captionsRow = Ruled(Row("Captions", style));
-        var readingSection = Section("Reading", comics, captionsRow);
+        var readingSection = Section("Reading", comics, Ruled(Row("Captions", style)));
         // Tried while reading: each slider applies at once, so these stay open when the rest is fixed.
         var liftSection = Section("Lift and Backlight", Row("Lift the sheet to see the original", Value(LiftKeys)),
             Ruled(Row("Hold before the sheet lifts", Tuned(liftHold, " ms", "Hold before the sheet lifts", v => LiftGesture.HoldMilliseconds = v))),
-            Ruled(Row("Lift speed", Tuned(liftSpeed, " ms", "Lift speed", v => SubtitleOverlay.LiftMs = v))),
+            Ruled(Row("Lift time", Tuned(liftSpeed, " ms", "Lift time", v => SubtitleOverlay.LiftMs = v))),
             Ruled(Row("Backlight to see both at once", Value(BacklightKeys))),
-            Ruled(Row("Backlight strength", Tuned(backlightLevel, "%", "Backlight strength", v => SubtitleOverlay.BacklightOpacity = v / 100.0))));
+            Ruled(Row("Captions under Backlight", Tuned(backlightLevel, "%", "Captions under Backlight", v => SubtitleOverlay.BacklightOpacity = v / 100.0))),
+            Ruled(Row("Frost under Backlight", Tuned(frostLevel, "%", "Frost under Backlight", v => SubtitleOverlay.BacklightFrost = v / 100.0))));
         var advancedBox = new Expander { Header = "Advanced", Content = advanced, Margin = new Thickness(0, 24, 0, 0) };
         translators.SelectionChanged += (_, _) =>
         {
@@ -256,7 +258,7 @@ public sealed class LocalWindow : Window
             Offer(Path.GetFileName(path), new FileInfo(path).Length, layers, (_, token) => TranslatorModels.ImportAsync(root, path, token), await graphics);
         };
         foreach (var part in new UIElement[] { languages, qualitySection, translatorSection, readingSection, liftSection, advancedBox }) optionsBody.Children.Add(part);
-        locked.AddRange(new UIElement[] { choices, languages, qualitySection, translatorSection, comics, captionsRow, advancedBox });
+        locked.AddRange(new UIElement[] { choices, languages, qualitySection, translatorSection, readingSection, advancedBox });
         var options = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Focusable = false, Content = Page(optionsBody, 720), Visibility = Visibility.Collapsed };
 
         // Privacy: what leaves this PC, and what does not.
@@ -425,9 +427,9 @@ public sealed class LocalWindow : Window
     }
     private static TextBlock Heading(string text, Thickness margin) => new() { Text = text, FontFamily = Paper.Serif, FontWeight = FontWeights.Bold, FontSize = 40, TextWrapping = TextWrapping.Wrap, Margin = margin };
     // A line under the page title, shown only while a session runs.
-    private TextBlock LockNote(string text)
+    private TextBlock LockNote(string text, Visibility idle = Visibility.Collapsed)
     {
-        var note = new TextBlock { Text = text, FontSize = 12, Foreground = Paper.Pencil, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 16), Visibility = Visibility.Collapsed };
+        var note = new TextBlock { Text = text, FontSize = 12, Foreground = Paper.Pencil, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 16), Visibility = idle, Tag = idle };
         lockNotes.Add(note);
         return note;
     }
@@ -538,7 +540,8 @@ public sealed class LocalWindow : Window
     private static bool SamePath(string a, string b) =>
         string.Equals(Path.GetFullPath(a).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), Path.GetFullPath(b).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), StringComparison.OrdinalIgnoreCase);
 
-    private static string Gigabytes(long bytes) => $"{bytes / 1073741824.0:0.0} GB";
+    // A no-break space: the number and its unit stay on one line.
+    private static string Gigabytes(long bytes) => $"{bytes / 1073741824.0:0.0}\u00A0GB";
 
     private static StackPanel ModelWords(string name, long bytes, TranslatorEstimate estimate)
     {
@@ -624,8 +627,9 @@ public sealed class LocalWindow : Window
     private void Running(bool on)
     {
         // A fixed block dims as a whole: the controls in it have no dimmed look of their own, or they would dim twice.
+        // shortcut: a control disabled on its own would look enabled, give the styles a disabled look when one is first disabled alone.
         foreach (var part in locked) { part.IsEnabled = !on; part.Opacity = on ? 0.6 : 1; }
-        foreach (var note in lockNotes) note.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+        foreach (FrameworkElement note in lockNotes) note.Visibility = on ? Visibility.Visible : (Visibility)note.Tag;
         foreach (var part in whileReading) part.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
         watchLabel.Text = on ? "TSUZUKI IS READING" : "TSUZUKI WILL WATCH";
         status.FontSize = on ? 12 : 14;
@@ -801,7 +805,7 @@ public sealed class LocalWindow : Window
         catch (OperationCanceledException)
         {
             // A failed worker shutdown keeps its own status; it is not a clean stop.
-            if (ocr?.Shutdown is not { Outcome: "failed" }) status.Text = "Translation stopped.";
+            if (ocr?.Shutdown is not { Outcome: "failed" }) status.Text = "Reading stopped.";
         }
         catch (Exception error) { status.Text = error.Message; }
         finally
@@ -866,7 +870,7 @@ public sealed class LocalWindow : Window
             if (!string.IsNullOrWhiteSpace(saved.Model)) model.Text = saved.Model;
             style.SelectedIndex = saved.Overwrite ? 0 : 1; comics.IsChecked = saved.Comics;
             padding.Value = Math.Clamp(saved.Padding, 0, 30);
-            backlightLevel.Value = saved.BacklightPercent; liftHold.Value = saved.LiftHoldMs; liftSpeed.Value = saved.LiftMs;
+            backlightLevel.Value = saved.BacklightPercent; liftHold.Value = saved.LiftHoldMs; liftSpeed.Value = saved.LiftMs; frostLevel.Value = saved.BacklightFrostPercent;
             area = new Rectangle(saved.AreaX, saved.AreaY, saved.AreaWidth, saved.AreaHeight);
             reuse.IsChecked = saved.ReuseArea;
             mode.SelectedIndex = Math.Clamp(saved.Capture, 0, 2);
@@ -896,7 +900,7 @@ public sealed class LocalWindow : Window
             LocalWindowSettings.CurrentSettingsVersion, ((ReadingMode)readingMode.SelectedIndex).ToString(),
             inpainting.IsChecked == true, autoStyling.IsChecked == true, modeNoticeShown,
             area.X, area.Y, area.Width, area.Height, reuse.IsChecked == true, mode.SelectedIndex,
-            (int)backlightLevel.Value, (int)liftHold.Value, (int)liftSpeed.Value);
+            (int)backlightLevel.Value, (int)liftHold.Value, (int)liftSpeed.Value, (int)frostLevel.Value);
     }
 
     private void SaveSettings()
