@@ -623,6 +623,7 @@ public sealed class LocalWindow : Window
     // Settings are fixed while a session runs; a new choice takes effect at the next start.
     private void Running(bool on)
     {
+        // A fixed block dims as a whole: the controls in it have no dimmed look of their own, or they would dim twice.
         foreach (var part in locked) { part.IsEnabled = !on; part.Opacity = on ? 0.6 : 1; }
         foreach (var note in lockNotes) note.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
         foreach (var part in whileReading) part.Visibility = on ? Visibility.Visible : Visibility.Collapsed;

@@ -293,7 +293,7 @@ internal static class Paper
     <Setter Property="Template">
       <Setter.Value>
         <ControlTemplate TargetType="CheckBox">
-          <DockPanel x:Name="root" Background="Transparent">
+          <DockPanel Background="Transparent">
             <Border x:Name="track" DockPanel.Dock="Right" Width="44" Height="24" Margin="16,0,0,0" VerticalAlignment="Center" CornerRadius="12" BorderThickness="1.5" BorderBrush="{StaticResource Pencil}" Background="{StaticResource Field}">
               <Ellipse x:Name="knob" Width="16" Height="16" Margin="2.5,0" HorizontalAlignment="Left" Fill="{StaticResource Pencil}"/>
             </Border>
@@ -303,9 +303,6 @@ internal static class Paper
             <Trigger Property="IsMouseOver" Value="True">
               <Setter TargetName="track" Property="BorderBrush" Value="{StaticResource Ink}"/>
               <Setter TargetName="knob" Property="Fill" Value="{StaticResource Ink}"/>
-            </Trigger>
-            <Trigger Property="IsEnabled" Value="False">
-              <Setter TargetName="root" Property="Opacity" Value="0.45"/>
             </Trigger>
             <Trigger Property="IsChecked" Value="True">
               <Setter TargetName="track" Property="Background" Value="{StaticResource Fill}"/>
@@ -325,7 +322,7 @@ internal static class Paper
     <Setter Property="Template">
       <Setter.Value>
         <ControlTemplate TargetType="CheckBox">
-          <StackPanel x:Name="root" Orientation="Horizontal" Background="Transparent">
+          <StackPanel Orientation="Horizontal" Background="Transparent">
             <Border x:Name="box" Width="18" Height="18" VerticalAlignment="Center" CornerRadius="3" BorderThickness="1.5" BorderBrush="{StaticResource Ink}" Background="{StaticResource Field}">
               <Path x:Name="tick" Data="M3 7.5 L6.5 11 L12 4" Stroke="{StaticResource OnInk}" StrokeThickness="2" Visibility="Collapsed"/>
             </Border>
@@ -334,9 +331,6 @@ internal static class Paper
           <ControlTemplate.Triggers>
             <Trigger Property="IsMouseOver" Value="True">
               <Setter TargetName="box" Property="Background" Value="{StaticResource Tint}"/>
-            </Trigger>
-            <Trigger Property="IsEnabled" Value="False">
-              <Setter TargetName="root" Property="Opacity" Value="0.45"/>
             </Trigger>
             <Trigger Property="IsChecked" Value="True">
               <Setter TargetName="box" Property="Background" Value="{StaticResource Fill}"/>
@@ -385,7 +379,7 @@ internal static class Paper
     <Setter Property="Template">
       <Setter.Value>
         <ControlTemplate TargetType="ComboBox">
-          <Grid x:Name="root">
+          <Grid>
             <ToggleButton Focusable="False" IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}">
               <ToggleButton.Template>
                 <ControlTemplate TargetType="ToggleButton">
@@ -416,11 +410,6 @@ internal static class Paper
               </Border>
             </Popup>
           </Grid>
-          <ControlTemplate.Triggers>
-            <Trigger Property="IsEnabled" Value="False">
-              <Setter TargetName="root" Property="Opacity" Value="0.45"/>
-            </Trigger>
-          </ControlTemplate.Triggers>
         </ControlTemplate>
       </Setter.Value>
     </Setter>
@@ -434,7 +423,7 @@ internal static class Paper
     <Setter Property="Template">
       <Setter.Value>
         <ControlTemplate TargetType="TextBox">
-          <Grid x:Name="root">
+          <Grid>
             <Border Background="{StaticResource Field}" BorderBrush="{StaticResource Ink}" BorderThickness="#HAIR" CornerRadius="6"/>
             <Rectangle x:Name="ring" Margin="#HAIR" RadiusX="5" RadiusY="5" Stroke="{StaticResource Ink}" StrokeThickness="2" Visibility="Collapsed" IsHitTestVisible="False"/>
             <ScrollViewer x:Name="PART_ContentHost" VerticalAlignment="Center" Focusable="False" HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Hidden"/>
@@ -446,9 +435,6 @@ internal static class Paper
             </Trigger>
             <Trigger Property="IsKeyboardFocused" Value="True">
               <Setter TargetName="ring" Property="Visibility" Value="Visible"/>
-            </Trigger>
-            <Trigger Property="IsEnabled" Value="False">
-              <Setter TargetName="root" Property="Opacity" Value="0.45"/>
             </Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate>
@@ -462,7 +448,7 @@ internal static class Paper
     <Setter Property="Template">
       <Setter.Value>
         <ControlTemplate TargetType="Slider">
-          <Grid x:Name="root" Background="Transparent">
+          <Grid Background="Transparent">
             <Border Height="2" VerticalAlignment="Center" Opacity="0.35" Background="{StaticResource Pencil}"/>
             <Track x:Name="PART_Track">
               <Track.DecreaseRepeatButton>
@@ -501,11 +487,6 @@ internal static class Paper
               </Track.Thumb>
             </Track>
           </Grid>
-          <ControlTemplate.Triggers>
-            <Trigger Property="IsEnabled" Value="False">
-              <Setter TargetName="root" Property="Opacity" Value="0.45"/>
-            </Trigger>
-          </ControlTemplate.Triggers>
         </ControlTemplate>
       </Setter.Value>
     </Setter>
@@ -619,9 +600,6 @@ internal static class Paper
             </Trigger>
             <Trigger Property="IsPressed" Value="True">
               <Setter TargetName="b" Property="Background" Value="{StaticResource Press}"/>
-            </Trigger>
-            <Trigger Property="IsEnabled" Value="False">
-              <Setter TargetName="b" Property="Opacity" Value="0.45"/>
             </Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate>
