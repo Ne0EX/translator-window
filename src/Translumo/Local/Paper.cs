@@ -115,7 +115,7 @@ internal static class Paper
     [DllImport("user32.dll")] private static extern nint MonitorFromRect(ref Box box, int flags);
     [DllImport("user32.dll")] private static extern bool GetMonitorInfo(nint monitor, ref MonitorInfo info);
 
-    private static Brush? Tile(string name, double size)
+    internal static Brush? Tile(string name, double size)
     {
         using var stream = typeof(Paper).Assembly.GetManifestResourceStream("Translumo.Paper." + name + ".png");
         if (stream is null) return null;

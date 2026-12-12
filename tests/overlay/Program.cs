@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -681,6 +682,30 @@ internal static partial class Program
             Require(overlay.Lifted && sheet.Clip is not null && sheet.Clip.IsEmpty() && !overlay.HasAnimatedProperties, "A lifted sheet shows none of its captions, at once under reduced motion.");
             overlay.Lift(false);
             Require(!overlay.Lifted && ReferenceEquals(sheet.Clip, resting), "A released sheet lies back exactly as it was.");
+            // The peel starts at the bottom-right corner and sweeps toward the top-left; what is uncovered is never covered again.
+            overlay.Lift(true);
+            var area = overlay.Sheet;
+            Point corner = new(area.Right - 4, area.Bottom - 4), origin = new(area.Left + 4, area.Top + 4);
+            bool Lies(Point point) => sheet.Clip!.FillContains(point);
+            overlay.SetValue(SubtitleOverlay.LiftProgressProperty, 0.5);
+            Require(!area.IsEmpty && !Lies(corner) && Lies(origin), "A half-peeled sheet has left its bottom-right corner and still lies at its top-left.");
+            var grid = new List<Point>();
+            for (double x = area.Left; x <= area.Right; x += 9) for (double y = area.Top; y <= area.Bottom; y += 9) grid.Add(new Point(x, y));
+            var uncovered = new bool[grid.Count];
+            bool covered = false;
+            for (int step = 1; step <= 100; step++)
+            {
+                overlay.SetValue(SubtitleOverlay.LiftProgressProperty, step / 100.0);
+                for (int index = 0; index < grid.Count; index++)
+                {
+                    bool lying = Lies(grid[index]);
+                    covered |= uncovered[index] && lying;
+                    uncovered[index] |= !lying;
+                }
+            }
+            Require(!covered && uncovered.All(done => done) && sheet.Clip!.IsEmpty(), "The peel only ever uncovers: no point is covered again, and nothing lies at the end.");
+            overlay.Lift(false);
+            Require(ReferenceEquals(sheet.Clip, resting), "A fully peeled sheet still lies back exactly as it was.");
             SubtitleOverlay.ClientAreaAnimation = () => true;
             overlay.Lift(true);
             Require(overlay.HasAnimatedProperties, "With motion allowed the sheet peels up over time.");
@@ -688,6 +713,9 @@ internal static partial class Program
             SubtitleOverlay.ClientAreaAnimation = () => false;
             overlay.Backlight(true);
             Require(overlay.Backlit && sheet.Opacity == SubtitleOverlay.BacklightOpacity && sheet.Children.Count > 0, "A backlit sheet goes faint and keeps its captions.");
+            overlay.SetValue(SubtitleOverlay.BacklightProgressProperty, 0.5);
+            Require(sheet.Opacity > SubtitleOverlay.BacklightOpacity && sheet.Opacity < 1, "The sheet fades in step with the frost.");
+            overlay.SetValue(SubtitleOverlay.BacklightProgressProperty, 1.0);
             overlay.Backlight(false);
             Require(!overlay.Backlit && sheet.Opacity == 1, "Releasing the backlight restores the sheet.");
             SubtitleOverlay.ClientAreaAnimation = () => true;

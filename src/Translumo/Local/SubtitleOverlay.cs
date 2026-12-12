@@ -366,18 +366,21 @@ public sealed class SubtitleOverlay : Window
     internal IReadOnlyList<CaptionOutcome> Outcomes { get; private set; } = Array.Empty<CaptionOutcome>();
     internal Action<string>? PlacementTrace { get; set; }
 
-    // Lift: the translation sheet peels up from its bottom edge so the page underneath shows, and lies back on release.
+    // Lift: the translation sheet peels off the page from its bottom-right corner, as tracing paper does, and lies back on release.
     internal static int LiftMs { get; set; } = 280;   // the reader can tune these in Options
     private static int SettleMs => LiftMs * 4 / 5;
-    private const double LiftBow = 14;   // the held middle of the edge rises ahead of its corners, like real paper
     internal static readonly DependencyProperty LiftProgressProperty = DependencyProperty.Register("LiftProgress", typeof(double),
         typeof(SubtitleOverlay), new PropertyMetadata(0.0, (overlay, _) => ((SubtitleOverlay)overlay).ApplyLift()));
     internal bool Lifted { get; private set; }
-    private Geometry? exclusion, liftEdge;
+    private Geometry? exclusion;
     private Rect sheet;
+    private Peel? peel;
+    internal Rect Sheet => sheet;
 
-    // Backlight: the sheet goes faint, as on a light table, so the page and its translation show together.
+    // Backlight: the sheet goes faint and frosted, as on a light table, so the page and its translation show together.
     internal static double BacklightOpacity { get; set; } = 0.2;
+    internal static readonly DependencyProperty BacklightProgressProperty = DependencyProperty.Register("BacklightProgress", typeof(double),
+        typeof(SubtitleOverlay), new PropertyMetadata(0.0, (overlay, _) => ((SubtitleOverlay)overlay).ApplyBacklight()));
     internal bool Backlit { get; private set; }
 
     internal void Backlight(bool on)
@@ -385,14 +388,23 @@ public sealed class SubtitleOverlay : Window
         Dispatcher.VerifyAccess();
         if (on == Backlit) return;
         Backlit = on;
-        double to = on ? BacklightOpacity : 1;
+        // shortcut: the frost is measured when the gesture starts, so captions that change while it is held lie outside it, re-measure on a caption change if readers hold it across pages.
+        if (on && !Lifted) MeasureSheet();
+        double to = on ? 1 : 0;
         if (!ClientAreaAnimation())
         {
-            canvas.BeginAnimation(OpacityProperty, null);
-            canvas.Opacity = to;
+            BeginAnimation(BacklightProgressProperty, null);
+            SetValue(BacklightProgressProperty, to);
             return;
         }
-        canvas.BeginAnimation(OpacityProperty, new DoubleAnimation(to, TimeSpan.FromMilliseconds(160)));
+        BeginAnimation(BacklightProgressProperty, new DoubleAnimation(to, TimeSpan.FromMilliseconds(160)));
+    }
+
+    private void ApplyBacklight()
+    {
+        double fade = (double)GetValue(BacklightProgressProperty);
+        canvas.Opacity = fade <= 0 ? 1 : fade >= 1 ? BacklightOpacity : 1 - fade * (1 - BacklightOpacity);
+        InvalidateVisual();
     }
 
     internal void Lift(bool up)
@@ -400,18 +412,7 @@ public sealed class SubtitleOverlay : Window
         Dispatcher.VerifyAccess();
         if (up == Lifted) return;
         Lifted = up;
-        if (up)
-        {
-            // The sheet is as large as the captions on it.
-            sheet = Rect.Empty;
-            foreach (var child in canvas.Children.OfType<FrameworkElement>())
-            {
-                double x = Canvas.GetLeft(child), y = Canvas.GetTop(child);
-                if (!double.IsNaN(x) && !double.IsNaN(y)) sheet.Union(new Rect(x, y, child.ActualWidth, child.ActualHeight));
-            }
-            if (sheet.IsEmpty) sheet = new Rect(0, 0, Math.Max(1, ActualWidth), Math.Max(1, ActualHeight));
-            else sheet.Inflate(40, 28);
-        }
+        if (up) MeasureSheet();
         double to = up ? 1 : 0;
         if (!ClientAreaAnimation())
         {
@@ -423,65 +424,227 @@ public sealed class SubtitleOverlay : Window
         { EasingFunction = new CubicEase { EasingMode = up ? EasingMode.EaseOut : EasingMode.EaseInOut } });
     }
 
+    // The sheet is as large as the captions on it.
+    private void MeasureSheet()
+    {
+        sheet = Rect.Empty;
+        foreach (var child in canvas.Children.OfType<FrameworkElement>())
+        {
+            double x = Canvas.GetLeft(child), y = Canvas.GetTop(child);
+            if (!double.IsNaN(x) && !double.IsNaN(y)) sheet.Union(new Rect(x, y, child.ActualWidth, child.ActualHeight));
+        }
+        if (sheet.IsEmpty) sheet = new Rect(0, 0, Math.Max(1, ActualWidth), Math.Max(1, ActualHeight));
+        else sheet.Inflate(40, 28);
+    }
+
     private void ApplyLift()
     {
         double progress = (double)GetValue(LiftProgressProperty);
-        if (progress <= 0) liftEdge = null;
-        else
-        {
-            double edge = sheet.Bottom - progress * (sheet.Height + LiftBow), middle = (sheet.Left + sheet.Right) / 2;
-            var curve = new PathFigure(new Point(sheet.Left, edge),
-                new PathSegment[] { new QuadraticBezierSegment(new Point(middle, edge - 2 * LiftBow), new Point(sheet.Right, edge), true) }, false);
-            liftEdge = new PathGeometry(new[] { curve });
-        }
+        bool peeling = progress > 0 && progress < 1;
+        if (peeling && peel is null && AdornerLayer.GetAdornerLayer(canvas) is { } layer) layer.Add(peel = new Peel(this));
+        else if (!peeling && peel is not null) { (VisualTreeHelper.GetParent(peel) as AdornerLayer)?.Remove(peel); peel = null; }
         canvas.Clip = LiftClip(progress);
-        InvalidateVisual();
+        Repaint();
     }
 
-    // What is still lying on the page: everything above the lifted edge.
+    // The peel and the frost are drawn, not laid out; they redraw when the lift or the controls window changes.
+    private void Repaint()
+    {
+        peel?.InvalidateVisual();
+        if ((double)GetValue(BacklightProgressProperty) > 0) InvalidateVisual();
+    }
+
+    // The fold line, as its normal and offset. Its pivot climbs the right edge from the bottom-right corner and then runs
+    // left along the top edge while the line turns from 45 degrees toward the horizontal, so the sheet ends rolled along its
+    // top. Each step moves the pivot up or left and turns the line one way, so a point once peeled is never covered again.
+    private static (Vector Normal, double Offset) Fold(Rect rect, double progress)
+    {
+        double along = Math.Clamp(progress, 0, 1) * (rect.Width + rect.Height), turn = Math.Clamp((progress - 0.4) / 0.6, 0, 1);
+        var pivot = along <= rect.Height ? new Point(rect.Right, rect.Bottom - along) : new Point(rect.Right - (along - rect.Height), rect.Top);
+        double angle = Math.PI / 4 * (1 + turn * turn * (3 - 2 * turn));
+        var normal = new Vector(Math.Cos(angle), Math.Sin(angle));
+        return (normal, normal.X * pivot.X + normal.Y * pivot.Y);
+    }
+
+    // One side of the fold: the rectangle cut by the half-plane on the lying or the peeled side of the line.
+    private static List<Point> Cut(Rect rect, Vector normal, double offset, bool peeled)
+    {
+        var corners = new[] { rect.TopLeft, rect.TopRight, rect.BottomRight, rect.BottomLeft };
+        double Keep(Point point) => (peeled ? -1 : 1) * (offset - (normal.X * point.X + normal.Y * point.Y));
+        var side = new List<Point>();
+        for (int index = 0; index < 4; index++)
+        {
+            Point from = corners[index], to = corners[(index + 1) % 4];
+            double a = Keep(from), b = Keep(to);
+            if (a >= 0) side.Add(from);
+            if ((a >= 0) != (b >= 0)) side.Add(from + (to - from) * (a / (a - b)));
+        }
+        return side;
+    }
+
+    private static StreamGeometry Shape(IReadOnlyList<Point> points, bool closed)
+    {
+        var shape = new StreamGeometry();
+        using (var context = shape.Open())
+        {
+            context.BeginFigure(points[0], closed, closed);
+            context.PolyLineTo(points.Skip(1).ToList(), true, false);
+        }
+        shape.Freeze();
+        return shape;
+    }
+
+    // What still lies on the page: the sheet on the near side of the fold. Null when nothing is lifted.
+    private Geometry? Lying(double progress)
+    {
+        if (progress <= 0) return null;
+        if (progress >= 1) return Geometry.Empty;
+        var (normal, offset) = Fold(sheet, progress);
+        var lying = Cut(sheet, normal, offset, false);
+        return lying.Count < 3 ? Geometry.Empty : Shape(lying, true);
+    }
+
     private Geometry? LiftClip(double progress)
     {
-        if (progress <= 0) return exclusion;
-        if (progress >= 1) return Geometry.Empty;
-        double edge = sheet.Bottom - progress * (sheet.Height + LiftBow), middle = (sheet.Left + sheet.Right) / 2;
-        double top = Math.Min(sheet.Top, edge - LiftBow) - 1;
-        var lying = new PathGeometry(new[] { new PathFigure(new Point(sheet.Left, edge), new PathSegment[]
-        {
-            new QuadraticBezierSegment(new Point(middle, edge - 2 * LiftBow), new Point(sheet.Right, edge), false),
-            new LineSegment(new Point(sheet.Right, top), false), new LineSegment(new Point(sheet.Left, top), false)
-        }, true) });
-        return exclusion is null ? lying : new CombinedGeometry(GeometryCombineMode.Intersect, exclusion, lying);
+        var lying = Lying(progress);
+        return lying is null || exclusion is null || lying.IsEmpty() ? lying ?? exclusion : new CombinedGeometry(GeometryCombineMode.Intersect, exclusion, lying);
     }
 
-    // The lifted edge: the pale curled lip of the paper catching the light, and its soft shadow on the page below.
+    private static Pen Line(Color colour, double width)
+    {
+        var pen = new Pen(new SolidColorBrush(colour), width) { LineJoin = PenLineJoin.Round, StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round };
+        pen.Freeze();
+        return pen;
+    }
+
+    private static Brush Gradient(Point from, Point to, params (double At, Color Colour)[] stops)
+    {
+        var brush = new LinearGradientBrush(new GradientStopCollection(stops.Select(stop => new GradientStop(stop.Colour, stop.At))), from, to)
+        { MappingMode = BrushMappingMode.Absolute };
+        brush.Freeze();
+        return brush;
+    }
+
+    // The tracing-paper textures, loaded on first use; none in high contrast.
+    private static Brush? grain, cloud;
+    private static void LoadTextures()
+    {
+        if (Paper.HighContrast || grain is not null) return;
+        grain = Paper.Tile("Grain", 256);
+        cloud = Paper.Tile("Cloud", 640);
+    }
+
+    // The frosted sheet under the faint captions: a paper wash, uneven density and grain, and a quiet edge that lets it
+    // lie on the page. No blur: the layered window cannot blur the page, and blur would cost the reader the original.
     protected override void OnRender(DrawingContext context)
     {
         base.OnRender(context);
-        double progress = (double)GetValue(LiftProgressProperty);
-        if (liftEdge is null || progress >= 1) return;
-        double strength = Math.Min(1, progress * 5) * Math.Min(1, (1 - progress) * 5);
-        // Both fade out toward the corners, where the sheet still touches the page.
-        var ends = new LinearGradientBrush(new GradientStopCollection
+        double fade = (double)GetValue(BacklightProgressProperty);
+        if (fade <= 0 || sheet.IsEmpty) return;
+        LoadTextures();
+        int pushed = 0;
+        if (exclusion is not null) { context.PushClip(exclusion); pushed++; }
+        if (Lying((double)GetValue(LiftProgressProperty)) is { } lying) { context.PushClip(lying); pushed++; }
+        var paper = Paper.HighContrast ? SystemColors.WindowColor : Color.FromRgb(0xFA, 0xFA, 0xF7);
+        byte Alpha(double amount) => (byte)Math.Round(255 * Math.Clamp(amount * fade, 0, 1));
+        for (int ring = 3; ring >= 1; ring--)
+            context.DrawRoundedRectangle(null, Line(Color.FromArgb(Alpha(0.05 / ring), 40, 40, 36), ring * 2), sheet, 2, 2);
+        // The lighter the captions go, the more frost the page gets; kept thin so the original lettering stays easy to read.
+        context.DrawRoundedRectangle(new SolidColorBrush(Color.FromArgb(Alpha(0.28 * (1 - BacklightOpacity)), paper.R, paper.G, paper.B)), null, sheet, 2, 2);
+        if (cloud is not null && grain is not null)
         {
-            new(Colors.Transparent, 0), new(Colors.Black, 0.12), new(Colors.Black, 0.88), new(Colors.Transparent, 1)
-        }, new Point(sheet.Left, 0), new Point(sheet.Right, 0)) { MappingMode = BrushMappingMode.Absolute };
-        context.PushOpacityMask(ends);
-        void Stroke(double offset, double width, Color colour)
-        {
-            context.PushTransform(new TranslateTransform(0, offset));
-            context.DrawGeometry(null, new Pen(new SolidColorBrush(colour), width), liftEdge);
+            context.PushOpacity(fade);
+            context.PushOpacity(0.5);
+            context.DrawRectangle(cloud, null, sheet);
+            context.Pop();
+            context.PushOpacity(0.8);
+            context.DrawRectangle(grain, null, sheet);
+            context.Pop();
             context.Pop();
         }
-        for (int step = 0; step < 14; step++)
+        var rim = sheet; rim.Inflate(-0.5, -0.5);
+        context.DrawRoundedRectangle(null, Line(Color.FromArgb(Alpha(0.6), paper.R, paper.G, paper.B), 1), rim, 2, 2);
+        while (pushed-- > 0) context.Pop();
+    }
+
+    // The peeled part of the sheet, drawn above the captions: the back of the paper folded over the part still lying flat.
+    private sealed class Peel : Adorner
+    {
+        private readonly SubtitleOverlay owner;
+        private readonly VisualBrush ghost;
+
+        internal Peel(SubtitleOverlay owner) : base(owner.canvas)
         {
-            double fall = 1 - step / 14.0;
-            Stroke(13 + step * 2, 2.6, Color.FromArgb((byte)(strength * 58 * fall * fall), 0, 0, 0));
+            this.owner = owner;
+            IsHitTestVisible = false;
+            // The captions seen through the back of the paper, so the brush shows the whole canvas, not what still lies on the page.
+            ghost = new VisualBrush(owner.canvas) { ViewboxUnits = BrushMappingMode.Absolute, ViewportUnits = BrushMappingMode.Absolute,
+                Viewbox = owner.sheet, Viewport = owner.sheet, Stretch = Stretch.Fill };
+            RenderOptions.SetCachingHint(ghost, CachingHint.Cache);
         }
-        byte[] lip = { 250, 236, 214, 188, 150, 96 };
-        for (int step = lip.Length - 1; step >= 0; step--)
-            Stroke(1 + step * 2.2, 2.8, Color.FromArgb((byte)(strength * lip[step]), 252, 250, 244));
-        Stroke(0, 1, Color.FromArgb((byte)(strength * 120), 60, 60, 60));
-        context.Pop();
+
+        protected override void OnRender(DrawingContext context)
+        {
+            double progress = (double)owner.GetValue(LiftProgressProperty);
+            var rect = owner.sheet;
+            if (progress <= 0 || progress >= 1 || rect.IsEmpty) return;
+            LoadTextures();
+            var (normal, offset) = Fold(rect, progress);
+            double Beyond(Point point) => normal.X * point.X + normal.Y * point.Y - offset;
+            var peeled = Cut(rect, normal, offset, true);
+            int count = peeled.Count, seam = Enumerable.Range(0, count).FirstOrDefault(i => Beyond(peeled[i]) < 1e-6 && Beyond(peeled[(i + 1) % count]) < 1e-6, -1);
+            if (count < 3 || seam < 0) return;
+            // The fold chord runs from one seam vertex to the next; the free edge is everything else, from one end of the chord to the other.
+            Point a = peeled[seam], b = peeled[(seam + 1) % count], middle = new((a.X + b.X) / 2, (a.Y + b.Y) / 2);
+            var free = Enumerable.Range(0, count).Select(i => peeled[(seam + 1 + i) % count]).ToList();
+            // Lifted toward the viewer the flap looks shorter than the paper it folds from, and shorter the further the peel goes.
+            double reach = peeled.Max(Beyond);
+            if (reach <= 0) return;
+            double depth = Math.Min(0.6 * reach, 170 - 130 * progress), c = 1 + depth / reach;
+            Point Mirror(Point point) => point - c * Beyond(point) * normal;
+            var flap = Shape(free.Select(Mirror).ToList(), true);
+            var matrix = new Matrix(1 - c * normal.X * normal.X, -c * normal.X * normal.Y, -c * normal.X * normal.Y, 1 - c * normal.Y * normal.Y,
+                c * offset * normal.X, c * offset * normal.Y);
+
+            if (owner.exclusion is not null) context.PushClip(owner.exclusion);
+            double fade = 1 - Math.Clamp((progress - 0.92) / 0.08, 0, 1);
+            if (fade < 1) context.PushOpacity(fade);
+            // Shadow of the flap's free edge on the sheet and the page, and of the sheet's lifted edge on the page.
+            var edge = Shape(free.Select(Mirror).ToList(), false);
+            for (int step = 0; step < 9; step++)
+                context.DrawGeometry(null, Line(Color.FromArgb(8, 30, 28, 24), 5 + step * 3), edge);
+            context.PushClip(new RectangleGeometry(rect));
+            context.DrawGeometry(Gradient(middle, middle + 26 * normal, (0, Color.FromArgb(70, 30, 28, 24)), (1, Color.FromArgb(0, 30, 28, 24))), null,
+                Shape(new[] { a, b, b + 26 * normal - 0.12 * (b - a), a + 26 * normal + 0.12 * (b - a) }, true));
+            context.Pop();
+            // The back of the paper: milky, a little darker away from the fold, with grain and the captions faintly reversed.
+            context.DrawGeometry(Gradient(middle, middle - depth * normal, (0, Color.FromArgb(235, 253, 252, 248)), (1, Color.FromArgb(225, 232, 230, 222))), null, flap);
+            if (cloud is not null && grain is not null)
+            {
+                context.PushClip(flap);
+                context.PushOpacity(0.6);
+                context.DrawRectangle(cloud, null, rect);
+                context.DrawRectangle(grain, null, rect);
+                context.Pop();
+                context.Pop();
+            }
+            context.PushClip(flap);
+            context.PushTransform(new MatrixTransform(matrix));
+            context.PushOpacity(0.2);
+            context.DrawRectangle(ghost, null, rect);
+            context.Pop();
+            context.Pop();
+            context.Pop();
+            // The soft crest of the fold, and the crisp free edge.
+            context.PushClip(new RectangleGeometry(rect));
+            context.DrawGeometry(Gradient(middle - 10 * normal, middle + 3 * normal, (0, Color.FromArgb(0, 255, 255, 255)), (0.55, Color.FromArgb(120, 255, 255, 255)),
+                (0.78, Color.FromArgb(200, 255, 255, 255)), (1, Color.FromArgb(0, 255, 255, 255))), null,
+                Shape(new[] { a - 10 * normal, b - 10 * normal, b + 3 * normal, a + 3 * normal }, true));
+            context.Pop();
+            context.DrawGeometry(null, Line(Color.FromArgb(120, 90, 88, 80), 1), edge);
+            if (fade < 1) context.Pop();
+            if (owner.exclusion is not null) context.Pop();
+        }
     }
 
     public SubtitleOverlay()
@@ -6373,6 +6536,7 @@ public sealed class SubtitleOverlay : Window
         }
         else exclusion = clip;
         canvas.Clip = LiftClip((double)GetValue(LiftProgressProperty));
+        Repaint();
     }
     private (Drawing.Rectangle Desktop, double ScaleX, double ScaleY) PrepareWindow()
     {

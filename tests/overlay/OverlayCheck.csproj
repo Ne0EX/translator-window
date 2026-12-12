@@ -13,6 +13,9 @@
     <EmbeddedResource Include="../../src/Translumo/Resources/Thai/words_th.txt" LogicalName="Translumo.ThaiWords.txt" />
     <Compile Include="../../src/Translumo/Local/SubtitleOverlay.cs" />
     <Compile Include="../../src/Translumo/Local/LiftGesture.cs" />
+    <Compile Include="../../src/Translumo/Local/Paper.cs" />
+    <EmbeddedResource Include="../../src/Translumo/Resources/Paper/grain.png" LogicalName="Translumo.Paper.Grain.png" />
+    <EmbeddedResource Include="../../src/Translumo/Resources/Paper/cloud.png" LogicalName="Translumo.Paper.Cloud.png" />
     <Compile Include="../../src/Translumo/Local/ReadablePlacement.cs" />
     <Compile Include="../../src/Translumo/Local/LetteringEraser.cs" /><Compile Include="../../src/Translumo/Local/InpaintedArt.cs" />
     <Compile Include="../../src/Translumo/Local/SubtitleLayout.cs" />
