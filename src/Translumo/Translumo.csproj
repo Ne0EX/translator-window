@@ -2,7 +2,9 @@
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <Version>0.2.0</Version>
-    <Product>Translumo Local</Product>
+    <Product>Tsuzuki</Product>
+    <Company>Tsuzuki</Company>
+    <AssemblyTitle>Tsuzuki</AssemblyTitle>
     <Description>Local OCR and live screen translation for Windows.</Description>
     <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
     <UseWPF>true</UseWPF>

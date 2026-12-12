@@ -1,4 +1,6 @@
-# Translumo Local
+# Tsuzuki
+
+<img src="src/Translumo/Resources/Icons/logo.png" alt="Tsuzuki" width="96">
 
 **Version 0.2.0 release candidate · Windows x64 · source build**
 
@@ -10,7 +12,8 @@
 [Reader feedback and evidence](docs/feedback/2026-09-25-v0.2.0.md) ·
 [Published v0.1.0 notes](docs/releases/0.1.0.md)
 
-A Windows fork of [ramjke/Translumo](https://github.com/ramjke/Translumo).
+Tsuzuki reads a manga page on your screen, translates it on your PC and lays the translation over the page.
+It is a Windows fork of [ramjke/Translumo](https://github.com/ramjke/Translumo).
 OCR and translation run on your computer. The executable excludes the upstream
 cloud translators, proxy tools, updater, and automatic runtime downloads.
 
