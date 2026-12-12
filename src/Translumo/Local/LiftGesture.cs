@@ -12,7 +12,7 @@ namespace Translumo.Local;
 /// </summary>
 internal sealed class LiftGesture : IDisposable
 {
-    internal const int HoldMilliseconds = 250;
+    internal static int HoldMilliseconds { get; set; } = 250;
     private const int WhMouseLl = 14, WmRightDown = 0x0204, WmRightUp = 0x0205, WmQuit = 0x0012;
     private const uint Injected = 0x1, GaRoot = 2, RightDown = 0x0008, RightUp = 0x0010;
     private const int Idle = 0, Pressed = 1, Lifted = 2, Backlit = 3;

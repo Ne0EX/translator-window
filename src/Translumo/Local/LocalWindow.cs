@@ -67,6 +67,9 @@ public sealed class LocalWindow : Window
         ItemsSource = Forms.Screen.AllScreens.Select((screen, index) => new ScreenChoice(screen, index + 1)).ToArray()
     };
     private readonly CheckBox comics = Switch("Manga and webtoon text detection");
+    private readonly Slider backlightLevel = new() { Minimum = 5, Maximum = 80, Value = 20, TickFrequency = 5, IsSnapToTickEnabled = true, Width = 200 };
+    private readonly Slider liftHold = new() { Minimum = 100, Maximum = 600, Value = 250, TickFrequency = 10, IsSnapToTickEnabled = true, Width = 200 };
+    private readonly Slider liftSpeed = new() { Minimum = 80, Maximum = 600, Value = 280, TickFrequency = 20, IsSnapToTickEnabled = true, Width = 200 };
     private readonly Slider padding = new() { Minimum = 0, Maximum = 30, Value = 6, TickFrequency = 1, IsSnapToTickEnabled = true, Width = 200 };
     private readonly TextBox python = new() { Width = 380 }, model = new() { Width = 380 };
     // Translator models: the installed ones to pick from, and a link or file to install another.
@@ -205,7 +208,10 @@ public sealed class LocalWindow : Window
             if (layers == 0) { modelNote.Text = "That file is not a GGUF model this app can read."; return; }
             Offer(Path.GetFileName(path), new FileInfo(path).Length, layers, (_, token) => TranslatorModels.ImportAsync(root, path, token), await graphics);
         };
-        optionsBody.Children.Add(Section("Reading", comics, Ruled(Row("Captions", style)), Ruled(Row("Lift the sheet to see the original", Value("Hold right-click, or F8"))), Ruled(Row("Backlight to see both at once", Value("Hold Shift + right-click, or F9")))));
+        optionsBody.Children.Add(Section("Reading", comics, Ruled(Row("Captions", style)), Ruled(Row("Lift the sheet to see the original", Value("Hold right-click, or F8"))), Ruled(Row("Backlight to see both at once", Value("Hold Shift + right-click, or F9"))),
+            Ruled(Row("Backlight strength", Tuned(backlightLevel, "%", "Backlight strength", v => SubtitleOverlay.BacklightOpacity = v / 100.0))),
+            Ruled(Row("Hold before the sheet lifts", Tuned(liftHold, " ms", "Hold before the sheet lifts", v => LiftGesture.HoldMilliseconds = v))),
+            Ruled(Row("Lift speed", Tuned(liftSpeed, " ms", "Lift speed", v => SubtitleOverlay.LiftMs = v)))));
         optionsBody.Children.Add(new Expander { Header = "Advanced", Content = advanced, Margin = new Thickness(0, 16, 0, 0) });
         optionsBody.Children.Add(privacy);
         var options = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Focusable = false, Content = optionsBody, Visibility = Visibility.Collapsed };
@@ -350,6 +356,18 @@ public sealed class LocalWindow : Window
     private static string Short(string text) => text.Length <= 30 ? text : text[..29].TrimEnd() + "…";
     private static void Named(DependencyObject control, string name) => System.Windows.Automation.AutomationProperties.SetName(control, name);
     private static TextBlock Label(string text) => new() { Text = text.ToUpperInvariant(), FontFamily = Paper.Mono, FontSize = 11, Foreground = Paper.Pencil };
+    // A slider with its number beside it; a change applies at once, so it can be tried while reading.
+    private static FrameworkElement Tuned(Slider slider, string unit, string name, Action<int> apply)
+    {
+        var number = Value("");
+        number.Margin = new Thickness(10, 0, 0, 0); number.VerticalAlignment = VerticalAlignment.Center;
+        System.Windows.Automation.AutomationProperties.SetName(slider, name);
+        void Show() { number.Text = (int)slider.Value + unit; apply((int)slider.Value); }
+        slider.ValueChanged += (_, _) => Show();
+        Show();
+        return new StackPanel { Orientation = Orientation.Horizontal, Children = { slider, number } };
+    }
+
     private static TextBlock Value(string text) => new() { Text = text, FontFamily = Paper.Mono, FontSize = 12 };
     // A list with one choice always made: Ctrl+click on the chosen row would otherwise leave none.
     private static void KeepOne(ListBox list) =>
@@ -780,6 +798,7 @@ public sealed class LocalWindow : Window
             if (!string.IsNullOrWhiteSpace(saved.Model)) model.Text = saved.Model;
             style.SelectedIndex = saved.Overwrite ? 0 : 1; comics.IsChecked = saved.Comics;
             padding.Value = Math.Clamp(saved.Padding, 0, 30);
+            backlightLevel.Value = saved.BacklightPercent; liftHold.Value = saved.LiftHoldMs; liftSpeed.Value = saved.LiftMs;
             area = new Rectangle(saved.AreaX, saved.AreaY, saved.AreaWidth, saved.AreaHeight);
             reuse.IsChecked = saved.ReuseArea;
             mode.SelectedIndex = Math.Clamp(saved.Capture, 0, 2);
@@ -808,7 +827,8 @@ public sealed class LocalWindow : Window
             caption.Foreground ?? "Auto", caption.Effect?.ToString() ?? "Auto", 1,
             LocalWindowSettings.CurrentSettingsVersion, ((ReadingMode)readingMode.SelectedIndex).ToString(),
             inpainting.IsChecked == true, autoStyling.IsChecked == true, modeNoticeShown,
-            area.X, area.Y, area.Width, area.Height, reuse.IsChecked == true, mode.SelectedIndex);
+            area.X, area.Y, area.Width, area.Height, reuse.IsChecked == true, mode.SelectedIndex,
+            (int)backlightLevel.Value, (int)liftHold.Value, (int)liftSpeed.Value);
     }
 
     private void SaveSettings()

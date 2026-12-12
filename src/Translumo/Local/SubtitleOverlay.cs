@@ -367,7 +367,8 @@ public sealed class SubtitleOverlay : Window
     internal Action<string>? PlacementTrace { get; set; }
 
     // Lift: the translation sheet peels up from its bottom edge so the page underneath shows, and lies back on release.
-    internal const int LiftMs = 280, SettleMs = 220;
+    internal static int LiftMs { get; set; } = 280;   // the reader can tune these in Options
+    private static int SettleMs => LiftMs * 4 / 5;
     private const double LiftBow = 14;   // the held middle of the edge rises ahead of its corners, like real paper
     internal static readonly DependencyProperty LiftProgressProperty = DependencyProperty.Register("LiftProgress", typeof(double),
         typeof(SubtitleOverlay), new PropertyMetadata(0.0, (overlay, _) => ((SubtitleOverlay)overlay).ApplyLift()));
@@ -376,7 +377,7 @@ public sealed class SubtitleOverlay : Window
     private Rect sheet;
 
     // Backlight: the sheet goes faint, as on a light table, so the page and its translation show together.
-    internal const double BacklightOpacity = 0.2;
+    internal static double BacklightOpacity { get; set; } = 0.2;
     internal bool Backlit { get; private set; }
 
     internal void Backlight(bool on)
