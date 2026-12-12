@@ -1,5 +1,6 @@
 using System;
 
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
@@ -39,7 +40,7 @@ public sealed class LocalWindow : Window
     private readonly CheckBox inpainting = Switch("Clean the page", "Removes the original lettering from the art.");
     private readonly CheckBox autoStyling = Switch("Match the lettering", "Copies the weight, slant and color of the original.");
     private readonly StackPanel custom = new(), captionChoices = new();
-    private readonly TextBlock modeDescription = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 10, 0, 14) };
+    private readonly TextBlock modeDescription = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 16) };
     private bool modeNoticeShown;
     private readonly ListBox mode = new()
     {
@@ -60,10 +61,10 @@ public sealed class LocalWindow : Window
     private readonly ComboBox captionEffect = new() { ItemsSource = new[] { "Auto" }.Concat(Enum.GetNames<CaptionEffect>()), SelectedItem = "Auto" };
     private readonly ComboBox source = new() { ItemsSource = Languages, DisplayMemberPath = "Name", SelectedValuePath = "Code", SelectedValue = "ja" };
     private readonly ComboBox target = new() { ItemsSource = Languages, DisplayMemberPath = "Name", SelectedValuePath = "Code", SelectedValue = "th" };
-    private readonly ComboBox windows = new() { DisplayMemberPath = "Title", MinHeight = 40 };
+    private readonly ComboBox windows = new() { DisplayMemberPath = "Title" };
     private readonly ComboBox screens = new()
     {
-        MinHeight = 40, SelectedIndex = 0,
+        SelectedIndex = 0,
         ItemsSource = Forms.Screen.AllScreens.Select((screen, index) => new ScreenChoice(screen, index + 1)).ToArray()
     };
     private readonly CheckBox comics = Switch("Manga and webtoon text detection");
@@ -71,24 +72,29 @@ public sealed class LocalWindow : Window
     private readonly Slider liftHold = new() { Minimum = 100, Maximum = 600, Value = 250, TickFrequency = 10, IsSnapToTickEnabled = true, Width = 200 };
     private readonly Slider liftSpeed = new() { Minimum = 80, Maximum = 600, Value = 280, TickFrequency = 20, IsSnapToTickEnabled = true, Width = 200 };
     private readonly Slider padding = new() { Minimum = 0, Maximum = 30, Value = 6, TickFrequency = 1, IsSnapToTickEnabled = true, Width = 200 };
+    private const string LiftKeys = "Hold right-click, or F8", BacklightKeys = "Hold Shift + right-click, or F9";
     private readonly TextBox python = new() { Width = 380 }, model = new() { Width = 380 };
     // Translator models: the installed ones to pick from, and a link or file to install another.
     private readonly ListBox translators = new() { Style = Paper.Style("List") };
-    private readonly TextBox modelLink = new() { Width = 300 };
+    private readonly TextBox modelLink = new() { Tag = "https://huggingface.co/owner/model" };
+    private readonly TextBlock noModels = new() { Text = "No translator model is installed yet. Install one below.", Foreground = Paper.Pencil, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 12, 0, 12) };
     private readonly StackPanel modelOffers = new();
-    private readonly TextBlock modelNote = new() { TextWrapping = TextWrapping.Wrap, Foreground = Paper.Pencil, Margin = new Thickness(0, 10, 0, 12),
+    private readonly TextBlock modelNote = new() { TextWrapping = TextWrapping.Wrap, FontSize = 12, Foreground = Paper.Pencil, Margin = new Thickness(0, 12, 0, 12),
         Text = "Larger models usually translate better and run slower. Built for Hy-MT2 models; other GGUF files may translate poorly. Links download from huggingface.co under the model's own licence." };
     private readonly Task<long?> graphics = Task.Run(LocalWindowSettings.ProbeGpuMiB);
     private CancellationTokenSource? install;
-    private readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap, FontSize = 13, Text = Idle };
+    private readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap, Text = Idle };
+    private readonly TextBlock watchLabel = Label("Tsuzuki will watch");
+    // The parts that stay fixed while a session runs, the notes that say so, and what shows only while reading.
+    private readonly List<UIElement> locked = new(), lockNotes = new(), whileReading = new();
     private readonly TextBlock modelState = new() { FontFamily = Paper.Mono, FontSize = 11, Foreground = Paper.Pencil };
-    private readonly TextBlock watchTitle = new() { FontWeight = FontWeights.SemiBold, FontSize = 15, TextWrapping = TextWrapping.Wrap };
+    private readonly TextBlock watchTitle = new() { FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis };
     private readonly TextBlock summary = new() { TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center };
     private readonly TextBlock railMemory = new() { FontFamily = Paper.Mono, FontSize = 11, Foreground = Paper.Pencil, Margin = new Thickness(12) };
     private readonly TextBlock optionsMemory = new() { FontFamily = Paper.Mono, FontSize = 11, Foreground = Paper.Pencil, Margin = new Thickness(0, 12, 0, 12) };
     private readonly Button start = new() { Style = Paper.Style("Start") };
-    private readonly Button stop = new() { Style = Paper.Style("Quiet"), Content = "Stop", IsEnabled = false, Visibility = Visibility.Collapsed };
-    private readonly StackPanel choices = new(), optionsBody = new() { MaxWidth = 720, Margin = new Thickness(40, 24, 40, 24) };
+    private readonly Button stop = new() { Style = Paper.Style("Halt"), IsEnabled = false, Visibility = Visibility.Collapsed };
+    private readonly StackPanel choices = new(), optionsBody = new(), privacyBody = new();
     private readonly SubtitleOverlay overlay = new();
     private readonly string root;
     private Rectangle area;
@@ -115,7 +121,7 @@ public sealed class LocalWindow : Window
         this.root = root;
         this.restoreSettings = restoreSettings;
         Title = $"Tsuzuki {typeof(LocalWindow).Assembly.GetName().Version?.ToString(3)}";
-        MinWidth = 880; MinHeight = 560;
+        MinWidth = 920; MinHeight = 560;
         Width = Math.Max(MinWidth, Math.Min(1200, SystemParameters.WorkArea.Width)); Height = Math.Max(MinHeight, Math.Min(720, SystemParameters.WorkArea.Height));
         FontFamily = Paper.Sans; FontSize = 14; Foreground = Paper.Ink;
         comics.IsChecked = true;
@@ -127,17 +133,17 @@ public sealed class LocalWindow : Window
         // Read: what to read on the left, what will be watched and the start button on the right.
         var windowRow = Beside("Window", windows);
         var screenRow = Beside("Display", screens);
-        var pick = new Grid { MinHeight = 52, Margin = new Thickness(0, 4, 0, 0) };
+        var pick = new Grid { MinHeight = 56, Margin = new Thickness(0, 8, 0, 0) };
         foreach (var row in new FrameworkElement[] { reuse, windowRow, screenRow }) { row.VerticalAlignment = VerticalAlignment.Center; pick.Children.Add(row); }
         var change = new Button { Style = Paper.Style("Link"), Content = "Change", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(16, 0, 0, 0) };
         change.Click += (_, _) => rail.SelectedIndex = 1;
-        var reading = new DockPanel { Margin = new Thickness(0, 14, 0, 14) };
+        var reading = new DockPanel { Margin = new Thickness(0, 16, 0, 16) };
         var readingLabel = Label("Reading"); readingLabel.VerticalAlignment = VerticalAlignment.Center; readingLabel.Margin = new Thickness(0, 0, 16, 0);
         DockPanel.SetDock(readingLabel, Dock.Left); DockPanel.SetDock(change, Dock.Right);
         reading.Children.Add(readingLabel); reading.Children.Add(change); reading.Children.Add(summary);
-        choices.Children.Add(new TextBlock { Text = "What are you reading?", FontFamily = Paper.Serif, FontWeight = FontWeights.Bold, FontSize = 40, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 20) });
+        var readNote = LockNote("Settings stay fixed while Tsuzuki reads. Stop to change them.");
         choices.Children.Add(mode); choices.Children.Add(pick);
-        choices.Children.Add(new Border { BorderBrush = Paper.Ink, BorderThickness = new Thickness(0, 1, 0, 1), Margin = new Thickness(0, 16, 0, 0), Child = reading });
+        choices.Children.Add(new Border { BorderBrush = Paper.Ink, BorderThickness = new Thickness(0, Paper.Hair, 0, Paper.Hair), Margin = new Thickness(0, 16, 0, 0), Child = reading });
 
         var (preview, marks) = Preview();
         var go = new StackPanel { Orientation = Orientation.Horizontal };
@@ -146,27 +152,53 @@ public sealed class LocalWindow : Window
         start.Content = go;
         var watching = new StackPanel();
         watching.Children.Add(watchTitle); watching.Children.Add(modelState);
-        var watch = new StackPanel { Margin = new Thickness(22) };
-        watch.Children.Add(Patch(Label("Tsuzuki will watch"), new Thickness(6, 2, 6, 2), 0));
+        var stopWords = new StackPanel { Orientation = Orientation.Horizontal };
+        var square = new Shapes.Rectangle { Width = 14, Height = 14, VerticalAlignment = VerticalAlignment.Center };
+        square.SetBinding(Shapes.Shape.FillProperty, new System.Windows.Data.Binding("Foreground") { Source = stop });
+        stopWords.Children.Add(square);
+        stopWords.Children.Add(new TextBlock { Text = "Stop", FontWeight = FontWeights.SemiBold, FontSize = 16, Margin = new Thickness(12, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center });
+        stop.Content = stopWords; Named(stop, "Stop");
+        // The status is whatever the session last said; while it runs a plain line says so above it.
+        var live = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 4) };
+        live.Children.Add(new Shapes.Ellipse { Width = 8, Height = 8, Fill = Paper.Shu, VerticalAlignment = VerticalAlignment.Center });
+        live.Children.Add(new TextBlock { Text = "Reading now", FontWeight = FontWeights.SemiBold, Margin = new Thickness(8, 0, 0, 0) });
+        var statusBox = new StackPanel();
+        statusBox.Children.Add(live); statusBox.Children.Add(status);
+        var gestures = new StackPanel();
+        var gestureLabel = Label("While reading"); gestureLabel.Margin = new Thickness(0, 0, 0, 4);
+        gestures.Children.Add(gestureLabel);
+        foreach (var (what, keys) in new[] { ("Lift the sheet to see the original", LiftKeys), ("Backlight to see both at once", BacklightKeys) })
+        {
+            gestures.Children.Add(new TextBlock { Text = what, FontWeight = FontWeights.Medium, TextWrapping = TextWrapping.Wrap });
+            gestures.Children.Add(new TextBlock { Text = keys, FontFamily = Paper.Mono, FontSize = 12, Margin = new Thickness(0, 0, 0, 4) });
+        }
+        var guide = Patch(gestures, new Thickness(12, 12, 12, 4), 8);
+        live.Visibility = guide.Visibility = Visibility.Collapsed;
+        whileReading.Add(live); whileReading.Add(guide);
+        var watch = new StackPanel { Margin = new Thickness(20) };
+        watch.Children.Add(Patch(watchLabel, new Thickness(6, 2, 6, 2), 0));
         watch.Children.Add(preview);
-        watch.Children.Add(Patch(watching, new Thickness(12, 10, 12, 10), 8));
+        watch.Children.Add(Patch(watching, new Thickness(12, 8, 12, 8), 8));
         watch.Children.Add(start); watch.Children.Add(stop);
-        watch.Children.Add(Patch(status, new Thickness(12, 8, 12, 8), 8));
-        foreach (FrameworkElement part in watch.Children) part.Margin = new Thickness(0, 0, 0, 16);
+        watch.Children.Add(Patch(statusBox, new Thickness(12, 8, 12, 8), 8));
+        watch.Children.Add(guide);
+        foreach (FrameworkElement part in watch.Children.Cast<FrameworkElement>().Skip(1)) part.Margin = new Thickness(0, 12, 0, 0);
         var aside = new Grid { VerticalAlignment = VerticalAlignment.Top };
         aside.Children.Add(new Border { Background = Paper.Field, CornerRadius = new CornerRadius(12) });
-        aside.Children.Add(new Border { Background = Paper.Tone, BorderBrush = Paper.Ink, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(12), Child = watch });
+        aside.Children.Add(new Border { Background = Paper.Tone, BorderBrush = Paper.Ink, BorderThickness = new Thickness(Paper.Hair), CornerRadius = new CornerRadius(12), Child = watch });
 
-        var readBody = new Grid { Margin = new Thickness(40, 32, 40, 40) };
+        var readBody = new Grid();
         readBody.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.16, GridUnitType.Star), MinWidth = 300 });
         readBody.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(32) });
         readBody.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star), MinWidth = 280 });
-        readBody.Children.Add(choices); Grid.SetColumn(aside, 2); readBody.Children.Add(aside);
-        var read = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Focusable = false, Content = readBody };
+        var left = new StackPanel();
+        left.Children.Add(Heading("What are you reading?", new Thickness(0, 0, 0, 24))); left.Children.Add(readNote); left.Children.Add(choices);
+        readBody.Children.Add(left); Grid.SetColumn(aside, 2); readBody.Children.Add(aside);
+        var read = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Focusable = false, Content = Page(readBody, 1120) };
 
         // Options: the same settings as before, grouped the way the reader thinks about them.
         custom.Children.Add(Ruled(inpainting)); custom.Children.Add(Ruled(autoStyling));
-        var quality = new StackPanel { Margin = new Thickness(0, 14, 0, 0) };
+        var quality = new StackPanel { Margin = new Thickness(0, 16, 0, 0) };
         quality.Children.Add(readingMode); quality.Children.Add(modeDescription);
         var memoryRow = Ruled(optionsMemory); memoryRow.Visibility = Visibility.Collapsed;
         foreach (var (label, control) in new (string, FrameworkElement)[]
@@ -176,20 +208,35 @@ public sealed class LocalWindow : Window
         }) captionChoices.Children.Add(Ruled(Row(label, control)));
         var advanced = new StackPanel();
         advanced.Children.Add(captionChoices);
-        advanced.Children.Add(Ruled(Row("Cover padding (0–30 pixels)", padding)));
+        advanced.Children.Add(Ruled(Row("Cover padding", Tuned(padding, " px", "Cover padding", _ => { }))));
         advanced.Children.Add(Ruled(Row("Python runtime", python)));
         advanced.Children.Add(Ruled(Row("Local translation model folder", model)));
-        var privacy = Section("Privacy", Row("Sent from this PC", Value("0 B")), Ruled(Row("Cloud translator", Value("Off"))));
-        var optionsTitle = new TextBlock { Text = "Options", FontFamily = Paper.Serif, FontWeight = FontWeights.Bold, FontSize = 40 };
-        optionsBody.Children.Add(optionsTitle);
-        optionsBody.Children.Add(Section("Languages", Row("From", source), Ruled(Row("To", target))));
-        optionsBody.Children.Add(Section("Quality", quality, custom, memoryRow));
+        optionsBody.Children.Add(Heading("Options", default));
+        optionsBody.Children.Add(LockNote("Some settings stay fixed while Tsuzuki reads. Lift and Backlight can still be changed."));
         var checkLink = new Button { Style = Paper.Style("Quiet"), Content = "Check", Margin = new Thickness(8, 0, 0, 0) };
         var addFile = new Button { Style = Paper.Style("Quiet"), Content = "Add a file…", Margin = new Thickness(8, 0, 0, 0) };
         Named(translators, "Translator model"); Named(modelLink, "Hugging Face link"); Named(checkLink, "Check link"); Named(addFile, "Add a model file");
-        var linkRow = new StackPanel { Orientation = Orientation.Horizontal };
-        linkRow.Children.Add(modelLink); linkRow.Children.Add(checkLink); linkRow.Children.Add(addFile);
-        optionsBody.Children.Add(Section("Translator model", translators, Ruled(Row("Install from a Hugging Face link", linkRow)), modelOffers, Ruled(modelNote)));
+        translators.ItemContainerStyle = Paper.Style("Card"); translators.Margin = new Thickness(0, 12, 0, 4);
+        // The link takes the row; the two buttons keep their size beside it.
+        var linkRow = new DockPanel { Margin = new Thickness(0, 8, 0, 0) };
+        DockPanel.SetDock(addFile, Dock.Right); DockPanel.SetDock(checkLink, Dock.Right);
+        linkRow.Children.Add(addFile); linkRow.Children.Add(checkLink); linkRow.Children.Add(modelLink);
+        var install = new StackPanel { Margin = new Thickness(0, 12, 0, 12) };
+        install.Children.Add(new TextBlock { Text = "Install another model", FontWeight = FontWeights.Medium });
+        install.Children.Add(new TextBlock { Text = "Paste a Hugging Face link, or add a GGUF file from this PC.", FontSize = 12, Foreground = Paper.Pencil, TextWrapping = TextWrapping.Wrap });
+        install.Children.Add(linkRow);
+        var languages = Section("Languages", Row("From", source), Ruled(Row("To", target)));
+        var qualitySection = Section("Quality", quality, custom, memoryRow);
+        var translatorSection = Section("Translator model", noModels, translators, Ruled(install), modelOffers, Ruled(modelNote));
+        var captionsRow = Ruled(Row("Captions", style));
+        var readingSection = Section("Reading", comics, captionsRow);
+        // Tried while reading: each slider applies at once, so these stay open when the rest is fixed.
+        var liftSection = Section("Lift and Backlight", Row("Lift the sheet to see the original", Value(LiftKeys)),
+            Ruled(Row("Hold before the sheet lifts", Tuned(liftHold, " ms", "Hold before the sheet lifts", v => LiftGesture.HoldMilliseconds = v))),
+            Ruled(Row("Lift speed", Tuned(liftSpeed, " ms", "Lift speed", v => SubtitleOverlay.LiftMs = v))),
+            Ruled(Row("Backlight to see both at once", Value(BacklightKeys))),
+            Ruled(Row("Backlight strength", Tuned(backlightLevel, "%", "Backlight strength", v => SubtitleOverlay.BacklightOpacity = v / 100.0))));
+        var advancedBox = new Expander { Header = "Advanced", Content = advanced, Margin = new Thickness(0, 24, 0, 0) };
         translators.SelectionChanged += (_, _) =>
         {
             if ((translators.SelectedItem as FrameworkElement)?.Tag is not TranslatorModel chosen || SamePath(chosen.Folder, model.Text)) return;
@@ -208,13 +255,17 @@ public sealed class LocalWindow : Window
             if (layers == 0) { modelNote.Text = "That file is not a GGUF model this app can read."; return; }
             Offer(Path.GetFileName(path), new FileInfo(path).Length, layers, (_, token) => TranslatorModels.ImportAsync(root, path, token), await graphics);
         };
-        optionsBody.Children.Add(Section("Reading", comics, Ruled(Row("Captions", style)), Ruled(Row("Lift the sheet to see the original", Value("Hold right-click, or F8"))), Ruled(Row("Backlight to see both at once", Value("Hold Shift + right-click, or F9"))),
-            Ruled(Row("Backlight strength", Tuned(backlightLevel, "%", "Backlight strength", v => SubtitleOverlay.BacklightOpacity = v / 100.0))),
-            Ruled(Row("Hold before the sheet lifts", Tuned(liftHold, " ms", "Hold before the sheet lifts", v => LiftGesture.HoldMilliseconds = v))),
-            Ruled(Row("Lift speed", Tuned(liftSpeed, " ms", "Lift speed", v => SubtitleOverlay.LiftMs = v)))));
-        optionsBody.Children.Add(new Expander { Header = "Advanced", Content = advanced, Margin = new Thickness(0, 16, 0, 0) });
-        optionsBody.Children.Add(privacy);
-        var options = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Focusable = false, Content = optionsBody, Visibility = Visibility.Collapsed };
+        foreach (var part in new UIElement[] { languages, qualitySection, translatorSection, readingSection, liftSection, advancedBox }) optionsBody.Children.Add(part);
+        locked.AddRange(new UIElement[] { choices, languages, qualitySection, translatorSection, comics, captionsRow, advancedBox });
+        var options = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Focusable = false, Content = Page(optionsBody, 720), Visibility = Visibility.Collapsed };
+
+        // Privacy: what leaves this PC, and what does not.
+        privacyBody.Children.Add(Heading("Privacy", default));
+        privacyBody.Children.Add(new TextBlock { Text = "Tsuzuki reads the page and translates it on this PC.", Foreground = Paper.Pencil, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 0) });
+        privacyBody.Children.Add(Section("Sent out", Row("Sent from this PC", Value("0 B")), Ruled(Row("Cloud translator", Value("Off"))),
+            Ruled(Row("Model installs", Value("Only when you ask, from huggingface.co")))));
+        privacyBody.Children.Add(Section("Kept here", Row("Reading and translating", Value("On this PC")), Ruled(Row("Settings", Value("On this PC")))));
+        var privacy = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Focusable = false, Content = Page(privacyBody, 720), Visibility = Visibility.Collapsed };
 
         // The sheet: a title bar, the rail, and one page at a time on a whiter second sheet.
         var brand = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(16, 0, 0, 0), HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false };
@@ -223,7 +274,7 @@ public sealed class LocalWindow : Window
             Width = 26, Height = 26, CornerRadius = new CornerRadius(4), Background = Paper.Shu, RenderTransformOrigin = new Point(0.5, 0.5), RenderTransform = new RotateTransform(-4),
             Child = new TextBlock { Text = "続", FontFamily = Paper.Serif, FontWeight = FontWeights.Bold, FontSize = 16, Foreground = Brushes.White, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center }
         });
-        brand.Children.Add(new TextBlock { Text = "Tsuzuki", FontFamily = Paper.Serif, FontWeight = FontWeights.Bold, FontSize = 17, Margin = new Thickness(10, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center });
+        brand.Children.Add(new TextBlock { Text = "Tsuzuki", FontFamily = Paper.Serif, FontWeight = FontWeights.Bold, FontSize = 17, Margin = new Thickness(12, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center });
         var device = new StackPanel { Orientation = Orientation.Horizontal };
         device.Children.Add(new Shapes.Ellipse { Width = 8, Height = 8, Fill = Paper.Ink, VerticalAlignment = VerticalAlignment.Center });
         // shortcut: true while this build has no way to send anything, wire it to a real counter when cloud translation lands.
@@ -235,20 +286,20 @@ public sealed class LocalWindow : Window
         captions.Children.Add(Caption("Close", "M3 3L11 11M11 3L3 11", Close));
         var bar = new Grid { Height = 44 };
         bar.Children.Add(brand);
-        bar.Children.Add(new Border { Background = Paper.Tint, CornerRadius = new CornerRadius(12), Padding = new Thickness(12, 5, 12, 5), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false, Child = device });
+        bar.Children.Add(new Border { Background = Paper.Tint, CornerRadius = new CornerRadius(12), Padding = new Thickness(12, 4, 12, 4), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false, Child = device });
         bar.Children.Add(captions);
-        var side = new DockPanel { Margin = new Thickness(10, 16, 10, 0) };
+        var side = new DockPanel { Margin = new Thickness(12, 16, 12, 0) };
         DockPanel.SetDock(railMemory, Dock.Bottom); side.Children.Add(railMemory); side.Children.Add(rail);
         var body = new Grid();
         body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(200) });
-        body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1) });
+        body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Paper.Hair) });
         body.ColumnDefinitions.Add(new ColumnDefinition());
         var divider = new Border { Background = Paper.Ink }; Grid.SetColumn(divider, 1);
         var pages = new Grid { Background = Paper.Layer }; Grid.SetColumn(pages, 2);
-        pages.Children.Add(read); pages.Children.Add(options);
+        pages.Children.Add(read); pages.Children.Add(options); pages.Children.Add(privacy);
         body.Children.Add(side); body.Children.Add(divider); body.Children.Add(pages);
         var layout = new DockPanel();
-        var underline = new Border { Height = 1, Background = Paper.Ink };
+        var underline = new Border { Height = Paper.Hair, Background = Paper.Ink };
         DockPanel.SetDock(bar, Dock.Top); DockPanel.SetDock(underline, Dock.Top);
         layout.Children.Add(bar); layout.Children.Add(underline); layout.Children.Add(body);
         Paper.Lay(this, layout, 44);
@@ -262,12 +313,9 @@ public sealed class LocalWindow : Window
         {
             if (rail.SelectedIndex < 0) return;
             read.Visibility = rail.SelectedIndex == 0 ? Visibility.Visible : Visibility.Collapsed;
-            options.Visibility = rail.SelectedIndex == 0 ? Visibility.Collapsed : Visibility.Visible;
-            // Privacy is the last section of Options, and a page of its own from the rail.
-            bool alone = rail.SelectedIndex == 2;
-            optionsTitle.Text = alone ? "Privacy" : "Options";
-            foreach (UIElement part in optionsBody.Children) part.Visibility = !alone || part == privacy || part == optionsTitle ? Visibility.Visible : Visibility.Collapsed;
-            options.ScrollToTop();
+            options.Visibility = rail.SelectedIndex == 1 ? Visibility.Visible : Visibility.Collapsed;
+            privacy.Visibility = rail.SelectedIndex == 2 ? Visibility.Visible : Visibility.Collapsed;
+            options.ScrollToTop(); privacy.ScrollToTop();
         };
         StateChanged += (_, _) =>
         {
@@ -319,7 +367,7 @@ public sealed class LocalWindow : Window
             watchTitle.Text = chosen switch
             {
                 0 => reuse.IsChecked == true && HasBox ? $"The same box as last time · {area.Width} × {area.Height}" : "The box you draw on the page",
-                1 => windows.SelectedItem is WindowTarget window ? $"{Short(window.Title)}, wherever it moves" : "No open window to read",
+                1 => windows.SelectedItem is WindowTarget window ? Short(window.Title) : "No open window to read",
                 _ => screens.SelectedItem is ScreenChoice screen ? $"Everything on Display {screen.Number}" : "No display to read"
             };
         }
@@ -360,7 +408,7 @@ public sealed class LocalWindow : Window
     private static FrameworkElement Tuned(Slider slider, string unit, string name, Action<int> apply)
     {
         var number = Value("");
-        number.Margin = new Thickness(10, 0, 0, 0); number.VerticalAlignment = VerticalAlignment.Center;
+        number.Margin = new Thickness(12, 0, 0, 0); number.VerticalAlignment = VerticalAlignment.Center; number.Width = 56;
         System.Windows.Automation.AutomationProperties.SetName(slider, name);
         void Show() { number.Text = (int)slider.Value + unit; apply((int)slider.Value); }
         slider.ValueChanged += (_, _) => Show();
@@ -368,7 +416,21 @@ public sealed class LocalWindow : Window
         return new StackPanel { Orientation = Orientation.Horizontal, Children = { slider, number } };
     }
 
-    private static TextBlock Value(string text) => new() { Text = text, FontFamily = Paper.Mono, FontSize = 12 };
+    private static TextBlock Value(string text) => new() { Text = text, FontFamily = Paper.Mono, FontSize = 12, TextWrapping = TextWrapping.Wrap, TextAlignment = TextAlignment.Right };
+    // Every page sits in one centered column; the narrower pages start at its left edge, so their titles line up.
+    private static FrameworkElement Page(FrameworkElement content, double width)
+    {
+        var column = new Grid { ColumnDefinitions = { new ColumnDefinition { MaxWidth = width } }, Children = { content } };
+        return new Grid { MaxWidth = 1120, Margin = new Thickness(40, 32, 40, 40), Children = { column } };
+    }
+    private static TextBlock Heading(string text, Thickness margin) => new() { Text = text, FontFamily = Paper.Serif, FontWeight = FontWeights.Bold, FontSize = 40, TextWrapping = TextWrapping.Wrap, Margin = margin };
+    // A line under the page title, shown only while a session runs.
+    private TextBlock LockNote(string text)
+    {
+        var note = new TextBlock { Text = text, FontSize = 12, Foreground = Paper.Pencil, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 16), Visibility = Visibility.Collapsed };
+        lockNotes.Add(note);
+        return note;
+    }
     // A list with one choice always made: Ctrl+click on the chosen row would otherwise leave none.
     private static void KeepOne(ListBox list) =>
         list.SelectionChanged += (_, change) => { if (list.SelectedIndex < 0 && change.RemovedItems.Count > 0) list.SelectedItem = change.RemovedItems[0]; };
@@ -377,8 +439,8 @@ public sealed class LocalWindow : Window
     {
         var words = new StackPanel();
         words.Children.Add(new TextBlock { Text = title, FontWeight = FontWeights.Medium, TextWrapping = TextWrapping.Wrap });
-        if (detail is not null) words.Children.Add(new TextBlock { Text = detail, FontSize = 13, FontWeight = FontWeights.Normal, Opacity = 0.8, TextWrapping = TextWrapping.Wrap });
-        var box = new CheckBox { Style = Paper.Style("Switch"), Content = words, Margin = new Thickness(0, 12, 0, 12) };
+        if (detail is not null) words.Children.Add(new TextBlock { Text = detail, FontSize = 12, FontWeight = FontWeights.Normal, Opacity = 0.8, TextWrapping = TextWrapping.Wrap });
+        var box = new CheckBox { Style = Paper.Style("Switch"), Content = words, Margin = new Thickness(0, 8, 0, 8), MinHeight = 40 };
         Named(box, title);
         return box;
     }
@@ -388,7 +450,7 @@ public sealed class LocalWindow : Window
     {
         Named(control, label);
         control.VerticalAlignment = VerticalAlignment.Center;
-        var row = new DockPanel { Margin = new Thickness(0, 12, 0, 12) };
+        var row = new DockPanel { Margin = new Thickness(0, 8, 0, 8), MinHeight = 40 };
         DockPanel.SetDock(control, Dock.Right);
         row.Children.Add(control);
         row.Children.Add(new TextBlock { Text = label, FontWeight = FontWeights.Medium, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 16, 0) });
@@ -399,23 +461,23 @@ public sealed class LocalWindow : Window
     {
         Named(control, label);
         var row = new DockPanel();
-        var words = new TextBlock { Text = label, FontWeight = FontWeights.Medium, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0) };
+        var words = new TextBlock { Text = label, FontWeight = FontWeights.Medium, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 16, 0) };
         DockPanel.SetDock(words, Dock.Left);
         row.Children.Add(words); row.Children.Add(control);
         return row;
     }
 
     // A pencil line above a row. It belongs to the row, so a hidden row takes its line with it.
-    private static Border Ruled(FrameworkElement row) => new() { BorderBrush = Paper.Rule, BorderThickness = new Thickness(0, 1, 0, 0), Child = row };
+    private static Border Ruled(FrameworkElement row) => new() { BorderBrush = Paper.Rule, BorderThickness = new Thickness(0, Paper.Hair, 0, 0), Child = row };
 
     private static StackPanel Section(string title, params FrameworkElement[] rows)
     {
         var body = new StackPanel();
         foreach (var row in rows) body.Children.Add(row);
         var label = Label(title); label.Margin = new Thickness(0, 0, 0, 8);
-        var section = new StackPanel { Margin = new Thickness(0, 16, 0, 0) };
+        var section = new StackPanel { Margin = new Thickness(0, 24, 0, 0) };
         section.Children.Add(label);
-        section.Children.Add(new Border { BorderBrush = Paper.Ink, BorderThickness = new Thickness(0, 1, 0, 1), Child = body });
+        section.Children.Add(new Border { BorderBrush = Paper.Ink, BorderThickness = new Thickness(0, Paper.Hair, 0, Paper.Hair), Child = body });
         return section;
     }
 
@@ -480,9 +542,9 @@ public sealed class LocalWindow : Window
 
     private static StackPanel ModelWords(string name, long bytes, TranslatorEstimate estimate)
     {
-        var words = new StackPanel { Margin = new Thickness(0, 8, 0, 8) };
-        words.Children.Add(new TextBlock { Text = $"{name} · {Gigabytes(bytes)}{(estimate.Recommended ? "" : estimate.Fit == TranslatorFit.Slower ? " · slower here" : " · not recommended")}", FontWeight = FontWeights.Medium, TextWrapping = TextWrapping.Wrap });
-        words.Children.Add(new TextBlock { Text = estimate.Words, Foreground = Paper.Pencil, FontSize = 12, TextWrapping = TextWrapping.Wrap });
+        var words = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+        words.Children.Add(new TextBlock { Text = $"{name} · {Gigabytes(bytes)}{(estimate.Recommended ? "" : estimate.Fit == TranslatorFit.Slower ? " · slower here" : " · not recommended")}", FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap });
+        words.Children.Add(new TextBlock { Text = estimate.Words, Opacity = 0.8, FontSize = 12, TextWrapping = TextWrapping.Wrap });
         return words;
     }
 
@@ -490,6 +552,7 @@ public sealed class LocalWindow : Window
     {
         long? memory = await graphics;
         var installed = await Task.Run(() => TranslatorModels.Installed(root));
+        noModels.Visibility = installed.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         translators.Items.Clear();
         foreach (var item in installed)
         {
@@ -530,7 +593,7 @@ public sealed class LocalWindow : Window
     {
         var button = new Button { Style = Paper.Style("Quiet"), Content = "Install", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 0, 0) };
         Named(button, "Install " + name);
-        var row = new DockPanel();
+        var row = new DockPanel { Margin = new Thickness(0, 8, 0, 8) };
         DockPanel.SetDock(button, Dock.Right);
         row.Children.Add(button); row.Children.Add(ModelWords(name, bytes, TranslatorModels.Estimate(bytes, layers, memory)));
         modelOffers.Children.Add(Ruled(row));
@@ -560,7 +623,11 @@ public sealed class LocalWindow : Window
     // Settings are fixed while a session runs; a new choice takes effect at the next start.
     private void Running(bool on)
     {
-        foreach (var panel in new[] { choices, optionsBody }) { panel.IsEnabled = !on; panel.Opacity = on ? 0.55 : 1; }
+        foreach (var part in locked) { part.IsEnabled = !on; part.Opacity = on ? 0.6 : 1; }
+        foreach (var note in lockNotes) note.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+        foreach (var part in whileReading) part.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+        watchLabel.Text = on ? "TSUZUKI IS READING" : "TSUZUKI WILL WATCH";
+        status.FontSize = on ? 12 : 14;
         // The button under the keyboard is about to be replaced; the focus follows to the one that takes its place.
         bool held = start.IsKeyboardFocused || stop.IsKeyboardFocused;
         start.IsEnabled = !on; stop.IsEnabled = on;

@@ -24,6 +24,14 @@ internal static class ModelWarmupChecks
     {
         string root = FakeInstall();
         ScreenCapture.Marker = 6;   // a page with no text, so a session started here idles until it is stopped
+        // For screenshots: more installed models, one with a very long name, to see how the list wraps.
+        if (Environment.GetEnvironmentVariable("TSUZUKI_SHOW_LONG_TEXT") is { Length: > 0 })
+            foreach (var (name, gigabytes) in new[] { ("Hy-MT2-1.8B-Instruct-Q4_K_M", 0.9), ("Community-Merge-Hy-MT2-7B-Instruct-Japanese-Thai-Fine-Tuned-v3-Q5_K_M-imatrix", 1.6) })
+            {
+                Directory.CreateDirectory(Path.Combine(root, "models", name));
+                using var file = File.Create(Path.Combine(root, "models", name, name + ".gguf"));
+                file.SetLength((long)(gigabytes * 1073741824));
+            }
         var closed = new TaskCompletionSource();
         var window = new LocalWindow(root, restoreSettings: false);
         window.Closed += (_, _) => closed.SetResult();
