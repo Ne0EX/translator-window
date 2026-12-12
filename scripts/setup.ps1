@@ -1,12 +1,12 @@
 ﻿param([string]$Python = 'py', [switch]$Cuda)
 $ErrorActionPreference = 'Stop'
 $taskRoot = Split-Path -Parent $PSScriptRoot
-$dotnet = Join-Path $taskRoot '.tools/dotnet/dotnet.exe'
-if (!(Test-Path -LiteralPath $dotnet)) {
+# Test for the pinned SDK itself: an older .tools/dotnet (8.x) cannot build the net10.0 target.
+if (!(Test-Path -LiteralPath (Join-Path $taskRoot '.tools/dotnet/sdk/10.0.405'))) {
     New-Item -ItemType Directory -Force (Join-Path $taskRoot '.tools') | Out-Null
     $installer = Join-Path $taskRoot '.tools/dotnet-install.ps1'
     Invoke-WebRequest https://dot.net/v1/dotnet-install.ps1 -OutFile $installer -UseBasicParsing
-    & $installer -Version '8.0.425' -InstallDir (Join-Path $taskRoot '.tools/dotnet') -NoPath
+    & $installer -Version '10.0.405' -InstallDir (Join-Path $taskRoot '.tools/dotnet') -NoPath
     if ($LASTEXITCODE -ne 0) { throw 'Workspace .NET SDK installation failed.' }
 }
 & (Join-Path $taskRoot 'local-model/setup.ps1') -Python $Python -Cuda:$Cuda

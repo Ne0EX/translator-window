@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 root = Path(__file__).resolve().parent.parent
-replay = root / 'tests/replay/bin/Release/net8.0-windows10.0.19041.0/ReplayCheck.dll'
+replay = root / 'tests/replay/bin/Release/net10.0-windows10.0.19041.0/ReplayCheck.dll'
 dotnet = root / '.tools/dotnet/dotnet.exe'
 
 
