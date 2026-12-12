@@ -6,7 +6,7 @@
     <Company>Tsuzuki</Company>
     <AssemblyTitle>Tsuzuki</AssemblyTitle>
     <Description>Local OCR and live screen translation for Windows.</Description>
-    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>
     <ApplicationManifest>app.manifest</ApplicationManifest>

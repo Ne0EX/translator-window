@@ -681,7 +681,7 @@ public static class SourceCover
         var reconstruction = new byte[count * 4];
         uint pixel = (uint)(reconstructionFill.B | reconstructionFill.G << 8 | reconstructionFill.R << 16) | 0xff000000u;
         if (!BitConverter.IsLittleEndian) pixel = System.Buffers.Binary.BinaryPrimitives.ReverseEndianness(pixel);
-        System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(reconstruction).Fill(pixel);
+        System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(reconstruction.AsSpan()).Fill(pixel); // C# 14 would otherwise pick the ReadOnlySpan overload
         var plan = new SourceCoverPlan(SourceCoverClass.Plain, new Rectangle(0, 0, width, height),
             search, bounds, inside, reconstruction, covered) { ClippedLettering = clippedLettering };
         if (whitePaper && !relaxedPaper && UncoveredInk() && !plan.ContainsLettering(pixels, width, text, _ => { }, cancellationToken, contour: true))

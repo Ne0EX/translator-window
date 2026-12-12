@@ -33,7 +33,7 @@ Step overlay-vertical-index { Run tests/overlay/OverlayCheck.csproj overlay @("-
 Step layout-hold { Run tests/layout-hold/LayoutHoldCheck.csproj layout-hold @() }
 Step model-warmup { Run tests/layout-hold/LayoutHoldCheck.csproj layout-hold @("--model-warmup-only") -NoBuild }
 Step live-driver { & powershell -NoProfile -ExecutionPolicy Bypass -File tests/live-tail-check.ps1 }
-Step window-contract { & powershell -NoProfile -ExecutionPolicy Bypass -File tests/window-contract-check.ps1 -Harness $(if ($OutRoot) { Join-Path $OutRoot "layout-hold" } else { "tests/layout-hold/bin/Release" }) }
+Step window-contract { & powershell -NoProfile -ExecutionPolicy Bypass -File tests/window-contract-check.ps1 -Dotnet $Dotnet -Harness $(if ($OutRoot) { Join-Path $OutRoot "layout-hold" } else { "tests/layout-hold/bin/Release" }) }
 Step replay { Run tests/replay/ReplayCheck.csproj replay @() }
 Step replay-perf { Run tests/replay/ReplayCheck.csproj replay @("--performance-self-check") -NoBuild }
 Step replay-canonical { Run tests/replay/ReplayCheck.csproj replay @("--canonical-distribution-only") -NoBuild }

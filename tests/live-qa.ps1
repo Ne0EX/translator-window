@@ -153,7 +153,7 @@ try {
         Where-Object { -not $Window -and "$($_.Current.Name)".StartsWith("Local manga source viewer") -and $_.Current.ProcessId -ne $viewerProcess.Id } |
         ForEach-Object { [IntPtr]$_.Current.NativeWindowHandle })
     foreach ($handle in $hidden) { [LiveQaNative]::ShowWindow($handle, 6) | Out-Null }
-    $appProcess = Start-Process -FilePath (Join-Path $AppRoot "src\Translumo\bin\Release\net8.0-windows10.0.19041.0\win-x64\Translumo.exe") -PassThru
+    $appProcess = Start-Process -FilePath (Join-Path $AppRoot "src\Translumo\bin\Release\net10.0-windows10.0.19041.0\win-x64\Translumo.exe") -PassThru
     $sampler = Start-Job -ArgumentList $appProcess.Id, (Join-Path $Out "metrics.csv") {
         param($appId, $path)
         "utc,app_mb,translator_mb,ocr_mb,gpu_util,gpu_mem_mb" | Set-Content $path

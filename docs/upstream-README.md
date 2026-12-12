@@ -106,7 +106,7 @@ A: Other applications may be intercepting hotkeys.
 
 ## Build
 
-*Visual Studio 2022 and .NET 8 SDK are required.*
+*Visual Studio 2026 and .NET 10 SDK are required.*
 
 1. Clone the repository (the **master** branch always corresponds to the latest release):
 

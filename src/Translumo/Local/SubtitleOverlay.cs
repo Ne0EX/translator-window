@@ -1176,8 +1176,9 @@ public sealed class SubtitleOverlay : Window
                         var excluded = new bool[area];
                         var sourcePixels = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(preparation.Pixels!);
                         var patchPixels = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(patch.Value.Bgra);
-                        var originalPixels = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(original);
-                        var cleanPixels = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(clean);
+                        // AsSpan: C# 14 would otherwise pick the ReadOnlySpan overload of Cast for an array.
+                        var originalPixels = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(original.AsSpan());
+                        var cleanPixels = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(clean.AsSpan());
                         for (int y = 0; y < sampledHeight; y++)
                         {
                             for (int x = 0; x < sampledWidth; x++)

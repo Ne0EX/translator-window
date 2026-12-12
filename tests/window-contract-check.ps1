@@ -1,7 +1,7 @@
 # Drives the real settings window with the live driver's own set-up code. The window runs over stand-in workers:
 # no model, source viewer or screen capture is used. A control the driver cannot find fails here, not in a live read.
-# Usage: window-contract-check.ps1 -Harness <folder that holds a built LayoutHoldCheck.exe>
-param([Parameter(Mandatory)][string]$Harness)
+# Usage: window-contract-check.ps1 -Harness <folder that holds a built LayoutHoldCheck.exe> [-Dotnet <dotnet.exe whose runtimes launch it>]
+param([Parameter(Mandatory)][string]$Harness, [string]$Dotnet = (Join-Path (Split-Path $PSScriptRoot -Parent) '.tools\dotnet\dotnet.exe'))
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $A = [System.Windows.Automation.AutomationElement]
@@ -36,7 +36,7 @@ function Require-Names($parent, [string]$page) {
     Require ($unnamed.Count -eq 0) "Controls without an accessible name on the $page page: $($unnamed -join ', ')."
 }
 
-$env:DOTNET_ROOT = Join-Path (Split-Path $PSScriptRoot -Parent) '.tools\dotnet'
+$env:DOTNET_ROOT = Split-Path (Get-Command $Dotnet -ErrorAction Stop).Source -Parent
 $exe = Get-ChildItem $Harness -Recurse -Filter LayoutHoldCheck.exe | Sort-Object LastWriteTime | Select-Object -Last 1
 if (-not $exe) { throw "No built LayoutHoldCheck.exe under $Harness." }
 $process = Start-Process -FilePath $exe.FullName -ArgumentList '--show-window' -PassThru -NoNewWindow

@@ -266,6 +266,7 @@ internal static class Program
 
     private sealed class PatternWindow : Form
     {
+        [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)] // WFO1000 (WinForms analyzer, .NET 9+)
         public int Phase { get; set; }
 
         public PatternWindow(Rectangle bounds)
