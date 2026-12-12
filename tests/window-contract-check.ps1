@@ -1,7 +1,7 @@
 # Drives the real settings window with the live driver's own set-up code. The window runs over stand-in workers:
 # no model, source viewer or screen capture is used. A control the driver cannot find fails here, not in a live read.
 # Usage: window-contract-check.ps1 -Harness <folder that holds a built LayoutHoldCheck.exe> [-Dotnet <dotnet.exe whose runtimes launch it>]
-param([Parameter(Mandatory)][string]$Harness, [string]$Dotnet = (Join-Path (Split-Path $PSScriptRoot -Parent) '.tools\dotnet\dotnet.exe'))
+param([Parameter(Mandatory)][string]$Harness, [string]$Dotnet = ('.tools/dotnet10/dotnet.exe', '.tools/dotnet/dotnet.exe' | ForEach-Object { Join-Path (Split-Path $PSScriptRoot -Parent) $_ } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1))
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $A = [System.Windows.Automation.AutomationElement]
