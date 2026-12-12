@@ -3,8 +3,6 @@ using System.Drawing;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
-using System.Windows.Media;
-using Color = System.Windows.Media.Color;
 using Point = System.Windows.Point;
 
 namespace Translumo
@@ -58,8 +56,6 @@ namespace Translumo
             Canvas.SetTop(selectionBox, y);
             selectionBox.Width = width;
             selectionBox.Height = height;
-
-            selectionBox.Fill = new SolidColorBrush(Color.FromRgb(255, 255, 255));
 
             // Make the drag selection box visible.
             selectionBox.Visibility = Visibility.Visible;

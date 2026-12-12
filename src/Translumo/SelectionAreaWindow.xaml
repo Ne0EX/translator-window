@@ -10,6 +10,7 @@
     Activated="Window_Activated"
     AllowsTransparency="True"
     Background="#4D000000"
+    Cursor="Cross"
     KeyDown="SelectionAreaWindow_OnKeyDown"
     Loaded="SelectionAreaWindow_OnLoaded"
     ResizeMode="NoResize"
@@ -24,21 +25,31 @@
         MouseMove="Grid_MouseMove"
         MouseUp="Grid_MouseUp">
         <Canvas>
-            <Rectangle
+            <!--  A drawn frame, paper outside and ink inside, so it shows on light and dark pages. The page in it stays unveiled.  -->
+            <Border
                 x:Name="selectionBox"
-                Opacity="0.3"
-                Stroke="Black"
-                StrokeThickness="1"
-                Visibility="Collapsed" />
+                BorderBrush="#FAFAF7"
+                BorderThickness="2"
+                Visibility="Collapsed">
+                <Border BorderBrush="#111111" BorderThickness="1" />
+            </Border>
         </Canvas>
-        <TextBlock
+        <!--  A paper label: white text alone had about 2:1 contrast over a dimmed white page.  -->
+        <Border
             Margin="0,48,0,0"
+            Padding="16,8"
             HorizontalAlignment="Center"
             VerticalAlignment="Top"
-            FontSize="22"
-            FontWeight="SemiBold"
-            Foreground="White"
-            IsHitTestVisible="False"
-            Text="Drag a box around the page. Esc cancels." />
+            Background="#FAFAF7"
+            BorderBrush="#111111"
+            BorderThickness="1"
+            CornerRadius="6"
+            IsHitTestVisible="False">
+            <TextBlock
+                FontSize="16"
+                FontWeight="SemiBold"
+                Foreground="#111111"
+                Text="Drag a box around the page. Esc cancels." />
+        </Border>
     </Grid>
 </Window>
