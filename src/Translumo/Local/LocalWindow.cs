@@ -142,8 +142,9 @@ public sealed class LocalWindow : Window
         var readingLabel = Label("Reading"); readingLabel.VerticalAlignment = VerticalAlignment.Center; readingLabel.Margin = new Thickness(0, 0, 16, 0);
         DockPanel.SetDock(readingLabel, Dock.Left); DockPanel.SetDock(change, Dock.Right);
         reading.Children.Add(readingLabel); reading.Children.Add(change); reading.Children.Add(summary);
-        // Its line stays reserved, so pressing Start does not move the choices under it.
-        var readNote = LockNote("Settings stay fixed while Tsuzuki reads. Stop to change them.", Visibility.Hidden);
+        // The note appears inside the gap under the heading, so pressing Start does not move the choices under it.
+        var readNote = LockNote("Stop reading to change these settings.");
+        readNote.Margin = default;
         choices.Children.Add(mode); choices.Children.Add(pick);
         choices.Children.Add(new Border { BorderBrush = Paper.Ink, BorderThickness = new Thickness(0, Paper.Hair, 0, Paper.Hair), Margin = new Thickness(0, 16, 0, 0), Child = reading });
 
@@ -194,7 +195,7 @@ public sealed class LocalWindow : Window
         readBody.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(32) });
         readBody.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star), MinWidth = 280 });
         var left = new StackPanel();
-        left.Children.Add(Heading("What are you reading?", default)); left.Children.Add(readNote); left.Children.Add(choices);
+        left.Children.Add(Heading("What are you reading?", default)); left.Children.Add(new Border { MinHeight = 24, Child = readNote }); left.Children.Add(choices);
         readBody.Children.Add(left); Grid.SetColumn(aside, 2); readBody.Children.Add(aside);
         var read = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Focusable = false, Content = Page(readBody, 1120) };
 
@@ -427,9 +428,9 @@ public sealed class LocalWindow : Window
     }
     private static TextBlock Heading(string text, Thickness margin) => new() { Text = text, FontFamily = Paper.Serif, FontWeight = FontWeights.Bold, FontSize = 40, TextWrapping = TextWrapping.Wrap, Margin = margin };
     // A line under the page title, shown only while a session runs.
-    private TextBlock LockNote(string text, Visibility idle = Visibility.Collapsed)
+    private TextBlock LockNote(string text)
     {
-        var note = new TextBlock { Text = text, FontSize = 12, Foreground = Paper.Pencil, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 16), Visibility = idle, Tag = idle };
+        var note = new TextBlock { Text = text, FontSize = 12, Foreground = Paper.Pencil, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 16), Visibility = Visibility.Collapsed };
         lockNotes.Add(note);
         return note;
     }
@@ -629,7 +630,7 @@ public sealed class LocalWindow : Window
         // A fixed block dims as a whole: the controls in it have no dimmed look of their own, or they would dim twice.
         // shortcut: a control disabled on its own would look enabled, give the styles a disabled look when one is first disabled alone.
         foreach (var part in locked) { part.IsEnabled = !on; part.Opacity = on ? 0.6 : 1; }
-        foreach (FrameworkElement note in lockNotes) note.Visibility = on ? Visibility.Visible : (Visibility)note.Tag;
+        foreach (var note in lockNotes) note.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
         foreach (var part in whileReading) part.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
         watchLabel.Text = on ? "TSUZUKI IS READING" : "TSUZUKI WILL WATCH";
         status.FontSize = on ? 12 : 14;
