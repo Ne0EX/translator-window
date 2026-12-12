@@ -14,7 +14,7 @@ $previousNumber = if ($PreviousPass) { $PreviousPass } else { $Pass - 1 }
 $previous = if ($PreviousReplay) { $PreviousReplay } elseif ($Pass -eq 1) { Join-Path $qa 't19-u12-baseline/best' } else { Join-Path $evidence ('pass-{0:D2}/replay' -f $previousNumber) }
 $labels = Join-Path $qa 't19-u12-eval/labels/style-labels.json'
 $python = Join-Path $repo '.venv/Scripts/python.exe'
-$dotnet = Join-Path $repo '.tools/dotnet/dotnet.exe'
+$dotnet = '.tools/dotnet10/dotnet.exe', '.tools/dotnet/dotnet.exe' | ForEach-Object { Join-Path $repo $_ } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1 # .tools/dotnet10: see scripts/setup.ps1
 $helper = Join-Path $PSScriptRoot 'exemplar-loop.py'
 if (Test-Path $out) { throw "Output exists: $out" }
 if (-not (Test-Path (Join-Path $previous 'report.json'))) { throw "Previous replay missing: $previous" }

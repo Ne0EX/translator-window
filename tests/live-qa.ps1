@@ -38,7 +38,7 @@ New-Item -ItemType Directory -Force $Out, $evidence | Out-Null
 $Out = (Resolve-Path $Out).Path
 Get-ChildItem $evidence -File | Remove-Item
 if (Test-Path $settings) { Copy-Item $settings $backup -Force }
-$env:DOTNET_ROOT = Join-Path $root ".tools\dotnet"
+$env:DOTNET_ROOT = '.tools\dotnet10', '.tools\dotnet' | ForEach-Object { Join-Path $root $_ } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1 # .tools\dotnet10: see scripts/setup.ps1
 $A = [System.Windows.Automation.AutomationElement]
 $Tree = [System.Windows.Automation.TreeScope]
 # A system "Application Error" box steals focus and covers the page, so the read would be contaminated.

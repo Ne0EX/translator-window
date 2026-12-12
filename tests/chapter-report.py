@@ -12,7 +12,7 @@ import sys
 
 root = Path(__file__).resolve().parent.parent
 replay = root / 'tests/replay/bin/Release/net10.0-windows10.0.19041.0/ReplayCheck.dll'
-dotnet = root / '.tools/dotnet/dotnet.exe'
+dotnet = next((path for path in [root / '.tools/dotnet10/dotnet.exe'] if path.exists()), root / '.tools/dotnet/dotnet.exe')  # dotnet10: see scripts/setup.ps1
 
 
 def main():
