@@ -5808,6 +5808,7 @@ public sealed class SubtitleOverlay : Window
             }
             originalPlan = plan;
             bool closedContainer = plan is { Classification: SourceCoverClass.Plain } && !ReferenceEquals(plan, footprint);
+            Drawing.Rectangle? lobe = null;
             if (plan is not null)
             {
                 if (passageSources is { Length: > 1 })
@@ -5815,9 +5816,9 @@ public sealed class SubtitleOverlay : Window
                     var blockSources = Array.ConvertAll(passageSources, area => {
                         area.Offset(-capture.X, -capture.Y); return area;
                     });
-                    plan = plan.Within(SubtitleLayout.ContainerArea(localSource, plan, blockSources,
-                        workBudget.SampleBackgroundRow, cancellationToken),
+                    lobe = SubtitleLayout.ContainerArea(localSource, plan, blockSources,
                         workBudget.SampleBackgroundRow, cancellationToken);
+                    plan = plan.Within(lobe.Value, workBudget.SampleBackgroundRow, cancellationToken);
                     if (plan is null) return null;
                 }
                 var bubble = plan.FootprintBounds;
@@ -5862,7 +5863,7 @@ public sealed class SubtitleOverlay : Window
             }
             bool letteringComplete = plan is not null && (footprint is not null
                 && plan.ContainsFootprint(footprint, workBudget.SampleBackgroundRow, cancellationToken)
-                || plan.ContainsLettering(pixels, capture.Width, localSource, workBudget.SampleBackgroundRow, cancellationToken, closedContainer));
+                || plan.ContainsLettering(pixels, capture.Width, localSource, workBudget.SampleBackgroundRow, cancellationToken, closedContainer, lobe));
             // A qualified closed container protects its outline even when the worker requested a rectangular art patch.
             if (region.Cover.Parts.Count > 0 && (!letteringComplete || region.Cover.Parts.Any(part => part.Patch is not PatchState.NotNeeded)
                 && display is null

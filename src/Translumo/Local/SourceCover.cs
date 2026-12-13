@@ -71,12 +71,15 @@ public sealed class SourceCoverPlan
     }
 
     internal bool ContainsLettering(byte[] pixels, int width, Rectangle text, Action<int> sampleRow,
-        CancellationToken token, bool contour = false)
+        CancellationToken token, bool contour = false, Rectangle? lobe = null)
     {
         if (Classification != SourceCoverClass.Plain) return false;
         bool whitePaper = reconstruction[0] >= 232 && reconstruction[1] >= 232 && reconstruction[2] >= 232;
         int padding = contour ? Math.Clamp(Math.Min(text.Width, text.Height) / 8, 6, 16) : 2;
         var area = Rectangle.Intersect(Rectangle.Inflate(text, padding, padding), PermittedArea);
+        // The lobes of a passage tile their container: a glyph that crosses into the next lobe is erased by the two
+        // together, so like an outline it leaves this lobe's area instead of making it incomplete.
+        if (lobe is { } own) area.Intersect(own);
         if (!SourceCover.IsWithinBudget(area)) return false;
         if (contour && whitePaper && ContainsColoredArtwork()) return false;
         int length = checked(area.Width * area.Height), lettering = 0;

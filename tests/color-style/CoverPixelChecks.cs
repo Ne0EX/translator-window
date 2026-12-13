@@ -292,6 +292,14 @@ internal static partial class Program
             var clipped = plan.Excluding(new[] { (Area: overhang, Cover: (SourceCoverPlan?)null) }, _ => { }, default);
             Require(clipped is not null && !clipped.ContainsLettering(pixels, width, text, _ => { }, default, contour: true),
                 "Missing only an external overhang still makes a glyph connected to owned lettering incomplete.");
+            // The same overhang lying in the next lobe of one passage: that lobe's cover erases it.
+            var lobe = transpose ? Rectangle.FromLTRB(0, 0, width, overhang.Top) : Rectangle.FromLTRB(0, 0, overhang.Left, height);
+            var parted = plan.Within(lobe, _ => { }, default);
+            Require(parted is not null && !parted.ContainsLettering(pixels, width, text, _ => { }, default, contour: true)
+                && parted.ContainsLettering(pixels, width, text, _ => { }, default, contour: true, lobe: lobe),
+                "A glyph crossing into the next lobe of its passage leaves this lobe complete; with no lobe it stays incomplete.");
+            Require(!incomplete!.Within(lobe, _ => { }, default)!.ContainsLettering(pixels, width, text, _ => { }, default, contour: true, lobe: lobe),
+                "A lobe still misses a known glyph that lies wholly inside it.");
         }
     }
 
