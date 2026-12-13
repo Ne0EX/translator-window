@@ -3304,9 +3304,13 @@ public sealed class SubtitleOverlay : Window
                         interiorSize: fitted is not null
                             && sourceCovers[index] is { Plan.Classification: SourceCoverClass.Plain } ? fitted.FontSize : null) is { } box)
                     // Reflow may clear a thin rule, but a tiny block must not displace a readable local caption.
-                    if (candidates.Count == 0 || !SameTextArea(index, candidates[0].Caption.Bounds)
-                        || box.Caption.FontSize >= candidates[0].Caption.FontSize * .75
-                        || CrossesFrameLine(candidates[0].Caption.Bounds, source, Colors.White, grey: false))
+                    if ((candidates.Count == 0 || !SameTextArea(index, candidates[0].Caption.Bounds)
+                            || box.Caption.FontSize >= candidates[0].Caption.FontSize * .75
+                            || CrossesFrameLine(candidates[0].Caption.Bounds, source, Colors.White, grey: false))
+                        // A line may crowd the outline only to keep a word whole or the text larger: a clean fit with
+                        // whole words at the same size is not traded for it.
+                        && !(crowded.Contains(index) && fitted is not null && fitted.FontSize >= box.Caption.FontSize
+                            && BreakCost(value, fitted.Text) < .5 && !Ruled(index, fitted)))
                         candidates.Add(box);
             // A short label from a vertical column reads as up to three horizontal lines. When no such fit keeps 80% of
             // the page size clear of rules and the page edge, it is set as a syllable stack within the column's height,
@@ -3607,6 +3611,7 @@ public sealed class SubtitleOverlay : Window
                 best = new(new Border { Tag = index, Background = container ? CaptionBacking(regionStyles[index], background) : Brushes.Transparent,
                     Padding = new Thickness(inset, insetY, inset, insetY), Child = text }, position.Value, size, text.Text);
             }
+            var rectangle = best;
             if (contour is not null && PreferContour(best?.Bounds, best is not null && Preferred(best),
                 contour.Bounds, anchor, size, scaleY)) best = contour;
             if ((best is null || !Preferred(best))
@@ -3614,9 +3619,14 @@ public sealed class SubtitleOverlay : Window
                 && (!container || NearAnchor(wider.Caption.Bounds, anchor, size, scaleY)
                     || size <= anchorFloors.GetValueOrDefault(index, 12) && (best is null || !NearAnchor(best.Bounds, anchor, size, scaleY)))
                 && (best is null || Narrow(wider.Caption.Text) + BreakCost(value, wider.Caption.Text)
-                    < Narrow(best.Text) + BreakCost(value, best.Text))
+                    < Narrow(best.Text) + BreakCost(value, best.Text)))
+            {
                 // A line may crowd the outline only to keep a word whole: a fit with whole words is not traded for it.
-                && (best is null || !crowded.Contains(index) || BreakCost(value, best.Text) >= .5)) best = wider.Caption;
+                var whole = !crowded.Contains(index) ? null
+                    : new[] { best, rectangle }.FirstOrDefault(fit => fit is not null && BreakCost(value, fit.Text) < .5);
+                if (whole is not null) PlacementTrace?.Invoke($"region={index} wider rejected=crowded kept={whole.Text.Replace('\n', '|')}");
+                best = whole ?? wider.Caption;
+            }
             return container && best is not null && !NearAnchor(best.Bounds, anchor, size, scaleY)
                 && size > anchorFloors.GetValueOrDefault(index, 12) ? null : best;
         }
