@@ -21,6 +21,31 @@ internal static class LetteringEraser
 {
     internal const int MaxPixels = 600_000;
 
+    private static int GroundAt(ErasedLettering reference, int y, int channel) => reference.BackgroundRows is { } rows
+        ? rows[Math.Clamp(y - reference.Bounds.Top, 0, reference.Bounds.Height - 1) * 3 + channel]
+        : channel == 0 ? reference.Background.B : channel == 1 ? reference.Background.G : reference.Background.R;
+
+    /// <summary>Whether a reconstruction shows the reference paper under most of the lettering. Only then is the ring's
+    /// paper the lettering's ground: around a plate smaller than the box the ring is the page, and the reconstruction
+    /// shows the plate.</summary>
+    internal static bool ShowsPaper(byte[] source, int width, Rectangle lettering, Rectangle patchBounds, byte[] patch,
+        ErasedLettering reference)
+    {
+        var area = Rectangle.Intersect(Rectangle.Intersect(lettering, reference.Bounds), patchBounds);
+        int paper = 0;
+        for (int y = area.Top; y < area.Bottom; y++)
+            for (int x = area.Left; x < area.Right; x++)
+            {
+                int target = ((y - patchBounds.Y) * patchBounds.Width + x - patchBounds.X) * 4, original = (y * width + x) * 4;
+                bool near = true;
+                // The same eight levels that qualify the ring as flat paper.
+                for (int c = 0; c < 3 && near; c++)
+                    near = Math.Abs((patch[target + 3] == 0 ? source[original + c] : patch[target + c]) - GroundAt(reference, y, c)) <= 8;
+                if (near) paper++;
+            }
+        return paper * 2 >= area.Width * area.Height;
+    }
+
     internal static byte[] RepairResidue(byte[] source, int width, Rectangle lettering,
         Rectangle patchBounds, byte[] patch, ErasedLettering reference, bool preserveUnchanged,
         IReadOnlyList<Rectangle> protectedAreas, CancellationToken token, bool includeOuterHalo = false,
@@ -34,9 +59,7 @@ internal static class LetteringEraser
         // Context must extend beyond the halo to distinguish crossing strokes from noise bridges.
         var support = Rectangle.Intersect(Rectangle.Inflate(reference.Bounds, 16, 16),
             new Rectangle(0, 0, width, source.Length / 4 / width));
-        int Ground(int y, int channel) => reference.BackgroundRows is { } rows
-            ? rows[Math.Clamp(y - reference.Bounds.Top, 0, reference.Bounds.Height - 1) * 3 + channel]
-            : channel == 0 ? reference.Background.B : channel == 1 ? reference.Background.G : reference.Background.R;
+        int Ground(int y, int channel) => GroundAt(reference, y, channel);
         int length = checked(support.Width * support.Height);
         var contrast = new int[length];
         var distance = new int[length];

@@ -133,6 +133,7 @@ internal static partial class Program
         Require(InpaintedArt.CachedBytes == 0, "Clearing a session resets retained patch bytes and prepared proofs.");
         CheckLatePatchStyle();
         CheckDeliveredBandPaint();
+        CheckPlateReconstructionKept();
         CheckAccentRoleGuard();
         CheckAdjacentPatchProtection();
         CheckCleaningPreparationTiming();

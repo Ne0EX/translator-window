@@ -109,8 +109,11 @@ internal static class InpaintedArt
         string contextHash = Key(contextPixels, context.Width);
         var localLettering = lettering; localLettering.Offset(-context.X, -context.Y);
         var localPatch = bounds; localPatch.Offset(-context.X, -context.Y);
+        // The repair presumes the ring's paper runs under the lettering. Where the reconstruction shows another ground
+        // there (a colour plate smaller than the box), repairing towards the ring's paper would bleach it.
         if (LetteringEraser.Erase(contextPixels, context.Width, context.Height, localLettering, default)
-            is { FlatBackground: true } paper)
+            is { FlatBackground: true } paper
+            && LetteringEraser.ShowsPaper(contextPixels, context.Width, localLettering, localPatch, pixels, paper))
             pixels = LetteringEraser.RepairResidue(contextPixels, context.Width, localLettering, localPatch,
                 pixels, paper, preserveUnchanged: true, Array.Empty<Rectangle>(), default);
         var relative = context; relative.Offset(-lettering.X, -lettering.Y);

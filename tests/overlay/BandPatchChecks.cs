@@ -13,6 +13,50 @@ using PixelFormat = System.Drawing.Imaging.PixelFormat;
 
 internal static partial class Program
 {
+    // The page around a colour plate is not the ground of the lettering on the plate.
+    private static void CheckPlateReconstructionKept()
+    {
+        const int width = 300, height = 200;
+        var plate = new Rectangle(60, 50, 180, 100);
+        var lettering = Rectangle.Inflate(plate, 20, 20);
+        (byte B, byte G, byte R) Accepted(Action<Graphics> source, Action<Graphics> reconstruction)
+        {
+            using var page = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+            using (var canvas = Graphics.FromImage(page)) { canvas.Clear(System.Drawing.Color.White); source(canvas); }
+            using var clean = new Bitmap(page);
+            using (var canvas = Graphics.FromImage(clean)) reconstruction(canvas);
+            var pixels = new byte[width * height * 4];
+            var data = page.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try { Marshal.Copy(data.Scan0, pixels, 0, pixels.Length); } finally { page.UnlockBits(data); }
+            using var stream = new MemoryStream(); clean.Save(stream, ImageFormat.Png);
+            using var payload = JsonDocument.Parse(JsonSerializer.Serialize(new { x = 0, y = 0, png = Convert.ToBase64String(stream.ToArray()) }));
+            var found = InpaintedArt.Accept(page, lettering, payload.RootElement) is PatchState.Delivered delivered
+                ? InpaintedArt.Find(delivered.ArtKey, pixels, width, height, lettering) : null;
+            Require(found is not null, "The plate test reconstruction is accepted and found again.");
+            var (bounds, bgra, _) = found!.Value;
+            int at = ((plate.Y + 10 - bounds.Y) * bounds.Width + plate.X + 10 - bounds.X) * 4;
+            return (bgra[at], bgra[at + 1], bgra[at + 2]);
+        }
+        try
+        {
+            using var ground = new SolidBrush(System.Drawing.Color.FromArgb(230, 135, 127));
+            using var paler = new SolidBrush(System.Drawing.Color.FromArgb(244, 196, 191));
+            var kept = Accepted(canvas => {
+                canvas.FillRectangle(ground, plate);
+                for (int x = 80; x <= 200; x += 40) canvas.FillRectangle(System.Drawing.Brushes.White, x, 80, 20, 40);
+            }, canvas => canvas.FillRectangle(paler, plate));
+            Require(kept == (191, 196, 244),
+                "A plate smaller than its lettering box keeps the delivered reconstruction: the white page around it is not its ground.");
+            using var residue = new SolidBrush(System.Drawing.Color.FromArgb(200, 200, 200));
+            var stroke = new Rectangle(plate.X + 8, plate.Y, 6, plate.Height);
+            var repaired = Accepted(canvas => canvas.FillRectangle(System.Drawing.Brushes.Black, stroke),
+                canvas => canvas.FillRectangle(residue, stroke));
+            Require(repaired == (255, 255, 255), "On its own paper a faded stroke in the reconstruction is still repaired to the paper.");
+            Console.WriteLine("PASS: a plate under lettering keeps its reconstruction; residue on paper is repaired.");
+        }
+        finally { InpaintedArt.Clear(); }
+    }
+
     private static void CheckDeliveredBandPaint()
     {
         const int width = 360, height = 160;
