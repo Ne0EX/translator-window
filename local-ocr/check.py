@@ -1831,8 +1831,8 @@ def check_stepped_lobes():
     import numpy as np
     import worker
 
-    def page(ovals, columns):
-        image = np.full((440, 440, 3), 255, np.uint8)
+    def page(ovals, columns, size=(440, 440)):
+        image = np.full((*size, 3), 255, np.uint8)
         for center, axes in ovals:
             cv2.ellipse(image, center, (axes[0] + 3, axes[1] + 3), 0, 0, 360, (0, 0, 0), -1)
         for center, axes in ovals:
@@ -1851,7 +1851,77 @@ def check_stepped_lobes():
     # One oval whose sentence has a short first line (縁談は | 断わられたことに…) stays one region.
     oval = page([((200, 200), (110, 150))], [(240, 90, 3), (205, 90, 8), (170, 90, 8), (135, 90, 7)])
     assert len(worker.visual_regions(oval, [dict(x=130, y=85, width=135, height=215)])) == 1
-    print("PASS: lobes whose columns step at a waist split by whole columns into one passage; a short first line stays.")
+    # Three lobes side by side, the left one lower (それー… | 完成したなら… | ネットに…): the rotated pass cuts only the deeper
+    # neck and returns two lobes, so each lobe is examined once more upright.
+    chain = page([((421, 178), (89, 111)), ((300, 165), (95, 120)), ((157, 220), (100, 140))],
+                 [(446, 103, 6), (411, 103, 6), (376, 103, 5), (305, 95, 6), (275, 121, 3), (152, 165, 4), (117, 191, 4)], (420, 640))
+    split = worker.visual_regions(chain, [dict(x=112, y=90, width=359, height=204)])
+    assert [(b['x'], b['y'], b['width'], b['height']) for b in split] == [(376, 103, 90, 150), (275, 95, 50, 150), (117, 165, 55, 124)], split
+    assert len({b['passageId'] for b in split}) == 1 and [b['passageOrder'] for b in split] == [0, 1, 2]
+    print("PASS: lobes whose columns step at a waist split by whole columns into one passage; a short first line stays; "
+          "a chain of three lobes side by side keeps one visual block per lobe.")
+
+
+def check_notch_lobes():
+    import cv2
+    import numpy as np
+    import worker
+
+    def page(ovals, columns, frame=None, marks=(), dots=()):
+        image = np.full((440, 440, 3), 255, np.uint8)
+        for center, axes in ovals:
+            cv2.ellipse(image, center, (axes[0] + 3, axes[1] + 3), 0, 0, 360, (0, 0, 0), -1)
+        for center, axes in ovals:
+            cv2.ellipse(image, center, axes, 0, 0, 360, (255, 255, 255), -1)
+        if frame is not None:  # a panel frame cuts the balloon; art lies beyond it
+            image[:, frame:frame + 4] = 0
+            image[:, frame + 4:] = 150
+        for left, top, glyphs in columns:
+            for index in range(glyphs):
+                image[top + index * 26:top + index * 26 + 20, left:left + 20] = 0
+        for left, top, count in dots:
+            for index in range(count):
+                image[top + index * 14:top + index * 14 + 6, left:left + 6] = 0
+        for left, top, right, bottom in marks:
+            image[top:bottom, left:right] = 0
+        return image
+
+    def blocks(image, **region):
+        return [(b['x'], b['y'], b['width'], b['height'], b.get('passageOrder')) for b in worker.visual_regions(image, [region])]
+    # Two lobes cut by the panel frame (まったく。| クソみたいな…) show one notch only: the corridor from that notch splits them.
+    cut = [((230, 140), (70, 105)), ((180, 300), (85, 110))]
+    box = dict(x=135, y=55, width=95, height=335, vertical=True)
+    split = blocks(page(cut, [(205, 60, 4), (175, 235, 6), (140, 235, 6)], frame=250), **box)
+    assert split == [(205, 60, 20, 98, 0), (140, 235, 55, 150, 1)], split
+    # A lobe holding only pause dots is punctuation of the same balloon.
+    assert len(blocks(page(cut, [(205, 60, 4)], frame=250, dots=[(180, 240, 4)]), x=175, y=55, width=55, height=235, vertical=True)) == 1
+    # Lettering that runs on under a full glyph away is one sentence in a dented balloon.
+    assert len(blocks(page(cut, [(205, 60, 5), (175, 196, 7), (140, 196, 7)], frame=250), **dict(box, height=328))) == 1
+    # A glyph-sized mark among the lobes that the paper does not hold: lettering on art, whose notches are no junction.
+    assert len(blocks(page(cut, [(205, 60, 4), (175, 235, 6), (140, 235, 6)], frame=250, marks=[(142, 70, 160, 90)]), **box)) == 1
+    # Diagonal lobes (皆さん…！| ご覧になって！): the straight line between the two notches clips the lower lobe's first glyphs.
+    diagonal = [((270, 150), (75, 115)), ((160, 280), (95, 125))]
+    split = blocks(page(diagonal, [(285, 70, 6), (190, 170, 7), (155, 170, 7)]), x=150, y=65, width=160, height=330, vertical=True)
+    assert split == [(285, 70, 20, 150, 0), (155, 170, 55, 176, 1)], split
+    # A mixed detector box: two closed lobes, lettering on open paper, and a small mark in a pocket of paper beside the
+    # upper lobe. The mark must not stretch that lobe's block over the lower lobe.
+    mixed = page(diagonal, [(285, 70, 6), (250, 70, 6), (190, 170, 7), (155, 170, 7), (120, 170, 7), (380, 150, 5)])
+    cv2.circle(mixed, (183, 76), 10, (0, 0, 0), 2)
+    mixed[74:79, 181:186] = 0
+    split = blocks(mixed, x=115, y=60, width=290, height=292, vertical=True)
+    assert split == [(380, 150, 20, 124, None), (250, 70, 55, 150, 0), (120, 170, 90, 176, 1)], split
+    # One balloon, two columns with a pause in the middle: a dent of the outline beside another glyph gap is not the
+    # neck, which lies beside the lettering gap.
+    dented = np.full((330, 320, 3), 255, np.uint8)
+    cv2.ellipse(dented, (160, 165), (75, 138), 0, 0, 360, (0, 0, 0), -1)
+    cv2.ellipse(dented, (160, 165), (72, 135), 0, 0, 360, (255, 255, 255), -1)
+    for left in (165, 135):
+        for top in (60, 86, 112, 138, 164, 200, 226, 252):
+            dented[top:top + 20, left:left + 20] = 0
+    dented[157:165, 188:240] = 0
+    assert len(blocks(dented, x=130, y=55, width=60, height=222, vertical=True)) == 1
+    print("PASS: a notch point splits frame-cut and diagonal lobes; pause dots, near lettering, lettering off the paper and "
+          "a dented single balloon stay whole; a stray mark cannot stretch a lobe over its neighbour.")
 
 
 def check_inpainting():
@@ -2863,6 +2933,7 @@ def main():
         check_grouped_lobes()
         check_separate_balloons()
         check_stepped_lobes()
+        check_notch_lobes()
         check_patch_outcomes()
         check_inpaint_only()
         check_cleaning(existing_checks=False)

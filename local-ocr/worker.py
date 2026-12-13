@@ -1968,7 +1968,16 @@ def paper_pieces(image, region, labels, x0, y0, regions=()):
                 return dx*dx+dy*dy
             home = min(whole, key=gap)
             right, bottom = max(home['x']+home['width'], scrap['x']+scrap['width']), max(home['y']+home['height'], scrap['y']+scrap['height'])
-            home['x'], home['y'] = min(home['x'], scrap['x']), min(home['y'], scrap['y'])
+            left, top = min(home['x'], scrap['x']), min(home['y'], scrap['y'])
+            # A scrap that would stretch its piece over another piece (two lobes of one balloon) is art at the edge of
+            # the detector box, not that lobe's punctuation: it stays unowned.
+            if any(other is not home and left < other['x']+other['width'] and right > other['x']
+                   and top < other['y']+other['height'] and bottom > other['y']
+                   and not (home['x'] < other['x']+other['width'] and home['x']+home['width'] > other['x']
+                            and home['y'] < other['y']+other['height'] and home['y']+home['height'] > other['y'])
+                   for other in whole):
+                continue
+            home['x'], home['y'] = left, top
             home['width'], home['height'] = right-home['x'], bottom-home['y']
         pieces = whole
         if len(pieces) < 2:
@@ -2076,6 +2085,91 @@ def ink_crosses_segment(ink, across, along, length, tolerance):
     return np.any(ink & (abs(across) <= tolerance) & (along >= -tolerance) & (along <= length+tolerance))
 
 
+def notch_corridor(silhouette, ink, dark, offset, corners, reach):
+    """Two lobes found from a notch point of the balloon outline, for a junction no straight cut between two notches
+    passes: the widest clear corridor through the lettering that starts at a notch. Each lobe keeps its own margin, so
+    the lettering of two lobes stands more than a full glyph apart: 1.2 glyphs, where the widest gap between the
+    columns of one block measures 0.36 glyph at the median and under one glyph in 99 blocks of 100 (1,345 blocks of
+    303 saved pages). The cut along the corridor must part the paper under the two groups. `ink` is the lettering this
+    paper holds and `dark` every dark pixel of the detector box. Returns the two lettering boxes (ink coordinates,
+    reading order) and the cut, or None."""
+    import cv2
+    import numpy as np
+    # shortcut: one straight corridor on closed paper. A neck that bends round a stroke (two notches whose straight cut
+    # grazes lettering) and a balloon whose broken outline lets its paper run into the page stay whole; search a path
+    # between the notch points when those matter.
+    # A speech tail leaves two corners close together at its base; the notches where lobes join stand apart.
+    notches = [corner for corner in corners
+               if all(np.hypot(*(corner - other)) >= .15 * reach for other in corners if other is not corner)]
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(np.uint8(ink))
+    sizes = np.where(stats[:, 4] >= 4, stats[:, 2:4].max(axis=1), 0)
+    sizes[0] = 0
+    if not 1 <= len(notches) <= 6 or np.count_nonzero(sizes) < 4:
+        return None
+    # Ruby, dots and stroke fragments are smaller than the body glyphs; the 90th percentile is a body glyph.
+    glyph = float(np.percentile(sizes[sizes > 0], 90))
+    if glyph < 8:
+        return None
+    rows, columns = np.nonzero(ink)
+    px, py = columns + offset[0], rows + offset[1]
+    owner = labels[rows, columns]
+    angles = np.deg2rad(np.arange(0, 180, 3))
+    corridors = []
+    for notch in notches:
+        distance = np.outer(np.sin(angles), px - notch[0]) - np.outer(np.cos(angles), py - notch[1])
+        positive = distance >= 0
+        share = positive.mean(axis=1)
+        for index in np.flatnonzero((share >= .1) & (share <= .9)):
+            gap = distance[index][positive[index]].min() - distance[index][~positive[index]].max()
+            if gap >= max(12, 1.2 * glyph):
+                corridors.append((gap, index, notch, positive[index]))
+    for gap, index, notch, positive in sorted(corridors, key=lambda corridor: -corridor[0]):
+        # Every lobe holds a word: a lone mark, a column of dots or a ruby is punctuation or a gloss inside one balloon.
+        if any(len(marks) < 2 or sizes[marks].max() < .6 * glyph
+               for marks in (np.unique(owner[positive]), np.unique(owner[~positive]))):
+            continue
+        direction = np.array([np.cos(angles[index]), np.sin(angles[index])])
+        if np.mean((px - notch[0]) * direction[0] + (py - notch[1]) * direction[1]) < 0:
+            direction = -direction
+        # The cut runs from the notch across the paper, toward the lettering, to the far side of the outline.
+        points = np.rint(notch + np.outer(np.arange(1, int(np.hypot(*silhouette.shape))), direction)).astype(int)
+        inside = ((points[:, 0] >= 0) & (points[:, 0] < silhouette.shape[1])
+                  & (points[:, 1] >= 0) & (points[:, 1] < silhouette.shape[0]))
+        inside[inside] = silhouette[points[inside, 1], points[inside, 0]] != 0
+        entered = np.flatnonzero(inside)
+        if not len(entered) or entered[0] > 3 or inside[entered[0]:].all():
+            continue
+        length = int(entered[0] + np.argmin(inside[entered[0]:]))
+        mask = np.zeros_like(ink)
+        mask[rows, columns] = positive
+        sides = (ink & mask, ink & ~mask)
+        cut = (notch - 3 * direction, notch + (length + 3) * direction)
+        components = finite_neck_components(silhouette, *cut, sides, offset)
+        if components is None:
+            continue
+        (ax, ay, aw, ah), (bx, by, bw, bh) = boxes = [cv2.boundingRect(np.uint8(side)) for side in sides]
+        # A balloon holds all of its lettering. A glyph-sized mark among the lobes that this paper does not hold is
+        # lettering on art or on another surface (handwriting across a window), whose notches are no junction. A mark
+        # on the edge of the detector box is neighbouring art or outline that the box cuts.
+        left, top, right, bottom = min(ax, bx), min(ay, by), max(ax + aw, bx + bw), max(ay + ah, by + bh)
+        _, marks, mark_stats, _ = cv2.connectedComponentsWithStats(np.uint8(dark))
+        if any(area >= 4 and .5 * glyph <= max(mw, mh) <= 1.5 * glyph
+               and 0 < mx and 0 < my and mx + mw < dark.shape[1] and my + mh < dark.shape[0]
+               and mx < right and mx + mw > left and my < bottom and my + mh > top
+               and np.count_nonzero(ink[marks == mark]) < .9 * area
+               for mark, (mx, my, mw, mh, area) in enumerate(mark_stats[1:], 1)):
+            continue
+        # Reading order: the right lobe first when the lobes sit side by side, else the upper one.
+        if bx + bw <= ax or ax + aw <= bx:
+            positive_first = bx + bw <= ax
+        elif ay + ah <= by or by + bh <= ay:
+            positive_first = ay + ah <= by
+        else:
+            positive_first = ax + aw / 2 > bx + bw / 2
+        return boxes if positive_first else boxes[::-1], (*cut, positive_first, float(length), components)
+    return None
+
+
 def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _recover=True, _gray=None, _paragraphs=True):
     # Crop reductions revisit the same page pixels; one scalar plane preserves every contour decision.
     if not regions:
@@ -2114,12 +2208,19 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
                 if len(children) > 1:
                     cx, cy, cw, ch = children[0]['sourceEvidenceBounds']
                     evidence = list(map(int, [x0+cy, y1-cx-cw, ch, cw]))
-                    for order, child in enumerate(reversed(children)):
-                        result.append(dict(x=x0+child['y'], y=y1-child['x']-child['width'], **strip_origin(region),
-                                           width=child['height'], height=child['width'], vertical=True,
-                                           passageId=f'joined:{x}:{y}', passageOrder=order, passageCount=len(children),
-                                           membershipEvidence=child['membershipEvidence'], membershipConfidence=child['membershipConfidence'],
-                                           containerCompleteness=child['containerCompleteness'], sourceEvidenceBounds=evidence))
+                    proof = ('membershipEvidence', 'membershipConfidence', 'containerCompleteness')
+                    lobes = []
+                    for child in reversed(children):
+                        lobe = dict(x=x0+child['y'], y=y1-child['x']-child['width'], width=child['height'], height=child['width'],
+                                    **{key: child[key] for key in proof})
+                        # The rotated pass cuts one neck per clear lettering gap and a deeper neighbouring neck can take
+                        # that cut, so a chain of three lobes comes back as two. Each lobe is examined once more upright.
+                        nested = visual_regions(image, [lobe], _depth+1, _recover=False, _gray=_gray) if _depth < 4 else []
+                        lobes.extend(nested if len(nested) > 1 and all('passageId' in part for part in nested) else [lobe])
+                    for order, lobe in enumerate(lobes):
+                        result.append(dict(**strip_origin(region), vertical=True, passageId=f'joined:{x}:{y}', passageOrder=order,
+                                           passageCount=len(lobes), sourceEvidenceBounds=evidence,
+                                           **{key: lobe[key] for key in ('x', 'y', 'width', 'height', *proof)}))
                     continue
         parts = recognition_parts(image, region, all_separators=True)
         boxes = [bounds for _, bounds in parts]
@@ -2289,7 +2390,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
                                          else (np.array([0, cut]), np.array([1, cut])))
             # ponytail: at most 16 concavities; use a contour graph if complex outlines need splitting. A staircase piece
             # can keep one step but only one hull concavity.
-            if not paragraphs and not steps and not 2 <= len(corners) <= 16:
+            if not paragraphs and not steps and not 1 <= len(corners) <= 16:
                 result.append(region)
                 continue
             # Whole columns per side only when no clean cut stands: a waist whose straight cut clips the lower lobe's
@@ -2419,6 +2520,15 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
                                            membershipEvidence='Unknown' if open_support and clipped_view else 'ObservedContainerConnection', membershipConfidence='Unknown' if open_support and clipped_view else 'Confirmed',
                                            containerCompleteness=('Incomplete' if clipped_view else 'Unknown') if open_support else 'Complete', sourceEvidenceBounds=list(map(int, [x0+sx, y0+sy, sw, sh]))))
                     continue
+            # The notch points still mark the junction where no straight notch-to-notch cut stands: lobes that sit
+            # diagonally clip each other's lettering on that line, and a balloon cut by the panel frame or with a tail on
+            # its junction shows one notch only.
+            if (not candidates or shortest_clear != shortest_neck) and not paragraphs and not steps and source_closed and not rectilinear:
+                corridor = notch_corridor(silhouette, ink, _gray[y:y+height, x:x+width] < 220, (x-x0, y-y0), corners, min(sw, sh))
+                if corridor is not None:
+                    candidates = [[(x+bx, y+by, bw, bh) for bx, by, bw, bh in corridor[0]]]
+                    candidate_lines, candidate_pinch = [corridor[1]], [1.]
+                    shortest_clear = shortest_neck = corridor[1][3]
             # A wider tail cut cannot bypass lettering across the actual narrower neck; qualified paragraphs prove their own clear separator.
             if not candidates or shortest_clear != shortest_neck:
                 if not paragraphs:
@@ -2463,16 +2573,26 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
                                    containerCompleteness=('Incomplete' if clipped_view else 'Unknown') if open_support else 'Complete', sourceEvidenceBounds=list(map(int, [x0+sx, y0+sy, sw, sh]))))
             continue
         widths = silhouette.sum(axis=1)
+        gap_rows = np.all(_gray[y:y+height, x:x+width] >= 220, axis=1)
         cuts = set()
         pinches = []
         for box in boxes[:-1]:
             center = box[1]+box[3]-y0
             lo, hi = max(y-y0+width//2, center-width), min(y+height-y0-width//2, center+width+1)
             band = widths[lo:hi]
-            if not len(band) or band.min() <= 0 or band.min() >= .85*band.max():
+            # The neck lies beside this lettering gap. Elsewhere in the band a dent of the outline or the neck of another
+            # lobe can be as narrow or narrower, and would take the cut.
+            first = last = box[1]+box[3]-y
+            while first > 0 and gap_rows[first-1]:
+                first -= 1
+            while last < height-1 and gap_rows[last+1]:
+                last += 1
+            start = max(lo, first+y-y0-max(12, width//4))
+            beside = widths[start:min(hi, last+y-y0+max(12, width//4)+1)]
+            if not len(beside) or band.min() <= 0 or beside.min() >= .85*band.max():
                 continue
-            rows = np.flatnonzero(band == band.min())+lo
-            cut = int(np.median(rows))+y0
+            neck = beside.min()
+            cut = int(np.median(np.flatnonzero(beside == neck)))+start+y0
             # A neck is narrower than the paper on both sides, or the paper steps abruptly there (stacked narration
             # boxes of different widths); a balloon that only tapers toward one end is neither.
             above, below = widths[y-y0:cut-y0], widths[cut-y0+1:y+height-y0]
@@ -2481,7 +2601,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
             step = any(abs(near[j+3]-near[j]) >= .12*band.max() and len(near[max(0, j-8):j+1]) >= 6
                        and len(near[j+4:j+10]) >= 6 and np.ptp(near[max(0, j-8):j+1]) <= 4 and np.ptp(near[j+4:j+10]) <= 4
                        for j in range(len(near)-3))
-            if not step and (not len(above) or not len(below) or band.min() >= .93*min(above.max(), below.max())):
+            if not step and (not len(above) or not len(below) or neck >= .93*min(above.max(), below.max())):
                 continue
             # A lobe neck may have border ink at its sides, never lettering across its center. The narrowest row can
             # graze the last glyph of a lobe; any clear row within the narrow part of the neck marks the same cut.
@@ -2493,13 +2613,13 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
                 left, right = inside[0]+x0+4, inside[-1]+x0-3
                 return right > left and not np.any(_gray[row, left:right] < 220)
             if not clear(cut):
-                narrow = [int(r)+lo+y0 for r in np.flatnonzero(band <= band.min()*1.15)]
+                narrow = [int(r)+lo+y0 for r in np.flatnonzero(band <= neck*1.15)]
                 narrow = [r for r in narrow if abs(r-cut) <= max(12, width//4) and clear(r)]
                 if not narrow:
                     continue
                 cut = min(narrow, key=lambda r: abs(r-cut))
             cuts.add(cut)
-            pinches.append(band.min() / band.max())
+            pinches.append(neck / band.max())
         necks = []
         for cut in sorted(cuts):
             if necks and cut-necks[-1] < max(12, width/4):
