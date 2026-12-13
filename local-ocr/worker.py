@@ -2085,6 +2085,91 @@ def ink_crosses_segment(ink, across, along, length, tolerance):
     return np.any(ink & (abs(across) <= tolerance) & (along >= -tolerance) & (along <= length+tolerance))
 
 
+def lobe_pair(ink, dark, glyph, sides, cut, length, components):
+    """Two lobes of one balloon as (lettering boxes in reading order, cut): the right lobe first when they sit side by
+    side, else the upper one. None when the paper does not hold the lettering among them: a balloon holds all of its
+    lettering, so a glyph-sized mark among the lobes that this paper does not hold is lettering on art or on another
+    surface (handwriting across a window), whose notches are no junction. `ink` is the lettering the paper holds,
+    `dark` every dark pixel of the detector box and `glyph` the body glyph; a mark on the edge of the detector box is
+    neighbouring art or outline that the box cuts."""
+    import cv2
+    import numpy as np
+    (ax, ay, aw, ah), (bx, by, bw, bh) = boxes = [cv2.boundingRect(np.uint8(side)) for side in sides]
+    left, top, right, bottom = min(ax, bx), min(ay, by), max(ax + aw, bx + bw), max(ay + ah, by + bh)
+    _, marks, mark_stats, _ = cv2.connectedComponentsWithStats(np.uint8(dark))
+    if any(area >= 4 and .5 * glyph <= max(mw, mh) <= 1.5 * glyph
+           and 0 < mx and 0 < my and mx + mw < dark.shape[1] and my + mh < dark.shape[0]
+           and mx < right and mx + mw > left and my < bottom and my + mh > top
+           and np.count_nonzero(ink[marks == mark]) < .9 * area
+           for mark, (mx, my, mw, mh, area) in enumerate(mark_stats[1:], 1)):
+        return None
+    if bx + bw <= ax or ax + aw <= bx:
+        positive_first = bx + bw <= ax
+    elif ay + ah <= by or by + bh <= ay:
+        positive_first = ay + ah <= by
+    else:
+        positive_first = ax + aw / 2 > bx + bw / 2
+    return boxes if positive_first else boxes[::-1], (*cut, positive_first, float(length), components)
+
+
+def notch_neck(silhouette, ink, dark, offset, corners, longest):
+    """Two lobes joined at a neck between two notch points, for a neck whose straight cut touches lettering: in
+    handwriting a loose stroke of a glyph lies on the line, or the line runs on into the other lobe's lettering. Each
+    mark belongs to the paper it lies on. The cut runs on paper from notch to notch; the marks on it add up to less
+    than a glyph (this file's convention: .6 of the body glyph and up is a glyph, smaller a dot, a ruby or a loose
+    stroke), so a glyph or a run of ruby on the cut is lettering through the neck; every lobe holds a word; and the
+    neck pinches as a clean one does, each lobe's paper spanning 1.33 times the cut. `longest` is the narrowest neck
+    that lettering runs through: a wider cut cannot bypass it. Returns the two lettering boxes (ink coordinates,
+    reading order) and the cut, or None."""
+    import cv2
+    import numpy as np
+    count, marks, stats, _ = cv2.connectedComponentsWithStats(np.uint8(ink))
+    sizes = np.where(stats[:, 4] >= 4, stats[:, 2:4].max(axis=1), 0)
+    sizes[0] = 0
+    if np.count_nonzero(sizes) < 4:
+        return None
+    # Ruby, dots and stroke fragments are smaller than the body glyphs; the 90th percentile is a body glyph.
+    glyph = float(np.percentile(sizes[sizes > 0], 90))
+    rows, columns = np.nonzero(ink)
+    mark = marks[rows, columns]
+    paper_y, paper_x = np.nonzero(silhouette)
+    for length, a, b in sorted(((float(np.hypot(*(b - a))), a, b) for index, a in enumerate(corners) for b in corners[index + 1:]),
+                               key=lambda pair: pair[0]):
+        if not 0 < length <= longest:
+            continue
+        dx, dy = (b - a) / length
+        margin = max(2, length * .04)
+        # On paper from notch to notch: a line that leaves the paper joins the notches of two different necks.
+        points = np.rint(a + np.outer(np.arange(margin, length - margin), (dx, dy))).astype(int)
+        if not len(points) or not np.all(silhouette[points[:, 1], points[:, 0]]):
+            continue
+        across = (columns + offset[0] - a[0]) * dy - (rows + offset[1] - a[1]) * dx
+        along = (columns + offset[0] - a[0]) * dx + (rows + offset[1] - a[1]) * dy
+        if sizes[np.unique(mark[(abs(across) <= margin) & (along >= -margin) & (along <= length + margin)])].sum() >= .6 * glyph:
+            continue
+        cut = np.uint8(silhouette).copy()
+        cv2.line(cut, tuple(map(int, a)), tuple(map(int, b)), 0, 3)
+        _, paper = cv2.connectedComponents(cut, connectivity=8)
+        shares = np.zeros((count, paper.max() + 1), int)
+        np.add.at(shares, (mark, paper[rows + offset[1], columns + offset[0]]), 1)
+        shares[:, 0] = 0
+        owners = shares.argmax(axis=1)
+        lobes = [lobe for lobe in np.unique(owners[sizes > 0]) if lobe]
+        # Every lobe holds a word: a lone mark, a column of dots or a ruby is punctuation or a gloss inside one balloon.
+        if len(lobes) != 2 or any(np.count_nonzero((owners == lobe) & (sizes > 0)) < 2 or sizes[owners == lobe].max() < .6 * glyph
+                                  for lobe in lobes):
+            continue
+        piece = paper[paper_y, paper_x]
+        span = paper_x * dx + paper_y * dy
+        if any(np.ptp(span[piece == lobe]) * .75 < length for lobe in lobes):
+            continue
+        pair = lobe_pair(ink, dark, glyph, [ink & (owners[marks] == lobe) for lobe in lobes], (a, b), length,
+                         [paper == lobe for lobe in lobes])
+        if pair is not None:
+            return pair
+    return None
+
+
 def notch_corridor(silhouette, ink, dark, offset, corners, reach):
     """Two lobes found from a notch point of the balloon outline, for a junction no straight cut between two notches
     passes: the widest clear corridor through the lettering that starts at a notch. Each lobe keeps its own margin, so
@@ -2095,9 +2180,9 @@ def notch_corridor(silhouette, ink, dark, offset, corners, reach):
     reading order) and the cut, or None."""
     import cv2
     import numpy as np
-    # shortcut: one straight corridor on closed paper. A neck that bends round a stroke (two notches whose straight cut
-    # grazes lettering) and a balloon whose broken outline lets its paper run into the page stay whole; search a path
-    # between the notch points when those matter.
+    # shortcut: straight cuts on closed paper (this corridor, then `notch_neck`). A neck with no straight cut on paper
+    # between its notch points and a balloon whose broken outline lets its paper run into the page stay whole; search a
+    # path between the notch points when those matter.
     # A speech tail leaves two corners close together at its base; the notches where lobes join stand apart.
     notches = [corner for corner in corners
                if all(np.hypot(*(corner - other)) >= .15 * reach for other in corners if other is not corner)]
@@ -2147,26 +2232,9 @@ def notch_corridor(silhouette, ink, dark, offset, corners, reach):
         components = finite_neck_components(silhouette, *cut, sides, offset)
         if components is None:
             continue
-        (ax, ay, aw, ah), (bx, by, bw, bh) = boxes = [cv2.boundingRect(np.uint8(side)) for side in sides]
-        # A balloon holds all of its lettering. A glyph-sized mark among the lobes that this paper does not hold is
-        # lettering on art or on another surface (handwriting across a window), whose notches are no junction. A mark
-        # on the edge of the detector box is neighbouring art or outline that the box cuts.
-        left, top, right, bottom = min(ax, bx), min(ay, by), max(ax + aw, bx + bw), max(ay + ah, by + bh)
-        _, marks, mark_stats, _ = cv2.connectedComponentsWithStats(np.uint8(dark))
-        if any(area >= 4 and .5 * glyph <= max(mw, mh) <= 1.5 * glyph
-               and 0 < mx and 0 < my and mx + mw < dark.shape[1] and my + mh < dark.shape[0]
-               and mx < right and mx + mw > left and my < bottom and my + mh > top
-               and np.count_nonzero(ink[marks == mark]) < .9 * area
-               for mark, (mx, my, mw, mh, area) in enumerate(mark_stats[1:], 1)):
-            continue
-        # Reading order: the right lobe first when the lobes sit side by side, else the upper one.
-        if bx + bw <= ax or ax + aw <= bx:
-            positive_first = bx + bw <= ax
-        elif ay + ah <= by or by + bh <= ay:
-            positive_first = ay + ah <= by
-        else:
-            positive_first = ax + aw / 2 > bx + bw / 2
-        return boxes if positive_first else boxes[::-1], (*cut, positive_first, float(length), components)
+        pair = lobe_pair(ink, dark, glyph, sides, cut, length, components)
+        if pair is not None:
+            return pair
     return None
 
 
@@ -2522,13 +2590,16 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
                     continue
             # The notch points still mark the junction where no straight notch-to-notch cut stands: lobes that sit
             # diagonally clip each other's lettering on that line, and a balloon cut by the panel frame or with a tail on
-            # its junction shows one notch only.
+            # its junction shows one notch only. Failing a corridor, a neck between two notch points whose cut only
+            # touches a loose stroke still parts the paper under two words.
             if (not candidates or shortest_clear != shortest_neck) and not paragraphs and not steps and source_closed and not rectilinear:
-                corridor = notch_corridor(silhouette, ink, _gray[y:y+height, x:x+width] < 220, (x-x0, y-y0), corners, min(sw, sh))
-                if corridor is not None:
-                    candidates = [[(x+bx, y+by, bw, bh) for bx, by, bw, bh in corridor[0]]]
-                    candidate_lines, candidate_pinch = [corridor[1]], [1.]
-                    shortest_clear = shortest_neck = corridor[1][3]
+                dark = _gray[y:y+height, x:x+width] < 220
+                lobes = (notch_corridor(silhouette, ink, dark, (x-x0, y-y0), corners, min(sw, sh))
+                         or notch_neck(silhouette, ink, dark, (x-x0, y-y0), corners, min(shortest_neck, max(sw, sh)*.7)))
+                if lobes is not None:
+                    candidates = [[(x+bx, y+by, bw, bh) for bx, by, bw, bh in lobes[0]]]
+                    candidate_lines, candidate_pinch = [lobes[1]], [1.]
+                    shortest_clear = shortest_neck = lobes[1][3]
             # A wider tail cut cannot bypass lettering across the actual narrower neck; qualified paragraphs prove their own clear separator.
             if not candidates or shortest_clear != shortest_neck:
                 if not paragraphs:

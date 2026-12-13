@@ -1920,8 +1920,18 @@ def check_notch_lobes():
             dented[top:top + 20, left:left + 20] = 0
     dented[157:165, 188:240] = 0
     assert len(blocks(dented, x=130, y=55, width=60, height=222, vertical=True)) == 1
+    # Handwriting in two lobes whose lettering boxes overlap both ways, so no corridor passes: a loose stroke of the
+    # lower lobe's first glyph lies on the line between the two notch points. Each mark keeps the paper it lies on.
+    neck = dict(x=148, y=55, width=113, height=280, vertical=True)
+    columns, pause = [(236, 60, 6), (188, 205, 5), (153, 205, 5)], [(248, 216, 2)]
+    split = blocks(page(diagonal, columns, marks=[(233, 235, 243, 241)], dots=pause), **neck)
+    assert split == [(236, 60, 20, 176, 0), (153, 205, 90, 124, 1)], split
+    # A run of ruby along that line is lettering through the neck: one balloon.
+    ruby = [(222, 207, 230, 213), (228, 221, 236, 227), (233, 235, 243, 241)]
+    assert len(blocks(page(diagonal, columns, marks=ruby, dots=pause), **neck)) == 1
     print("PASS: a notch point splits frame-cut and diagonal lobes; pause dots, near lettering, lettering off the paper and "
-          "a dented single balloon stay whole; a stray mark cannot stretch a lobe over its neighbour.")
+          "a dented single balloon stay whole; a stray mark cannot stretch a lobe over its neighbour; a neck between two "
+          "notch points may touch a loose stroke but not a run of ruby.")
 
 
 def check_inpainting():
