@@ -2425,6 +2425,8 @@ public sealed class SubtitleOverlay : Window
         var candidateBackgrounds = new Dictionary<(int Index, Drawing.Rectangle Bounds), Brush?>();
         var lineCoverFits = new Dictionary<(int Index, Drawing.Rectangle Bounds, double Size, string Text, double Height), bool>();
         var paperAreas = new Dictionary<Drawing.Rectangle, (bool OnPaper, int Paper, Drawing.Rectangle Interior)>();
+        // Regions whose wider box has a line with less than a word space of paper beside it.
+        var crowded = new HashSet<int>();
         bool PaperArea(Drawing.Rectangle local, out int paper, out Drawing.Rectangle interior)
         {
             if (!paperAreas.TryGetValue(local, out var known))
@@ -2984,6 +2986,7 @@ public sealed class SubtitleOverlay : Window
             // The Thai centres where the source lettering centred, as the reader asked: a column read from its top left the
             // translation high in its balloon.
             (Drawing.Rectangle Box, int Size, OutlinedTextBlock Text, double Cost)? best = null;
+            bool bestCrowded = false;
             // An off-centre box may give way to a centred one up to two sizes smaller; the cost weighs size against centring.
             int? fitSize = null;
             for (int size = (int)target; size >= floor && (best is null || ReadablePlacement.OffCentre(best.Value.Box, seed) > .1 && size >= fitSize - 2); size--)
@@ -3066,7 +3069,8 @@ public sealed class SubtitleOverlay : Window
                                 continue;
                             }
                             // A measured paper margin can lack a closed balloon; early non-paper rejection leaves interior == local.
-                            if ((onPaper || rule is null && paper >= 200 && interior != local) && (!ReadablePlacement.PaperLines(geometryPixels, width, height, box, pad,
+                            bool papered = onPaper || rule is null && paper >= 200 && interior != local;
+                            if (papered && (!ReadablePlacement.PaperLines(geometryPixels, width, height, box, pad,
                                     rowWidths ??= text.Text.Split('\n').Select(row => {
                                         var widths = Widths(size, appearance.Font, appearance.Weight, thai);
                                         if (!widths.TryGetValue(row, out double rowWidth))
@@ -3075,9 +3079,7 @@ public sealed class SubtitleOverlay : Window
                                                 size, Brushes.Black, VisualTreeHelper.GetDpi(text).PixelsPerDip).WidthIncludingTrailingWhitespace;
                                         return (rowWidth + RichHorizontalPadding(text)) / scaleX;
                                     }).ToArray(),
-                                    Drawing.Rectangle.Inflate(local, 3, 3), paper,
-                                    // A line keeps a word space (a quarter em) of paper between itself and an outline.
-                                    side: Math.Max(pad, (int)Math.Ceiling(size / scaleX / 4)))))
+                                    Drawing.Rectangle.Inflate(local, 3, 3), paper)))
                             {
                                 PlacementTrace?.Invoke($"region={index} wider candidate size={size} bounds={box} rows={string.Join(',', rowWidths!)} rejected=artwork");
                                 continue;
@@ -3089,12 +3091,16 @@ public sealed class SubtitleOverlay : Window
                                 * (0.05 + ReadablePlacement.Detail(geometryPixels, width, height, box, seed))));
                             if (best is { } current && cost >= current.Cost) continue;
                             best = (box, size, text, cost);
+                            // A line keeps a word space (a quarter em) of paper between itself and an outline.
+                            bestCrowded = papered && !ReadablePlacement.PaperLines(geometryPixels, width, height, box, pad, rowWidths!,
+                                Drawing.Rectangle.Inflate(local, 3, 3), paper, side: Math.Max(pad, (int)Math.Ceiling(size / scaleX / 4)));
                             fitSize ??= size;
                         }
                 }
             }
             if (best is not { } won) return null;
-            PlacementTrace?.Invoke($"region={index} wider selected size={won.Size} bounds={won.Box} lines={won.Text.Text.Replace('\n', '|')} cost={won.Cost}");
+            PlacementTrace?.Invoke($"region={index} wider selected size={won.Size} bounds={won.Box} lines={won.Text.Text.Replace('\n', '|')} cost={won.Cost} crowded={bestCrowded}");
+            if (bestCrowded) crowded.Add(index); else crowded.Remove(index);
             var bounds = won.Box; bounds.Offset(captureBounds.Location);
             if (onPaper)
             {
@@ -3608,7 +3614,9 @@ public sealed class SubtitleOverlay : Window
                 && (!container || NearAnchor(wider.Caption.Bounds, anchor, size, scaleY)
                     || size <= anchorFloors.GetValueOrDefault(index, 12) && (best is null || !NearAnchor(best.Bounds, anchor, size, scaleY)))
                 && (best is null || Narrow(wider.Caption.Text) + BreakCost(value, wider.Caption.Text)
-                    < Narrow(best.Text) + BreakCost(value, best.Text))) best = wider.Caption;
+                    < Narrow(best.Text) + BreakCost(value, best.Text))
+                // A line may crowd the outline only to keep a word whole: a fit with whole words is not traded for it.
+                && (best is null || !crowded.Contains(index) || BreakCost(value, best.Text) >= .5)) best = wider.Caption;
             return container && best is not null && !NearAnchor(best.Bounds, anchor, size, scaleY)
                 && size > anchorFloors.GetValueOrDefault(index, 12) ? null : best;
         }
