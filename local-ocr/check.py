@@ -1648,6 +1648,48 @@ def check_angled_crop():
     print('PASS: tilted vertical corners, unsupported end stroke and source pixels survive rectification; upright lines remain unchanged.')
 
 
+def check_shared_bands():
+    """A block box that cuts the first line of the box below it ends where that box begins."""
+    import numpy as np
+    import worker
+
+    keys = ('x', 'y', 'width', 'height')
+    plate = np.full((260, 300, 3), (127, 135, 230), np.uint8)
+    plate[:, 20:28] = plate[:, 272:280] = (72, 84, 220)       # the plate's frame runs through both boxes
+    for top in (30, 80):                                      # the block's two rows
+        for left in range(60, 240, 40):
+            plate[top:top+30, left:left+30] = 255
+    for left in range(50, 250, 20):                           # the line below, with a blended first row
+        plate[149, left:left+14] = (170, 175, 240)
+        plate[150:180, left:left+14] = 0
+    block, line = dict(x=20, y=20, width=260, height=140), dict(x=40, y=149, width=220, height=40)
+
+    def boxes(image, regions):
+        return [tuple(region[key] for key in keys) for region in worker.part_shared_bands(image, regions)]
+
+    assert boxes(plate, [block, line]) == [(20, 20, 260, 129), (40, 149, 220, 40)], boxes(plate, [block, line])
+    assert boxes(plate, [line, block]) == [(40, 149, 220, 40), (20, 20, 260, 129)]
+    # The same pair lying on its side (columns shared instead of rows), and both mirrored (the line comes first).
+    turned = [dict(x=r['y'], y=r['x'], width=r['height'], height=r['width']) for r in (block, line)]
+    assert boxes(plate.transpose(1, 0, 2).copy(), turned) == [(20, 20, 129, 260), (149, 40, 40, 220)]
+    flipped = [dict(r, y=260-r['y']-r['height']) for r in (block, line)]
+    assert boxes(plate[::-1].copy(), flipped) == [(20, 111, 260, 129), (40, 71, 220, 40)], boxes(plate[::-1].copy(), flipped)
+    # Lettering of the block's own beside the shared rows: the block keeps its box.
+    own = plate.copy()
+    own[150:158, 262:270] = 255
+    assert boxes(own, [block, line]) == [(20, 20, 260, 140), (40, 149, 220, 40)]
+    # A line the block holds whole (its edge cuts nothing) has no single owner by this rule.
+    whole = dict(block, height=165)
+    assert boxes(plate, [whole, line]) == [(20, 20, 260, 165), (40, 149, 220, 40)]
+    # No clear band where the lower box begins (it starts inside the block's second row).
+    inside = dict(line, y=100, height=89)
+    assert boxes(plate, [block, inside]) == [(20, 20, 260, 140), (40, 100, 220, 89)]
+    # Lobes of one passage are parted by their own rule.
+    lobes = [dict(block, passageId='p'), dict(line, passageId='p')]
+    assert boxes(plate, lobes) == [(20, 20, 260, 140), (40, 149, 220, 40)]
+    print('PASS: a box that cuts another box\'s line ends where that box begins; unclear cases keep their boxes.')
+
+
 def check_visual_paragraphs():
     from types import SimpleNamespace
     import cv2
@@ -2941,6 +2983,9 @@ def main():
         check_angled_crop()
         check_outlined_heading()
         check_visual_paragraphs()
+        check_shared_bands()
+        from check_recognition_units import check_geometry as check_reading_parts
+        check_reading_parts()
         check_grouped_lobes()
         check_separate_balloons()
         check_stepped_lobes()

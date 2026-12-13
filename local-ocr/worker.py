@@ -1305,6 +1305,55 @@ def reconcile_lettering_owners(image, regions):
     return [region for index, region in enumerate(output) if index not in removed]
 
 
+def part_shared_bands(image, regions):
+    """Two boxes never share a line. A box whose edge cuts lettering that another box holds ends where that box
+    begins, when that box begins on a clear band of the first."""
+    keys = ('x', 'y', 'width', 'height')
+    output = [dict(region) for region in regions]
+
+    def flat(pixels):
+        # One colour within the eraser's 8-level paper tolerance, whatever the colour.
+        return pixels.shape[0] == 0 or int((pixels.max(axis=0).astype(int) - pixels.min(axis=0)).max()) <= 16
+
+    def end(a, b, axis, forward):
+        """Where `a` ends along `axis` because `b` holds the lettering beyond (forward: past a's far edge), or None."""
+        along, across = (1, 0) if axis == 0 else (0, 1)
+        a0, a1, b0, b1 = a[along], a[along]+a[along+2], b[along], b[along]+b[along+2]
+        c0, c1 = a[across], a[across]+a[across+2]
+        s0, s1 = max(c0, b[across]), min(c1, b[across]+b[across+2])
+        if s1 <= s0 or min(a1, b1) <= max(a0, b0) or not (b0 > a0 and b1 > a1 if forward else b0 < a0 and b1 < a1):
+            return None
+        plane = image if axis == 0 else image.transpose(1, 0, 2)
+        start, edge, step = (b0, a1-1, 1) if forward else (b1-1, a0, -1)
+        # A detector box may begin on the blended edge line of its glyphs: the clear line is there or two lines before.
+        clear = next((t for t in (start, start-step, start-2*step) if a0 <= t < a1 and flat(plane[t, s0:s1])), None)
+        if (clear is None or not 0 <= edge+step < plane.shape[0]
+                or flat(plane[edge, s0:s1]) or flat(plane[edge+step, s0:s1])):
+            return None
+        # Beside the shared lines `a` may hold a frame that runs straight through, never lettering of its own.
+        beside = np.r_[c0:s0, s1:c1]
+        if beside.size and int(np.abs(plane[min(start, edge):max(start, edge)+1][:, beside].astype(int)
+                                      - plane[clear, beside].astype(int)).max()) > 16:
+            return None
+        return b0 if forward else b1
+
+    for a in output:
+        for b in output:
+            if a is b or a.get('passageId') is not None and a.get('passageId') == b.get('passageId'):
+                continue
+            for axis, low, size in ((0, 'y', 'height'), (1, 'x', 'width')):
+                for forward in (True, False):
+                    where = end([a[key] for key in keys], [b[key] for key in keys], axis, forward)
+                    if where is None:
+                        continue
+                    if not forward:
+                        a[size] += a[low]-where
+                        a[low] = where
+                    else:
+                        a[size] = where-a[low]
+    return output
+
+
 def annotate_source_evidence(image, regions):
     height, width = image.shape[:2]
     output = []
@@ -3452,6 +3501,7 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
             regions = split_chart_regions(image, regions)
             regions = visual_regions(image, regions)
             regions = reconcile_lettering_owners(image, regions)
+            regions = part_shared_bands(image, regions)
         strip_scope = getattr(detector, 'strip_scope', reading_scope)
         validated_known, _ = reconcile_known_regions([], known, image.shape[1], image.shape[0]) if known else ((), 0)
         regions = keep_strip_regions(regions, strip_scope, validated_known,
