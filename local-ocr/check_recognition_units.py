@@ -71,7 +71,29 @@ def check_geometry():
         check_cover(paragraph, region, parts, margin=8)
         for _, (left, top, width, height) in parts:
             assert left == 0 or np.all(paragraph[:, left] == 255), 'Keep ruby with its column.'
-    print('PASS: ordered columns retain ruby and every source pixel; uncertain seams abstain; source geometry unchanged.')
+    # Two paragraphs stacked in one box, the lower one a column to the left: read the upper, then the lower. No strip
+    # runs through both, whether a paragraph is read whole (12 rows) or in column strips (24 rows).
+    for rows, expected in ((12, 1), (24, 3)):
+        tall, gap = rows*24, 30
+        stacked = np.full((tall*2+gap+4, 146, 3), 255, np.uint8)
+        for start, lefts in ((2, (40, 76, 112)), (2+tall+gap, (4, 40, 76))):
+            for left in lefts:
+                for top in range(start, start+tall, 24):
+                    stacked[top:top+20, left:left+20] = 0
+                    stacked[top:top+6, left+22:left+27] = 0
+        region = dict(x=0, y=0, width=146, height=len(stacked), vertical=True)
+        parts = worker.reading_parts(stacked, region)
+        boxes = [box for _, box in parts]
+        assert len(boxes) == expected*2, (rows, boxes)
+        check_cover(stacked, region, parts, margin=8)
+        upper, lower = boxes[:expected], boxes[expected:]
+        seam = upper[0][1]+upper[0][3]
+        assert tall-4 < seam < tall+gap+2 and all(box[1] == 0 and box[1]+box[3] == seam for box in upper), (rows, boxes)
+        assert all(box[1] == seam and box[1]+box[3] == len(stacked) for box in lower), (rows, boxes)
+        for group in (upper, lower):
+            assert [box[0] for box in group] == sorted((box[0] for box in group), reverse=True), (rows, boxes)
+    print('PASS: ordered columns retain ruby and every source pixel; uncertain seams abstain; source geometry unchanged; '
+          'stacked paragraphs are read one after the other.')
 
 
 def check_batching():

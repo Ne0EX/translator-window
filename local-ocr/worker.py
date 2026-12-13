@@ -1492,17 +1492,37 @@ def reading_parts(image, region):
     if cell < 8 or len(base) < 4 or height/cell < 8:
         return parts
     boxes = [(x, y, width, height)]
-    occupied = np.zeros(width, bool)
-    for left, top, w, h, area in base:
-        occupied[left:left+w] = True
-    edges = np.flatnonzero(np.diff(np.r_[0, occupied, 0]))
-    bands = list(zip(edges[::2], edges[1::2]))
-    # Include narrow paragraphs whose character cells shrink below 12 pixels in the 224px encoder.
-    if len(bands) > 1 and (width/cell >= 8 or 224*cell/max(width+16, height+16) < 12):
-        cuts = [0] + [int((b+c)//2) for (a, b), (c, d) in zip(bands, bands[1:])] + [width]
-        if (all(b-a >= cell/2 for a, b in bands)
-                and not any(left < cut < left+w for left, top, w, h, area in stats for cut in cuts[1:-1])):
-            boxes = [(x+a, y, b-a, height) for a, b in reversed(list(zip(cuts, cuts[1:])))]
+
+    def columns(top, bottom):
+        """The column bands of the base glyphs between two rows of the box, and the strips that part them."""
+        occupied = np.zeros(width, bool)
+        for left, glyph_top, w, h, area in base:
+            if top <= glyph_top and glyph_top+h <= bottom:
+                occupied[left:left+w] = True
+        edges = np.flatnonzero(np.diff(np.r_[0, occupied, 0]))
+        bands = list(zip(edges[::2], edges[1::2]))
+        # Include narrow paragraphs whose character cells shrink below 12 pixels in the 224px encoder.
+        if len(bands) > 1 and (width/cell >= 8 or 224*cell/max(width+16, bottom-top+16) < 12):
+            cuts = [0] + [int((b+c)//2) for (a, b), (c, d) in zip(bands, bands[1:])] + [width]
+            if (all(b-a >= cell/2 for a, b in bands)
+                    and not any(left < cut < left+w for left, mark_top, w, h, area in stats
+                                if mark_top < bottom and mark_top+h > top for cut in cuts[1:-1])):
+                return bands, [(x+a, y+top, b-a, bottom-top) for a, b in reversed(list(zip(cuts, cuts[1:])))]
+        return bands, [(x, y+top, width, bottom-top)]
+
+    bands, strips = columns(0, height)
+    if len(strips) > 1:
+        # Paragraphs stacked in one box are read one after the other: a strip must not run through both. A paragraph
+        # gap is a clear band across the whole box, one character cell high, with two cells of rows on each side.
+        # shortcut: a vertical table whose cells align across such a band reads tier by tier; upgrade when one is measured.
+        clear = np.all(gray > threshold, axis=1)
+        edges = np.flatnonzero(np.diff(np.r_[0, clear, 0]))
+        tops = [0]
+        for a, b in zip(edges[::2], edges[1::2]):
+            if b-a >= cell and a-tops[-1] >= cell*2 and height-b >= cell*2:
+                tops.append(int((a+b)//2))
+        boxes = strips if len(tops) == 1 else [
+            box for a, b in zip(tops, tops[1:]+[height]) for box in columns(a, b)[1]]
     elif len(bands) == 1 and width < cell*2:
         occupied = np.zeros(height, bool)
         for left, top, w, h, area in base:
