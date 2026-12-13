@@ -11,8 +11,9 @@ using System.Windows.Media.Imaging;
 // in Shu #C8321E, turned -4 degrees, holding a white bold 続, then "Tsuzuki" in bold Georgia 17, ink #111111.
 //   dotnet run --project scripts/brand -c Release [-- <output folder>]     default: src/Translumo/Resources/Icons
 //   dotnet run --project scripts/brand -c Release -- --check                the drawn seal against the app's own elements
-// Needs Windows with Georgia and Yu Mincho. Both are Microsoft fonts: their glyphs become the logo's pixels and outline, which their
-// licence may not allow for a brand mark. To switch to an OFL face, change the family in Serif (for example Noto Serif JP) and rerun.
+// Needs Windows with Georgia and Yu Mincho. Microsoft's font FAQ allows logos and images made with the fonts Windows supplies,
+// commercial use included (learn.microsoft.com/typography/fonts/font-faq, read 2026-12-13); the font files themselves may not be
+// shipped or converted. A build off Windows needs a bundled open face: change the family in Serif (for example Noto Serif JP) and rerun.
 static class Brand
 {
     const double Side = 26, Radius = 4, Turn = -4, Box = 28; // Box: the rotated seal's bounds, rounded up
