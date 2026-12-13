@@ -2091,10 +2091,36 @@ def lobe_pair(ink, dark, glyph, sides, cut, length, components):
     lettering, so a glyph-sized mark among the lobes that this paper does not hold is lettering on art or on another
     surface (handwriting across a window), whose notches are no junction. `ink` is the lettering the paper holds,
     `dark` every dark pixel of the detector box and `glyph` the body glyph; a mark on the edge of the detector box is
-    neighbouring art or outline that the box cuts."""
+    neighbouring art or outline that the box cuts.
+    The two boxes never overlap: the reader parts a balloon between its lobes by their boxes (cover, placement and
+    recognition crop), as every other cut of this file guarantees. Where a loose stroke of one lobe reaches over the
+    other's box, the upright or level line that leaves the least lettering on the wrong side parts them: each box
+    holds its lobe's lettering on its own side of that line, and any whole mark of the other lobe found there."""
     import cv2
     import numpy as np
     (ax, ay, aw, ah), (bx, by, bw, bh) = boxes = [cv2.boundingRect(np.uint8(side)) for side in sides]
+    if ax < bx + bw and bx < ax + aw and ay < by + bh and by < ay + ah:
+        # shortcut: one upright or level line; lobes whose lettering interlocks so that every such line cuts a glyph get
+        # the line that cuts least. Give each lobe a pixel mask through to the reader when that matters.
+        def parting(axis):
+            low, high = (np.count_nonzero(side, axis=axis) for side in sides)
+            swapped = np.average(np.arange(len(low)), weights=low) > np.average(np.arange(len(high)), weights=high)
+            if swapped:
+                low, high = high, low
+            # Lettering on the wrong side of a line at each position: the low lobe's beyond it, the high lobe's before it.
+            wrong = np.r_[0, np.cumsum(high)] + np.r_[np.cumsum(low[::-1])[::-1], 0]
+            return int(wrong.min()), axis, int(wrong.argmin()), swapped
+        _, axis, at, swapped = min(parting(0), parting(1))
+        position = np.indices(ink.shape)[1 - axis]  # x for an upright line, y for a level one
+        pieces = []
+        for own, other, low_side in ((sides[0], sides[1], not swapped), (sides[1], sides[0], swapped)):
+            here = (position < at) == low_side
+            _, marks = cv2.connectedComponents(np.uint8(other))
+            whole = np.setdiff1d(marks[other & here], marks[other & ~here])
+            pieces.append(own & here | other & np.isin(marks, whole))
+        if not all(piece.any() for piece in pieces):
+            return None
+        (ax, ay, aw, ah), (bx, by, bw, bh) = boxes = [cv2.boundingRect(np.uint8(piece)) for piece in pieces]
     left, top, right, bottom = min(ax, bx), min(ay, by), max(ax + aw, bx + bw), max(ay + ah, by + bh)
     _, marks, mark_stats, _ = cv2.connectedComponentsWithStats(np.uint8(dark))
     if any(area >= 4 and .5 * glyph <= max(mw, mh) <= 1.5 * glyph
@@ -2105,10 +2131,8 @@ def lobe_pair(ink, dark, glyph, sides, cut, length, components):
         return None
     if bx + bw <= ax or ax + aw <= bx:
         positive_first = bx + bw <= ax
-    elif ay + ah <= by or by + bh <= ay:
-        positive_first = ay + ah <= by
     else:
-        positive_first = ax + aw / 2 > bx + bw / 2
+        positive_first = ay + ah <= by
     return boxes if positive_first else boxes[::-1], (*cut, positive_first, float(length), components)
 
 
