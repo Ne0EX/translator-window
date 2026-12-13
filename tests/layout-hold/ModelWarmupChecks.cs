@@ -64,14 +64,20 @@ internal static class ModelWarmupChecks
                 "Changing to Best releases Fast workers and warms the inpainting configuration.");
 
             typeof(LocalWindow).GetField("area", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(window, new Rectangle(0, 0, 640, 480));
+            // At the minimum width, where the heading wraps and the lock note has the least room.
+            double Cards() { window.UpdateLayout(); return Field<ListBox>("mode").TranslatePoint(default, window).Y; }
+            double idle = Cards();
             var started = (Task)typeof(LocalWindow).GetMethod("StartAsync", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(window, null)!;
             await Task.Delay(30);
             Require(Field<SpatialOcr?>("preparedOcr") is null && ReferenceEquals(SpatialOcr.Warmed[^1], best),
                 "Start transfers the warmed OCR worker to the session without constructing a cold replacement.");
+            Require(Field<System.Collections.Generic.List<UIElement>>("lockNotes")[0].IsVisible && Cards() == idle,
+                "While reading, the Read page shows its lock note and the choice cards stay where they were.");
             Field<Button>("stop").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             await started;
             Require(best.Shutdown is not null && Field<SpatialOcr?>("preparedOcr") is null,
                 "Stop releases the transferred worker without starting a new warmup.");
+            Require(Cards() == idle, "After Stop the choice cards are where they were before Start.");
 
             SpatialOcr.WarmupGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             Field<ListBox>("readingMode").SelectedIndex = 0;

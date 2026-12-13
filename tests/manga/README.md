@@ -8,7 +8,8 @@ while the normal translator independently captures its window or selected area.
 Build a GUI executable without changing the project's default console test mode:
 
 ```powershell
-.\.tools\dotnet\dotnet.exe build tests\manga\MangaCheck.csproj -c Release `
+$dotnet = if (Test-Path ".tools\dotnet10\dotnet.exe") { ".\.tools\dotnet10\dotnet.exe" } else { ".\.tools\dotnet\dotnet.exe" }
+& $dotnet build tests\manga\MangaCheck.csproj -c Release `
   -p:OutputType=WinExe -o artifacts\source-viewer
 ```
 
@@ -81,7 +82,7 @@ pages need their own frozen inventory and exposure record before tuning.
 Run the small model-free validation after building:
 
 ```powershell
-.\.tools\dotnet\dotnet.exe artifacts\source-viewer\MangaCheck.dll --source-viewer-self-check
+& $dotnet artifacts\source-viewer\MangaCheck.dll --source-viewer-self-check
 ```
 
 The check briefly opens a synthetic source window, verifies filename order,
