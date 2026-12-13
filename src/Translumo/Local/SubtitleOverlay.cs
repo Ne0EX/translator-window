@@ -3074,7 +3074,9 @@ public sealed class SubtitleOverlay : Window
                                                 size, Brushes.Black, VisualTreeHelper.GetDpi(text).PixelsPerDip).WidthIncludingTrailingWhitespace;
                                         return (rowWidth + RichHorizontalPadding(text)) / scaleX;
                                     }).ToArray(),
-                                    Drawing.Rectangle.Inflate(local, 3, 3), paper)))
+                                    Drawing.Rectangle.Inflate(local, 3, 3), paper,
+                                    // A line keeps a word space (a quarter em) of paper between itself and an outline.
+                                    side: Math.Max(pad, (int)Math.Ceiling(size / scaleX / 4)))))
                             {
                                 PlacementTrace?.Invoke($"region={index} wider candidate size={size} bounds={box} rows={string.Join(',', rowWidths!)} rejected=artwork");
                                 continue;

@@ -280,15 +280,17 @@ internal static class ReadablePlacement
 
     // Centred lines leave a block's corners empty: in an oval balloon each line, with the box's padding around it, must
     // keep to paper, not the whole rectangle. The first and last lines take the box's top and bottom padding.
+    // side: the paper each line keeps to its left and right, where a balloon or frame outline may stand.
     internal static bool PaperLines(byte[] pixels, int width, int height, Rectangle box, int pad,
-        IReadOnlyList<double> lineWidths, Rectangle lettering, int paper)
+        IReadOnlyList<double> lineWidths, Rectangle lettering, int paper, int? side = null)
     {
+        int beside = side ?? pad;
         double lineHeight = (box.Height - 2d * pad) / lineWidths.Count, middle = box.Left + box.Width / 2d;
         for (int line = 0; line < lineWidths.Count; line++)
         {
-            var area = Rectangle.FromLTRB((int)Math.Floor(middle - lineWidths[line] / 2 - pad),
+            var area = Rectangle.FromLTRB((int)Math.Floor(middle - lineWidths[line] / 2 - beside),
                 line == 0 ? box.Top : (int)Math.Floor(box.Top + pad + line * lineHeight),
-                (int)Math.Ceiling(middle + lineWidths[line] / 2 + pad),
+                (int)Math.Ceiling(middle + lineWidths[line] / 2 + beside),
                 line == lineWidths.Count - 1 ? box.Bottom : (int)Math.Ceiling(box.Top + pad + (line + 1) * lineHeight));
             if (!PaperEdge(pixels, width, height, area, lettering, paper)) return false;
         }
@@ -653,6 +655,8 @@ internal static class ReadablePlacement
         Require(!PaperEdge(balloon, width, height, new Rectangle(34, 30, 52, 60), letters, paper)
             && PaperLines(balloon, width, height, new Rectangle(34, 30, 52, 60), 2, new[] { 20d, 44, 20 }, letters, paper),
             "Centred short-long-short lines fit an oval whose outline cuts their block's corners.");
+        Require(!PaperLines(balloon, width, height, new Rectangle(34, 30, 52, 60), 2, new[] { 20d, 44, 20 }, letters, paper, side: 9),
+            "The same lines do not fit when each needs more paper beside it than the oval leaves.");
         Require(!OnPaper(page, width, height, Rectangle.FromLTRB(80, 40, 96, 80), out _, out _), "Lettering on open paper is not in a balloon.");
         Require(!OnPaper(gray, width, height, Rectangle.FromLTRB(52, 40, 68, 80), out _, out _), "Lettering on gray art is not in a balloon.");
         var lined = (byte[])balloon.Clone();
