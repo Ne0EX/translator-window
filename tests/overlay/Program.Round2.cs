@@ -263,6 +263,12 @@ internal static partial class Program
                 SubtitleStyle.Overwrite, 6, frame, allowMissingTranslations: true);
             Require(((Canvas)overlay.Content).Children.OfType<Border>().Count(border => border.Child is null) == 0,
                 "An incomplete assessed cover cannot replace clipped lettering with a paper mask over a pending neighbour.");
+            // Translations arrive one by one: a page with one still pending shows the caption it has, in either caption style.
+            overlay.Render(new Drawing.Rectangle(0, 0, width, height), regions, new[] { "Ready", "" },
+                SubtitleStyle.Overlay, 6, frame, allowMissingTranslations: true);
+            var beside = ((Canvas)overlay.Content).Children.OfType<Border>().Select(border => border.Child).OfType<TextBlock>().Select(text => text.Text).ToArray();
+            Require(beside.SequenceEqual(new[] { "Ready" }),
+                $"Beside the text, a page with one translation pending shows the one ready caption: {string.Join(" | ", beside)}.");
         }
         finally { overlay.Close(); }
         Require(SubtitleLayout.Excluding(new Drawing.Rectangle(130, 100, 20, 40), new Drawing.Rectangle(64, 64, 92, 112)).Length == 0,
