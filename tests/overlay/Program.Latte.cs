@@ -72,6 +72,9 @@ internal static partial class Program
         Require(Cost("ถ้าเป็นคนน่ารักก็ดี", "ถ้าเป็นคนน่ารัก") == 0 && Cost("เรื่องในอดีตก็เช่นกัน", "เรื่องในอดีต") == 0,
             "Ordinary word boundaries must stay free.");
         Require(SubtitleOverlay.ThaiWords("ที่มันคาสเทลลาเหรอ").All(word => word != "คาส"), "A loanword must not be cut inside a morpheme.");
+        // Both dictionaries know ทำมัง and glue it to the head of มังงะ (ทำมัง|งะ).
+        Require(SubtitleOverlay.ThaiWords("ช่วยบอกฉันด้วยนะว่าคุณทำมังงะเสร็จแล้วหรือยัง").Contains("มังงะ"),
+            "A listed word stands whole where LATTE sets its head off from the word before.");
         static int Boundary(string text, string left)
         {
             var tokens = SubtitleOverlay.ThaiWords(text);

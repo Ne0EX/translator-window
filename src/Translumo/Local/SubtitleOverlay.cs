@@ -5272,13 +5272,18 @@ public sealed class SubtitleOverlay : Window
             }
             // The repeat mark ๆ belongs to the word before it, even after a space (ตรง ๆ).
             breakPositions.RemoveWhere(at => at < value.Length && value[at] == 'ๆ');
+            var tiers = ThaiWordSegmenter.Tiers(value);
+            var heads = new List<int>();
             // ponytail: protect observed common-word splits (both dictionaries cut ต่อ|ไป, มัง|งะ); other gaps remain.
             foreach (string particle in new[] { "เหรอ", "ดังนั้น", "ต่อไป", "มังงะ", "โอตาคุ", "มัธยมปลาย", "ตามตรง", "ฝ่าบาท" })
             for (int at = value.IndexOf(particle, StringComparison.Ordinal); at >= 0;
                  at = value.IndexOf(particle, at + particle.Length, StringComparison.Ordinal))
             {
                 int end = at + particle.Length;
-                if (!breakPositions.Contains(at) || end < value.Length && !breakPositions.Contains(end)) continue;
+                // Where the dictionaries glue the word's head to the word before (ทำมัง|งะ), LATTE's word boundary sets it off.
+                bool head = !breakPositions.Contains(at) && tiers?[at] == ThaiWordSegmenter.LongBoundary;
+                if (!head && !breakPositions.Contains(at) || end < value.Length && !breakPositions.Contains(end)) continue;
+                if (head) { breakPositions.Add(at); heads.Add(at); }
                 for (int inside = at + 1; inside < end; inside++) breakPositions.Remove(inside);
             }
             const string numbers = @"(?:\p{Nd}+(?:[.,:/\-]\p{Nd}+)*|(?:ศูนย์|หนึ่ง|สอง|ยี่|สาม|สี่|ห้า|หก|เจ็ด|แปด|เก้า|สิบ|ร้อย|พัน|หมื่น|แสน|ล้าน|เอ็ด)+)";
@@ -5301,7 +5306,7 @@ public sealed class SubtitleOverlay : Window
             // A caption that is one morpheme alone (a title, name or sound like โค|ชิกิ, โอ|ซาก้า) may still stack by syllable,
             // as its vertical source does, instead of shrinking onto one line.
             bool stack = ThaiWordSegmenter.OneMorpheme(value);
-            if (!stack && ThaiWordSegmenter.Tiers(value) is { } tiers)
+            if (!stack && tiers is not null)
                 breakPositions.RemoveWhere(at => at > 0 && at < value.Length && tiers[at] == ThaiWordSegmenter.InsideMorpheme);
             // A consonant silenced by the thanthakhat closes the syllable before it; it never opens a line (ฮัม|ม์, คัน|ท์คู).
             breakPositions.RemoveWhere(at => at > 0 && Silenced(value, at));
@@ -5324,6 +5329,8 @@ public sealed class SubtitleOverlay : Window
                     && !starts.Any(start => Math.Abs(start - at) <= 1)
                     && (agreed!.Where(next => next > at).DefaultIfEmpty(value.Length).Min() - at > 1))
                     starts.Add(at);
+            foreach (int at in heads)
+                if (breakPositions.Contains(at) && !starts.Contains(at)) starts.Add(at);
             // One stacked morpheme breaks only between its syllables (โอ|ฮาย|โย, never โอฮา|ยโย), wherever ICU's words fall,
             // and never before a mark or vowel that cannot open a syllable (ยายา|าาา).
             if (stack)
