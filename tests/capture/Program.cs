@@ -34,6 +34,7 @@ internal static class Program
             Bounds = overlayBounds,
             FormBorderStyle = FormBorderStyle.None,
             ShowInTaskbar = false,
+            StartPosition = FormStartPosition.Manual,
             TopMost = true,
         };
         source.Show();
@@ -271,6 +272,8 @@ internal static class Program
 
         public PatternWindow(Rectangle bounds)
         {
+            // Without this Windows picks the position, and the crops below compare whatever else is on the desktop.
+            StartPosition = FormStartPosition.Manual;
             Bounds = bounds;
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
