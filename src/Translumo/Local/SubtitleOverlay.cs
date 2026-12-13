@@ -2936,8 +2936,9 @@ public sealed class SubtitleOverlay : Window
                 interior = flooded;
                 paper = (int)Math.Round(0.299 * balloonPaper.R + 0.587 * balloonPaper.G + 0.114 * balloonPaper.B);
             }
+            // A lobe's cover is its share of the joined balloon, however small its lettering: its Thai stays out of the next lobe.
             if (onPaper && sourceCovers[index] is { ClosedContainer: true, Plan.Classification: SourceCoverClass.Plain } qualified
-                && qualified.Bounds.Contains(source) && Balloon(qualified.Bounds, source))
+                && qualified.Bounds.Contains(source) && (Balloon(qualified.Bounds, source) || regions[index].PassageCount > 1))
             {
                 var qualifiedInterior = qualified.Bounds;
                 qualifiedInterior.Offset(-captureBounds.X, -captureBounds.Y);
