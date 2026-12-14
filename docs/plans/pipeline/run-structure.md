@@ -1,0 +1,682 @@
+# Pipeline run structure: design and plan
+
+Status: proposal, written 2026-12-14 and revised the same day after two independent reviews and one verification pass (section 2.1). Nothing in this document is implemented. A later session executes it phase by phase.
+
+Branch: `v25-pipeline`. It is `v24-split` at `b1fea0d` plus the .NET 10 move taken from `swarm/int` (section 9).
+
+Labels used below. **Measured** means read from an evidence file or from the code. **Inferred** means it follows from measured facts. **Guess** means not verified.
+
+## 1. The decision in short
+
+Restructuring the run can take up to a quarter to a third off the time a dense page needs to settle, and up to about a fifth off the time until every caption is shown. Those are optimistic bounds; the plan commits to at least 18% and 12% (section 5.3). It cannot bring the first caption much earlier, and it cannot go below the text reader's own time. Anything faster needs model work, which this plan does not do.
+
+| What the reader notices | Offline today, median of 12 dense views in two runs | Live read, two warm pages | If nothing waited (inferred) |
+|---|---|---|---|
+| First caption | 2.8 s | 3.5 s (the other page reused a caption at 3.2 s) | about the same |
+| All captions shown | 7.4 s | 9.8 s and 11.2 s | 5.4 to 6.3 s offline |
+| Page settled (cleaned art, final styling) | 9.7 s | 12.4 s and 13.8 s | 6.4 to 7.5 s offline |
+| First caption on the first page of a session | 8.4 s and 8.6 s | 10.3 s | phase 0 sets a target |
+| Page turn while the old page is still processing | not measured | not measured | old work stops at its next stop check |
+
+The offline column is the app's own page order replayed on this branch (measured, section 2). The live column is one recorded read on an older build with a screen recorder running (measured, section 2).
+
+The last column is arithmetic on the medians of measured parts (finding F14). The reader finishes at 4.7 s. The translation calls still open then would take 0.7 s if packed onto the four slots (0.2 to 1.7 s over the 24 samples), so 0.4 to 1.0 s is used. Laying out and drawing the last captions takes 0.3 to 0.6 s. After that the cleaning request takes 0.4 s, preparation with the cleaned patches 0.2 s and one final render 0.4 to 0.6 s.
+
+The bound is optimistic. It leaves out the final preparation, title grouping and lettering recovery of the final list, which can run beside the last translations. It also leaves out a further translation round for passages that must wait for title grouping, the unused-set computation, and any slowdown of a model call when all four slots are busy. The targets in section 5.3 sit below the bound for that reason.
+
+Today one page is processed in waves. A wave of translations must be delivered and drawn before the next batch of text is looked at. Each worker process takes one request at a time. Three measurements say what that costs.
+
+1. When the reader has finished, every passage is readable. The page still needs 3.6 s to reach the cleaning request. In that time it sends six passages in two requests, the four slots are 39% occupied until the last translation returns, and it redraws the captions six times, which takes 1.8 s.
+2. Overlapping the reader with the translator, as the app does now, finishes translating no sooner than running the two one after the other. The app's order ends at 6.5 s, the two stages alone at 5.7 to 6.2 s. Overlap only brings the first caption forward.
+3. After the last caption appears, the page needs another 2.2 s to settle, and 0.4 s of that is the cleaning request.
+
+The plan has four parts.
+
+1. One page-pass runner, shared by the app and the replay harness, that owns its state and keeps UI work behind one interface.
+2. Work that starts when its inputs exist, instead of when the previous wave has been drawn.
+3. Workers that accept many small requests with ids and can cancel them.
+4. One always-on event log and one fault policy.
+
+What does not change: models, prompts, translation rules, layout rules, cleaning rules and the renderer. The Avalonia move is out of scope. The runner keeps UI work behind one interface, so that move replaces the implementation of the interface and not the runner.
+
+## 2. Evidence: how a page runs today
+
+### 2.1 Sources
+
+`<qa>` is `D:\Codingspace\translater-window\.cache\implement-spec\qa`. `<tools>` is `<qa>\pipeline-design-20261214\tools`.
+
+| Id | What | Where | Limits |
+|---|---|---|---|
+| R3 | Offline replay in the app's own order (`--processing-progressive`). 13 dense views of one chapter, this branch at `ab62aed`, .NET 10. | `<qa>\user-chapter-20261206\out-v25p-ab62aed-prog` | Two runs; the second is `-prog2`. No capture loop, no browser, no page turn. The first view is cold and is reported apart. The views overlap, so some passages come from the translation cache. |
+| R1 | Offline replay with each stage alone (the default mode). Same views, same build. | `<qa>\user-chapter-20261206\out-v25p-ab62aed` | Two runs; the second is `-seq2`. Not the app's order (F12). Its translation span holds a process inventory of about 0.5 s (F13). |
+| L1 | Live read of 2026-12-13, Best mode, 3840x2160. App trace, resource samples, per-view metrics. | `<qa>\live-20261213-net10\recording\run\` | One read. Built at `3931104` on `swarm/int`: its OCR worker and layout code are older than this branch (759 and 999 changed lines). A 4K screen recorder ran and reached 14 of 30 frames per second, so the machine was short of CPU. The trace stops at 512 events: three complete pages and one partial. GPU samples are 1.3 s apart. |
+| R2 | Sprint 18 stage split and Python profile, 4 views, 5 runs. | `<qa>\sprint-18-20261212\perf\` | Older build. Stages alone. |
+| M1 to M5 | Code maps of `b1fea0d`, one per slice. | `docs/plans/pipeline/maps/` | Read-only analysis by five workers, spot-checked against the code. No timings. Line numbers are those of `b1fea0d`. |
+| V1, V2 | Two independent reviews of the first draft of this plan, against the code and the evidence. | `<qa>\pipeline-design-20261214\review\R1.md`, `R2.md` | 3 blockers and 22 major points. Each was checked against the code or the evidence before it was folded in. One was refuted by measurement (F2). Read both before changing a phase. |
+| V3 | A verification pass over the revision: every earlier finding, about 80 citations, every number of sections 1 and 2. | `<qa>\pipeline-design-20261214\review\R3.md` | No blocker. 3 major points, all about a "Done when" that could not be checked, and 6 minor ones. All are folded in. It did not re-check F5 or the live per-batch figures of F2. |
+| N10 | .NET 10 gate of this branch. | `<qa>\pipeline-design-20261214\gate-ab62aed\` | Section 9. |
+
+Every number below from L1 and R3 comes from `<tools>\trace_milestones.py`. Every comparison of R1 with R3 comes from `<tools>\compare_orders.py`. Both print counts and times only, never page text. Their outputs are kept beside the tools folder (`live-20261213-milestones.jsonl`, `replay-prog-ab62aed-milestones.jsonl`, `replay-prog2-ab62aed-milestones.jsonl`, `compare-orders-ab62aed.txt`).
+
+### 2.2 One dense page today
+
+Offline, the app's order (R3). Milliseconds after the pass starts. 12 warm views with 24 to 44 detected regions, two runs, so 24 samples. Each row is the median of that milestone, so a column is not one view.
+
+| Milestone | Median | Range | First view, cold, two runs |
+|---|---:|---:|---:|
+| OCR request sent | 36 | 35 to 49 | 102 and 101 |
+| Regions detected | 1485 | 1256 to 1810 | 2306 and 2433 |
+| First text batch read | 2112 | 1943 to 2522 | 3131 and 3274 |
+| First translation request sent | 2419 | 2161 to 2965 | 4749 and 4897 |
+| First caption shown | 2798 | 2360 to 3296 | 8423 and 8598 |
+| OCR finished | 4708 | 2940 to 5972 | 4509 and 4663 |
+| Last page translation finished | 6508 | 3551 to 8561 | 13614 and 13565 |
+| Last new caption shown | 7380 | 4033 to 9287 | 14837 and 14758 |
+| Cleaning request sent | 8001 | 4582 to 10271 | 14890 and 14812 |
+| Cleaning reply received | 8846 | 4922 to 10811 | 16868 and 16803 |
+| Scan result ready | 9188 | 5230 to 11108 | 17717 and 17672 |
+| Final render done | 9684 | 5647 to 11876 | 18682 and 18577 |
+
+With each stage alone (R1) the reader takes 4181 ms at the median (2983 to 5067) on the same views. The translator's span is 2010 ms (524 to 3473); it holds a process inventory of 533 ms, so the translator's own time is between 1471 and 2010 ms (F13).
+
+After the reader's reply every passage is readable. What happens from that moment (measured, R3 and L1). "Cleaning request" here is the moment the pass reaches its cleaning step; the request itself leaves about 30 ms later (medians 7968 and 8001 ms).
+
+| From the reader's reply | Offline median (range) | Live, two warm pages |
+|---|---|---|
+| Until the last translation finishes | 2.07 s (0.57 to 3.04) | 2.2 s and 3.4 s |
+| Until the cleaning request | 3.58 s (1.62 to 5.08) | 3.9 s and 5.1 s |
+| Translation requests sent | 2 (1 to 3) | 2 and 2 |
+| Passages in those requests | 6 (2 to 9) | 4 and 8 |
+| Slot occupancy until the last translation | 39% (17 to 51) | 28% and 44% |
+| Caption redraws until the cleaning request | 6 (4 to 9), taking 1.85 s (1.02 to 2.86) | 6 and 10, taking 2.3 s each |
+| Style evidence, preparation and lettering recovery | 0.39 s (0.20 to 1.41) | 0.40 s and 0.48 s |
+
+Live (L1). Milliseconds after the scan starts. Stage events carry the time taken where the stage ran.
+
+| Milestone | First page of the session, 33 regions | Warm, 28 regions | Warm, 36 regions |
+|---|---:|---:|---:|
+| OCR request sent | 308 | 83 | 101 |
+| Regions detected | 3276 | 1986 | 1772 |
+| First text batch read | 4313 | 2732 | 2520 |
+| First translation request sent | 5538 | 2977 | 2713 |
+| First caption shown | 10269 | 3179 (before any translation returned, so reused) | 3536 |
+| OCR finished | 7704 | 6582 | 7013 |
+| Last page translation finished | 15047 | 8812 | 10366 |
+| Last new caption shown | 16235 | 9813 | 11244 |
+| Cleaning request sent | 18390 | 10659 | 12171 |
+| Cleaning reply received | 20056 | 10863 | 12339 |
+| Scan result ready | 20866 | 11192 | 12664 |
+| Final render confirmed | 23537 | 12434 | 13790 |
+
+`live-metrics.json` for the same read, counted from the navigation key press: median first caption 5.54 s, median complete 14.92 s, peak GPU memory 5562 MB of 6144 MB, peak memory of the app and both workers together 3793 MB (measured).
+
+### 2.3 Findings
+
+**F1. The translator's slots are less than half used.**
+Offline, slot occupancy over the translation window is 41% at the median (13 to 58%). A request is in flight for all but 0.77 s of the 4.0 s window (medians) (measured, R3, 24 view samples). Live the occupancy was 46%, 35% and 47% on three pages (measured, L1).
+More than half of that window overlaps reading, when unread passages cannot be sent, so this number alone does not show waiting. F14 does. After the reader's reply, with every passage readable, occupancy is still 39%.
+Read in code, one request is in flight at a time (`LocalTranslator.cs:21, 70`). Passages go out in waves, one per OCR snapshot. A wave must be delivered and drawn before the next snapshot is read (`LiveTranslationSession.cs:1582-1583, 1598-1601`). Maps M3 sections 2 and 3, M1 section 4.
+
+**F2. In the app's order the reader is 14% slower than alone. The GPU is idle most of the time.**
+Offline the reader takes 4.18 s alone and 4.67 s in the app's order at the median. Per view the ratio is 1.14 (0.97 to 1.22) (measured, R1 and R3, 24 view samples).
+The end stamp is taken 3 ms after the worker's reply (3 to 6 ms), so the UI thread does not inflate this number offline. In the live read that gap was 8, 7 and 303 ms (measured).
+The cause is not separated. The translator shares the GPU, and style evidence, preparation and redraws use the CPU beside the reader. Section 4.5 separates them.
+In the live read mean GPU utilisation per page was 26%, 26% and 42%, maximum 79% (measured, L1, 10 to 19 samples per page, so coarse). Five text batches that ran while the translator model was active for more than half of the batch needed 111 to 195 ms per region. Two batches with the model mostly idle needed 53 and 57 ms (measured, L1). Seven batches on an older build with the recorder running are a lead, not a proof.
+
+**F3. Part of the pass runs on the UI thread, and all drawing does.**
+The main path of `TranslateFrameAsync` is awaited from the dispatcher without `ConfigureAwait(false)`, so its continuations resume there (inferred). The two progress consumers do not: `PumpProgressAsync` starts them with `Task.Run` (`LiveTranslationSession.cs:60`), so snapshot handling and passage delivery already run on the thread pool and enter the dispatcher through `InvokeAsync` blocks (`:1489, 1510, 1545`) (measured in code).
+The UI thread redraws the captions 12 times per view at the median (5 to 16), which takes 2.6 s (1.3 to 4.0 s) (measured, R3). Live it was 16 and 20 renders taking 3.4 s on the warm pages, and 6 renders taking 7.0 s on the first page (measured, L1).
+State that looks protected by the UI thread is in fact protected by one semaphore and by the order of the waves (`captionPreparationGate`, `:1378, 1478, 1537, 1639`). `GroupTitles` changes the passage list and the translation array from the pool inside that semaphore (`:1392-1395, 1544`).
+
+**F4. After the last caption appears the page needs about 2.2 s more to settle.**
+Offline: 2.21 s at the median (1.61 to 2.89 s). As medians of each step: 0.72 s pass before the cleaning request, the request takes 0.36 s (0.13 to 0.95 s), 0.24 s more pass until the scan result, and 0.61 s until the final render is done (measured, R3). Live: 2.6 s and 2.5 s (measured, L1).
+Read against the code and one traced view, the first step is a forced full render of a page state that was already drawn (`:1526-1527`) and the unused-set computation. The third is preparation again with the delivered patches plus emphasis (`:1728-1737`). The last is pickup by polling plus one more full render (inferred).
+
+**F5. The first page of a session is slow.**
+Live the first caption came at 10.3 s against 3.5 s later (measured, L1). Offline it came at 8.4 s and 8.6 s against a median of 2.8 s (measured, R3, the first view of two runs).
+Parts measured in L1: the first passage arrived 3.07 s after its request while its model call took 0.64 s. The first render took 1.48 s against 0.15 s. The first cleaning call took 1.67 s against 0.2 s. Regions were detected 2.97 s after the OCR request against 1.90 s and 1.67 s.
+The same parts in R3, cold against the warm median: first passage 2.18 s after its request with a 0.37 s model call; first render 1.4 s against 0.25 s; cleaning request 2.0 s against 0.36 s; style evidence and preparation 3.6 s against 1.0 s; detection 2.2 to 2.3 s against 1.45 s.
+The first-passage delay is probably the one-time SHA-256 of the 1.91 GB model file on the worker's main thread when the first passage is published (`local-model/worker.py:190-213, 380`) (inferred).
+
+**F6. Stale work is not cancelled.**
+A cancelled OCR request keeps running in the worker and the next request waits for its reply (`SpatialOcr.cs:498-504, 630-637`). The translator protocol has no cancel message. A cancelled request must drain before the next one starts and its results are dropped (`LocalTranslator.cs:76-81`, `LocalTranslator.Canonical.cs:256`). The cancelled batch also clears the whole translation cache (`LocalTranslator.Canonical.cs:261-263`). Navigation input does not cancel the scan in flight (`LiveTranslationSession.cs:288-303`). The cost per page turn has not been measured.
+
+**F7. One scan at a time, and its result is polled.**
+A scan starts only when `pending is null`. The loop notices a finished scan on its next pass, after one capture and `Task.Delay(100)` (`LiveTranslationSession.cs:655, 842, 883`).
+
+**F8. Work is repeated.**
+The balloon flood runs three to four times per page and its plans are never shared between preparation and render (M4 section 3, item 2). Covers are recomputed after cleaning although their inputs did not change (M4 section 3, item 5). Every OCR-side request copies the whole frame again, 33 MB at 4K (`SpatialOcr.cs:666-684`).
+
+**F9. Most errors end the session.**
+Any error reply kills the worker, and the next request cold starts it (`LocalTranslator.cs:134-139`, `SpatialOcr.cs:639-644`). Any scan exception other than cancellation or output limit leaves `RunAsync` (`LiveTranslationSession.cs:658-660`). The reader sees one status line. `src/Translumo/Local` has 95 `catch` clauses. By the mapper's reading 14 are empty and 23 return a fallback without a record (M5 section 6.2). There is no global exception hook and no log file (`App.xaml.cs:10-21`).
+
+**F10. Slow modes are silent and permanent.**
+The translator can drop to a one-slot runtime for the worker's life (`local-model/worker.py:182`), and no app code reads `Parallelism`; only the replay harness does (`tests/replay/Program.RecordedTranslation.cs:31-33`). The recogniser moves to the CPU after a CUDA error (`local-ocr/manga_recognizer.py:58-69`), the detector too (`local-ocr/worker.py:138-141`). Worker stderr is buffered for the worker's life and shown only when it dies (`LocalTranslator.cs:303`, `SpatialOcr.cs:524`).
+
+**F11. Telemetry is opt-in, capped and written on the UI thread.**
+The trace exists only when a trigger file is present and stops after 512 events unless `progress-request` exists (`LiveTranslationSession.cs:257-268`). L1 lost everything after the fourth page started (measured: 512 records). OCR and translator request ids are separate counters. No id crosses into Python.
+
+**F12. Neither replay mode ends in the app's state.**
+The default path blocks on each step in turn, renders the page twice on fresh overlays, and times a PowerShell process inventory with a 2 s cap inside its spans (`tests/replay/Program.cs:2037-2139`, `Program.Reconstruction.cs:16-29`, `Program.ProcessingMeasurement.cs:98-104`). It also skips reading scope, title grouping and lettering recovery. Those are called only from `LiveTranslationSession.cs` (measured by grep).
+On the first of the 13 views this default order leaves two translated regions without a caption and fails the coverage gate. The app's order joins the same two regions into one `lettering:` passage, re-reads them (`titleSubstitution.source` is `glyph-components`) and passes the gate on all 13 views (measured, R1 and R3).
+An earlier statement in this project, that the whole pipeline runs serially, described this harness and not the app.
+`--processing-progressive` runs the production `TranslateFrameAsync` but adds its own tail. It prepares again until `PendingInpaint` is false, maps emphasis again and renders with `schedulePreparation: false` (`Program.ProgressiveProcessing.cs:46-76`). The app's final render can schedule a deferred re-render instead (`LiveTranslationSession.cs:742-745`). The mode also never exercises revisit, rescan or staleness (`Program.ProgressiveProcessing.cs:38-43`).
+
+**F13. Today's overlap brings the first caption forward and does not finish sooner.**
+In the app's order the last translation finishes at 6.5 s at the median. The reader alone plus the translator alone take 6.2 s as measured. The measured translator span holds a 0.53 s process inventory, started on the first passage that arrives, which may overlap the translator's work or delay it. So the two stages alone take 5.7 to 6.2 s, and the app's order is later by 0.3 to 0.85 s at the median, in 20 to 24 of 24 view samples (measured, R1 and R3, two runs per order).
+The first caption is where overlap pays: 2.8 s, against about 4.6 s if translation waited for the reader (inferred: 4.18 s plus one model call of about 0.4 s).
+
+**F14. Most of the wait comes after the reader has finished.**
+From the reader's reply to the cleaning request the page needs 3.58 s at the median (1.62 to 5.08). All text is readable in that time. It holds 2 translation requests with 6 passages, slots 39% occupied until the last translation, 6 redraws taking 1.85 s, and 0.39 s of style evidence and preparation. Seven or eight passages arrive after the reply at the median (2 to 12). Lettering recovery took under 1 ms on all 24 samples (measured, R3, table in 2.2).
+Read in code, the waits are these. One snapshot is handled at a time, and its wave is awaited to the last passage and the last redraw before the next snapshot is read (`LiveTranslationSession.cs:1582-1583, 1598-1601`). Passages go in chunks of 16 and each chunk is awaited whole (`LocalTranslator.Canonical.cs:23, 130-139, 217`). The delivery loop holds new arrivals for up to 100 ms after a redraw (`LiveTranslationSession.cs:1473-1477`). Each redraw runs on the UI thread inside that loop, under the semaphore the next snapshot needs.
+
+**Possible defect, not verified.** The overlay's deferred re-render uses a fresh preparation that was never given emphasis (`SubtitleOverlay.cs:1829-1841`), so accent colours may be lost after a deferred cleaning re-render in the app. It needs `PendingInpaint` (the preparation budget overflows) or changed targets. It did not occur in R3: all 26 final renders report `pendingInpaint` false and `artPreparationPasses` 0 (measured). Whether live pages hit it is a guess. Phase 1 forces the condition in a check or drops the claim.
+
+## 3. Goals, non-goals and invariants
+
+### Goals
+
+1. Stages overlap wherever data allows. No step waits for a wave to be drawn.
+2. Lowest time to first caption, to all captions, and to a settled page, with no loss of quality.
+3. One ordered record of every pass: what ran, for which page, how long, and what failed.
+4. A failure costs the smallest possible unit: one passage, one patch, one pass. Not the session.
+5. The app and the replay harness run the same code path to the same final state, so an offline result describes the app.
+
+### Non-goals
+
+- The Avalonia move, a new renderer, or layout off the UI thread. The layout code builds WPF text objects (`SubtitleOverlay.cs:3507-3510`). It stays where it is.
+- Any model, prompt, quantisation or slot-count change.
+- Any change to translation, layout or cleaning rules.
+- Processing content that is not on screen. The app sees only captured pixels.
+
+### Invariants
+
+A change that breaks one of these stops the phase.
+
+| # | Invariant | Source |
+|---|---|---|
+| Q1 | A passage is translated only when all its blocks are read, in source order, as one prompt. | `CanonicalTranslation.cs:91-96`; standing rule "connected lobes are one passage" |
+| Q2 | Style evidence and preparation of the whole page come before title grouping. Grouping comes before translating the grouped regions. Before the final pass only `TitleLettering.TranslationCandidates` are translated. | `LiveTranslationSession.cs:1387-1397, 1448-1449`; `SubtitleOverlay.cs:938, 964-966` |
+| Q3 | Lettering recovery comes before translating the regions it changes. The changed set is known only after the reply. | `LiveTranslationSession.cs:1654-1676`; `SpatialOcr.cs:117-133, 159` |
+| Q4 | If the final OCR list differs in count from the progressive one, earlier passages are dropped and translated again. With an equal count the final list replaces the progressive regions in place and held passages are kept. | `LiveTranslationSession.cs:1603-1614` |
+| Q5 | All lobes of one passage publish together. | `SubtitleOverlay.cs:3734-3745`; `docs/plans/reading-quality-performance.md:100` |
+| Q6 | Layout stays one sequential pass over the ready captions: display lettering first, then groups top to bottom and right to left, body size from all regions. | M4 section 8 |
+| Q7 | The set of cleaning requests and the protected regions sent with them equal what the present order produces. | Section 4.6 |
+| Q8 | A result is shown only if the page generation is still current and the source pixels still match. | `LiveTranslationSession.cs:678-702` |
+| Q9 | The prompts sent for a given OCR output are the same set as today, each sent once. | Section 5 |
+| Q10 | Peak GPU memory does not rise by more than 100 MB, and 512 MB stays free, whichever is tighter. Memory of the app and its workers does not rise by more than 150 MB. Offline this is judged against the peaks phase 0 records on T1 with `tests/replay/measure-resources.ps1`. Live it is judged at T5 against the 2026-12-13 read, where the peak was 5562 of 6144 MB, so the room is about 70 MB. | 6 GB GPU and 14 GB RAM host; `reading-quality-performance.md:185-194` |
+| Q11 | A translation in flight is applied only if its passage still stands in the current region list: the same member indices, and for each member the same bounds, content revision and passage id. After a count change Q4 governs and every earlier delivery is refused. Today the order of the waves guarantees this and delivery checks only the generation. | `LiveTranslationSession.cs:60-64, 1491, 1500, 1494-1497` |
+| Q12 | Emphasis for a region with coloured body lettering and no flat ground is mapped from accents measured on the delivered cleaning patch. | `SubtitleOverlay.cs:1012-1014, 1052-1053`; `LiveTranslationSession.cs:82-83, 1728-1737` |
+
+The user's standing rules in `docs/plans/reading-quality-tasks/implementation-handoff.md` and `AGENTS.md` apply unchanged.
+
+## 4. Target design
+
+### 4.1 Terms
+
+- **Session.** One Start to Stop. Owns the workers, caches and the log.
+- **Page generation.** The counter that today is `_version`. It rises whenever the page on screen may have changed.
+- **Pass.** One run of the pipeline over one captured frame. A generation can have more than one pass (a rescan).
+- **Region-list revision.** A counter inside a pass. It rises whenever the region list changes: a new progressive snapshot, a count change, a regroup, lettering recovery, the final overwrite.
+- **Item.** The smallest unit a lane executes: detect one frame, read one batch of crops, translate one passage, clean one request, lay out and present one page state.
+- **Lane.** A resource with its own limit and its own queue.
+
+### 4.2 Lanes
+
+| Lane | Runs | Limit | Order within the lane |
+|---|---|---|---|
+| `ocr` | Python OCR worker: detect, read batches, verify titles, recover lettering, clean | one request at a time; cancellable between batches and between detection steps, not inside a model call | current generation first; within a pass detect, read in reading order, verify titles, recover lettering, clean |
+| `llm` | `llama-server` behind the Python shim: translate a passage, translate an emphasis span | four slots | current generation first; passages in reading order before emphasis |
+| `cpu` | thread pool: cover plans, style evidence, caption preparation, lobe distribution, fingerprints, patch decode | bounded, start at 4 | by pass, then reading order |
+| `ui` | dispatcher: build and commit visuals, reveal, status, window calls | one | newest page state wins; queued states collapse |
+| `io` | event log writer | one | never blocks another lane |
+
+### 4.3 What each step needs
+
+A step may start as soon as every input in its row exists. "Frame" means the immutable pixel buffer of rule S4.
+
+| Step | Needs | Does not need |
+|---|---|---|
+| Detect | frame, reading scope or chrome bands | |
+| Read batch k | detected regions, frame | other batches |
+| Publish the progress frame to the capture loop | first snapshot, its fingerprints and proofs | translations |
+| Cover plan of a region | frame, detected regions | text, translation |
+| Style evidence of a region | frame, the region with its text, ownership masks | translation |
+| Caption preparation | evidence of the whole page, targets so far | all translations |
+| Title grouping | preparation of the whole page; it is a page-level barrier inside each snapshot | |
+| OCR proofs | the region list after grouping and after recovery | |
+| Translate passage p | all blocks of p read; the region list filtered by reading scope; Q2 and Q3 satisfied for p; the translator warmed | any other passage |
+| Lobe distribution of p | whole Thai text of p | other passages |
+| Present | newest page state, a preparation that fits the current display | a render of every intermediate state |
+| Size-calibration carry-over | the previous frame and the regions verified on it | |
+| Cleaning request | the region list after lettering recovery, the render-state decision of section 4.6 | Thai text |
+| Emphasis of p | translation of p, the accents of p's regions (Q12 says when those need the cleaned patch) | |
+| Final present | cleaned patches, preparation made with them, emphasis, the scroll alignment of the result | |
+
+### 4.4 Scheduling rules
+
+- **S1. Work-conserving.** If a lane has a free place and an item whose inputs exist, the item starts. No item waits for a wave to be delivered or drawn. The one exception is the number in section 4.5.
+- **S2. Order by reader value.** First caption, then the remaining captions in reading order, then cleaning, then emphasis.
+- **S3. Cancel by generation and by passage.** Every item carries its generation and its region-list revision. When the generation moves, queued items are dropped at once and running items stop at their next stop check. When a passage changes or disappears, its job is cancelled and its result is refused (Q11). Nothing drains. No cache is cleared because of a cancel.
+- **S4. One writer, immutable inputs.** The state of a pass is changed by one loop that reads a channel. Other code sends it messages and receives immutable snapshots. This covers the state that today is shared without a single owner:
+  - `_version`, a plain `int` read throughout the pass (`LiveTranslationSession.cs:151`). It becomes the published generation.
+  - The progressive region and translation arrays, handed to the capture loop by reference and then changed in place (`:1564-1574`, then `:1395, 1497, 1561, 1614, 1662`). Page states sent out are copies.
+  - Capture-loop state read and written through `provisionalCurrent`, `recognized` and `accepted` (`:861-867`).
+  - `StageTrace`, set per pass on the two session-wide worker clients (`:1348-1349`). Sinks are passed per request.
+  - The one `ChromeEvidence` object shared across passes (`:867, 1591`).
+  - `stylePreparation`, swapped by `Clear()` while a pass may still hold the old one (`SubtitleOverlay.cs:468, 890, 919`).
+  - The source pixels. Today the pass frame is one `System.Drawing.Bitmap` that every reader locks in turn (`LiveTranslationSession.cs:1747`, `SpatialOcr.cs:528, 675`), and GDI+ refuses a second lock. Lanes read one immutable buffer instead, made once per pass.
+- **S5. Budgets, not surprises.** Queues are bounded and wait when full. The current behaviour of throwing when more than 64 passages are in flight (`LocalTranslator.Canonical.cs:174-175`) becomes waiting.
+- **S6. Idempotent present.** A present whose inputs equal the last committed present does nothing. Equal means all of: the same frame instance, capture location, region list (bounds, passage fields, content revision, cover), targets, canonical passages, the same prepared-styles instance, and no other overlay render, rollback or clear since.
+
+### 4.5 Two models on one GPU
+
+The `ocr` and `llm` lanes share one GPU. Offline the reader is 14% slower in the app's order than alone, and the cause is not separated (F2). Overlap is also what brings the first caption forward by about 1.8 s (F13). So the design keeps free overlap and builds no arbitration between the two processes.
+
+It adds one number, `llmJobsWhileOcrActive`, from 0 to 4, default 4. It is how many translation jobs may be in flight while a recognition or lettering-recovery request of the current pass is in flight.
+
+- Value 0 is the control "no translation beside the reader". It is not "each stage alone": evidence, preparation and redraws still run beside the reader, and the passage set is the app's (F12). The gap between value 0 and value 4 in the same runner is the translator's share of the reader's slowdown.
+- The reader's time is taken from the worker's own timings (phase 0 item 2).
+- The shipped value is the one with the earliest last caption on scenario T1 that does not make the first caption later, by the "not worse" rule of section 5.2. Phase 4 sweeps the values.
+- One guard. If the reader on T1 becomes more than 10% slower than its phase 0 time at the chosen value, stop and report.
+
+### 4.6 Cleaning and emphasis: what cannot simply start early
+
+Three of the five code maps suggest starting cleaning right after OCR, because the cleaning request takes no translation. The code shows this would change the patches.
+
+`InpaintFrameAsync` builds its request from the `unused` set (`SpatialOcr.cs:164-204`). That set removes requests and also adds them. A part the worker classified as not needing a patch is requested anyway unless the renderer proves it unused. Skipped parts become protected regions for their neighbours, so the set changes the pixels of other patches. The set comes from the last render's cover cache and layout outcomes (`SubtitleOverlay.cs:833-875`). It is empty unless that render used this pass's frame instance (`:838-840`).
+
+Emphasis cannot simply run beside cleaning either. Accents of coloured body lettering with no flat ground are measured on the delivered patch (Q12), and today emphasis is mapped on the preparation made after cleaning (`LiveTranslationSession.cs:1728-1737`).
+
+So Q7 and Q12 hold, and the design removes the waste around the request instead (F4).
+
+- The forced render before the cleaning request is skipped when rule S6 says its inputs equal the last committed present.
+- The unused set is computed on the UI thread in the same dispatcher item as the render it reads.
+- Where today's order would not render (a rescan whose passages are already shown, motion suppression, a display-fit mismatch, masks off: `LiveTranslationSession.cs:1401-1412`), the new order does not render either, and the unused set stays what it is today.
+- The scan result is picked up by continuation, not by the next poll.
+- Emphasis for a passage may start before the cleaning reply only when no region of the passage has both accent lines and a coloured body (`AccentLines`, `HasBodyColour`: `SubtitleOverlay.cs:983, 1052`). Both are read from the source frame, so the test is known before the reply. Every other passage keeps its emphasis after cleaning. Check E8 confirms the result is equal.
+
+The cleaning request itself takes 0.36 s at the median offline and 0.2 s on the two warm live pages (measured, R3 and L1), so sending it earlier on a prediction could save at most that. It is listed under candidates, not planned.
+
+### 4.7 Worker protocol, version 2
+
+Both workers keep JSON lines over stdin and stdout. The change is the envelope.
+
+```
+to worker:   {"v":2,"id":17,"gen":42,"op":"translate","prio":3, ...}
+to worker:   {"v":2,"op":"cancel","ids":[17]}
+to worker:   {"v":2,"op":"cancel","before":43}
+from worker: {"id":17,"ev":"progress", ...}        zero or more
+from worker: {"id":17,"ev":"result", ...}          exactly one terminal event per id:
+             {"id":17,"ev":"error","code":"...","message":"..."}       result, error or canceled
+             {"id":17,"ev":"canceled"}
+stderr:      {"id":17,"gen":42,"ev":"t","stage":"generate","ms":485}   telemetry only, never protocol
+```
+
+Rules.
+
+- Every reply line carries the id. A reader loop in C# routes by id. Nothing is matched by position. This includes the replies that carry no id today (`{"canceled":true}` and `{"unloaded":...}`: `local-ocr/worker.py:3366-3370`, `SpatialOcr.cs:1099-1101`).
+- The worker reads stdin on its own thread at all times. The OCR worker already does (`local-ocr/worker.py:3346-3358`). The translator worker does not (`local-model/worker.py:443`).
+- One lock guards stdout in each worker, because more than one thread will write.
+- Cancel is idempotent and targets ids or generations. A cancelled caller returns at once. It does not wait for the worker.
+- An error reply fails that id only. It does not kill the worker.
+- Retries are new jobs sent from C#. The worker's own stricter retry after an output-limit stop stays (`native_server.py:192-194`); C# validation accepts `attempts` 1 to 2 (`LocalTranslator.cs:251-253`).
+- A frame mapping is released only on the terminal event of the id that uses it. Today the reply task owns it until the reply is drained (`SpatialOcr.cs:553`). The worker opens the mapping by name, and Windows would hand it a new zero-filled one (`local-ocr/worker.py:963-965`).
+
+**Translator worker.** One passage is one job. A long-lived pool of four threads takes jobs from a priority queue and feeds the four slots, so a slot is refilled the moment it frees. Changes this needs, each read in the code:
+
+- A failed job must not close `llama-server`. Today any failed job does (`native_server.py:219-229`). The same request or the next one then falls back to the one-slot runtime and stays there for the worker's life (`local-model/worker.py:67-71, 180-183, 357-362, 408-413`) (inferred from the code, not run). C# hides this today by killing the worker on every error. Only a failed health check may close the server.
+- Reply metadata and job timings become per job. They are per request today (`local-model/worker.py:289, 334`, `native_server.py:207, 214`).
+- The engine swap (`_fallback_from_native`, `close`) takes a lock and happens with the pool drained. The legacy runtime runs with a pool of one.
+- The cache gets a lock (`local-model/worker.py:267-280`).
+- Tokenisation moves into the job; today every job is tokenised before any is dispatched (`:337-356`). The asset hash moves to warm-up.
+- Cancelling a queued job drops it. Cancelling a running job closes its HTTP request. Whether `llama-server` then frees the slot at once has to be tested (phase 2). If it does not, the job finishes and its result is dropped, which still blocks nothing else.
+
+**OCR worker.** One request at a time stays, because the detector keeps per-request state on itself (`local-ocr/worker.py:147-151, 213, 220, 3085-3088`). Requests queue by priority.
+
+- Cancel state becomes per request. Today it is one worker-wide event, set only by an exact `{"cancel":true}` or `{"unload":true}` line (`:3346-3370`).
+- The recognition loop already checks a stop flag between batches (`:3553, 3562, 3625`). Detection and its post-processing have no check (`:3490-3534`) and take 1.45 s at the median (measured, R3). Stop checks go between the post-processing steps. The model call itself cannot be interrupted.
+- A cleaning request reads masks that the recognition request of the same frame stored in the worker (`:3417, 3466-3474, 3722-3723`). They do not survive a restart (section 4.11).
+
+**C# side.** One class owns a worker process: start, warm-up, the id map, cancel, the stderr pump, restart. `SpatialOcr` and `LocalTranslator` keep their public methods and lose their private protocol code.
+
+Deleted by this change: `recognitionGate`, `LocalTranslator._gate`, `pendingDetectorReply`, `_pendingResponse`, the drain loops, `StopWorker` on every error, `InvalidateCanonicalCache` on cancel, the positional fields (`index`, the `translations` and `canonical` arrays, `batch.Work[index]`: `LocalTranslator.cs:177-224`, `LocalTranslator.Canonical.cs:135, 243-257`), the chunk loop of 16 with its whole-chunk wait (`LocalTranslator.Canonical.cs:130-139, 217`), and the wait on cancelled jobs with the same key (`:154-164`). A cancelled job never writes the cache.
+
+The recorded translator transport used by check E5 speaks protocol 1 by position (`tests/replay/fixtures/recorded-translation-worker.py:181-184, 224-235`). It is ported in the same phase.
+
+### 4.8 The runner in code
+
+Target shape. Names may change; the boundaries should not.
+
+| File (in `src/Translumo/Local`) | Holds | Comes from |
+|---|---|---|
+| `PagePass.cs` | One pass as a set of tasks joined by data, the single-writer state loop, the region-list revision, the publication calls, the tail (cleaning, preparation with patches, emphasis) | `LiveTranslationSession.TranslateFrameAsync` and its local functions (lines 1329 to 1743) |
+| `WorkerChannel.cs` | Protocol v2 client and process supervision | private parts of `SpatialOcr.cs` and `LocalTranslator.cs` |
+| `EventLog.cs` | Section 4.10 | `TraceFlicker`, `Stage`, `Timed`, `StageTrace` |
+| `Fault.cs` | Section 4.11 | scattered `catch` clauses |
+
+`LiveTranslationSession` keeps the capture loop, change detection, scroll and restore. It starts a pass, cancels it and receives its page states.
+
+`PagePass` holds no window, no dispatcher and no visual. It reaches the overlay through one interface. Read against today's calls, that interface needs all of these:
+
+- set the status line (`LocalWindow.cs:319`; an existing check requires the dispatcher: `tests/layout-hold/Program.cs:584, 609`);
+- prepare style evidence, caption styles and recovered evidence (`SubtitleOverlay.cs:877-916`);
+- say whether a preparation fits the current display;
+- carry over the size calibration (`SubtitleOverlay.cs:583`, `VerifyAccess`);
+- present a page state with rollback and confirm, returning the layout outcomes and the reveal list. The "still current" test runs on the UI thread in the same item as the render;
+- compute the unused set (section 4.6);
+- clear;
+- export live evidence (`VerifyAccess`).
+
+The frame stays the frozen `BitmapSource` the overlay uses today, because the overlay's caches key on that object (`SubtitleOverlay.cs:838-840`). It is the one WPF type the pass holds, as an opaque handle beside the pixel buffer of rule S4.
+
+The replay harness calls the same `PagePass` and takes its final state with no tail of its own (F12). Its default step-by-step path and its two extra renders are deleted, and the process inventory moves outside the timed spans.
+
+Callers bound to today's method move in the same step: the reflection on parameter 14 of `TranslateFrameAsync` (`tests/unreadable/Program.cs:458-460`), the direct and reflected calls (`tests/layout-hold/Program.cs:1703-1705, 1776`, `tests/replay/Program.ProgressiveProcessing.cs:38-43`), and the two other modes that use `ReconstructAfterRender` (`tests/replay/Program.ReconstructionChecks.cs:93`, `Program.ReconstructionMemory.cs:55`).
+
+### 4.9 What the reader sees
+
+- A caption appears when its passage is translated and laid out. Captions keep appearing one by one or in small groups, in reading order within one render.
+- A passage publishes whole (Q5).
+- The cover under a caption is the fast cover first. The cleaned patch replaces it when it arrives.
+- A passage that fails keeps its source lettering visible. It never gets a blank plate.
+- A slow mode shows a short persistent status. A restart shows a status and the page continues.
+
+### 4.10 Event log
+
+Always on. Local only.
+
+- **Where.** `%LOCALAPPDATA%\TranslumoLocal\logs\session-<utc>-<pid>.jsonl`. Rotate at 32 MB. Keep the newest 20 sessions or 200 MB.
+- **How.** A bounded channel and one background writer. On overflow it drops `debug` events and counts them. It never blocks a lane and never runs on the UI thread. It flushes every 250 ms and at once on `error`. An environment variable turns it off, for measurement only.
+- **One line.**
+  `t` (ms since session start, monotonic), `utc`, `seq`, `lvl` (debug, info, warn, error, fatal), `src` (app, ui, ocr, llm, llama), `ev` (dotted name such as `pass.start`, `ocr.detect.end`, `llm.job.end`, `present.end`, `worker.restart`, `fault`), `session`, `gen`, `pass`, `rev` (region-list revision), `id` (item), `region` or `passage`, `ms` for `.end` events, `data`, and `err` (`class`, `code`, `message`, first stack frames) on faults.
+- **Privacy.** No source text, no Thai text, no pixels, no window title, no URL. Passages appear as their `sourceRevision` hash. A QA switch adds text for evidence runs.
+- **Workers.** Each Python worker writes JSON lines with the item id to stderr. C# forwards them line by line as they arrive. Lines that are not JSON are logged as text, cut at 500 characters. `llama-server`'s own stderr stops today in a 100-line buffer inside the translator worker (`native_server.py:38, 92-96`); the worker forwards those lines too.
+- **Resources.** While a pass runs, one sample per second: memory of the app and each worker. GPU memory and utilisation are added if the probe costs less than 1% of a core.
+- **Timing has one source, the files keep their shape.** The QA trace file and the replay `report.json` take their timing values from the log's events. Their fields are a contract with existing tools and do not change:
+  - trace lines: `reason`, `version`, `tickMs`, `utc`, `detail`, `regionCount` and `translatedCount` on every line, and the reasons `inference-start`, `render-progressive`, `render-complete`, `render-restored`, `clear-*`, `suspend-*` (`tests/live-metrics.py:36, 53-54, 71`);
+  - report: top-level `succeeded`, `failure`, `sampleCount`; events with `trial.order`, `trial.fixturePath`, `trial.trialClass`, `observedUtc`; `trial-end` with `data.succeeded`; the `pipeline-*` envelope `{utc, elapsedMs, detail}`; `translation-runtime.observedParallelism` (`.agents/skills/verify-tsuzuki/gates.py:42-55, 405-411`).
+- **The live evidence export stays its own writer.** It holds text and images, which the log must not hold, and `tests/live-qa.ps1:184-199` polls its `phase` (`TryWriteLiveEvidence`, `LiveTranslationSession.cs:931`; `tests/replay/check-live-evidence.py:14-20, 95-124`). The 512-event cap on the trace goes away.
+- **A reader for it.** `tests/pipeline-timeline.py` folds a session log into one table per pass: the milestones of section 2.2, lane busy time, slot occupancy, time with a free slot and a ready passage, UI-thread busy time and faults. It also compares two logs for the equivalence checks of section 5. It replaces `<tools>\trace_milestones.py` and `<tools>\compare_orders.py`, which read today's two formats.
+
+### 4.11 Fault policy
+
+| Class | Examples | What happens | What the reader sees |
+|---|---|---|---|
+| `item` | one passage hits the output limit or returns nothing; a reply fails validation for one id (provenance, configuration digest, `attempts`: `LocalTranslator.cs:105-110, 251-253`); one passage cannot be laid out; one patch is rejected | that item gets an outcome; the pass continues; the worker stays up on four slots | the other captions; source lettering for that item |
+| `transient` | a job passes its deadline; an HTTP error from `llama-server` | retry the item once, as a new job | a short delay |
+| `worker` | process exit; a line that is not protocol; a second transient failure | restart the worker with backoff (0.5 s, 2 s, 8 s; three restarts in five minutes), warm it, then resend only the items of the current pass that have no terminal event. After an OCR-worker restart the frame's cleaning masks are gone, so cleaning for that pass reports missing with a reason | "restarting" status; captions continue; that pass keeps the fast cover |
+| `pass` | the progressive geometry contract breaks; pixels changed under the pass | drop the pass, keep the previous captions, scan again, at most twice as today (`LiveTranslationSession.cs:820`) | previous captions or the source |
+| `slow` | translator on one slot; detector or recogniser on CPU after a CUDA error; cleaner unavailable | not an error: log the change and show a persistent status. Try the fast path again only between passes, at most once in ten minutes and three times per session | slower, still working |
+| `fatal` | model files missing; restart budget used up; display affinity cannot be set | stop the session with a message that names the log file | a clear message |
+
+Notes read in the code.
+
+- A job deadline does not exist today. The worker's HTTP timeout is 180 s per attempt and C# has none (`native_server.py:98`). The deadline is ten times the phase 0 99th percentile of that item kind, and at least 10 s.
+- A CUDA out-of-memory in the OCR worker is not `transient`. The worker turns it into the CPU mode by itself, for its life (`local-ocr/worker.py:136-141`, `manga_recognizer.py:58-69`). Trying the fast path again there means a worker restart between passes.
+- Trying the fast path again on the translator means starting `llama-server`, which can wait up to 120 s for the model (`native_server.py:108-135`). Hence the limits in the table.
+- A passage already shown is never translated again by a resend. A second translation can differ in wording and would replace the caption (`LiveTranslationSession.cs:1494-1495`).
+
+Also:
+
+- Hooks for `AppDomain.UnhandledException`, `TaskScheduler.UnobservedTaskException` and `Application.DispatcherUnhandledException`. Each logs `fatal`, flushes and stops the session cleanly.
+- Every `catch` either rethrows or logs a `fault` with a class. A check in `tests/check-all.ps1` fails on a new empty `catch`. Existing ones start on an allow-list that only shrinks.
+- A stall event when a lane has ready work and makes no progress for 10 s.
+
+### 4.12 Memory
+
+- At most one active pass and one retiring pass. A retiring pass releases a frame when the last id that uses it has its terminal event (section 4.7).
+- No new full-frame copy per pass beyond the one buffer of rule S4. Today one pass holds about six copies of a 33 MB frame (M1 section 5, M4 section 4).
+- The translator's memory is fixed by its four slots. The OCR worker still runs one model at a time. So overlapping the two processes more does not raise peak GPU memory (inferred). Q10 checks it.
+
+## 5. How each phase is proved
+
+### 5.1 Equivalence checks
+
+| Id | Proves | How | Exists |
+|---|---|---|---|
+| E1 | Layout is unchanged | Model-free layout of 205 saved views, compared caption by caption. Expect `views 205 changed 0`. | Yes: `layout_full.py`, `layout_full_diff.py` |
+| E2 | Named checks still pass | `tests/check-all.ps1` in the GPU lane. 22 pass lines today; the count rises as checks are added. | Yes |
+| E3 | The same prompts reach the translator, once each | Per pass, the multiset of (`sourceRevision`, sheet suppressed or not) sent equals the baseline's for the same OCR output, with no duplicate. The sheet flag changes the prompt (`local-model/worker.py:186-188, 345`). | Phase 0 |
+| E4 | OCR output is unchanged | Per view, regions (bounds, text hash, passage fields) equal one of the baseline runs. Five baseline runs establish what varies by itself. | Phase 0 |
+| E5 | Captions are unchanged when translations are fixed | Replay with the recorded translator transport (`tests/replay/Program.RecordedTranslation.cs`, the `REPLAY_RECORDING_*` variables), then compare view JSON. | Partly; the transport is ported in phase 2 |
+| E6 | Cleaning is unchanged | Per view, the set of delivered patch keys and missing reasons equals the baseline. Also on a rescan and on a motion-suppressed pass once the harness can drive them. | Phase 0, extended in phase 1 |
+| E7 | The three-part release gate holds | GPU replay in the app's order: `report.json` `succeeded` with the expected `sampleCount`; coverage gate with no new failing region; cleaning and translation read by the sprint `qa-grader`. | Yes |
+| E8 | Emphasis is unchanged | Per region, the accent list and the accent-to-Thai mapping equal the baseline. | Phase 0 |
+
+Translator wording varies from run to run (`docs/agents/reading-qa/README.md`). A wording difference under the live translator is therefore not a failure of E3 or E5. A quality claim still needs the grader.
+
+### 5.2 Timing protocol
+
+- **Scenarios.**
+  T1: the 13 dense views, app order, warm (the first view is reported apart).
+  T2: 20 sen-dev views picked once by region count (5 each of 1 to 4, 5 to 8, 9 to 16, 17 and more) and then frozen.
+  T3: cold, a fresh process and the first view, five times.
+  T4: a page turn into a dense view, at 0.5 s (inside detection) and at 3.0 s (inside recognition). Time to the next page's OCR start and first caption. Needs the harness to drive generations (phase 1).
+  T5: a live read. It needs the user's fresh OK each time and is the last gate only.
+- **Method.** Five runs per side, alternating sides. Report median and range. Name what limits the number. Confirm the work happened: `sampleCount`, `observedParallelism` 4, caption counts equal on both sides, zero faults. One run is a ballpark and is labelled so.
+- **What the runs can resolve.** Two identical runs of T1 differ per view by 1.4% at the first caption, 2.0% at the reader's end, 3.7% at the last caption and 2.6% at the final render (medians; up to 11%) (measured on the two R3 runs). A claimed gain under 5% needs the five-run median over all views.
+- **Not worse.** The candidate's five-run median over all views is not above the baseline's by more than the spread of the baseline's own five runs.
+- **Control.** After every phase, T1 also runs once with `llmJobsWhileOcrActive` 0 (section 4.5).
+- **Numbers per pass.** Time to first caption, to last new caption, to pass end. The reader's time from the worker. From the reader's reply to the cleaning request. Slot occupancy. Time with a free slot and a ready passage. UI-thread busy time. Peak GPU memory and peak memory of the app and workers. Fault count.
+
+### 5.3 Targets
+
+Hypotheses from section 2. Phase 0 replaces them with targets set from five-run baselines.
+
+| Scenario | Number | Target | Bound from section 1 |
+|---|---|---|---|
+| T1 | time to last new caption | at least 12% lower median | 15 to 27% |
+| T1 | time to pass end | at least 18% lower median | 23 to 34% |
+| T1 | from the reader's reply to the cleaning request | under 2.0 s median, from 3.6 s | 0.7 to 1.6 s |
+| T1, T2 | time to first caption | not worse | |
+| T1 | the reader's time | not more than 10% above phase 0 | |
+| T2, 1 to 8 regions | first caption and completion | measured and compared with the 1 s and 3 s proposed in `reading-quality-performance.md:185-194`; no promise yet | |
+| T3 | first caption on the first page | set in phase 0 | |
+| T4 | the old page's work after a turn | stops at its next stop check; the cost of a turn inside detection is measured, not promised | |
+| all | time with a free slot and a ready passage | under 10% of the translation window, not counting slots held back by `llmJobsWhileOcrActive` | |
+| all | Q10 | holds | |
+
+## 6. Phases
+
+Order follows three rules. Measure before changing. Isolate failures before overlapping more. Delete the old path in the same phase that replaces it.
+
+Each phase ends with a commit on `v25-pipeline`, the gate of section 8, and one row added to section 7.
+
+Two items of phase 4 depend only on phase 1 and may be done right after it for an early, low-risk gain: the coalesced present (item 2) and the tail (item 3).
+
+### Phase 0. See everything, change nothing
+
+Goal: an always-on record of every pass, a harness that times the app's order, and measured baselines.
+
+1. Add `EventLog.cs` with its off switch and route `Stage`, `Timed`, `TraceFlicker` and both `StageTrace` sinks into it. Keep the QA trace file and `report.json` in their present shape (section 4.10).
+2. Pump worker stderr line by line into the log, `llama-server` lines included. Send `gen` and item id in every worker request. Workers echo them in stderr telemetry and add inner timings: the request's own start and end; detection model against post-processing; per batch crop, model and ownership time; cleaning plan, model and encode time; translator tokenisation, hash and generation time.
+3. Install the three global hooks. They log only.
+4. Replay and gate. The app's order becomes the default for every sequence and every gate. The step-by-step order stays behind a switch as the control until phase 1 replaces it. The process inventory moves out of the timed spans. `net10-gate.ps1` replays in the app's order, takes a tag so that a re-run does not need a new commit, and exits non-zero when any step fails.
+5. Add `tests/pipeline-timeline.py` with a self-check on a saved log.
+6. Add a UI-thread busy probe that reports the main path and the dispatcher blocks of the consumers apart (F3).
+7. Log "a passage is ready and a slot is free" as a state, so its duration can be read (F1).
+8. Make `verify-tsuzuki` usable here. Section 8 gives the interim recipe, appendix decision 5 the lasting one.
+9. Measure T1, T2 and T3 with five runs. On T1 also record peak GPU memory and peak memory of the app and both workers with `tests/replay/measure-resources.ps1`, started beside the replay inside the GPU lane (Q10). Record E3, E4, E6 and E8 baselines from five runs. Re-record the quality baselines in the app's order, because older `out-*` folders were made without title grouping and lettering recovery (F12).
+
+Done when: every stage of a pass appears in one log with `gen`, `pass` and item id from all three processes. The timeline script reproduces section 2.2 from a replay. `gates.py report` and `tests/live-metrics.py` run unchanged on the exported files. E1 and E2 pass. The log writer's own CPU time plus the time producers spend handing events over, both reported in the log, stay under 1% of pass time; an on and off comparison cannot resolve 1% (section 5.2). The inner timings say how much of the reader's time is model time.
+
+Kill: none. This phase is needed whatever comes after.
+
+### Phase 1. One runner that owns its state
+
+Goal: `PagePass` holds the pass and its state, the app and the harness both call it, and UI work crosses one interface. The order of work is still today's. This phase is not expected to change timing; it makes the later phases safe and makes offline results describe the app.
+
+1. Extract `TranslateFrameAsync` into `PagePass` with the single-writer state loop and the region-list revision (S3, S4, Q11). UI work goes through the interface of section 4.8. Gate.
+2. Move the main path off the dispatcher. The consumers already run on the pool (F3). Gate.
+3. The harness calls `PagePass`, takes its final state with no tail of its own, and can move the generation, so T4 and the rescan and revisit paths become testable. Move the callers listed in section 4.8.
+4. Add `llmJobsWhileOcrActive` with values 0 and 4. Delete the step-by-step replay path. Port or delete the two other modes that use `ReconstructAfterRender`.
+5. Add `tests/pipeline` checks with fake workers: stage order per Q1 to Q5; cancel by generation; staleness drops; and Q11 in its four cases, a translation still in flight when the count changes, when a regroup happens, when recovery changes a region, and when the final list overwrites the progressive regions in place.
+6. Settle the possible emphasis defect of section 2 with a check that forces `PendingInpaint` (a small preparation budget or a large patch).
+
+Done when: E1 to E8 pass. Every pass in the log satisfies the precedences of Q1 to Q5 per passage and region, and every item has exactly one terminal event. The event order itself is not compared with phase 0, because two runs of one build agree on it in 1 of 13 views (measured). T1 to T3 are not worse (section 5.2). UI-thread busy time of the main path is lower than phase 0's.
+
+Risk: races where the wave order or the semaphore was the lock (F3). The state loop and immutable page states are the answer. A failing fake-worker check is the signal.
+
+### Phase 2. Workers that queue and cancel
+
+Goal: protocol v2 on both workers, continuous slot feeding, real cancel.
+
+1. 2a, translator: ids, job queue, four-thread pool, cancel, hash at warm-up, tokenisation inside the job, and every change listed under "Translator worker" in section 4.7. Test what `llama-server` does when a request is closed. Add the first fault-injection point here, a test-mode environment variable that makes one named job end at its output limit. Phase 3 extends the same switch.
+2. 2b, OCR worker: ids on every reply, priority queue, per-request cancel state, stop checks between detection steps and between batches for every request kind.
+3. 2c, C#: `WorkerChannel`; remove everything on the deletion list of section 4.7; replace the in-flight throw with waiting (S5); release a frame mapping only on the terminal event; port the recorded transport and `check-recorded-translation.py`.
+4. The pass still sends work in today's order. Only the transport changes.
+
+Done when: E1 to E8 pass. T4 meets its target. T3 improves by the hash time. A stale pass leaves no item running after its next stop check, shown in the log. A check cancels a queued OCR request and the worker never reads a released frame. After an output-limit error on one passage the next job still runs on four slots. The guard of section 4.5 holds. Q10 holds.
+
+Kill for 2b only: if cancel inside detection cannot be made safe for the detector's per-request state, keep OCR cancel at request and batch boundaries and record the measured cost.
+
+### Phase 3. Faults cost one unit
+
+Goal: section 4.11 in code, before more work overlaps.
+
+1. `Fault.cs` and the policy table. Worker supervision with backoff and warm-up in `WorkerChannel`. Job deadlines.
+2. Item isolation: one failed passage or patch does not fail the pass. `PumpProgressAsync` no longer fails the page on the first error.
+3. Slow modes logged, shown and retried within the limits of the table. Name the worker change this needs, either a fallback the worker can reverse or a restart between passes.
+4. Fault injection through an environment variable read by the fake workers and the real ones in test mode. One check per row of the policy table, plus these: a resend after a restart does not translate a shown passage again; an OCR-worker restart before cleaning reports the cleaning as missing; a validation failure of one id does not restart the worker.
+5. The `catch` check and its allow-list.
+
+Done when: the fault matrix passes. No row of the table other than `fatal` ends a session. E1, E2 and E7 pass.
+
+### Phase 4. Start work when its inputs exist
+
+Goal: the scheduling rules S1, S2 and S6 inside a pass.
+
+1. A passage is sent the moment it is complete and Q2 and Q3 allow it. No wave, no chunk, no wait for an earlier request or redraw. Q11 guards every delivery. A passage outside the recovery candidates may go before recovery only after a check shows that `ClassifySourceText` cannot change it; otherwise it waits (Q3).
+2. Present is coalesced, with one in flight and the newest state next. The 100 ms hold of today's delivery loop becomes part of this rule and no longer delays sending.
+3. The tail, as section 4.6 lists it.
+4. Cover plans are computed once per region on the `cpu` lane after detection and shared by preparation and render, if the inputs can be made identical. M4 notes the render may widen the search with passage sources (`SubtitleOverlay.cs:5821-5846`). If they cannot be identical, drop this item.
+5. Sweep `llmJobsWhileOcrActive` from 0 to 4 on T1 and T2, five runs each, and ship the value section 4.5 selects.
+
+Done when: E1 to E8 pass. T1 meets the targets set in phase 0. A free slot with a ready passage is under 10% of the translation window, not counting slots held back by the number of section 4.5.
+
+Kill for an item: an item that fails E1, E3 or E8 twice is reverted and listed in section 7 with the reason.
+
+### Phase 5. Cold start
+
+Goal: the first page of a session costs what a warm page costs, as far as that is possible.
+
+1. While models load, run one synthetic page through preparation, layout and render off screen.
+2. Warm the detector at the capture size, and the cleaner.
+3. Look at what is left in the T3 log and fix the largest remaining item only.
+
+Done when: T3 meets its target. E1 and E2 pass.
+
+### Phase 6. Lock
+
+1. Five-run tables for T1 to T4 against the phase 0 baselines.
+2. Soak: one replay process runs T1 as one long sequence for 30 minutes, so the workers live through it. Memory of the app, the workers and the GPU stays flat.
+3. `sprint` skill: `qa-grader`, then `debugger`. `verify-tsuzuki` Doctor, Drive, Evidence.
+4. Update `docs/agents/reading-qa/replay.md` and the `verify-tsuzuki` skill for the new harness mode, the log and the new check count.
+5. Ask the user for a live read (T5). The stand-in items of `verify-tsuzuki` stay unverified until then.
+
+### Candidates not in the plan
+
+They need phase 0 data first.
+
+- Non-model time inside the reader. The reader is the longest stage (4.2 s alone). Sprint 18's profile gives about 0.5 s per page of ownership masks inside the recognition loop (R2).
+- A smaller first recognition batch in reading order. It can change what the recogniser reads, so it needs E4.
+- Cleaning sent early on a predicted `unused` set, accepted only if the real set is equal. It saves at most the 0.36 s request (section 4.6).
+- Keeping the frame in the OCR worker across the requests of one pass, in place of three copies.
+- Layout off the UI thread. It belongs to the renderer rewrite.
+
+## 7. Results
+
+One row per finished phase. Evidence stays under `<qa>`; this table holds the numbers and the paths.
+
+| Phase | Commit | Gate | T1 first, last, end (median ms) | Notes |
+|---|---|---|---|---|
+| Branch base | `ab62aed` | section 9 | 2798, 7380, 9684 | two runs, 24 view samples; not a five-run baseline |
+
+## 8. For the session that executes this
+
+**Read first.** `AGENTS.md`, `docs/plans/reading-quality-tasks/implementation-handoff.md`, `docs/agents/reading-qa/README.md`, this file, the three reviews (section 2.1), then the map of the slice being changed.
+
+**Where.**
+
+- Worktree: `<qa>\latte-tune-20261123\wt-v25-pipeline`. It has junctions for `.tools`, `.venv` and `models`. Remove them with `cmd /c rmdir` before deleting the worktree.
+- .NET: SDK 10.0.405 in `D:\Codingspace\translater-window\.tools\dotnet10`. Machine-wide only runtimes 3.1, 8 and 9 are installed, so run builds of this branch with that `dotnet.exe` or with `DOTNET_ROOT` set to it. Shared QA tools under `<qa>\tools` still point at SDK 8.
+- Tools: `<tools>`. They live outside the repository. Phase 0 moves the ones it keeps into `tests/`.
+
+**The gate for a commit.** The worktree must be clean at the commit.
+
+```
+powershell -File <tools>\desktop-lane.ps1 powershell -File <tools>\net10-gate.ps1 -Sha <short sha> [-LayoutBaseline <dir>]
+```
+
+It builds with SDK 10, builds the two extra overlay check projects, runs `check-all` in the GPU lane, lays out 205 views and compares them with the baseline, runs Doctor, replays the 13 views, and runs the report and coverage gates. It refuses to overwrite an earlier output.
+
+Until phase 0 item 4 changes it, the script always exits 0 and replays in the step-by-step order. So read its log. The gate passes only when all of these hold: every `exit=` line is 0 except the coverage line; `check-all` has at least 22 pass lines; the layout line says `views 205 changed 0`; the report gate prints `VERDICT PASS`. Then replay once more in the app's order and require `VERDICT PASS` from both the report gate and the coverage gate:
+
+```
+<tools>\userchapter-replay.ps1 -Tag <tag> -Dll <ReplayCheck.dll> -Root <worktree> -Dotnet <dotnet.exe> -Progressive     inside both lanes
+python -I -B -X utf8 D:\Codingspace\translater-window\.agents\skills\verify-tsuzuki\gates.py report <out> --expect 13
+python -I -B -X utf8 D:\Codingspace\translater-window\.agents\skills\verify-tsuzuki\gates.py coverage <out>
+```
+
+**Timing today, before the event log exists.**
+
+```
+python -I -B -X utf8 <tools>\trace_milestones.py --report <out>\report.json
+python -I -B -X utf8 <tools>\compare_orders.py --alone <report.json>... --app <report.json>...
+```
+
+Both have `--self-check`. `bench-hosts.ps1` compares two builds on the model-free layout bench with one .NET host each.
+
+**`verify-tsuzuki` on this branch.** The skill and its Doctor point at the SDK 8 host (`doctor.ps1:17`, `SKILL.md` Setup), which cannot build this branch. In the skill's Setup set `$dotnet` to `D:/Codingspace/translater-window/.tools/dotnet10/dotnet.exe` and `$root` to this worktree. Doctor only checks that the SDK 8 host exists; its lane, memory and process checks are valid for any branch.
+
+**Rules.**
+
+- One GPU job at a time, through `tests/gpu-lane.ps1`. Doctor before each. The display must be 3840x2160 for render checks. Build with `-p:UseSharedCompilation=false`.
+- 14 GB RAM and 6 GB GPU memory. If a job is killed for memory, keep the partial output, report it and wait for the user.
+- Never delete or overwrite `out-*`, baselines or recordings. Never open the sealed holdouts or the user's blind set.
+- The remote is a public repository. No page text, title, chapter address or screenshot goes into a committed file. Cite regions by index and passages by hash.
+- No live run without the user's fresh OK. No model training. No Claude-written translation in any caption, cache, label or expected file. No fixture-specific fix. No edit of a frozen expectation to make a check pass.
+- Commit each verified unit on `v25-pipeline`. Do not push, merge or open a pull request unless the user says so.
+- Before reporting any result that touches the reading path: `sprint` skill, then `verify-tsuzuki`. Metrics alone are not a result.
+- The user asked on 2026-12-14 for Opus workers with the main session as orchestrator. The orchestrator reads every diff and writes its own summary.
+
+**Stop and report when:** an invariant of section 3 would break; a gate fails twice and the cause is not found; a kill condition of a phase is met; a change would alter a prompt, a layout result, a cleaning result or an accent mapping; or the next step needs a live run.
+
+## 9. State of the branch
+
+| Commit | What |
+|---|---|
+| `b1fea0d` | base, tip of `v24-split` |
+| `69cf123` | cherry-pick of `05c7cd3`: app and check projects to `net10.0-windows10.0.19041.0`, two `MemoryMarshal.Cast` call sites, workflows to `10.0.x`, setup pins SDK 10.0.405 |
+| `3940dd8` | cherry-pick of `d2b67bf`: scripts prefer `.tools/dotnet10` |
+| `ab62aed` | the two overlay check projects that exist only on this line move to .NET 10 |
+
+Conflicts in both picks were `tests/check-all.ps1` and `tests/window-contract-check.ps1`. This branch keeps its own `check-all.ps1`. `window-contract-check.ps1` belongs to the UI branch and is not here.
+
+Still on .NET 8 on purpose: the six sibling projects under `src/` that the app does not build (`Translumo.Infrastructure`, `.OCR`, `.Processing`, `.Translation`, `.TTS`, `.Utils`).
+
+Gate on `ab62aed` (measured, `<qa>\pipeline-design-20261214\gate-ab62aed\` and `net10-gate-ab62aed.log`):
+
+| Check | Result |
+|---|---|
+| Build with SDK 10.0.405 | exit 0 |
+| `SprintLayoutCheck`, `ReconstructionBridgeCheck` build | exit 0, both |
+| `check-all` in the GPU lane | exit 0, 22 pass lines, 324 s |
+| Model-free layout, 205 views, against the .NET 8 baseline | 205 replayed, `views 205 changed 0`. The baseline was made at `36df6d1`, which differs from `b1fea0d` by four lines in `SubtitleOverlay.cs`. |
+| Doctor | exit 0. It checks the SDK 8 host for existence only (section 8). |
+| GPU replay of the 13 views, step-by-step order, two runs | `report.json` succeeded and `sampleCount` 13 in both; `observedParallelism` 4 on all 13 trials |
+| Coverage gate, step-by-step order | FAIL in both runs: two regions of the first view. The .NET 8 run at `b1fea0d` fails on the same two, so the move did not cause it (F12). |
+| GPU replay of the 13 views, app order, two runs | `report.json` succeeded and `sampleCount` 13 in both. Coverage gate PASS on all 13 in both. |
+| Layout time, .NET 8 against .NET 10 | 2.0 to 3.5% faster on three dense views, equal digests. Five alternating runs, model-free, limited by one CPU thread. `<qa>\pipeline-design-20261214\bench-net8-net10-summary.txt` |
+| Page time, .NET 8 against .NET 10 | no measurable difference: median 11.72 s against 11.59 s per view in the step-by-step harness, one run each, inside the run-to-run noise |
+
+Not run on this branch: the sen-dev replay, the style gates, the sprint grader, any live read. The open quality items of `v24-split` are unchanged by the move and stay open.
+
+## Appendix. Open decisions for the user
+
+1. **Log location and retention.** Proposed: `%LOCALAPPDATA%\TranslumoLocal\logs`, 20 sessions or 200 MB, no text and no pixels.
+2. **Restart budget.** Proposed: three worker restarts in five minutes, then stop with a message.
+3. **Old replay evidence.** Phase 0 switches every gate to the app's order. Earlier `out-*` folders were made in the step-by-step order and are not comparable on pages with title lettering.
+4. **Push.** `v25-pipeline` exists only on this machine.
+5. **SDK 10 for the shared QA tools.** The `verify-tsuzuki` skill, Doctor and the tools under `<qa>\tools` live outside this branch and point at SDK 8. Either they take a path parameter that defaults to today's, or SDK 10 is folded into `.tools\dotnet`. The second changes every other branch's tools, so it waits for the user.
