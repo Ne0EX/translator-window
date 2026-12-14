@@ -1,0 +1,27 @@
+# CI lint gate (.github/workflows/PR.check.yml, job "lint"). Bug classes only: the tree passes it today and a new
+# undefined name, bad format string, syntax error, mutable default or similar defect fails. Style is not gated:
+# the workers use dense one-line statements by convention (E701/E702 = 282 hits) and a formatter would rewrite
+# every file (`ruff format --check` = 45 of 45 files), so E/W style rules and `ruff format` are deliberately left out.
+target-version = "py312"
+
+[lint]
+select = [
+  "E9",      # syntax and I/O errors
+  "F",       # pyflakes: undefined names (F821), redefinitions (F811), bad format strings, `is` with a literal
+  "B",       # bugbear: mutable defaults, except-without-raise-from, duplicate keys, useless comparisons
+  "PLE",     # pylint errors
+  "W605",    # invalid escape sequence
+  "E711", "E712", "E713", "E714", "E721",  # == None, == True, `not x in`, `not x is`, type() ==
+  "T10",     # leftover debugger calls
+]
+ignore = [
+  # Cosmetic, present on the tree today (6 hits). Not defects; fix in product code, then drop these two lines.
+  "F401",    # local-model/check.py, local-model/worker.py (`import names` is a side-effect import), local-ocr/check_scroll.py, local-ocr/worker.py, tests/exemplar-loop.py
+  "F841",    # local-model/check.py:642
+  # Noisy on this tree, not gated. Counts on the tree today: B905 76, B023 59, B011 10, B007 3, B020 2.
+  "B905",    # zip() without strict=
+  "B023",    # closures over loop variables (real defect class; too many unreviewed hits to gate yet)
+  "B011",    # `assert False` in the check scripts
+  "B007",    # unused loop variable
+  "B020",    # loop variable shadows its iterable (local-ocr/check.py:530,553)
+]

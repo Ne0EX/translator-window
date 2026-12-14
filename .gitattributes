@@ -1,1 +1,3 @@
 src/Translumo/Resources/Fonts/** -text
+# The CI scripts run under bash on Linux and macOS runners, where a CRLF line ending breaks them.
+scripts/ci/*.sh text eol=lf

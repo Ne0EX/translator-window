@@ -1,28 +1,93 @@
 ﻿name: Local release check
 
+# Runs on every pull request (any base branch) and on every push to local-translator and v* tag.
+#   lint          ruff (bug classes), actionlint, C# whitespace on files a PR adds
+#   build         the original Windows job, unchanged in what it builds and runs
+#   compile-only  Linux: compiles the app, the nightly channel and every check project. Nothing runs there (WPF).
+#   python        Linux and macOS: the Python workers' model-free checks (no weights, GPU or display)
+#   portable      Linux and macOS: projects that target plain net8.0. Add one line to the matrix to join.
+# Not run in CI: anything that needs model weights, a GPU, a live browser or the app (see tests/check-all.ps1 and qa/).
 on:
   workflow_dispatch:
   push:
     branches: [ "local-translator" ]
     tags: [ "v*" ]
   pull_request:
-    branches: [ "*" ]
+
+# A newer push to the same pull request cancels the older run. Pushes to local-translator and tags are never cancelled,
+# so a failure on a merged commit cannot be hidden by the next merge.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: "1"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+      with:
+        fetch-depth: 0  # the added-files check diffs against the base branch
+
+    - name: Install Python
+      uses: actions/setup-python@v7
+      with:
+        python-version: "3.12"
+
+    - name: Install ruff
+      run: python -m pip install ruff==0.15.1
+
+    - name: Lint Python for bug classes (ruff.toml)
+      run: ruff check --output-format=github .
+
+    - name: Lint workflows (actionlint also shellchecks the run steps)
+      run: docker run --rm -v "$PWD:/repo" --workdir /repo rhysd/actionlint:1.7.12 -color
+
+    - name: Lint CI scripts
+      run: shellcheck scripts/ci/*.sh
+
+    - name: Install .NET
+      if: github.event_name == 'pull_request'
+      uses: actions/setup-dotnet@v6
+      with:
+        dotnet-version: 8.0.x
+
+    - name: Check whitespace of C# files this pull request adds
+      if: github.event_name == 'pull_request'
+      env:
+        BASE_REF: ${{ github.base_ref }}
+      run: bash scripts/ci/format-added.sh "origin/$BASE_REF"
+
   build:
     runs-on: windows-latest  # For a list of available runner types, refer to
                              # https://help.github.com/en/actions/reference/workflow-syntax-for-github-actions#jobsjob_idruns-on
+    timeout-minutes: 60
     steps:
     - name: Checkout
-      uses: actions/checkout@v3
+      uses: actions/checkout@v7
       with:
         fetch-depth: 0
 
     # Install the .NET Core workload
     - name: Install .NET Core
-      uses: actions/setup-dotnet@v3
+      uses: actions/setup-dotnet@v6
       with:
         dotnet-version: 8.0.x
+
+    - name: Cache NuGet packages
+      uses: actions/cache@v6
+      with:
+        path: ~/.nuget/packages
+        key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/*.props') }}
+        restore-keys: nuget-${{ runner.os }}-
 
     - name: Build the application
       run: dotnet build src/Translumo/Translumo.csproj --configuration Release --nologo
@@ -50,7 +115,7 @@ jobs:
       run: dotnet run --project tests/replay/ReplayCheck.csproj --configuration Release --no-build -- --performance-self-check
 
     - name: Install Python for evaluation image checks
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@v7
       with:
         python-version: "3.12"
 
@@ -65,3 +130,89 @@ jobs:
 
     - name: Check scroll alignment
       run: dotnet run --project tests/scroll-alignment/ScrollAlignmentCheck.csproj --configuration Release
+
+  # Compile-only: the app and the check projects are WPF/WinForms, so they compile on Linux with the Windows targeting
+  # pack but cannot run there. This leg proves they still compile (warnings are errors, see the script) without Windows.
+  compile-only:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+
+    - name: Install .NET
+      uses: actions/setup-dotnet@v6
+      with:
+        dotnet-version: 8.0.x
+
+    - name: Cache NuGet packages
+      uses: actions/cache@v6
+      with:
+        path: ~/.nuget/packages
+        key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/*.props') }}
+        restore-keys: nuget-${{ runner.os }}-
+
+    - name: Compile the app, the nightly channel and the check projects (nothing runs)
+      run: bash scripts/ci/compile-only.sh
+
+  # The workers' checks that need no model weights, GPU or display, on the two non-Windows hosts the product will target.
+  # The macOS leg is billed at ten times the Linux rate on private repositories, so it runs only this job and the
+  # portable build below, each with a short timeout.
+  python:
+    name: python (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 20 || 30 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, macos-latest ]
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+
+    - name: Install Python
+      uses: actions/setup-python@v7
+      with:
+        python-version: "3.12"
+        cache: pip
+        cache-dependency-path: |
+          local-ocr/requirements.txt
+          local-model/requirements.txt
+
+    # local-ocr/setup.ps1 installs the CPU runtime next to requirements.txt; torch is only imported lazily on a GPU
+    # path, so the model-free checks run without it. llama-cpp-python is the same release local-model/setup.ps1 pins
+    # for Windows; local-model/check.py imports its chat formatter and loads no weights. Wheels only: never a source build.
+    - name: Install worker dependencies
+      run: |
+        python -m pip install -r local-ocr/requirements.txt -r local-model/requirements.txt onnxruntime==1.23.2
+        python -m pip install --only-binary=:all: llama-cpp-python==0.3.35 --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
+
+    - name: Check that every Python file compiles
+      run: git ls-files '*.py' | xargs python -X pycache_prefix="$RUNNER_TEMP/pyc" -m py_compile
+
+    - name: Run the model-free worker checks
+      run: bash scripts/ci/python-checks.sh
+
+  # Projects that target plain net8.0 (no -windows TFM, no WPF or WinForms) build on every host. To add one, add a line
+  # under `project`. A check project that is also an executable gets a `dotnet run` step here when it joins.
+  portable:
+    name: portable (${{ matrix.os }}, ${{ matrix.project }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, macos-latest ]
+        project:
+          - src/Translumo.Utils/Translumo.Utils.csproj
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+
+    - name: Install .NET
+      uses: actions/setup-dotnet@v6
+      with:
+        dotnet-version: 8.0.x
+
+    - name: Build
+      run: dotnet build "${{ matrix.project }}" --configuration Release --nologo
