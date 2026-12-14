@@ -135,6 +135,7 @@ internal static partial class Program
         CheckDeliveredBandPaint();
         CheckPlateReconstructionKept();
         CheckAccentRoleGuard();
+        CheckUnverifiedDisplayGround();
         CheckAdjacentPatchProtection();
         CheckCleaningPreparationTiming();
         CheckCleaningPreparationBudget();
@@ -211,6 +212,75 @@ internal static partial class Program
                 && result.Evidence[1] is { Accents.Length: 1 } body && body.Accents[0].SourceText == "B"
                 && body.Accents[0].Foreground == Colors.HotPink && result.Hierarchies[1] == CaptionHierarchy.Body,
                 "Qualified changed glyphs supply accents in both titles and body dialogue without changing hierarchy.");
+        }
+        finally { overlay.Clear(); overlay.Close(); InpaintedArt.Clear(); }
+    }
+
+    // A title on textured art whose delivered patch is faithful under the lettering but a pale wash around it: the
+    // margin gate rejects it, no closed container or flat eraser ground exists, yet paint and accents remain measurable.
+    private static void CheckUnverifiedDisplayGround()
+    {
+        const int width = 320, height = 200;
+        static System.Windows.Media.Color Art(int x, int y) => System.Windows.Media.Color.FromRgb(
+            (byte)(40 + (x * 7 + y * 13) % 50), (byte)(120 + (x * 11) % 70), (byte)(60 + (y * 5) % 60));
+        var bounds = new Rectangle(60, 60, 200, 80);
+        var pixels = new byte[width * height * 4];
+        var cleanPixels = new byte[pixels.Length];
+        var pale = System.Windows.Media.Color.FromRgb(237, 210, 193);
+        for (int y = 0; y < height; y++)
+            for (int x = 0; x < width; x++)
+            {
+                var art = Art(x, y); var wash = bounds.Contains(x, y) ? art : pale;
+                int at = (y * width + x) * 4;
+                pixels[at] = art.B; pixels[at + 1] = art.G; pixels[at + 2] = art.R; pixels[at + 3] = 255;
+                cleanPixels[at] = wash.B; cleanPixels[at + 1] = wash.G; cleanPixels[at + 2] = wash.R; cleanPixels[at + 3] = 255;
+            }
+        var support = new byte[bounds.Width * bounds.Height];
+        for (int glyph = 0; glyph < 4; glyph++)
+            for (int y = 0; y < 48; y++) for (int x = 0; x < 20; x++)
+            {
+                if (x >= 6 && x < 14 && (y < 21 || y >= 27)) continue;
+                var color = glyph == 1 ? Colors.HotPink : Colors.Black;
+                int px = bounds.X + 10 + glyph * 46 + x, py = bounds.Y + 16 + y, at = (py * width + px) * 4;
+                pixels[at] = color.B; pixels[at + 1] = color.G; pixels[at + 2] = color.R;
+                support[(py - bounds.Y) * bounds.Width + px - bounds.X] = 1;
+            }
+        Bitmap Image(byte[] data)
+        {
+            var image = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+            var bits = image.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+            try { Marshal.Copy(data, 0, bits.Scan0, data.Length); } finally { image.UnlockBits(bits); }
+            return image;
+        }
+        using var page = Image(pixels);
+        using var clean = Image(cleanPixels);
+        using var stream = new MemoryStream(); clean.Save(stream, ImageFormat.Png);
+        using var payload = JsonDocument.Parse(JsonSerializer.Serialize(new { x = 0, y = 0, png = Convert.ToBase64String(stream.ToArray()) }));
+        var delivered = InpaintedArt.Accept(page, bounds, payload.RootElement);
+        Require(delivered is PatchState.Delivered, "The wash-margin patch is accepted as delivered.");
+        var local = new Rectangle(0, 0, bounds.Width, bounds.Height);
+        var title = new TextRegion("ABCD", bounds) with { Cover = RegionCover.Single(new CoverPart(local, local, delivered)),
+            StyleSupport = new OwnershipMask(bounds, support, vertical: false), AccentLines = new[] { new SourceTextLine("ABCD", local, false) } };
+        var regions = new[] { title, new TextRegion("a", new Rectangle(0, 170, 10, 10)),
+            new TextRegion("b", new Rectangle(20, 170, 10, 10)), new TextRegion("c", new Rectangle(40, 170, 10, 10)) };
+        var evidence = new SourceStyleEvidence?[] { new(LetterHeight: 48, NormalizedStroke: .2, Vertical: false),
+            new(LetterHeight: 20, NormalizedStroke: .1), new(LetterHeight: 20, NormalizedStroke: .1), new(LetterHeight: 20, NormalizedStroke: .1) };
+        var frame = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, pixels, width * 4);
+        frame.Freeze();
+        var profile = CaptionStyles.Resolve(new CaptionStyleOptions(CaptionRole.Auto), new[] { "Leelawadee UI" }) with { AutoStyling = true };
+        var overlay = new SubtitleOverlay { Opacity = 0, ShowActivated = false };
+        try
+        {
+            var result = overlay.PrepareCaptionStylesAsync(frame, regions, new[] { "title", "", "", "" }, evidence, profile, default)
+                .GetAwaiter().GetResult();
+            var measured = result.Evidence[0];
+            Require(measured is { Role: LetteringRole.Title, Foreground: { } ink, Accents: [{ SourceText: "B" } accent] }
+                && ink.R < 40 && ink.G < 40 && ink.B < 40 && accent.Foreground == Colors.HotPink
+                && measured.UnknownReasons?.Contains("patch:ground-unverified") == true
+                && measured.UnknownReasons?.Contains("patch:unavailable") != true
+                && measured.WeightSource is null && measured.Outline is null,
+                $"An unverified display ground keeps paint and accents but measures no weight or rim: {measured} "
+                    + string.Join(',', measured?.UnknownReasons ?? Array.Empty<string>()));
         }
         finally { overlay.Clear(); overlay.Close(); InpaintedArt.Clear(); }
     }

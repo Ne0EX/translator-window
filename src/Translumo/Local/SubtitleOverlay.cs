@@ -1051,6 +1051,9 @@ public sealed class SubtitleOverlay : Window
                         }
                         if (patch is null && !display && regions[i].AccentLines is { Length: > 0 } && patches[i] is not null && HasBodyColour(i))
                         { patch = patches[i]; accentOnly = true; }
+                        // Paint and accents survive a ground that only fails its margin; weight and rim need a real ground.
+                        bool unverifiedGround = patch is null && display && patches[i] is not null;
+                        if (unverifiedGround) patch = patches[i];
                         if (patch is null) { Reason("patch:unavailable"); continue; }
                         var crop = Drawing.Rectangle.Intersect(patch.Value.Bounds, Drawing.Rectangle.Inflate(lettering, 6, 6));
 
@@ -1182,6 +1185,7 @@ public sealed class SubtitleOverlay : Window
                             if (traits?.Outlines is [var rim]) rims.Add(rim);
                             foreach (var reason in traits?.UnknownReasons ?? Array.Empty<string>()) Reason(reason);
                         }
+                        if (unverifiedGround) { strokes.Clear(); contrasts.Clear(); rims.Clear(); absentOutlines = 0; recoveredWeight = false; }
                         // An unmeasurable secondary line cannot erase consistent, qualified lettering evidence.
                         double? strokeEm = strokes.Count > 0 && (strokes.Max() - strokes.Min()) / strokes.Max() <= .2
                             ? strokes.Order().ElementAt(strokes.Count / 2) : null;
