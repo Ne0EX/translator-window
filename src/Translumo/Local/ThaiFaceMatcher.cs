@@ -780,11 +780,21 @@ internal static class DisplayFootprint
                 string last = string.Concat(words.Skip(split)).TrimStart();
                 double cost = boundaryCosts?[split - 1] ?? 0;
                 Consider(first + "\n" + last, "wrap2", cost, cost, ref best2, ref class2, ref cost2);
-                // A landscape footprint three source letters tall held three rows of the source; it may hold three Thai rows.
-                if (!vertical && footprint.Height <= footprint.Width && footprint.Height < 3 * letter) continue;
+            }
+            // A landscape footprint three source letters tall held three rows of the source; it may hold three Thai rows.
+            if (!vertical && footprint.Height <= footprint.Width && footprint.Height < 3 * letter) return best2;
+            // Nonvertical wrap3 is returned only over a best2 of no lower class, so without best2 it is never used.
+            if (!vertical && best2 is null) return null;
+            for (int split = 1; split < words.Length; split++)
+            {
+                string first = string.Concat(words.Take(split)).TrimEnd();
+                double cost = boundaryCosts?[split - 1] ?? 0;
                 for (int third = split + 1; third < words.Length; third++)
                 {
                     double other = boundaryCosts?[third - 1] ?? 0;
+                    // Nonvertical Better ranks class first, so a higher class can neither replace best3 nor be
+                    // returned over best2; skipping it leaves the selected fit unchanged.
+                    if (!vertical && Material(Math.Max(cost, other)) > Math.Min(class2, class3)) continue;
                     Consider(first + "\n" + string.Concat(words.Skip(split).Take(third - split)).Trim()
                         + "\n" + string.Concat(words.Skip(third)).TrimStart(), "wrap3", Math.Max(cost, other),
                         cost + other, ref best3, ref class3, ref cost3);
@@ -803,10 +813,11 @@ internal static class DisplayFootprint
                 if (Sized(text, start, minimum, .85, Join(taken, "compress;" + wrap)) is not { } nominal) return;
                 var fit = Complete(Widen(nominal));
                 if (!fit.Fits) return;
-                int material = maximumCost >= .5 ? 2 : maximumCost >= .2 ? 1 : 0;
+                int material = Material(maximumCost);
                 if (best is null || Better(fit, material, cost, best, bestClass, bestCost))
                 { best = fit; bestClass = material; bestCost = cost; }
             }
+            static int Material(double maximumCost) => maximumCost >= .5 ? 2 : maximumCost >= .2 ? 1 : 0;
             bool Better(DisplayFit fit, int material, double cost, DisplayFit best, int bestClass, double bestCost) =>
                 vertical ? fit.LetterHeight > best.LetterHeight
                     || fit.LetterHeight == best.LetterHeight && (fit.FontSize > best.FontSize
