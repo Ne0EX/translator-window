@@ -218,12 +218,17 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                     var item = work[index]; var result = reply.Regions[index];
                     if (result.Bounds != requests[index].Bounds || result.Text != requests[index].Text
                         || result.Cover.Parts.Count != 1
-                        || result.Cover.Parts[0].Core != new Rectangle(Point.Empty, requests[index].Bounds.Size)
-                        || Absolute(result.Cover.Parts[0].Lettering, result.Bounds)
-                            != Absolute(item.Part.Lettering, item.Region.Bounds))
-                        throw new InvalidOperationException("Inpainting changed the requested lettering geometry.");
-                    covers[item.Owner][item.Index] = item.Part with { Patch = result.Cover.Parts[0].Patch,
-                        Cleaning = result.Cover.Parts[0].Cleaning };
+                        || result.Cover.Parts[0].Core != new Rectangle(Point.Empty, requests[index].Bounds.Size))
+                        throw new InvalidOperationException("Inpainting changed the requested region.");
+                    // The request carries no lettering box, so the worker recomputes its own; a box holding ours is the
+                    // geometry its patch was cut to. Any other box costs only this item.
+                    var returned = Absolute(result.Cover.Parts[0].Lettering, result.Bounds);
+                    if (returned.Contains(Absolute(item.Part.Lettering, item.Region.Bounds)))
+                        covers[item.Owner][item.Index] = item.Part with { Patch = result.Cover.Parts[0].Patch,
+                            Cleaning = result.Cover.Parts[0].Cleaning, Lettering = new Rectangle(returned.X - item.Region.Bounds.X,
+                                returned.Y - item.Region.Bounds.Y, returned.Width, returned.Height) };
+                    else covers[item.Owner][item.Index] = item.Part with {
+                        Patch = new PatchState.Missing(PatchFailure.InferenceFailed, "lettering-geometry") };
                 }
             }
             catch (OperationCanceledException) when (!token.IsCancellationRequested && deadline.IsCancellationRequested)
