@@ -339,6 +339,21 @@ public sealed class SourceCoverPlan
         return patch;
     }
 
+    /// <summary>The source pixels of <paramref name="area"/> with this plan's reconstruction where it covers them.</summary>
+    internal byte[] Ground(byte[] sourceBgra32, int width, Rectangle area)
+    {
+        var result = new byte[checked(area.Width * area.Height * 4)];
+        for (int y = area.Top; y < area.Bottom; y++)
+        {
+            Array.Copy(sourceBgra32, (y * width + area.Left) * 4, result, (y - area.Top) * area.Width * 4, area.Width * 4);
+            for (int x = area.Left; x < area.Right; x++)
+                if (Covers(x, y))
+                    reconstruction.AsSpan(((y - PermittedArea.Top) * PermittedArea.Width + x - PermittedArea.Left) * 4, 4)
+                        .CopyTo(result.AsSpan(((y - area.Top) * area.Width + x - area.Left) * 4, 4));
+        }
+        return result;
+    }
+
     public byte[] Apply(byte[] sourceBgra32, int width, int height, int stride)
     {
         SourceCover.Validate(sourceBgra32, width, height, stride);

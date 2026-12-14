@@ -277,11 +277,15 @@ internal static partial class Program
                 "A proven late patch adds white paint and rematches the cached and retained black style.");
             Require(before.Evidence[0] is { Role: LetteringRole.Title, Footprint: { } beforeFootprint }
                 && beforeFootprint == measuredGeometry.Footprint && after.Evidence[0] is { Role: LetteringRole.Title, Footprint: { } afterFootprint,
-                    LetterHeight: 48, Vertical: false, RotationDeg: 3, Contrast: 1.7 }
+                    LetterHeight: 48, Vertical: false, RotationDeg: 3 }
                 && afterFootprint == beforeFootprint && after.Evidence[0]!.RoleCue == before.Evidence[0]!.RoleCue
                 && before.Hierarchies[0] == CaptionHierarchy.Body && after.Hierarchies[0] == before.Hierarchies[0]
                 && after.Profiles[0].DisplayFit?.Footprint == before.Profiles[0].DisplayFit?.Footprint,
-                "Patch evidence leaves role, footprint, other dimensions and hierarchy unchanged after colour changes.");
+                $"Patch evidence leaves role, footprint, other dimensions and hierarchy unchanged after colour changes: {after.Evidence[0]}.");
+            // The support hint says vertical for this one-row title; weight retries the other axis like paint, so the
+            // proven patch measures the uniform box strokes (contrast 1) instead of keeping the supplied 1.7.
+            Require(after.Evidence[0] is { StrokeEm: not null, Contrast: 1 },
+                $"A wrong axis hint does not hide the proven patch's weight and contrast: {after.Evidence[0]}.");
             // Optional style dimensions must not replace the independently fixed layout hierarchy.
             var altered = evidence.ToArray();
             altered[0] = after.Evidence[0]! with { Outline = null };

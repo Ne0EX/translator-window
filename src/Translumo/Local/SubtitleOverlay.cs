@@ -1030,7 +1030,11 @@ public sealed class SubtitleOverlay : Window
                         }
                         if (!display && regions[i].Text.Count(char.IsLetter) < 3) continue;
                         var lettering = regions[i].Cover.Parts[0].Lettering; lettering.Offset(regions[i].Bounds.Location);
-                        var patch = display ? patches[i] : null;
+                        var patch = display && patches[i] is { } delivered ? SourceStyleMeasurements.DisplayGround(preparation.Pixels!,
+                            frame.PixelWidth, frame.PixelHeight, regions[i].Bounds, lettering, regions.Select(region => region.Bounds).ToArray(), delivered,
+                            count => preparation.ContainerBudget?.TryBubble(count) == true, token) : null;
+                        if (display && patches[i] is not null && patch?.Bgra != patches[i]!.Value.Bgra)
+                            Reason(patch is null ? "patch:ground-unverified" : "patch:container-ground");
                         bool accentOnly = false;
                         if (patch is null && (!display || page[i]?.Role is LetteringRole.Title or LetteringRole.Banner or LetteringRole.Heading or LetteringRole.Credit))
                         {

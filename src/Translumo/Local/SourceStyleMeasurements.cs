@@ -334,7 +334,10 @@ internal static class SourceStyleMeasurements
             characterCount, knownFill: knownFill, referenceCellPixels: referenceCellPixels,
             measureOutlineAbsence: measureOutlineAbsence, recoverFragmentedCells: recoverFragmentedCells);
         // Paint ownership cannot establish weight across merged columns or unresolved sampled strokes.
-        var weight = MeasureBodyTraits(source, clean, width, height, bounds, vertical, token, excluded);
+        var weight = MeasureBodyTraits(source, clean, width, height, bounds, vertical, token, excluded, display: true);
+        // Weight does not depend on the OCR's reading-axis hint being correct either; mirror the paint retry.
+        if (weight is null && vertical != (bounds.Height > bounds.Width))
+            weight = MeasureBodyTraits(source, clean, width, height, bounds, !vertical, token, excluded, display: true);
         return (paint ?? SourceStyleEvidence.Unknown) with {
             StrokeEm = weight?.StrokeEm, NormalizedStroke = null, LineRidgeRatios = new double?[] { null },
             WeightClass = weight?.StrokeEm is { } stroke ? ThaiFonts.ClassifyWeight(stroke) : null,
@@ -345,8 +348,52 @@ internal static class SourceStyleMeasurements
                 .Concat(weight is null ? new[] { "weight:columns-unresolved" } : Array.Empty<string>()).ToArray() };
     }
 
+    /// <summary>
+    /// The clean ground for a display region's paint difference: the delivered patch when it reproduces the source
+    /// outside every lettering box, otherwise the flat fill of the region's closed container, otherwise null.
+    /// </summary>
+    internal static (System.Drawing.Rectangle Bounds, byte[] Bgra)? DisplayGround(byte[] pixels, int width, int height,
+        System.Drawing.Rectangle source, System.Drawing.Rectangle lettering, IReadOnlyList<System.Drawing.Rectangle> boxes,
+        (System.Drawing.Rectangle Bounds, byte[] Bgra) delivered, Func<int, bool> reserveFlood, CancellationToken token)
+    {
+        var crop = System.Drawing.Rectangle.Intersect(delivered.Bounds, System.Drawing.Rectangle.Inflate(lettering, 6, 6));
+        int stride = 1;
+        while ((long)((crop.Width + stride - 1) / stride) * ((crop.Height + stride - 1) / stride) > SourceStyleCache.MaxRegionPixels) stride++;
+        var others = boxes.Where(box => box != source && box.IntersectsWith(crop)).ToArray();
+        long margin = 0, marginInk = 0, inside = 0, insideInk = 0;
+        for (int y = crop.Top; y < crop.Bottom; y += stride)
+        {
+            token.ThrowIfCancellationRequested();
+            for (int x = crop.Left; x < crop.Right; x += stride)
+            {
+                if (others.Any(box => box.Contains(x, y))) continue;
+                bool ink = Separated(At(pixels, y * width + x),
+                    At(delivered.Bgra, (y - delivered.Bounds.Y) * delivered.Bounds.Width + x - delivered.Bounds.X), 20);
+                if (source.Contains(x, y)) { inside++; if (ink) insideInk++; }
+                else { margin++; if (ink) marginInk++; }
+            }
+        }
+        // The measurement counts every separated pixel as ink: false ink over half as common as claimed ink makes the mask mostly false.
+        if (marginInk == 0 || inside == 0 || (double)marginInk / margin < .5 * insideInk / inside) return delivered;
+        var image = new System.Drawing.Rectangle(0, 0, width, height);
+        if (!image.Contains(source) || !SourceCover.IsWithinBudget(source)) return null;
+        // The same closed-container flood the cover pass and role preparation use, with their search window.
+        var footprint = SourceCover.TryCreate(pixels, width, height, width * 4, source,
+            System.Drawing.Rectangle.Intersect(image, System.Drawing.Rectangle.Inflate(source, 6, 6)), token);
+        int searchX = Math.Max(96, Math.Max(source.Width, source.Height)), searchY = Math.Max(96, source.Height);
+        System.Drawing.Rectangle search;
+        do
+        {
+            search = System.Drawing.Rectangle.Intersect(image, System.Drawing.Rectangle.Inflate(source, searchX, searchY));
+            if (SourceCover.IsWithinBudget(search) || searchX == 0 && searchY == 0) break;
+            searchX /= 2; searchY /= 2;
+        } while (true);
+        var plan = SourceCover.TryCreateBubble(pixels, width, height, source, search, footprint, boxes, reserveFlood, token);
+        return plan is { Classification: SourceCoverClass.Plain } ? (crop, plan.Ground(pixels, width, crop)) : null;
+    }
+
     internal static SourceStyleEvidence? MeasureBodyTraits(byte[] source, byte[] clean, int width, int height,
-        System.Drawing.Rectangle bounds, bool vertical, CancellationToken token, bool[] excluded)
+        System.Drawing.Rectangle bounds, bool vertical, CancellationToken token, bool[] excluded, bool display = false)
     {
         long area = (long)width * height;
         if (width < 3 || height < 3 || area > SourceStyleCache.MaxRegionPixels || source.LongLength != area * 4
@@ -378,6 +425,7 @@ internal static class SourceStyleMeasurements
         if (strips.Count == 0) return null;
         int largest = strips.Max(strip => strip.End - strip.Start);
         var measured = new List<SourceStyleEvidence>();
+        int unresolved = 0;
         foreach (var strip in strips.Where(strip => strip.End - strip.Start >= largest * .5))
         {
             var line = vertical ? new System.Drawing.Rectangle(bounds.Left + strip.Start, bounds.Top, strip.End - strip.Start, bounds.Height)
@@ -388,13 +436,18 @@ internal static class SourceStyleMeasurements
             var core = MeasureLineTraitsCore(source, clean, width, height, line, vertical, out _, token, excluded,
                 count, null, null, cell, false, true, false, false);
             if (core is null || core.UnknownReasons?.Any(reason => reason is "weight:resolution" or "weight:unstable"
-                || reason.StartsWith("patch-line:", StringComparison.Ordinal)) == true) return null;
+                || reason.StartsWith("patch-line:", StringComparison.Ordinal)) == true)
+            {
+                if (!display) return null;
+                unresolved++; continue;
+            }
             var traits = MeasureLineTraitsCore(source, clean, width, height, line, vertical, out _, token, excluded,
                 count, null, null, cell, true, true, true, false);
-            if (traits?.StrokeEm is null) return null;
+            if (traits?.StrokeEm is null) { if (!display) return null; unresolved++; continue; }
             measured.Add(traits);
         }
-        if (measured.Count == 0 || measured.Any(item => ThaiFonts.ClassifyWeight(item.StrokeEm!.Value) != ThaiFonts.ClassifyWeight(measured[0].StrokeEm!.Value))
+        // A title's unmeasurable minority line (a smaller subtitle row) cannot erase its agreeing majority; a tie is not agreement.
+        if (measured.Count <= unresolved || measured.Any(item => ThaiFonts.ClassifyWeight(item.StrokeEm!.Value) != ThaiFonts.ClassifyWeight(measured[0].StrokeEm!.Value))
             || (measured.Max(item => item.StrokeEm!.Value) - measured.Min(item => item.StrokeEm!.Value)) / measured.Max(item => item.StrokeEm!.Value) > .2) return null;
         return new SourceStyleEvidence(StrokeEm: Median(measured.Select(item => item.StrokeEm!.Value)),
             Contrast: measured.All(item => item.Contrast is not null) ? Median(measured.Select(item => item.Contrast!.Value)) : null,
