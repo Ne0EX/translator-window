@@ -88,8 +88,10 @@ internal static partial class Program
             using var bitmap = new System.Drawing.Bitmap(image);
             string cleaningPath = Path.ChangeExtension(path, ".cleaning-worker.json");
             using var cleaning = File.Exists(cleaningPath) ? JsonDocument.Parse(File.ReadAllText(cleaningPath)) : null;
+            string supportPath = Path.ChangeExtension(path, ".style-support.json");
+            using var support = File.Exists(supportPath) ? JsonDocument.Parse(File.ReadAllText(supportPath)) : null;
             InpaintedArt.Clear();
-            var observed = RestoreSavedRegions(regions, bitmap, scene.SourceLanguage, cleaning?.RootElement);
+            var observed = RestoreSavedRegions(regions, bitmap, scene.SourceLanguage, cleaning?.RootElement, support?.RootElement);
             regions = regions.Select((region, index) => region with {
                 PassageId = observed[index].PassageId, PassageOrder = observed[index].PassageOrder,
                 PassageCount = observed[index].PassageCount, MembershipEvidence = observed[index].MembershipEvidence,

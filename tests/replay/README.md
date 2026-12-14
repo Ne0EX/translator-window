@@ -14,7 +14,10 @@ owners sent through the second-pass gate, including terminal failures).
 validates delivered patches against the saved core, text, lettering and mask
 reference through `InpaintedArt.Accept`. Without that file, delivered parts remain
 explicitly `ArtUnavailable`. Pending parts are accepted only for kept Latin text;
-pending translatable parts still reject the final-view benchmark.
+pending translatable parts still reject the final-view benchmark. It also loads
+the sibling `.style-support.json` when present and restores each region's style
+support plane (bounds, scale, axis hint, labels). Ownership masks are not saved,
+so the bench leaves them unset.
 
 Run `ReplayCheck.dll --reconstruction-check --root <product-root> --diagnostics <output>`
 for the model-free fake-worker bridge. The root supplies `.venv/Scripts/python.exe`
