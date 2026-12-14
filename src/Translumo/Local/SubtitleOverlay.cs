@@ -1136,6 +1136,7 @@ public sealed class SubtitleOverlay : Window
                         var fills = new List<Color>();
                         bool recoveredWeight = false;
                         int absentOutlines = 0;
+                        var rims = new List<Stroke>();
                         foreach (var line in lines)
                         {
                             using var lineTimer = measuredWork?.Time("measureDisplayLines");
@@ -1178,6 +1179,7 @@ public sealed class SubtitleOverlay : Window
                                     referenceCellPixels: page[i] is { ScaleIsEstimate: false, LetterHeight: { } cellHeight } ? cellHeight / stride : null);
                             if (paintTraits?.Foreground is { } fill) fills.Add(fill);
                             if (traits?.Outlines is { Length: 0 }) absentOutlines++;
+                            if (traits?.Outlines is [var rim]) rims.Add(rim);
                             foreach (var reason in traits?.UnknownReasons ?? Array.Empty<string>()) Reason(reason);
                         }
                         // An unmeasurable secondary line cannot erase consistent, qualified lettering evidence.
@@ -1200,6 +1202,13 @@ public sealed class SubtitleOverlay : Window
                             patched[i] = patched[i]! with { Foreground = band ? page[i]!.Foreground : fills[0], Fill = fill,
                                 PatchEvidence = display || page[i]?.PatchEvidence == true,
                                 Outlines = !band && absentOutlines == lines.Length ? Array.Empty<Stroke>() : patched[i]!.Outlines };
+                        }
+                        // A rim measured on every line in one colour supplies the outline no ownership mask could.
+                        if (display && patched[i]!.Outline is null && rims.Count == lines.Length
+                            && rims.All(item => SourceStyleMeasurements.DeltaE(item.Color, rims[0].Color) <= 10))
+                        {
+                            var rim = rims.OrderBy(item => item.Width).ElementAt(rims.Count / 2);
+                            patched[i] = patched[i]! with { Outline = rims[0].Color, OutlineRatio = rim.Width, Outlines = new[] { rims[0] with { Width = rim.Width } } };
                         }
                         }
                         finally { budgets[i] = (before, before - budget); }

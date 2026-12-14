@@ -338,7 +338,10 @@ internal static class SourceStyleMeasurements
         // Weight does not depend on the OCR's reading-axis hint being correct either; mirror the paint retry.
         if (weight is null && vertical != (bounds.Height > bounds.Width))
             weight = MeasureBodyTraits(source, clean, width, height, bounds, !vertical, token, excluded, display: true);
+        // A multi-row title fails the whole-box paint cells; its rows still measure the rim it shares.
+        var rimmed = paint?.Outlines is null && weight?.Outline is not null ? weight : paint;
         return (paint ?? SourceStyleEvidence.Unknown) with {
+            Outline = rimmed?.Outline, OutlineRatio = rimmed?.OutlineRatio, Outlines = rimmed?.Outlines,
             StrokeEm = weight?.StrokeEm, NormalizedStroke = null, LineRidgeRatios = new double?[] { null },
             WeightClass = weight?.StrokeEm is { } stroke ? ThaiFonts.ClassifyWeight(stroke) : null,
             WeightSource = weight?.StrokeEm is not null ? "patch-columns" : null,
@@ -449,10 +452,14 @@ internal static class SourceStyleMeasurements
         // A title's unmeasurable minority line (a smaller subtitle row) cannot erase its agreeing majority; a tie is not agreement.
         if (measured.Count <= unresolved || measured.Any(item => ThaiFonts.ClassifyWeight(item.StrokeEm!.Value) != ThaiFonts.ClassifyWeight(measured[0].StrokeEm!.Value))
             || (measured.Max(item => item.StrokeEm!.Value) - measured.Min(item => item.StrokeEm!.Value)) / measured.Max(item => item.StrokeEm!.Value) > .2) return null;
+        // A display title's rows share one rim: every measured row must find it in one colour.
+        var rim = display && measured.All(item => item.Outlines is [_] && DeltaE(item.Outline!.Value, measured[0].Outline!.Value) <= 10)
+            ? measured[0].Outlines![0] with { Width = Median(measured.Select(item => item.OutlineRatio!.Value)) } : null;
         return new SourceStyleEvidence(StrokeEm: Median(measured.Select(item => item.StrokeEm!.Value)),
+            Outline: rim?.Color, OutlineRatio: rim?.Width,
             Contrast: measured.All(item => item.Contrast is not null) ? Median(measured.Select(item => item.Contrast!.Value)) : null,
             Foreground: measured.All(item => item.Foreground is { } color && DeltaE(color, measured[0].Foreground!.Value) <= 10) ? measured[0].Foreground : null,
-            Outlines: measured.All(item => item.Outlines is { Length: 0 }) ? Array.Empty<Stroke>() : null,
+            Outlines: measured.All(item => item.Outlines is { Length: 0 }) ? Array.Empty<Stroke>() : rim is not null ? new[] { rim } : null,
             WeightSource: "patch-body");
     }
 
@@ -672,6 +679,7 @@ internal static class SourceStyleMeasurements
             1, vertical, 0, letterHeight, token, reasons, reference: enclosedInk ? edgeGround : null,
             clean: enclosedInk ? null : clean, resolvedStems: resolvedStems, recoverRidges: recoverEdges);
         bool absentOutline = false;
+        Stroke? rim = null;
         if (measureOutlineAbsence)
         {
             var outside = Distance(mask.Select(value => !value).ToArray(), width, height, token);
@@ -698,9 +706,41 @@ internal static class SourceStyleMeasurements
                     (byte)Math.Round(ground.G + alpha * dg), (byte)Math.Round(ground.B + alpha * db));
                 return Within(actual, blend, 12);
             }
+            if (!absentOutline) rim = MeasureRim(outside);
+        }
+        // Presence on the same rings, with the T19 criteria MeasureOutlines applies to layered outlines.
+        Stroke? MeasureRim(double[] outside)
+        {
+            int[] Ring(int band) => Enumerable.Range(0, mask.Length)
+                .Where(i => outside[i] >= band - .5 && outside[i] < band + .5 && excluded?[i] != true).ToArray();
+            bool OffGround(int[] ring) => ring.Count(i => DeltaE(At(source, i), At(clean, i)) >= 3) >= ring.Length * .9;
+            (Color Colour, bool Solid, Color Ground)? Band(int band)
+            {
+                var ring = Ring(band);
+                if (ring.Length < 64) return null;
+                var colour = MedianColor(ring.Select(i => At(source, i)));
+                return (colour, Quantile(ring.Select(i => DeltaE(At(source, i), colour)).Order().ToArray(), .9) <= 10 && OffGround(ring),
+                    MedianColor(ring.Select(i => At(clean, i))));
+            }
+            // The first band may be the fill's antialiasing, as the absence test allows.
+            int start = Band(1) is { Solid: true } ? 1 : 2;
+            if (Band(start) is not { Solid: true } first || DeltaE(first.Colour, ink) < 20) return null;
+            // A colour on the fill-to-ground blend line is antialiasing or a soft halo, not a separate paint.
+            double dr = ink.R - first.Ground.R, dg = ink.G - first.Ground.G, db = ink.B - first.Ground.B, span = dr * dr + dg * dg + db * db;
+            double alpha = span == 0 ? 0 : Math.Clamp(((first.Colour.R - first.Ground.R) * dr + (first.Colour.G - first.Ground.G) * dg
+                + (first.Colour.B - first.Ground.B) * db) / span, 0, 1);
+            if (Within(first.Colour, Color.FromRgb((byte)Math.Round(first.Ground.R + alpha * dr), (byte)Math.Round(first.Ground.G + alpha * dg),
+                (byte)Math.Round(first.Ground.B + alpha * db)), 12)) return null;
+            int end = start;
+            while (Band(end + 1) is { Solid: true } next && DeltaE(next.Colour, first.Colour) <= 10) end++;
+            // A rim separates fill from ground: one of the next two bands (one may be the rim's outer antialiasing) is ground again.
+            return new[] { end + 1, end + 2 }.Any(band => Ring(band) is { Length: >= 64 } ring && !OffGround(ring))
+                ? new Stroke(first.Colour, end / letterHeight) : null;
         }
         var traits = new SourceStyleEvidence(Foreground: ink, Fill: new Paint(new[] { ink }, 0),
-            Outlines: absentOutline ? Array.Empty<Stroke>() : null, NormalizedStroke: unresolvedStroke ? null : ratio, Contrast: contrast,
+            Outline: rim?.Color, OutlineRatio: rim?.Width,
+            Outlines: absentOutline ? Array.Empty<Stroke>() : rim is not null ? new[] { rim } : null,
+            NormalizedStroke: unresolvedStroke ? null : ratio, Contrast: contrast,
             // The continuous patch measurement is not the calibration raster used by the categorical bins.
             StrokeEm: strokeEm, LetterHeight: letterHeight,
             WeightSource: strokeEm is not null ? "patch-ink" : unresolvedStroke ? null : "patch-line-ridge",

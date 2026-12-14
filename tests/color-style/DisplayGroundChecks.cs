@@ -52,7 +52,7 @@ internal static partial class Program
                 for (int x = 0; x < lettering.Width; x++) SetMeasuredPixel(bgra, y * lettering.Width + x, colour(lettering.X + x, lettering.Y + y));
             return (lettering, bgra);
         }
-        SourceStyleEvidence? Measure(byte[] pixels, (Rectangle Bounds, byte[] Bgra) ground)
+        SourceStyleEvidence? Measure(byte[] pixels, (Rectangle Bounds, byte[] Bgra) ground, bool vertical = true)
         {
             var crop = Rectangle.Intersect(ground.Bounds, Rectangle.Inflate(lettering, 6, 6));
             var original = new byte[crop.Width * crop.Height * 4];
@@ -60,7 +60,7 @@ internal static partial class Program
                 Array.Copy(pixels, ((crop.Y + y) * width + crop.X) * 4, original, y * crop.Width * 4, crop.Width * 4);
             var box = source; box.Offset(-crop.X, -crop.Y);
             return SourceStyleMeasurements.MeasureDisplayTraits(original, ground.Bgra, crop.Width, crop.Height, box,
-                vertical: true, default, new bool[crop.Width * crop.Height], 8, null, null, true, false);
+                vertical, default, new bool[crop.Width * crop.Height], 8, null, null, true, false);
         }
         var pale = Patch((_, y) => Color.FromRgb(237, (byte)Math.Min(255, 201 + Math.Max(0, 60 - y) / 2), 193));
 
@@ -82,7 +82,40 @@ internal static partial class Program
             && LetteringEraser.Erase(textured, width, height, lettering, CancellationToken.None, requireFlat: true) is not { FlatBackground: true },
             "Without a flat container or eraser ground the rejected patch leaves the weight unmeasured.");
         Console.WriteLine($"PASS: display ground gate, container ground and axis retry (strokeEm={heavy!.StrokeEm:0.000}, {heavy.WeightClass}).");
+
+        // Paint is measured on the reading axis the caller retries when the hint disagrees with the box shape.
+        var rimmed = Measure(flat, ground ?? pale, vertical: false);
+        Require(rimmed?.Outline is { } outline && SourceStyleMeasurements.DeltaE(outline, rim) <= 10
+                && rimmed.OutlineRatio is > 0 and < .2 && rimmed.Outlines is [{ } stroke] && stroke.Color == outline,
+            $"A solid rim between the fill and the container ground is the measured outline: {rimmed?.Outline} {rimmed?.OutlineRatio} "
+                + string.Join(',', rimmed?.UnknownReasons ?? Array.Empty<string>()));
+        var washed = Measure(flat, pale, vertical: false);
+        Require(washed?.Outline is null && washed?.Outlines is not { Length: > 0 },
+            $"Against a pale wash the plate never returns to ground beyond the rim: no outline ({washed?.Outline}).");
+        CheckDisplayHaloIsNotRim();
+        Console.WriteLine($"PASS: display rim colour measured on the container ground (outline={rimmed!.Outline}, ratio={rimmed.OutlineRatio:0.000}); "
+            + "a wash ground and a pale halo give none.");
         CheckDisplayMinorityLine();
+    }
+
+    // Black lettering on white paper with a pale grey halo too strong for the absence test: a blend, not a rim.
+    private static void CheckDisplayHaloIsNotRim()
+    {
+        const int width = 260, height = 90;
+        var pixels = Enumerable.Repeat((byte)255, width * height * 4).ToArray();
+        var stems = Enumerable.Range(0, 5).SelectMany(n => new[] { new Rectangle(14 + n * 46, 24, 6, 40),
+            new Rectangle(38 + n * 46, 24, 6, 40), new Rectangle(14 + n * 46, 41, 30, 6) }).ToArray();
+        void Fill(Rectangle area, Color colour)
+        {
+            for (int y = area.Top; y < area.Bottom; y++) for (int x = area.Left; x < area.Right; x++) SetMeasuredPixel(pixels, y * width + x, colour);
+        }
+        foreach (var stem in stems) Fill(Rectangle.Inflate(stem, 3, 3), Color.FromRgb(215, 215, 215));
+        foreach (var stem in stems) Fill(stem, Colors.Black);
+        var measured = SourceStyleMeasurements.MeasureDisplayTraits(pixels, Enumerable.Repeat((byte)255, pixels.Length).ToArray(),
+            width, height, new Rectangle(6, 16, width - 12, height - 32), false, default, new bool[width * height], 5, null, null, true, false);
+        Require(measured is { Foreground: { } ink } && ink.R < 40 && measured.Outline is null && measured.Outlines is null,
+            $"A pale halo around black lettering keeps today's unmeasured outline: {measured?.Foreground} {measured?.Outline} "
+                + (measured?.Outlines is null ? "null" : measured.Outlines.Length.ToString()));
     }
 
     // A title's short trailing row (two glyphs in a box sized for six) fails the line's cell count, like a subtitle row.
