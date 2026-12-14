@@ -189,6 +189,8 @@ internal sealed class SourceStyleCache
     private readonly Dictionary<string, SourceStyleEvidence> proofs = new();
     private readonly Queue<string> order = new();
     private int remaining;
+    // Own-box polarity probes draw on their own allowance so they never take a later region's primary measurement.
+    private int probeRemaining;
     internal int AnalysisCount { get; private set; }
     internal int AnalysisThreadId { get; private set; }
     internal long AnalyzedPixels { get; private set; }
@@ -203,7 +205,7 @@ internal sealed class SourceStyleCache
     internal void BeginFrame(object? revision)
     {
         if (revision is not null && ReferenceEquals(frame, revision)) return;
-        frame = revision; current.Clear(); remaining = MaxFramePixels;
+        frame = revision; current.Clear(); remaining = probeRemaining = MaxFramePixels;
     }
     internal void Clear() { frame = null; current.Clear(); proofs.Clear(); order.Clear(); }
 
@@ -662,11 +664,20 @@ internal sealed class SourceStyleCache
         => Get(pixels, width, height, source, source, null, token);
 
     internal SourceStyleEvidence Get(byte[] pixels, int width, int height, TextRegion region, CancellationToken token)
-        => Get(pixels, width, height, region.Bounds, region.SourceEvidenceBounds ?? region.Bounds, region.Ownership, token,
+    {
+        var evidence = Get(pixels, width, height, region.Bounds, region.SourceEvidenceBounds ?? region.Bounds, region.Ownership, token,
             region.TitleSubstitution?.Source == "glyph-components" ? region.Text : null);
+        // With no ownership mask, wider evidence bounds let other lettering vote on this region's paint. Glyph cores of
+        // the opposite polarity inside the region's own box prove that it did; then the own box decides.
+        if (region.Ownership is not null || region.TitleSubstitution is not null || evidence.Foreground is not { } context
+            || region.SourceEvidenceBounds is not { } wide || wide == region.Bounds) return evidence;
+        var own = Get(pixels, width, height, region.Bounds, region.Bounds, null, token, probe: true);
+        return own.Foreground is { } inside && Light(inside) != Light(context) ? own : evidence;
+        static bool Light(Color color) => color.R + color.G + color.B >= 384;
+    }
 
     private SourceStyleEvidence Get(byte[] pixels, int width, int height, Rectangle identity, Rectangle source,
-        OwnershipMask? ownership, CancellationToken token, string? recoveredText = null)
+        OwnershipMask? ownership, CancellationToken token, string? recoveredText = null, bool probe = false)
     {
         token.ThrowIfCancellationRequested();
         var currentKey = (identity, source, ownership, recoveredText);
@@ -689,9 +700,10 @@ internal sealed class SourceStyleCache
             stride += ownership?.Scale ?? 1;
         int sampledWidth = (crop.Width + stride - 1) / stride, sampledHeight = (crop.Height + stride - 1) / stride;
         int area = sampledWidth * sampledHeight;
-        if (area > remaining || pixels.LongLength < (long)width * height * 4)
+        ref int budget = ref probe ? ref probeRemaining : ref remaining;
+        if (area > budget || pixels.LongLength < (long)width * height * 4)
             return SourceStyleEvidence.Unknown;
-        remaining -= area;
+        budget -= area;
         var copy = new byte[area * 4];
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         for (int y = proofCrop.Top; y < crop.Top; y++)

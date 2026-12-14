@@ -175,5 +175,29 @@ internal static partial class Program
         var nextFrame = cache.Get(raster.Pixels, raster.Width, raster.Height, deferred, default);
         Require(nextFrame.GlyphOwnership && nextFrame.Fill?.Stops[0] == System.Windows.Media.Color.FromRgb(220, 35, 45),
             "A fresh frame budget measures the labels retained by the previous budget early return.");
+
+        var page = Enumerable.Repeat((byte)255, 600 * 400 * 4).ToArray();
+        void Box(int left, int top, int boxWidth, int boxHeight, byte b, byte g, byte r)
+        {
+            for (int y = top; y < top + boxHeight; y++) for (int x = left; x < left + boxWidth; x++)
+            { int at = (y * 600 + x) * 4; page[at] = b; page[at + 1] = g; page[at + 2] = r; }
+        }
+        for (int glyph = 0; glyph < 8; glyph++) Box(40 + glyph % 4 * 60, 40 + glyph / 4 * 120, 40, 80, 10, 10, 10);
+        // The plate bleeds off the page edge like a banner, so the page context is unqualified ground measured by glyph cores.
+        Box(360, 100, 240, 140, 127, 135, 230);
+        for (int glyph = 0; glyph < 4; glyph++) Box(400 + glyph * 24, 150, 12, 24, 255, 255, 255);
+        var whole = new Rectangle(0, 0, 600, 400);
+        cache = new SourceStyleCache(); cache.BeginFrame(new object());
+        var context = cache.Get(page, 600, 400, whole, default);
+        var plate = cache.Get(page, 600, 400, new TextRegion("白", new Rectangle(394, 144, 96, 36)) { SourceEvidenceBounds = whole }, default);
+        var paper = cache.Get(page, 600, 400, new TextRegion("黒", new Rectangle(30, 30, 240, 220)) { SourceEvidenceBounds = whole }, default);
+        Require(context.Foreground is { R: < 64 } && plate.Foreground is { R: > 224 } && paper.Foreground == context.Foreground,
+            $"Light cores in a region's own box overrule the dark ink its wider context measured; agreeing regions keep the context ({context.Foreground}, {plate.Foreground}, {paper.Foreground}).");
+        // Three 60000-sample page crops are charged so far; the two own-box probes (5184 + 21584) must not be. Fill the primary
+        // budget with page crops until 28576 samples remain, then a 16900-sample crop fits only if the probes were not charged.
+        for (int k = 1; k <= (SourceStyleCache.MaxFramePixels - 180_000) / 60_000; k++)
+            cache.Get(page, 600, 400, new Rectangle(0, 0, 600, 400 - k), default);
+        Require(cache.Get(page, 600, 400, new Rectangle(40, 40, 100, 100), default) != SourceStyleEvidence.Unknown,
+            "Own-box polarity probes draw on their own allowance, never on the frame's primary measurement budget.");
     }
 }
