@@ -780,7 +780,8 @@ internal static class DisplayFootprint
                 string last = string.Concat(words.Skip(split)).TrimStart();
                 double cost = boundaryCosts?[split - 1] ?? 0;
                 Consider(first + "\n" + last, "wrap2", cost, cost, ref best2, ref class2, ref cost2);
-                if (!vertical && footprint.Height <= footprint.Width) continue;
+                // A landscape footprint three source letters tall held three rows of the source; it may hold three Thai rows.
+                if (!vertical && footprint.Height <= footprint.Width && footprint.Height < 3 * letter) continue;
                 for (int third = split + 1; third < words.Length; third++)
                 {
                     double other = boundaryCosts?[third - 1] ?? 0;
@@ -789,7 +790,7 @@ internal static class DisplayFootprint
                         cost + other, ref best3, ref class3, ref cost3);
                 }
             }
-            // Portrait wrap3 improves a successful legacy wrap; it must not replace an abstention.
+            // Nonvertical wrap3 improves a successful legacy wrap; it must not replace an abstention.
             if (!vertical)
                 return best3 is not null && best2 is not null && best3.FontSize > best2.FontSize && class3 <= class2
                     ? best3 : best2;

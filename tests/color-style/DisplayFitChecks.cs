@@ -78,6 +78,16 @@ internal static partial class Program
             new[] { "โอฮาย", "โย!!" }, default)!;
         Require(portraitTwo.Fits && portrait.FontSize > portraitTwo.FontSize,
             "The portrait stack improves a successful completed two-row control.");
+        // A landscape title footprint at least three source letters tall (the four-row banner) may stack three rows.
+        DisplayFit Landscape(double height, params string[] parts) => DisplayFootprint.Fit(new SourceStyleEvidence(LetterHeight: 40,
+            Footprint: new Rect(0, 0, 200, height), Role: LetteringRole.Banner, Vertical: false), style, "กากากา กากากา กากากา",
+            new Rect(0, 0, 200, height), 18, 1, parts, default)!;
+        var tallThree = Landscape(150, "กากากา ", "กากากา ", "กากากา");
+        var tallTwo = Landscape(150, "กากากา กากากา ", "กากากา");
+        var shortLandscape = Landscape(110, "กากากา ", "กากากา ", "กากากา");
+        Require(tallThree.Fits && tallThree.Text.Split('\n').Length == 3 && tallTwo.Fits && tallThree.FontSize > tallTwo.FontSize
+            && shortLandscape.Fits && shortLandscape.Text.Split('\n').Length == 2,
+            $"A landscape footprint three letters tall stacks three larger rows; under three letters it keeps two: {tallThree.FontSize:F1} > {tallTwo.FontSize:F1}, {shortLandscape.Text.Replace('\n', '|')}.");
         foreach (double dpi in new[] { 1d, 1.5 })
         {
             var phraseEvidence = new SourceStyleEvidence(LetterHeight: 40, Footprint: new Rect(0, 0, 102, 186),
