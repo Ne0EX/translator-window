@@ -60,6 +60,93 @@ The latest user instruction overrides an older rubric or historical example.
 Claude's later rounds 14–18 followed the offline comparison path; they were not new
 live recordings each time. Do not report their slideshow duration as reading latency.
 
+## Sprint workflow
+
+A sprint wraps every finished dev or QA step in the same two gates, then repeats
+(user decision, November 23, 2026). The coordinator owns the lane, builds and fixes;
+the two roles below are read-only except for their own sprint file.
+
+1. **Work.** The coordinator finishes one dev change or QA run (steps 3–6 above).
+2. **QA grader** (`.claude/agents/qa-grader.md`; Codex: the assignment template with
+   that file's role text). It grades *all* the quality work of the sprint: the code
+   diff against its claim and checks, and the evidence with the three specialist
+   rubrics in [review.md](review.md). It writes `grade.md` with a verdict
+   (`pass`/`fix`/`blocked`), scores, and each defect with its evidence path.
+3. **Debugger** (`.claude/agents/debugger.md`). From `grade.md` and the evidence it
+   ranks causes with file:line proof and proposes the optimal fix or enhancement
+   per defect: smallest general change, regression risk and the offline check that
+   proves it ([resolver contract](review.md#resolve-and-retain-the-evidence-chain)).
+   It writes `debug.md`; it does not edit code.
+4. **Next sprint.** Codex workers implement the top-ranked in-scope fixes (user decision,
+   November 24, 2026), each in its own worktree via the `cross-agent` skill; Codex may also
+   take the debugger role or a second review. The coordinator reviews every Codex diff,
+   builds, runs the checks and commits; a Codex "done" is never a pass. The cycle repeats
+   from step 1 on the new candidate.
+
+Keep each sprint in `qa/sprint-NN-<yyyymmdd>/` (`sprint.md` index with identities and
+commands, `grade.md`, `debug.md`). Stop by step 7: a `pass` verdict with only external
+gates left, a fix that needs a user decision, a memory kill, or no actionable defect.
+Live reads, test-split access and pushes keep their existing authorization.
+
+### Long-running jobs (replays, Codex graders, debuggers and workers)
+
+Added November 28, 2026 after a sprint lost hours to stalled runs, orphaned replays and
+regressions found only after a full GPU replay. Tools live in `qa/tools/`.
+
+- **Track.** `python qa/tools/jobs.py status <sprint-dir>` lists every replay set
+  (trials done / declared, report result, minutes idle) and every Codex log. Run it
+  before reporting progress. `STALLED`, `STOPPED (no report)` and `SHORT by N` are
+  defects to resolve, not states to wait on.
+- **Start Codex with stdin closed.** `codex exec ... < /dev/null`. Without it a
+  background run waits on stdin forever and writes a 39-byte log. Confirm the log is
+  growing a minute after launch.
+- **Stop with the tool.** `python qa/tools/jobs.py stop <sprint-dir>` ends the replay
+  loop before its children. Killing only the replay process lets the loop start the
+  next set.
+- **Gate before the GPU.** A candidate build gets a full replay only after (1)
+  `tests/check-all.ps1` passes 22/22 and (2)
+  `python qa/tools/preflight.py <candidate-build> <baseline-build> <baseline replay-out>...`
+  reports no new failures. The preflight re-lays-out every saved view without models
+  (about 12 minutes for 260 views). It cannot see OCR, translation or inpainting
+  changes, and skips views with unfinished saved patches.
+- **Worker checklist.** Every worker that touches `src/` runs, model-free, and reports
+  with exit codes: ColorStyleCheck (default and all modes), OverlayCheck (default,
+  `--vertical`, every `--check-*`), ReplayCheck (default, `--canonical-distribution-only`,
+  `--placement-footprint-check`). One suite is not enough: a cover change that passed
+  ColorStyleCheck left lettering in a closed bubble that only ReplayCheck caught.
+- **Run a failing check to its end.** A run that stops at the first assertion hides
+  later ones. After fixing or retiring an assertion, rerun the whole check.
+- **One candidate per build folder.** Never rebuild into a folder a running replay
+  loads from, and replay every set with the same build so sets stay comparable.
+- **Provision every QA worktree fully: `.venv`, `models` and `.tools`.** A worktree
+  without `.tools/llama-server/llama-server.exe` still runs, but the translator
+  silently drops from the native four-slot runtime to the one-slot compatibility
+  runtime: replays take two to three times longer, live reads miss the driver's
+  40-second page wait, and wording can differ from the product. Every candidate
+  worktree from V12 to V21 ran that way until November 28, 2026. Before trusting a
+  timing or comparing versions, check `"observedParallelism": 4` in `report.json`
+  (or the backend in a live export); `run-all.sh` aborts when a link is missing.
+- **Launch each agent as its own job, from an assignment file, with absolute paths.**
+  Write the assignment to a file and pass it with `"$(cat file)"`. Inline prompts built
+  in the shell broke twice on quoting, and a `cd` inside a backgrounded chain ran a
+  worker from the wrong folder; each time nothing started and nothing reported an
+  error until the status check. One background job per agent also means one
+  notification per agent.
+- **Check the display before any render-based check or replay.** The saved views are
+  3840x2088 captures and the overlay, replay and layout-hold suites render real WPF
+  windows, so their results depend on the primary display's size and scaling. On
+  November 28, 2026 the 4K screen stopped being the desktop mid-sprint (the laptop's
+  1920x1080 panel took over): suites that had passed an hour earlier failed on
+  untouched code, and one failure was first misread as an integration conflict and
+  "fixed" by a worker. `powershell -File qa/tools/display.ps1` prints the physical
+  resolution; `run-all.sh` aborts unless it is 3840x2160. When a check that passed
+  starts failing, rerun it on an untouched branch before blaming the change. Never
+  change the user's display settings to make a check pass. Python OCR checks,
+  ColorStyleCheck and reviews of saved evidence do not depend on the display.
+- **Never edit a script while a run started from it is still going.** The shell reads
+  the file as it goes; an edit mid-run made a finished five-set replay exit with a
+  syntax error. Copy the script, or wait.
+
 ## Workspace and preflight
 
 The current product checkout is `.cache/implement-spec/product`. QA datasets and
