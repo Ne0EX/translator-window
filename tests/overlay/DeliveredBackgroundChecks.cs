@@ -272,5 +272,102 @@ internal static partial class Program
         }
         InpaintedArt.Clear();
         Console.WriteLine("PASS delivered background pixels and ordinary-cover fallback controls.");
+        CheckSiblingPlate();
+    }
+
+    // sibling-plate: a short lower line in a tall framed plate cannot flood the plate from its own search window.
+    private static void CheckSiblingPlate()
+    {
+        const int width = 480, height = 720;
+        var capture = new Drawing.Rectangle(0, 0, width, height);
+        var plate = Drawing.Color.FromArgb(230, 135, 127);
+        var title = new Drawing.Rectangle(40, 40, 400, 560);
+        foreach (var scenario in new[] { "sibling-plate", "glyph-crosses-frame", "line-first" })
+        {
+            // The line touches the title (as on the banner) and sits 4 px inside the frame, so the eraser refuses it.
+            var line = scenario == "glyph-crosses-frame" ? new Drawing.Rectangle(38, 600, 404, 92) : new Drawing.Rectangle(38, 600, 404, 82);
+            using var page = new Drawing.Bitmap(width, height, Drawing.Imaging.PixelFormat.Format32bppArgb);
+            using (var g = Drawing.Graphics.FromImage(page))
+            using (var frameBrush = new Drawing.SolidBrush(Drawing.Color.FromArgb(220, 84, 72)))
+            using (var plateBrush = new Drawing.SolidBrush(plate))
+            {
+                g.Clear(Drawing.Color.White);
+                g.FillRectangle(frameBrush, 20, 20, 440, 680);
+                g.FillRectangle(plateBrush, 34, 34, 412, 652);
+                for (int y = 80; y < 560; y += 40)
+                for (int x = 60; x < 400; x += 60) g.FillRectangle(Drawing.Brushes.White, x, y, 40, 10);
+                for (int x = 50; x < 420; x += 30) g.FillRectangle(Drawing.Brushes.Black, x, x % 60 == 50 ? 625 : 650, 20, 6);
+                // A glyph stroke running down into the frame joins the frame's outline; its box leaves the plate's bounds.
+                if (scenario == "glyph-crosses-frame") g.FillRectangle(Drawing.Brushes.Black, 230, 640, 6, 52);
+            }
+            var bytes = new byte[width * height * 4];
+            var locked = page.LockBits(capture, Drawing.Imaging.ImageLockMode.ReadOnly, Drawing.Imaging.PixelFormat.Format32bppArgb);
+            try { System.Runtime.InteropServices.Marshal.Copy(locked.Scan0, bytes, 0, bytes.Length); }
+            finally { page.UnlockBits(locked); }
+            var patchBounds = Drawing.Rectangle.Inflate(line, 9, 9);
+            using var art = new Drawing.Bitmap(patchBounds.Width, patchBounds.Height, Drawing.Imaging.PixelFormat.Format32bppArgb);
+            using (var g = Drawing.Graphics.FromImage(art)) g.Clear(Drawing.Color.FromArgb(222, 99, 87));
+            using var png = new MemoryStream();
+            art.Save(png, Drawing.Imaging.ImageFormat.Png);
+            using var payload = JsonDocument.Parse(JsonSerializer.Serialize(new { x = patchBounds.X, y = patchBounds.Y, png = Convert.ToBase64String(png.ToArray()) }));
+            InpaintedArt.Clear();
+            var accepted = InpaintedArt.Accept(page, line, payload.RootElement);
+            Require(accepted is PatchState.Delivered, "The lower line's model patch must pass production acceptance.");
+            var frame = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, bytes, width * 4);
+            frame.Freeze();
+            var whole = new Drawing.Rectangle(0, 0, line.Width, line.Height);
+            var titleRegion = new TextRegion("title", title);
+            var lineRegion = new TextRegion("line", line) { Cover = RegionCover.Single(new CoverPart(whole, whole, accepted)) };
+            var sources = new[] { title, line };
+            var overlay = new SubtitleOverlay { Opacity = 0, ShowActivated = false };
+            (Brush Patch, Drawing.Rectangle Bounds, Brush Caption, Color Background, SourceCoverPlan? Plan, bool Complete, ResolvedCover Resolved, Drawing.Rectangle PaintBounds, bool ClosedContainer) lineCover;
+            try
+            {
+                InpaintedArt.Prepare(frame, new[] { titleRegion, lineRegion }, default);
+                var budget = Activator.CreateInstance(typeof(SubtitleOverlay).GetNestedType("RenderWorkBudget", BindingFlags.NonPublic)!,
+                    new object[] { (long)width * height, sources.Length });
+                var method = typeof(SubtitleOverlay).GetMethod("SourceCoverForFrame", BindingFlags.NonPublic | BindingFlags.Instance)!;
+                object? Cover(TextRegion region) => method.Invoke(overlay, new object?[] { region, region.Bounds, Drawing.Rectangle.Inflate(region.Bounds, 5, 5),
+                    capture, bytes, frame, sources, new DisplayLettering?[sources.Length], new DisplayLettering?[sources.Length],
+                    budget, default(System.Threading.CancellationToken), null, null, null, null });
+                if (scenario == "line-first") { var first = Cover(lineRegion); Cover(titleRegion); lineCover = ((Brush, Drawing.Rectangle, Brush, Color, SourceCoverPlan?, bool, ResolvedCover, Drawing.Rectangle, bool))first!; }
+                else
+                {
+                    var titleCover = ((Brush, Drawing.Rectangle, Brush, Color, SourceCoverPlan?, bool, ResolvedCover, Drawing.Rectangle, bool))Cover(titleRegion)!;
+                    Require(titleCover.Item7 is ResolvedCover.Erased { Source: "container" } && titleCover.Item9,
+                        "The title must qualify the framed plate as its closed container: " + titleCover.Item7);
+                    lineCover = ((Brush, Drawing.Rectangle, Brush, Color, SourceCoverPlan?, bool, ResolvedCover, Drawing.Rectangle, bool))Cover(lineRegion)!;
+                }
+            }
+            finally { overlay.Close(); }
+            if (scenario != "sibling-plate")
+            {
+                Require(lineCover.Resolved is ResolvedCover.Inpainted && !lineCover.ClosedContainer,
+                    "Without a lendable sibling plate the line must keep its model patch: " + scenario + " " + lineCover.Resolved);
+                continue;
+            }
+            Require(lineCover.Resolved is ResolvedCover.Erased { Source: "container" } && lineCover.ClosedContainer && lineCover.Complete,
+                "The lower line must borrow the title's qualified plate: " + lineCover.Resolved);
+            var visual = new DrawingVisual();
+            using (var dc = visual.RenderOpen())
+                dc.DrawRectangle(lineCover.Patch, null, new Rect(lineCover.PaintBounds.X, lineCover.PaintBounds.Y, lineCover.PaintBounds.Width, lineCover.PaintBounds.Height));
+            var bitmap = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
+            bitmap.Render(visual);
+            var after = new byte[width * height * 4]; bitmap.CopyPixels(after, width * 4, 0);
+            foreach (var (x, y) in new[] { (55, 627), (85, 652), (240, 670), (420, 610) })
+            {
+                int at = (y * width + x) * 4;
+                Require(after[at] == plate.B && after[at + 1] == plate.G && after[at + 2] == plate.R && after[at + 3] == 255,
+                    $"The borrowed plate must paint the plate colour over the line at {x},{y}.");
+            }
+            for (int y = 0; y < height; y++) for (int x = 0; x < width; x++)
+            {
+                bool framePixel = new Drawing.Rectangle(20, 20, 440, 680).Contains(x, y) && !new Drawing.Rectangle(34, 34, 412, 652).Contains(x, y);
+                if (framePixel || title.Contains(x, y) || !Drawing.Rectangle.Inflate(line, 16, 16).Contains(x, y))
+                    Require(after[(y * width + x) * 4 + 3] == 0, $"The borrowed plate must leave the frame and the title untouched at {x},{y}.");
+            }
+        }
+        InpaintedArt.Clear();
+        Console.WriteLine("PASS sibling-plate: a line borrows its sibling's qualified plate; a frame-crossing or first-processed line keeps its model patch.");
     }
 }

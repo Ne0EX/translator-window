@@ -5835,6 +5835,22 @@ public sealed class SubtitleOverlay : Window
                 if (frame?.IsFrozen == true && !budgetDenied) sourcePlanCache[key] = (plan, footprint);
             }
             originalPlan = plan;
+            // A short line in a tall plate cannot flood it from its own window; a sibling's qualified container, flooded
+            // with this line's glyphs as owned holes, is the same ground. The out plan stays the line's own (calibration).
+            // shortcut: only siblings processed earlier in this pass can lend, add a pre-pass if a census shows misses.
+            if (display is null && passageSources is not { Length: > 1 } && frame?.IsFrozen == true
+                && (plan is not { Classification: SourceCoverClass.Plain } || ReferenceEquals(plan, footprint)))
+                foreach (var (otherKey, other) in sourcePlanCache)
+                    if (otherKey.Source != source && other.Plan is { Classification: SourceCoverClass.Plain } lent
+                        && !ReferenceEquals(lent, other.Footprint) && lent.FootprintBounds.Contains(localSource)
+                        && lent.ContainsLettering(pixels, capture.Width, localSource, workBudget.SampleBackgroundRow,
+                            cancellationToken, contour: true))
+                    {
+                        int fringe = Math.Clamp(Math.Min(localSource.Width, localSource.Height) / 8, 6, 16);
+                        plan = lent.Within(Drawing.Rectangle.Inflate(localSource, fringe, fringe),
+                            workBudget.SampleBackgroundRow, cancellationToken) ?? plan;
+                        break;
+                    }
             bool closedContainer = plan is { Classification: SourceCoverClass.Plain } && !ReferenceEquals(plan, footprint);
             Drawing.Rectangle? lobe = null;
             if (plan is not null)
