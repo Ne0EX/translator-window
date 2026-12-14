@@ -2990,6 +2990,7 @@ class Cancelled(Exception):
 
 
 def patch_box(region):
+    # SpatialOcr.InpaintFrameAsync (C#) adopts a returned lettering box only inside this margin: change both together.
     x, y, width, height = (region[key] for key in ("x", "y", "width", "height"))
     margin = max(4, min(width, height) // 8)
     return x - margin, y - margin, width + 2 * margin, height + 2 * margin

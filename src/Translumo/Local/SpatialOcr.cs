@@ -223,7 +223,11 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                     // The request carries no lettering box, so the worker recomputes its own; a box holding ours is the
                     // geometry its patch was cut to. Any other box costs only this item.
                     var returned = Absolute(result.Cover.Parts[0].Lettering, result.Bounds);
-                    if (returned.Contains(Absolute(item.Part.Lettering, item.Region.Bounds)))
+                    // The worker's contract (worker.py patch_box): the core widened by max(4, min(w, h) // 8), clipped to the image.
+                    var core = requests[index].Bounds;
+                    int margin = Math.Max(4, Math.Min(core.Width, core.Height) / 8);
+                    var contract = Rectangle.Intersect(Rectangle.Inflate(core, margin, margin), new Rectangle(Point.Empty, bitmap.Size));
+                    if (returned.Contains(Absolute(item.Part.Lettering, item.Region.Bounds)) && contract.Contains(returned))
                         covers[item.Owner][item.Index] = item.Part with { Patch = result.Cover.Parts[0].Patch,
                             Cleaning = result.Cover.Parts[0].Cleaning, Lettering = new Rectangle(returned.X - item.Region.Bounds.X,
                                 returned.Y - item.Region.Bounds.Y, returned.Width, returned.Height) };

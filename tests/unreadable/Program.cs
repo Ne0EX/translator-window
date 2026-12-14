@@ -666,10 +666,10 @@ while (line := lines.get()) is not None:
             else: value['patchMissing'] = 'not-produced'
             if mode == 'malformed' and index == 1: value['x'] += 1; value['width'] -= 1
             regions.append(value)
-        if mode in ('wider', 'shifted'):
+        if mode in ('wider', 'shifted', 'oversized'):
             for value in regions:
                 value.pop('patchMissing', None); value['inpaint'] = {'x':0, 'y':0, 'png':png}
-            regions[0]['letteringBounds'] = [6,6,38,28] if mode == 'wider' else [9,8,34,24]
+            regions[0]['letteringBounds'] = {'wider':[6,6,38,28], 'shifted':[9,8,34,24], 'oversized':[0,0,200,100]}[mode]
         print(json.dumps({'regions':regions}), flush=True)
 """);
         string tessdata = Path.Combine(root, "models/tessdata"), python = Path.Combine(root, ".venv/Scripts/python.exe");
@@ -759,6 +759,16 @@ while (line := lines.get()) is not None:
                 && await TextWorker() == firstPid,
             "A returned lettering that holds the requested one must deliver the patch with the returned lettering and keep its siblings: "
                 + string.Join("; ", wider[0].Cover.Parts.Select(part => $"{part.Patch} {part.Lettering}")));
+        File.WriteAllText(modeFile, "oversized");
+        var oversized = await ocr.InpaintFrameAsync(bitmap, regions, CancellationToken.None);
+        SameOwner(oversized);
+        Require(oversized[0].Cover.Parts[0] is { Patch: PatchState.Missing { Reason: PatchFailure.InferenceFailed } } refused
+                && (refused with { Patch = owner.Cover.Parts[0].Patch }) == owner.Cover.Parts[0]
+                && oversized[0].Cover.Parts[1] is { Patch: PatchState.Delivered } neighbour
+                && (neighbour with { Patch = owner.Cover.Parts[1].Patch }) == owner.Cover.Parts[1]
+                && await TextWorker() == firstPid,
+            "A returned lettering beyond the worker's own margin must fail only its item, keep its siblings and the detector: "
+                + string.Join("; ", oversized[0].Cover.Parts.Select(part => $"{part.Patch} {part.Lettering}")));
         File.WriteAllText(modeFile, "stop");
         using (var process = Process.GetProcessById(firstPid))
         {
