@@ -170,6 +170,10 @@ The first caption is where overlap pays: 2.8 s, against about 4.6 s if translati
 From the reader's reply to the cleaning request the page needs 3.58 s at the median (1.62 to 5.08). All text is readable in that time. It holds 2 translation requests with 6 passages, slots 39% occupied until the last translation, 6 redraws taking 1.85 s, and 0.39 s of style evidence and preparation. Seven or eight passages arrive after the reply at the median (2 to 12). Lettering recovery took under 1 ms on all 24 samples (measured, R3, table in 2.2).
 Read in code, the waits are these. One snapshot is handled at a time, and its wave is awaited to the last passage and the last redraw before the next snapshot is read (`LiveTranslationSession.cs:1582-1583, 1598-1601`). Passages go in chunks of 16 and each chunk is awaited whole (`LocalTranslator.Canonical.cs:23, 130-139, 217`). The delivery loop holds new arrivals for up to 100 ms after a redraw (`LiveTranslationSession.cs:1473-1477`). Each redraw runs on the UI thread inside that loop, under the semaphore the next snapshot needs.
 
+**F15. Normal use keeps nothing on disk, but any build can be told to save the page.**
+Read in code on 2026-12-15. A session writes one file by itself, the settings: languages, paths and style choices (`LocalWindow.cs:407-426`). Both worker scripts open files only to read (measured by grep). `llama-server` runs with prompt caching off and no slot save path, and its stderr stays in a 100-line memory buffer (`native_server.py:38, 54-66, 92-96`). The caption window is excluded from screen capture, and the session stops if that cannot be set (`SubtitleOverlay.cs:6756-6759`).
+The exception is the QA hooks, which are in every build. The session always gets the folder `<root>\.cache\live-qa` (`LocalWindow.cs:319-320`). A file named `request` there makes it save the captured page, the caption layer, the composed page and a JSON with the recognised text and the translation of every region, once per file (`LiveTranslationSession.cs:931-1100`). `progress-request` saves caption layers as they appear (`:969-987, 1108-1121`). `trace-request` saves the text-free trace and up to six pairs of captured frames (`:249-287, 467-475`). So collecting translated pages needs a file in a folder, not a code change. Invariant Q13 and appendix decision 6 answer this.
+
 **Possible defect, not verified.** The overlay's deferred re-render uses a fresh preparation that was never given emphasis (`SubtitleOverlay.cs:1829-1841`), so accent colours may be lost after a deferred cleaning re-render in the app. It needs `PendingInpaint` (the preparation budget overflows) or changed targets. It did not occur in R3: all 26 final renders report `pendingInpaint` false and `artPreparationPasses` 0 (measured). Whether live pages hit it is a guess. Phase 1 forces the condition in a check or drops the claim.
 
 ## 3. Goals, non-goals and invariants
@@ -207,6 +211,7 @@ A change that breaks one of these stops the phase.
 | Q10 | Peak GPU memory does not rise by more than 100 MB, and 512 MB stays free, whichever is tighter. Memory of the app and its workers does not rise by more than 150 MB. Offline this is judged against the peaks phase 0 records on T1 with `tests/replay/measure-resources.ps1`. Live it is judged at T5 against the 2026-12-13 read, where the peak was 5562 of 6144 MB, so the room is about 70 MB. | 6 GB GPU and 14 GB RAM host; `reading-quality-performance.md:185-194` |
 | Q11 | A translation in flight is applied only if its passage still stands in the current region list: the same member indices, and for each member the same bounds, content revision and passage id. After a count change Q4 governs and every earlier delivery is refused. Today the order of the waves guarantees this and delivery checks only the generation. | `LiveTranslationSession.cs:60-64, 1491, 1500, 1494-1497` |
 | Q12 | Emphasis for a region with coloured body lettering and no flat ground is mapped from accents measured on the delivered cleaning patch. | `SubtitleOverlay.cs:1012-1014, 1052-1053`; `LiveTranslationSession.cs:82-83, 1728-1737` |
+| Q13 | Page content stays in memory. From phase 0 on, a build made without the QA property writes no page pixels, no source text and no translation to disk, in the log or in any other file, and holds none of the QA writers. | F15; section 4.10; appendix decision 6 |
 
 The user's standing rules in `docs/plans/reading-quality-tasks/implementation-handoff.md` and `AGENTS.md` apply unchanged.
 
@@ -390,13 +395,14 @@ Always on. Local only.
 - **How.** A bounded channel and one background writer. On overflow it drops `debug` events and counts them. It never blocks a lane and never runs on the UI thread. It flushes every 250 ms and at once on `error`. An environment variable turns it off, for measurement only.
 - **One line.**
   `t` (ms since session start, monotonic), `utc`, `seq`, `lvl` (debug, info, warn, error, fatal), `src` (app, ui, ocr, llm, llama), `ev` (dotted name such as `pass.start`, `ocr.detect.end`, `llm.job.end`, `present.end`, `worker.restart`, `fault`), `session`, `gen`, `pass`, `rev` (region-list revision), `id` (item), `region` or `passage`, `ms` for `.end` events, `data`, and `err` (`class`, `code`, `message`, first stack frames) on faults.
-- **Privacy.** No source text, no Thai text, no pixels, no window title, no URL. Passages appear as their `sourceRevision` hash. A QA switch adds text for evidence runs.
-- **Workers.** Each Python worker writes JSON lines with the item id to stderr. C# forwards them line by line as they arrive. Lines that are not JSON are logged as text, cut at 500 characters. `llama-server`'s own stderr stops today in a 100-line buffer inside the translator worker (`native_server.py:38, 92-96`); the worker forwards those lines too.
+- **Privacy (Q13).** No source text, no translated text, no pixels, no window title and no URL, in any build. Passages appear as their `sourceRevision` hash and regions as their index. No switch adds text. A run that needs the text takes it from the evidence export of a QA build and joins it to the log by `gen` and region index.
+- **Free text.** The writer filters every string value it serialises. It replaces each run of non-ASCII characters and each quoted span with its length, replaces the user-profile path with `~`, and cuts at 500 characters. Exception messages and worker lines that are not protocol JSON are the known carriers of page text. A known limit is that unquoted Latin page text inside a message passes, and English is a selectable language today (`LocalWindow.cs:59`). Check E9 searches for it.
+- **Workers.** Each Python worker writes JSON lines with the item id to stderr. C# forwards them line by line as they arrive. Lines that are not JSON are logged as text through the same filter. `llama-server`'s own stderr stops today in a 100-line buffer inside the translator worker (`native_server.py:38, 92-96`); the worker forwards those lines too.
 - **Resources.** While a pass runs, one sample per second: memory of the app and each worker. GPU memory and utilisation are added if the probe costs less than 1% of a core.
-- **Timing has one source, the files keep their shape.** The QA trace file and the replay `report.json` take their timing values from the log's events. Their fields are a contract with existing tools and do not change:
+- **Timing has one source, the files keep their shape.** The QA trace file, which only a QA build writes (Q13), and the replay `report.json` take their timing values from the log's events. Their fields are a contract with existing tools and do not change:
   - trace lines: `reason`, `version`, `tickMs`, `utc`, `detail`, `regionCount` and `translatedCount` on every line, and the reasons `inference-start`, `render-progressive`, `render-complete`, `render-restored`, `clear-*`, `suspend-*` (`tests/live-metrics.py:36, 53-54, 71`);
   - report: top-level `succeeded`, `failure`, `sampleCount`; events with `trial.order`, `trial.fixturePath`, `trial.trialClass`, `observedUtc`; `trial-end` with `data.succeeded`; the `pipeline-*` envelope `{utc, elapsedMs, detail}`; `translation-runtime.observedParallelism` (`.agents/skills/verify-tsuzuki/gates.py:42-55, 405-411`).
-- **The live evidence export stays its own writer.** It holds text and images, which the log must not hold, and `tests/live-qa.ps1:184-199` polls its `phase` (`TryWriteLiveEvidence`, `LiveTranslationSession.cs:931`; `tests/replay/check-live-evidence.py:14-20, 95-124`). The 512-event cap on the trace goes away.
+- **The live evidence export stays its own writer, in a QA build only (Q13).** It holds text and images, which the log must not hold, and `tests/live-qa.ps1:184-199` polls its `phase` (`TryWriteLiveEvidence`, `LiveTranslationSession.cs:931`; `tests/replay/check-live-evidence.py:14-20, 95-124`). The 512-event cap on the trace goes away.
 - **A reader for it.** `tests/pipeline-timeline.py` folds a session log into one table per pass: the milestones of section 2.2, lane busy time, slot occupancy, time with a free slot and a ready passage, UI-thread busy time and faults. It also compares two logs for the equivalence checks of section 5. It replaces `<tools>\trace_milestones.py` and `<tools>\compare_orders.py`, which read today's two formats.
 
 ### 4.11 Fault policy
@@ -443,6 +449,7 @@ Also:
 | E6 | Cleaning is unchanged | Per view, the set of delivered patch keys and missing reasons equals the baseline. Also on a rescan and on a motion-suppressed pass once the harness can drive them. | Phase 0, extended in phase 1 |
 | E7 | The three-part release gate holds | GPU replay in the app's order: `report.json` `succeeded` with the expected `sampleCount`; coverage gate with no new failing region; cleaning and translation read by the sprint `qa-grader`. | Yes |
 | E8 | Emphasis is unchanged | Per region, the accent list and the accent-to-Thai mapping equal the baseline. | Phase 0 |
+| E9 | No page content on disk outside a QA build (Q13) | `tests/check-all.ps1` checks statically that the assembly built without the QA property holds no QA writer, and that every disk write in `src/Translumo/Local` and in the worker scripts is inside the QA block or on an allow-list of the settings file and the log. After each replay the gate runs a script that parses every line of the session log. It fails if any string value holds a non-ASCII character, or a recognised text or a translation of twelve or more characters from that run's view JSON. | Phase 0 |
 
 Translator wording varies from run to run (`docs/agents/reading-qa/README.md`). A wording difference under the live translator is therefore not a failure of E3 or E5. A quality claim still needs the grader.
 
@@ -498,8 +505,9 @@ Goal: an always-on record of every pass, a harness that times the app's order, a
 7. Log "a passage is ready and a slot is free" as a state, so its duration can be read (F1).
 8. Make `verify-tsuzuki` usable here. Section 8 gives the interim recipe, appendix decision 5 the lasting one.
 9. Measure T1, T2 and T3 with five runs. On T1 also record peak GPU memory and peak memory of the app and both workers with `tests/replay/measure-resources.ps1`, started beside the replay inside the GPU lane (Q10). Record E3, E4, E6 and E8 baselines from five runs. Re-record the quality baselines in the app's order, because older `out-*` folders were made without title grouping and lettering recovery (F12).
+10. Keep page content off the disk (Q13, F15). Put the three QA writers behind one build property (`-p:Qa=true`), modelled on the channel property (`Translumo.csproj:17-27`). The QA build gets its own `obj` and `bin` folders, so a build without the property can never pick up QA objects. Every test project builds the QA build, and the live drivers launch it (`tests/live-qa.ps1:122, 151`, `tests/record-progressive.ps1:5`). Add the string filter of section 4.10 with a self-check. Add check E9 to `tests/check-all.ps1` and its log scan to `net10-gate.ps1`.
 
-Done when: every stage of a pass appears in one log with `gen`, `pass` and item id from all three processes. The timeline script reproduces section 2.2 from a replay. `gates.py report` and `tests/live-metrics.py` run unchanged on the exported files. E1 and E2 pass. The log writer's own CPU time plus the time producers spend handing events over, both reported in the log, stay under 1% of pass time; an on and off comparison cannot resolve 1% (section 5.2). The inner timings say how much of the reader's time is model time.
+Done when: every stage of a pass appears in one log with `gen`, `pass` and item id from all three processes. The timeline script reproduces section 2.2 from a replay. `gates.py report` and `tests/live-metrics.py` run unchanged on the exported files. E1, E2 and E9 pass. A build without the QA property ignores a `request` file. The log writer's own CPU time plus the time producers spend handing events over, both reported in the log, stay under 1% of pass time; an on and off comparison cannot resolve 1% (section 5.2). The inner timings say how much of the reader's time is model time.
 
 Kill: none. This phase is needed whatever comes after.
 
@@ -514,7 +522,7 @@ Goal: `PagePass` holds the pass and its state, the app and the harness both call
 5. Add `tests/pipeline` checks with fake workers: stage order per Q1 to Q5; cancel by generation; staleness drops; and Q11 in its four cases, a translation still in flight when the count changes, when a regroup happens, when recovery changes a region, and when the final list overwrites the progressive regions in place.
 6. Settle the possible emphasis defect of section 2 with a check that forces `PendingInpaint` (a small preparation budget or a large patch).
 
-Done when: E1 to E8 pass. Every pass in the log satisfies the precedences of Q1 to Q5 per passage and region, and every item has exactly one terminal event. The event order itself is not compared with phase 0, because two runs of one build agree on it in 1 of 13 views (measured). T1 to T3 are not worse (section 5.2). UI-thread busy time of the main path is lower than phase 0's.
+Done when: E1 to E9 pass. Every pass in the log satisfies the precedences of Q1 to Q5 per passage and region, and every item has exactly one terminal event. The event order itself is not compared with phase 0, because two runs of one build agree on it in 1 of 13 views (measured). T1 to T3 are not worse (section 5.2). UI-thread busy time of the main path is lower than phase 0's.
 
 Risk: races where the wave order or the semaphore was the lock (F3). The state loop and immutable page states are the answer. A failing fake-worker check is the signal.
 
@@ -527,7 +535,7 @@ Goal: protocol v2 on both workers, continuous slot feeding, real cancel.
 3. 2c, C#: `WorkerChannel`; remove everything on the deletion list of section 4.7; replace the in-flight throw with waiting (S5); release a frame mapping only on the terminal event; port the recorded transport and `check-recorded-translation.py`.
 4. The pass still sends work in today's order. Only the transport changes.
 
-Done when: E1 to E8 pass. T4 meets its target. T3 improves by the hash time. A stale pass leaves no item running after its next stop check, shown in the log. A check cancels a queued OCR request and the worker never reads a released frame. After an output-limit error on one passage the next job still runs on four slots. The guard of section 4.5 holds. Q10 holds.
+Done when: E1 to E9 pass. T4 meets its target. T3 improves by the hash time. A stale pass leaves no item running after its next stop check, shown in the log. A check cancels a queued OCR request and the worker never reads a released frame. After an output-limit error on one passage the next job still runs on four slots. The guard of section 4.5 holds. Q10 holds.
 
 Kill for 2b only: if cancel inside detection cannot be made safe for the detector's per-request state, keep OCR cancel at request and batch boundaries and record the measured cost.
 
@@ -541,7 +549,7 @@ Goal: section 4.11 in code, before more work overlaps.
 4. Fault injection through an environment variable read by the fake workers and the real ones in test mode. One check per row of the policy table, plus these: a resend after a restart does not translate a shown passage again; an OCR-worker restart before cleaning reports the cleaning as missing; a validation failure of one id does not restart the worker.
 5. The `catch` check and its allow-list.
 
-Done when: the fault matrix passes. No row of the table other than `fatal` ends a session. E1, E2 and E7 pass.
+Done when: the fault matrix passes. No row of the table other than `fatal` ends a session. E1, E2, E7 and E9 pass, E9 on the logs of the injected faults too, because a fault message is where page text is most likely to leak.
 
 ### Phase 4. Start work when its inputs exist
 
@@ -553,7 +561,7 @@ Goal: the scheduling rules S1, S2 and S6 inside a pass.
 4. Cover plans are computed once per region on the `cpu` lane after detection and shared by preparation and render, if the inputs can be made identical. M4 notes the render may widen the search with passage sources (`SubtitleOverlay.cs:5821-5846`). If they cannot be identical, drop this item.
 5. Sweep `llmJobsWhileOcrActive` from 0 to 4 on T1 and T2, five runs each, and ship the value section 4.5 selects.
 
-Done when: E1 to E8 pass. T1 meets the targets set in phase 0. A free slot with a ready passage is under 10% of the translation window, not counting slots held back by the number of section 4.5.
+Done when: E1 to E9 pass. T1 meets the targets set in phase 0. A free slot with a ready passage is under 10% of the translation window, not counting slots held back by the number of section 4.5.
 
 Kill for an item: an item that fails E1, E3 or E8 twice is reverted and listed in section 7 with the reason.
 
@@ -636,6 +644,7 @@ Both have `--self-check`. `bench-hosts.ps1` compares two builds on the model-fre
 - 14 GB RAM and 6 GB GPU memory. If a job is killed for memory, keep the partial output, report it and wait for the user.
 - Never delete or overwrite `out-*`, baselines or recordings. Never open the sealed holdouts or the user's blind set.
 - The remote is a public repository. No page text, title, chapter address or screenshot goes into a committed file. Cite regions by index and passages by hash.
+- No page text and no pixels in the event log or in any new file the app or a worker writes (Q13). E9 runs in every gate from phase 0 on.
 - No live run without the user's fresh OK. No model training. No Claude-written translation in any caption, cache, label or expected file. No fixture-specific fix. No edit of a frozen expectation to make a check pass.
 - Commit each verified unit on `v25-pipeline`. Do not push, merge or open a pull request unless the user says so.
 - Before reporting any result that touches the reading path: `sprint` skill, then `verify-tsuzuki`. Metrics alone are not a result.
@@ -675,8 +684,9 @@ Not run on this branch: the sen-dev replay, the style gates, the sprint grader, 
 
 ## Appendix. Open decisions for the user
 
-1. **Log location and retention.** Proposed: `%LOCALAPPDATA%\TranslumoLocal\logs`, 20 sessions or 200 MB, no text and no pixels.
+1. **Log location and retention.** Proposed: `%LOCALAPPDATA%\TranslumoLocal\logs`, always on, 20 sessions or 200 MB, never sent anywhere by the app, no text and no pixels (section 4.10). It still shows when a session ran and how many pages it handled, never which pages.
 2. **Restart budget.** Proposed: three worker restarts in five minutes, then stop with a message.
 3. **Old replay evidence.** Phase 0 switches every gate to the app's order. Earlier `out-*` folders were made in the step-by-step order and are not comparable on pages with title lettering.
 4. **Push.** `v25-pipeline` exists only on this machine.
 5. **SDK 10 for the shared QA tools.** The `verify-tsuzuki` skill, Doctor and the tools under `<qa>\tools` live outside this branch and point at SDK 8. Either they take a path parameter that defaults to today's, or SDK 10 is folded into `.tools\dotnet`. The second changes every other branch's tools, so it waits for the user.
+6. **QA writers out of every build that ships (Q13).** Proposed: yes. Today any build saves the page when a file named `request` appears in `<root>\.cache\live-qa`, so collecting translated pages needs no code change (F15). With Q13 it needs a build compiled with the QA property. The cost is one build property and one output folder in every live-QA recipe, including `docs/agents/reading-qa/live.md` and the `verify-tsuzuki` skill, which lives outside this branch. A wrong or missing caption can then be examined only on a QA build. A reader cannot screenshot a caption either way, because the caption window is excluded from capture. If declined, Q13 shrinks to the log and to new writers, and phase 0 item 10 keeps only the filter and E9's log scan. Outside the reach of both choices: a camera, and accessibility tools that can read caption text from the window (inferred from WPF defaults, not tried).
