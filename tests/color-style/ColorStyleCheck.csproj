@@ -8,24 +8,24 @@
     <ImplicitUsings>disable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../../src/Translumo/Local/CaptionStyle.cs" />
-    <Compile Include="../../src/Translumo/Local/DisplayLettering.cs" />
-    <Compile Include="../../src/Translumo/Local/ThaiTypefaces.cs" />
-    <Compile Include="../../src/Translumo/Local/ThaiFonts.cs" />
-    <Compile Include="../../src/Translumo/Local/ThaiFaceMatcher.cs" />
-    <Compile Include="../../src/Translumo/Local/FaceVector.cs" />
-    <Compile Include="../../src/Translumo/Local/CaptionPaint.cs" />
-    <Content Include="../../src/Translumo/Resources/Fonts/Thai/**/*" Link="Resources/Fonts/Thai/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
-    <Compile Include="../../src/Translumo/Local/InlineEmphasis.cs" />
-    <Compile Include="../../src/Translumo/Local/SourceStyleEvidence.cs" />
-    <Compile Include="../../src/Translumo/Local/SourceStyleMeasurements.cs" />
-    <Compile Include="../../src/Translumo/Local/PointedTerminalMeasurements.cs" />
-    <Compile Include="../../src/Translumo/Local/BrushDescriptor.cs" />
-    <Compile Include="../../src/Translumo/Local/LocalWindowSettings.cs" />
-    <Compile Include="../../src/Translumo/Local/ReadingSessionOptions.cs" />
-    <Compile Include="../../src/Translumo/Local/SourceCover.cs" />
-    <Compile Include="../../src/Translumo/Local/LetteringEraser.cs" />
-    <Compile Include="../../src/Translumo/Local/TextRegion.cs" />
-    <Compile Include="../../src/Translumo/Local/OwnershipMask.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/CaptionStyle.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/DisplayLettering.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/ThaiTypefaces.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/ThaiFonts.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/ThaiFaceMatcher.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/FaceVector.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/CaptionPaint.cs" />
+    <Content Include="../../src/Tsuzuki/Resources/Fonts/Thai/**/*" Link="Resources/Fonts/Thai/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <Compile Include="../../src/Tsuzuki/Local/InlineEmphasis.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/SourceStyleEvidence.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/SourceStyleMeasurements.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/PointedTerminalMeasurements.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/BrushDescriptor.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/LocalWindowSettings.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/ReadingSessionOptions.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/SourceCover.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/LetteringEraser.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/TextRegion.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/OwnershipMask.cs" />
   </ItemGroup>
 </Project>

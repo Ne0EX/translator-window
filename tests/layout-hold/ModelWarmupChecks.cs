@@ -5,7 +5,7 @@ using System.Reflection;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
-using Translumo.Local;
+using Tsuzuki.Local;
 
 internal static class ModelWarmupChecks
 {
@@ -73,7 +73,7 @@ internal static class ModelWarmupChecks
     }
 }
 
-namespace Translumo
+namespace Tsuzuki
 {
     public sealed class SelectionAreaWindow : Window
     {

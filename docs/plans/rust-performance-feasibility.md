@@ -10,7 +10,7 @@ note. It supports the [reading improvement plan](reading-quality-performance.md)
 ## What already runs natively
 
 The application targets .NET 8, Windows x64, and WPF
-([project](../../src/Translumo/Translumo.csproj)). Translation's Python worker
+([project](../../src/Tsuzuki/Tsuzuki.csproj)). Translation's Python worker
 manages prompts, caching, and a persistent authenticated loopback child; the
 child performs inference through llama.cpp's C/C++ implementation and CUDA
 kernels. Rewriting the client cannot by itself shrink its model weights, KV
@@ -50,7 +50,7 @@ managed array, converts each pixel through the existing color lookup table,
 and copies BGRA back into a locked Bitmap. C# already owns Map/Unmap, LockBits,
 capture fallback, and cancellation. Test only the conversion kernel, preserving
 its exact lookup results and alpha. Keep COM/DXGI lifecycle outside the DLL.
-[Capture implementation](../../src/Translumo/Local/DesktopDuplicationCapture.cs).
+[Capture implementation](../../src/Tsuzuki/Local/DesktopDuplicationCapture.cs).
 
 First confirm this scRGB conversion actually runs in the reader's normal
 capture target and display mode. If GDI or another SDR capture path dominates,
@@ -78,9 +78,9 @@ Audit actual retained allocations before summing references. The session clones
 frames and converts Bitmap/WPF snapshots; the renderer retains layout pixels;
 OCR copies into its existing shared mapping. A conversion-only DLL removes row
 staging work, not those full-frame allocations.
-[Session](../../src/Translumo/Local/LiveTranslationSession.cs),
-[renderer](../../src/Translumo/Local/SubtitleOverlay.cs),
-[OCR transport](../../src/Translumo/Local/SpatialOcr.cs).
+[Session](../../src/Tsuzuki/Local/LiveTranslationSession.cs),
+[renderer](../../src/Tsuzuki/Local/SubtitleOverlay.cs),
+[OCR transport](../../src/Tsuzuki/Local/SpatialOcr.cs).
 
 ## Boundary contract if the prototype is justified
 
@@ -110,8 +110,8 @@ font fallback, DPI, captions, and publication in their existing code. Passage
 translation and natural Thai splitting remain separate quality work; a pixel
 kernel cannot improve their semantics. Preserve exact source-cover and style
 outputs, including pink/yellow gradients, when changing upstream pixels.
-[Thai layout](../../src/Translumo/Local/SubtitleOverlay.cs),
-[display lettering](../../src/Translumo/Local/DisplayLettering.cs).
+[Thai layout](../../src/Tsuzuki/Local/SubtitleOverlay.cs),
+[display lettering](../../src/Tsuzuki/Local/DisplayLettering.cs).
 
 ## Benchmark and decision gates
 

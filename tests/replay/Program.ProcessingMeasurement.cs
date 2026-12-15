@@ -8,7 +8,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Threading;
-using Translumo.Local;
+using Tsuzuki.Local;
 
 internal static partial class Program
 {

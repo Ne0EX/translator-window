@@ -1,8 +1,8 @@
 # M1. Live orchestration: map of one page pass
 
 - Checkout read: `D:\Codingspace\translater-window\.cache\implement-spec\qa\latte-tune-20261123\wt-v24-split`, branch `v24-split`, HEAD `b1fea0d502eb29ec5b0ab85d28070bc707d3416e`.
-- Files read whole: `src/Translumo/Local/LiveTranslationSession.cs` (1945 lines), `LocalWindow.cs`, `ScreenCapture.cs`, `NavigationInputObserver.cs`, `ReadingScope.cs`, `ReadingSessionOptions.cs`. `DesktopDuplicationCapture.cs` lines 12-271 (threading, acquire, hand-off). For thread facts only: `SubtitleOverlay.cs` 395-470, 595-615, 660-830, 830-940, 1801-1849; `SpatialOcr.cs` 56-270 plus grep of its gates; `LocalTranslator.cs` 38-142; `LocalTranslator.Canonical.cs` 90-276.
-- Path prefix below: `LTS` = `src/Translumo/Local/LiveTranslationSession.cs`, `LW` = `LocalWindow.cs`, `SC` = `ScreenCapture.cs`, `DDC` = `DesktopDuplicationCapture.cs`, `NIO` = `NavigationInputObserver.cs`, `RS` = `ReadingScope.cs`, `SO` = `SubtitleOverlay.cs`, `OCR` = `SpatialOcr.cs`, `LT` = `LocalTranslator.cs`, `LTC` = `LocalTranslator.Canonical.cs` (all under `src/Translumo/Local/`).
+- Files read whole: `src/Tsuzuki/Local/LiveTranslationSession.cs` (1945 lines), `LocalWindow.cs`, `ScreenCapture.cs`, `NavigationInputObserver.cs`, `ReadingScope.cs`, `ReadingSessionOptions.cs`. `DesktopDuplicationCapture.cs` lines 12-271 (threading, acquire, hand-off). For thread facts only: `SubtitleOverlay.cs` 395-470, 595-615, 660-830, 830-940, 1801-1849; `SpatialOcr.cs` 56-270 plus grep of its gates; `LocalTranslator.cs` 38-142; `LocalTranslator.Canonical.cs` 90-276.
+- Path prefix below: `LTS` = `src/Tsuzuki/Local/LiveTranslationSession.cs`, `LW` = `LocalWindow.cs`, `SC` = `ScreenCapture.cs`, `DDC` = `DesktopDuplicationCapture.cs`, `NIO` = `NavigationInputObserver.cs`, `RS` = `ReadingScope.cs`, `SO` = `SubtitleOverlay.cs`, `OCR` = `SpatialOcr.cs`, `LT` = `LocalTranslator.cs`, `LTC` = `LocalTranslator.Canonical.cs` (all under `src/Tsuzuki/Local/`).
 - Labels: MEASURED = read in code; INFERRED = follows from cited code; GUESS = not verified.
 
 ## 0. Thread model in one paragraph (read this first)

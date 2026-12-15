@@ -3,7 +3,7 @@ using System.Drawing;
 using System.Linq;
 using System.Windows;
 using System.Windows.Media;
-using Translumo.Local;
+using Tsuzuki.Local;
 using MediaColor = System.Windows.Media.Color;
 using Brush = System.Windows.Media.Brush;
 using Brushes = System.Windows.Media.Brushes;

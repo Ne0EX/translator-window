@@ -1,0 +1,9 @@
+<Project>
+  <!-- LATTE Thai word segmentation (ThaiWordSegmenter.cs): source, ONNX Runtime and the model assets beside the app. -->
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)ThaiWordSegmenter.cs" Condition="'$(MSBuildProjectName)' != 'Tsuzuki'" />
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.20.1" />
+    <Content Include="$(MSBuildThisFileDirectory)../Assets/latte/*" Link="latte/%(Filename)%(Extension)"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

@@ -161,8 +161,8 @@ reserve under normal co-resident load, without sustained attributable paging/spi
 Point sampling alone cannot prove those reserves held between samples.
 
 Cached-scroll feasibility is **unproven**. NavigationInputObserver currently has a
-450-ms gate after input ([NavigationInputObserver](../../../../src/Translumo/Local/NavigationInputObserver.cs)),
-while [LiveTranslationSession](../../../../src/Translumo/Local/LiveTranslationSession.cs) requires two quiet
+450-ms gate after input ([NavigationInputObserver](../../../../src/Tsuzuki/Local/NavigationInputObserver.cs)),
+while [LiveTranslationSession](../../../../src/Tsuzuki/Local/LiveTranslationSession.cs) requires two quiet
 captured frames and 160-ms motion quiet. The timers have different anchors and may
 overlap; do not add them as a fixed 610 ms or subtract 450 ms from visible-motion
 latency unconditionally. If input and visible motion end together, only 50 ms of

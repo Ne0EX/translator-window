@@ -213,7 +213,7 @@ internal static partial class Program
 
     private static int VerifySourceViewer()
     {
-        string folder = Path.Combine(Path.GetTempPath(), "translumo-source-viewer-" + Guid.NewGuid().ToString("N"));
+        string folder = Path.Combine(Path.GetTempPath(), "tsuzuki-source-viewer-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(folder);
         try
         {

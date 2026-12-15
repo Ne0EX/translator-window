@@ -7,7 +7,7 @@ using System.Threading.Tasks;
 using System.Windows.Interop;
 using System.Windows.Controls;
 using System.Windows.Threading;
-using Translumo.Local;
+using Tsuzuki.Local;
 using Drawing = System.Drawing;
 
 internal static partial class Program

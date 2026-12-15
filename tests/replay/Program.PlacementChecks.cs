@@ -1,6 +1,6 @@
 using System;
 using System.Linq;
-using Translumo.Local;
+using Tsuzuki.Local;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;

@@ -6,7 +6,7 @@ using System.Linq;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
-using Translumo.Local;
+using Tsuzuki.Local;
 
 // Offline only: recorded/synthetic accessibility trees and saved comic-days regions; no live window is read.
 static Rectangle R(JsonElement value) => new(value[0].GetInt32(), value[1].GetInt32(), value[2].GetInt32(), value[3].GetInt32());

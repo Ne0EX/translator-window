@@ -2,7 +2,7 @@ using System;
 using System.Linq;
 using System.Windows;
 using System.Windows.Media;
-using Translumo.Local;
+using Tsuzuki.Local;
 using Rectangle = System.Drawing.Rectangle;
 
 internal static partial class Program

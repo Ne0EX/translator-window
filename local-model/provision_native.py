@@ -66,7 +66,7 @@ def acquire(asset: dict[str, object]) -> Path:
     path.unlink(missing_ok=True)
     partial = path.with_suffix(path.suffix + ".part")
     partial.unlink(missing_ok=True)
-    request = urllib.request.Request(str(asset["url"]), headers={"User-Agent": "Translumo-setup"})
+    request = urllib.request.Request(str(asset["url"]), headers={"User-Agent": "Tsuzuki-setup"})
     try:
         with urllib.request.urlopen(request) as response, partial.open("wb") as output:
             shutil.copyfileobj(response, output, 1024 * 1024)
@@ -210,7 +210,7 @@ def install(staging: Path) -> None:
         if moved_existing and backup.exists() and not DESTINATION.exists():
             backup.rename(DESTINATION)
         raise RuntimeError(
-            "Could not replace the native runtime. Stop Translumo and any llama-server process, then rerun setup."
+            "Could not replace the native runtime. Stop Tsuzuki and any llama-server process, then rerun setup."
         ) from error
     if backup.exists():
         remove_staging(backup)
@@ -224,7 +224,7 @@ def main() -> None:
 
     if installed_server_is_running():
         raise RuntimeError(
-            "Stop Translumo and its llama-server child before replacing the native runtime."
+            "Stop Tsuzuki and its llama-server child before replacing the native runtime."
         )
 
     archives = [acquire(asset) for asset in ASSETS]

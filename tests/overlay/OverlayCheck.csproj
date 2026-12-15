@@ -1,5 +1,5 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <ItemGroup><Compile Include="../../src/Translumo/Local/InlineEmphasis.cs"/></ItemGroup>
+  <ItemGroup><Compile Include="../../src/Tsuzuki/Local/InlineEmphasis.cs"/></ItemGroup>
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
@@ -10,30 +10,30 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../LetteringInspection.cs" />
-    <EmbeddedResource Include="../../src/Translumo/Resources/Thai/words_th.txt" LogicalName="Translumo.ThaiWords.txt" />
-    <Compile Include="../../src/Translumo/Local/SubtitleOverlay.cs" />
-    <Compile Include="../../src/Translumo/Local/ReadablePlacement.cs" />
-    <Compile Include="../../src/Translumo/Local/LetteringEraser.cs" /><Compile Include="../../src/Translumo/Local/InpaintedArt.cs" />
-    <Compile Include="../../src/Translumo/Local/SubtitleLayout.cs" />
-    <Compile Include="../../src/Translumo/Local/CaptionStyle.cs" />
-    <Compile Include="../../src/Translumo/Local/ThaiTypefaces.cs" />
-    <Compile Include="../../src/Translumo/Local/ThaiFonts.cs" />
-    <Compile Include="../../src/Translumo/Local/ThaiFaceMatcher.cs" />
-    <Compile Include="../../src/Translumo/Local/FaceVector.cs" />
-    <Compile Include="../../src/Translumo/Local/CaptionPaint.cs" />
+    <EmbeddedResource Include="../../src/Tsuzuki/Resources/Thai/words_th.txt" LogicalName="Tsuzuki.ThaiWords.txt" />
+    <Compile Include="../../src/Tsuzuki/Local/SubtitleOverlay.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/ReadablePlacement.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/LetteringEraser.cs" /><Compile Include="../../src/Tsuzuki/Local/InpaintedArt.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/SubtitleLayout.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/CaptionStyle.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/ThaiTypefaces.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/ThaiFonts.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/ThaiFaceMatcher.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/FaceVector.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/CaptionPaint.cs" />
     <Compile Include="../color-style/FontChecks.cs" />
-    <Content Include="../../src/Translumo/Resources/Fonts/Thai/**/*" Link="Resources/Fonts/Thai/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
-    <Compile Include="../../src/Translumo/Local/SourceCover.cs" />
-    <Compile Include="../../src/Translumo/Local/TextRegion.cs" />
-    <Compile Include="../../src/Translumo/Local/OwnershipMask.cs" />
-    <Compile Include="../../src/Translumo/Local/DisplayLettering.cs" />
-    <Compile Include="../../src/Translumo/Local/CanonicalTranslation.cs" />
-    <Compile Include="../../src/Translumo/Local/SourceStyleEvidence.cs" />
-    <Compile Include="../../src/Translumo/Local/SourceStyleMeasurements.cs" />
-    <Compile Include="../../src/Translumo/Local/PointedTerminalMeasurements.cs" />
-    <Compile Include="../../src/Translumo/Local/BrushDescriptor.cs" />
-    <Compile Include="../../src/Translumo/Local/ThaiPassageDistribution.cs" />
+    <Content Include="../../src/Tsuzuki/Resources/Fonts/Thai/**/*" Link="Resources/Fonts/Thai/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <Compile Include="../../src/Tsuzuki/Local/SourceCover.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/TextRegion.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/OwnershipMask.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/DisplayLettering.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/CanonicalTranslation.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/SourceStyleEvidence.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/SourceStyleMeasurements.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/PointedTerminalMeasurements.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/BrushDescriptor.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/ThaiPassageDistribution.cs" />
   </ItemGroup>
   <ItemGroup><Content Include="latte-fixture.json" CopyToOutputDirectory="PreserveNewest" /></ItemGroup>
-  <Import Project="../../src/Translumo/Local/ThaiWordSegmenter.props" />
+  <Import Project="../../src/Tsuzuki/Local/ThaiWordSegmenter.props" />
 </Project>

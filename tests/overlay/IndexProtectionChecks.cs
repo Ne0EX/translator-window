@@ -5,7 +5,7 @@ using System.Linq;
 using System.Reflection;
 using System.Threading;
 using System.Windows.Controls;
-using Translumo.Local;
+using Tsuzuki.Local;
 using Drawing = System.Drawing;
 
 internal static partial class Program

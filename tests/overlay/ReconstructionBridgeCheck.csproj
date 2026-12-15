@@ -8,7 +8,7 @@
     <AssemblyName>UnreadableCheck</AssemblyName>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="../../src/Translumo/Translumo.csproj" />
+    <ProjectReference Include="../../src/Tsuzuki/Tsuzuki.csproj" />
     <Compile Include="ReconstructionBridgeChecks.csx" />
   </ItemGroup>
 </Project>

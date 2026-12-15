@@ -7,7 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Media;
-using Translumo.Local;
+using Tsuzuki.Local;
 
 internal static class AccentMappingChecks
 {

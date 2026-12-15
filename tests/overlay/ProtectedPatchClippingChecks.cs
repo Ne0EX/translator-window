@@ -2,7 +2,7 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.Linq;
-using Translumo.Local;
+using Tsuzuki.Local;
 
 internal static partial class Program
 {

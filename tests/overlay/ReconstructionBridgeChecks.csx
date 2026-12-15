@@ -1,7 +1,7 @@
 using System.Drawing;
 using System.IO;
 using System.Text.Json;
-using Translumo.Local;
+using Tsuzuki.Local;
 
 var root = Path.GetFullPath(args[0]);
 var output = Path.Combine(root, "tests", "overlay", "obj", "bridge-check");

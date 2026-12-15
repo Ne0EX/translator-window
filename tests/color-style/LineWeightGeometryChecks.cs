@@ -1,6 +1,6 @@
 ﻿using System;
 using System.Linq;
-using Translumo.Local;
+using Tsuzuki.Local;
 
 internal static class LineWeightGeometryChecks
 {

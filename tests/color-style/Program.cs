@@ -8,7 +8,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Windows;
 using System.Windows.Media;
-using Translumo.Local;
+using Tsuzuki.Local;
 using DrawingColor = System.Drawing.Color;
 using MediaColor = System.Windows.Media.Color;
 using Brush = System.Windows.Media.Brush;

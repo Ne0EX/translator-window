@@ -25,7 +25,7 @@ function Step([string]$name, [scriptblock]$body) {
     $results[$name] = if ($LASTEXITCODE -eq 0) { "pass" } else { "FAIL ($LASTEXITCODE) see $log" }
     Write-Host ("{0,-22} {1} {2:n1}s" -f $name, $results[$name], $watch.Elapsed.TotalSeconds)
 }
-Step build { & $Dotnet build src/Translumo/Translumo.csproj -c Release --nologo -p:UseSharedCompilation=false (Out app) }
+Step build { & $Dotnet build src/Tsuzuki/Tsuzuki.csproj -c Release --nologo -p:UseSharedCompilation=false (Out app) }
 Step overlay { Run tests/overlay/OverlayCheck.csproj overlay @() }
 Step overlay-vertical { Run tests/overlay/OverlayCheck.csproj overlay @("--vertical") -NoBuild }
 Step overlay-margin-emphasis { Run tests/overlay/OverlayCheck.csproj overlay @("--check-margin-emphasis") -NoBuild }

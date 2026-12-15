@@ -32,7 +32,7 @@ jobs:
       run: dotnet run --project tests/overlay/OverlayCheck.csproj --configuration Release
 
     - name: Publish the nightly channel
-      run: dotnet publish src/Translumo/Translumo.csproj -c Release -r win-x64 --self-contained true -p:Channel=nightly -o artifacts/app --nologo
+      run: dotnet publish src/Tsuzuki/Tsuzuki.csproj -c Release -r win-x64 --self-contained true -p:Channel=nightly -o artifacts/app --nologo
 
     - name: Package
       shell: pwsh

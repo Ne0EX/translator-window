@@ -5,7 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
-using Translumo.Local;
+using Tsuzuki.Local;
 
 if (args.Length != 1) throw new ArgumentException("Pass the local Python executable path.");
 string worker = Path.Combine(Path.GetTempPath(), "translator-check-" + Guid.NewGuid() + ".py");

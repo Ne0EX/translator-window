@@ -7,10 +7,10 @@
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <StartupObject>SprintLayoutChecks</StartupObject>
     <AssemblyName>ReplayCheck</AssemblyName>
-    <ApplicationManifest>../../src/Translumo/app.manifest</ApplicationManifest>
+    <ApplicationManifest>../../src/Tsuzuki/app.manifest</ApplicationManifest>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="../../src/Translumo/Translumo.csproj" />
+    <ProjectReference Include="../../src/Tsuzuki/Tsuzuki.csproj" />
     <Compile Include="../replay/*.cs" />
     <Compile Include="../LetteringInspection.cs" />
     <Compile Include="SprintLayoutChecks.csx" />

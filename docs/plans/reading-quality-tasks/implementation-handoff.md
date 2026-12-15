@@ -330,7 +330,7 @@ Run d specialist means (34 screens; 31-34 are ad/footer): JA ocr 8.93, coverage 
 
 ## Previous checkpoint (2026-10-23): live speed fixed, GPU memory reduction next
 
-The project is now called **Tsuzuki** (formerly Translumo Local); code, assemblies and paths keep the old names until
+The project is now called **Tsuzuki** (formerly Translumo Local). Code, assemblies and paths were renamed on `v25-pipeline` on 2026-12-15; other branches keep the old names until
 the user asks. Product `implement/reading-product` at `322e843` (plus this documentation), not pushed. The full check
 suite (15/15) passed at `9ecb68b`; `322e843` changed only the OCR worker and passed `local-ocr/check.py`.
 
@@ -580,7 +580,7 @@ Thai changes. After paragraph integration, the OCR contract suite passed again a
 the app/replay build succeeded. The integration project builds; its interactive
 fixture run remains gated. Logs and the successful two-view native replay are under
 `qa/r19-resume-20261022/`. The replay used the shared GPU lane after a resource
-preflight and left the pre-existing Translumo process untouched. No app
+preflight and left the pre-existing Tsuzuki process untouched. No app
 launch/restart, browser navigation, push or release has run during this continuation.
 Full three-manga Hy-MT2/Sonnet comparison, live evidence and external acceptance
 gates remain open.
@@ -654,7 +654,7 @@ Source sessions, in the main checkout's Claude Code transcript directory (`~/.cl
 
 ## Historical waiting items (October 15)
 
-1. **Reopen the app on the new build.** The user wants to be pinged before any live testing. The app is not running as of this checkpoint. Rebuild it with `.tools/dotnet/dotnet.exe build src/Translumo/Translumo.csproj -c Release` from the product worktree, then launch it only once the user says go.
+1. **Reopen the app on the new build.** The user wants to be pinged before any live testing. The app is not running as of this checkpoint. Rebuild it with `.tools/dotnet/dotnet.exe build src/Tsuzuki/Tsuzuki.csproj -c Release` from the product worktree, then launch it only once the user says go.
 2. ~~QA data cleanup.~~ Done on 2026-10-15 at the user's request. `qa/` went from 8.6 GB to 2.3 GB. Kept: survey views with `out-base` and `out-tags`, `chapter*`, `corpus`, `tools`, `t05` and `reading-comparison.md`. Deleted: other replay outputs, `read-*` live reads and debug probes. In the main checkout, `.cache/live-qa` still holds about 3.4 GB of Codex-era audit folders, which were left untouched. Drive D is 95% full with 54 GB free.
 
 ## Standing rules from the user
@@ -986,14 +986,14 @@ unfinished tasks stay in this handoff; do not copy run recipes back here.
 - In the Bash tool, heredocs collapse `\\n` and `\t`. Write edit scripts with the Write tool, or use Edit.
 - Windows PowerShell 5 needs a UTF-8 BOM in any `.ps1` that contains Japanese. Commit with `git commit -F <file>`, because `-m` breaks on embedded quotes.
 - The caption overlay is excluded from screen capture by design. Judge renders from the app's exports: create `.cache/live-qa/request` in the app root, and `*.source.png`, `*.rendered.png` and `*.json` appear.
-- The test harnesses `tests/overlay`, `tests/layout-hold` and `tests/replay` compile `src/Translumo/Local/*.cs` by explicit `<Compile Include>`. Add any new source file to each.
+- The test harnesses `tests/overlay`, `tests/layout-hold` and `tests/replay` compile `src/Tsuzuki/Local/*.cs` by explicit `<Compile Include>`. Add any new source file to each.
 - `layout-hold` has fake `LocalTranslator`, `SpatialOcr` and `ScreenCapture` classes. Give them any new interface member, such as `WarmAsync`.
 - 4K-only replay controls report SKIP when the primary display is below 3840x2160. The user's display changed to 2560x1440 once during the last session.
 - Hy-MT2 output varies slightly between runs, likely from four parallel GPU slots. Treat differences of one or two captions as noise.
 
 ## Machine state at the October 15 checkpoint (historical)
 
-- No Translumo, OCR or llama-server process is running.
+- No Tsuzuki, OCR or llama-server process is running.
 - In the last session the agent closed 11 duplicate Comet tabs, stopped an orphaned llama-server and closed several apps at the user's request.
 - fugashi 1.5.2 and unidic-lite 1.0.8 are installed in the shared `.venv`.
 - The older feature worktrees under `.cache/implement-spec/` are all merged into product. They are safe to prune after the user agrees.

@@ -1,6 +1,6 @@
 using System;
 using System.Windows.Media;
-using Translumo.Local;
+using Tsuzuki.Local;
 
 internal static partial class Program
 {

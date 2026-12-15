@@ -1,8 +1,8 @@
 # M3. Translator: map of how one page is translated today
 
 - Checkout read: `D:\Codingspace\translater-window\.cache\implement-spec\qa\latte-tune-20261123\wt-v24-split`, branch `v24-split`, commit `b1fea0d502eb29ec5b0ab85d28070bc707d3416e` (MEASURED: `git rev-parse HEAD`).
-- Files in slice: `src/Translumo/Local/LocalTranslator.cs` (LT), `LocalTranslator.Canonical.cs` (LTC), `CanonicalTranslation.cs` (CT), `ThaiPassageDistribution.cs` (TPD), `local-model/worker.py` (W), `local-model/native_server.py` (NS). Callers read for context only: `LiveTranslationSession.cs` (LTS), `LocalWindow.cs` (LW), `InlineEmphasis.cs` (IE), `SubtitleOverlay.cs` (SO), `local-model/vocabulary.py` (V).
-- Paths below are relative to the checkout; `src/Translumo/Local/` is dropped for C# files.
+- Files in slice: `src/Tsuzuki/Local/LocalTranslator.cs` (LT), `LocalTranslator.Canonical.cs` (LTC), `CanonicalTranslation.cs` (CT), `ThaiPassageDistribution.cs` (TPD), `local-model/worker.py` (W), `local-model/native_server.py` (NS). Callers read for context only: `LiveTranslationSession.cs` (LTS), `LocalWindow.cs` (LW), `InlineEmphasis.cs` (IE), `SubtitleOverlay.cs` (SO), `local-model/vocabulary.py` (V).
+- Paths below are relative to the checkout; `src/Tsuzuki/Local/` is dropped for C# files.
 - Labels: MEASURED = read in code; INFERRED = follows from cited code; GUESS = not verified.
 
 ## 0. Process model at a glance

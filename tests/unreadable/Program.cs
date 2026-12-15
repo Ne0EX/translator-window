@@ -14,7 +14,7 @@ using System.Threading.Tasks;
 using System.Windows.Controls;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
-using Translumo.Local;
+using Tsuzuki.Local;
 
 internal static class Program
 {

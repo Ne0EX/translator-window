@@ -4,11 +4,11 @@ Checkout read: `D:\Codingspace\translater-window\.cache\implement-spec\qa\latte-
 
 Path abbreviations used in citations:
 
-- `SO` = `src/Translumo/Local/SubtitleOverlay.cs` (6,785 lines; 1-1909 read closely, plus 1909-2660, 3463-3522, 3640-3840, 4150-4400, 5015-5035, 5700-6100, 6545-6563, 6700-6760; the rest grepped)
-- `SL` = `src/Translumo/Local/SubtitleLayout.cs` (whole file)
-- `SC` = `src/Translumo/Local/SourceCover.cs` (plan class 1-373, `TryCreate` 1299-1310, `TryCreateBubble` entry 432-450, `EstimateLetterHeight` 383-430)
-- `LTS` = `src/Translumo/Local/LiveTranslationSession.cs` (call sites only)
-- `SSM` = `src/Translumo/Local/SourceStyleMeasurements.cs`, `RC` = `tests/replay/Program.Reconstruction.cs`, `RCo` = `tests/replay/Program.RenderComplete.cs`, `RP` = `tests/replay/Program.cs`
+- `SO` = `src/Tsuzuki/Local/SubtitleOverlay.cs` (6,785 lines; 1-1909 read closely, plus 1909-2660, 3463-3522, 3640-3840, 4150-4400, 5015-5035, 5700-6100, 6545-6563, 6700-6760; the rest grepped)
+- `SL` = `src/Tsuzuki/Local/SubtitleLayout.cs` (whole file)
+- `SC` = `src/Tsuzuki/Local/SourceCover.cs` (plan class 1-373, `TryCreate` 1299-1310, `TryCreateBubble` entry 432-450, `EstimateLetterHeight` 383-430)
+- `LTS` = `src/Tsuzuki/Local/LiveTranslationSession.cs` (call sites only)
+- `SSM` = `src/Tsuzuki/Local/SourceStyleMeasurements.cs`, `RC` = `tests/replay/Program.Reconstruction.cs`, `RCo` = `tests/replay/Program.RenderComplete.cs`, `RP` = `tests/replay/Program.cs`
 
 Labels: MEASURED = read in the code; INFERRED = follows from cited code; GUESS = not verified.
 

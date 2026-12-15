@@ -148,7 +148,7 @@ A scan starts only when `pending is null`. The loop notices a finished scan on i
 The balloon flood runs three to four times per page and its plans are never shared between preparation and render (M4 section 3, item 2). Covers are recomputed after cleaning although their inputs did not change (M4 section 3, item 5). Every OCR-side request copies the whole frame again, 33 MB at 4K (`SpatialOcr.cs:666-684`).
 
 **F9. Most errors end the session.**
-Any error reply kills the worker, and the next request cold starts it (`LocalTranslator.cs:134-139`, `SpatialOcr.cs:639-644`). Any scan exception other than cancellation or output limit leaves `RunAsync` (`LiveTranslationSession.cs:658-660`). The reader sees one status line. `src/Translumo/Local` has 95 `catch` clauses. By the mapper's reading 14 are empty and 23 return a fallback without a record (M5 section 6.2). There is no global exception hook and no log file (`App.xaml.cs:10-21`).
+Any error reply kills the worker, and the next request cold starts it (`LocalTranslator.cs:134-139`, `SpatialOcr.cs:639-644`). Any scan exception other than cancellation or output limit leaves `RunAsync` (`LiveTranslationSession.cs:658-660`). The reader sees one status line. `src/Tsuzuki/Local` has 95 `catch` clauses. By the mapper's reading 14 are empty and 23 return a fallback without a record (M5 section 6.2). There is no global exception hook and no log file (`App.xaml.cs:10-21`).
 
 **F10. Slow modes are silent and permanent.**
 The translator can drop to a one-slot runtime for the worker's life (`local-model/worker.py:182`), and no app code reads `Parallelism`; only the replay harness does (`tests/replay/Program.RecordedTranslation.cs:31-33`). The recogniser moves to the CPU after a CUDA error (`local-ocr/manga_recognizer.py:58-69`), the detector too (`local-ocr/worker.py:138-141`). Worker stderr is buffered for the worker's life and shown only when it dies (`LocalTranslator.cs:303`, `SpatialOcr.cs:524`).
@@ -353,7 +353,7 @@ The recorded translator transport used by check E5 speaks protocol 1 by position
 
 Target shape. Names may change; the boundaries should not.
 
-| File (in `src/Translumo/Local`) | Holds | Comes from |
+| File (in `src/Tsuzuki/Local`) | Holds | Comes from |
 |---|---|---|
 | `PagePass.cs` | One pass as a set of tasks joined by data, the single-writer state loop, the region-list revision, the publication calls, the tail (cleaning, preparation with patches, emphasis) | `LiveTranslationSession.TranslateFrameAsync` and its local functions (lines 1329 to 1743) |
 | `WorkerChannel.cs` | Protocol v2 client and process supervision | private parts of `SpatialOcr.cs` and `LocalTranslator.cs` |
@@ -391,7 +391,7 @@ Callers bound to today's method move in the same step: the reflection on paramet
 
 Always on. Local only.
 
-- **Where.** `%LOCALAPPDATA%\TsuzukiLocal\logs\session-<utc>-<pid>.jsonl`. Rotate at 32 MB. Keep the newest 100 sessions (the user, 2026-12-15). The settings file stays in `TranslumoLocal`. The log is for program errors and timing, not for translation content.
+- **Where.** `%LOCALAPPDATA%\TsuzukiLocal\logs\session-<utc>-<pid>.jsonl`. Rotate at 32 MB. Keep the newest 100 sessions (the user, 2026-12-15). The settings file lives in the same folder since the rename of 2026-12-15 (copied once from the old folder on first start). The log is for program errors and timing, not for translation content.
 - **How.** A bounded channel and one background writer. On overflow it drops `debug` events and counts them. It never blocks a lane and never runs on the UI thread. It flushes every 250 ms and at once on `error`. An environment variable turns it off, for measurement only.
 - **One line.**
   `t` (ms since session start, monotonic), `utc`, `seq`, `lvl` (debug, info, warn, error, fatal), `src` (app, ui, ocr, llm, llama), `ev` (dotted name such as `pass.start`, `ocr.detect.end`, `llm.job.end`, `present.end`, `worker.restart`, `fault`), `session`, `gen`, `pass`, `rev` (region-list revision), `id` (item), `region` or `passage`, `ms` for `.end` events, `data`, and `err` (`class`, `code`, `message`, first stack frames) on faults.
@@ -449,7 +449,7 @@ Also:
 | E6 | Cleaning is unchanged | Per view, the set of delivered patch keys and missing reasons equals the baseline. Also on a rescan and on a motion-suppressed pass once the harness can drive them. | Phase 0, extended in phase 1 |
 | E7 | The three-part release gate holds | GPU replay in the app's order: `report.json` `succeeded` with the expected `sampleCount`; coverage gate with no new failing region; cleaning and translation read by the sprint `qa-grader`. | Yes |
 | E8 | Emphasis is unchanged | Per region, the accent list and the accent-to-Thai mapping equal the baseline. | Phase 0 |
-| E9 | No page content on disk outside a QA build (Q13) | `tests/check-all.ps1` checks statically that the assembly built without the QA property holds no QA writer, and that every disk write in `src/Translumo/Local` and in the worker scripts is inside the QA block or on an allow-list of the settings file and the log. After each replay the gate runs a script that parses every line of the session log. It fails if any string value holds a non-ASCII character, or a recognised text or a translation of twelve or more characters from that run's view JSON. | Phase 0 |
+| E9 | No page content on disk outside a QA build (Q13) | `tests/check-all.ps1` checks statically that the assembly built without the QA property holds no QA writer, and that every disk write in `src/Tsuzuki/Local` and in the worker scripts is inside the QA block or on an allow-list of the settings file and the log. After each replay the gate runs a script that parses every line of the session log. It fails if any string value holds a non-ASCII character, or a recognised text or a translation of twelve or more characters from that run's view JSON. | Phase 0 |
 
 Translator wording varies from run to run (`docs/agents/reading-qa/README.md`). A wording difference under the live translator is therefore not a failure of E3 or E5. A quality claim still needs the grader.
 
@@ -505,7 +505,7 @@ Goal: an always-on record of every pass, a harness that times the app's order, a
 7. Log "a passage is ready and a slot is free" as a state, so its duration can be read (F1).
 8. Make `verify-tsuzuki` usable here. Section 8 gives the interim recipe, appendix decision 5 the lasting one.
 9. Measure T1, T2 and T3 with five runs. On T1 also record peak GPU memory and peak memory of the app and both workers with `tests/replay/measure-resources.ps1`, started beside the replay inside the GPU lane (Q10). Record E3, E4, E6 and E8 baselines from five runs. Re-record the quality baselines in the app's order, because older `out-*` folders were made without title grouping and lettering recovery (F12).
-10. Keep page content off the disk (Q13, F15). Put the three QA writers behind one build property (`-p:Qa=true`), modelled on the channel property (`Translumo.csproj:17-27`). The QA build gets its own `obj` and `bin` folders, so a build without the property can never pick up QA objects. Every test project builds the QA build, and the live drivers launch it (`tests/live-qa.ps1:122, 151`, `tests/record-progressive.ps1:5`). Add the string filter of section 4.10 with a self-check. Add check E9 to `tests/check-all.ps1` and its log scan to `net10-gate.ps1`.
+10. Keep page content off the disk (Q13, F15). Put the three QA writers behind one build property (`-p:Qa=true`), modelled on the channel property (`Tsuzuki.csproj:17-27`). The QA build gets its own `obj` and `bin` folders, so a build without the property can never pick up QA objects. Every test project builds the QA build, and the live drivers launch it (`tests/live-qa.ps1:122, 151`, `tests/record-progressive.ps1:5`). Add the string filter of section 4.10 with a self-check. Add check E9 to `tests/check-all.ps1` and its log scan to `net10-gate.ps1`.
 
 Done when: every stage of a pass appears in one log with `gen`, `pass` and item id from all three processes. The timeline script reproduces section 2.2 from a replay. `gates.py report` and `tests/live-metrics.py` run unchanged on the exported files. E1, E2 and E9 pass. A build without the QA property ignores a `request` file. The log writer's own CPU time plus the time producers spend handing events over, both reported in the log, stay under 1% of pass time; an on and off comparison cannot resolve 1% (section 5.2). The inner timings say how much of the reader's time is model time.
 
@@ -663,7 +663,7 @@ Both have `--self-check`. `bench-hosts.ps1` compares two builds on the model-fre
 
 Conflicts in both picks were `tests/check-all.ps1` and `tests/window-contract-check.ps1`. This branch keeps its own `check-all.ps1`. `window-contract-check.ps1` belongs to the UI branch and is not here.
 
-Still on .NET 8 on purpose: the six sibling projects under `src/` that the app does not build (`Translumo.Infrastructure`, `.OCR`, `.Processing`, `.Translation`, `.TTS`, `.Utils`).
+Still on .NET 8 on purpose: the six sibling projects under `src/` that the app does not build (`Tsuzuki.Infrastructure`, `.OCR`, `.Processing`, `.Translation`, `.TTS`, `.Utils`).
 
 Gate on `ab62aed` (measured, `<qa>\pipeline-design-20261214\gate-ab62aed\` and `net10-gate-ab62aed.log`):
 

@@ -2,7 +2,7 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using Translumo.Local;
+using Tsuzuki.Local;
 
 const int width = 640, height = 480, offset = 120;
 using var previous = new Bitmap(width, height, PixelFormat.Format32bppArgb);

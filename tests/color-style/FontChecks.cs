@@ -6,7 +6,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Media;
-using Translumo.Local;
+using Tsuzuki.Local;
 
 internal static class ThaiFontChecks
 {

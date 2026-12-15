@@ -9,16 +9,16 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Tesseract" Version="5.2.0" />
-    <Compile Include="../../src/Translumo/Local/SpatialOcr.cs" Link="SpatialOcr.cs" />
-    <Compile Include="../../src/Translumo/Local/ChildProcessJob.cs" Link="ChildProcessJob.cs" />
-    <Compile Include="../../src/Translumo/Local/ScreenCapture.cs" Link="ScreenCapture.cs" />
-    <Compile Include="../../src/Translumo/Local/DesktopDuplicationCapture.cs" Link="DesktopDuplicationCapture.cs" />
-    <Compile Include="../../src/Translumo/Local/TextRegion.cs" Link="TextRegion.cs" />
-    <Compile Include="../../src/Translumo/Local/OwnershipMask.cs" />
-    <Compile Include="../../src/Translumo/Local/ReadingSessionOptions.cs" Link="ReadingSessionOptions.cs" />
-    <Compile Include="../../src/Translumo/Local/InpaintedArt.cs" Link="InpaintedArt.cs" />
-    <Compile Include="../../src/Translumo/Local/LetteringEraser.cs" Link="LetteringEraser.cs" />
-  <Compile Include="../../src/Translumo/Local/OcrGeometry.cs" /></ItemGroup>
+    <Compile Include="../../src/Tsuzuki/Local/SpatialOcr.cs" Link="SpatialOcr.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/ChildProcessJob.cs" Link="ChildProcessJob.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/ScreenCapture.cs" Link="ScreenCapture.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/DesktopDuplicationCapture.cs" Link="DesktopDuplicationCapture.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/TextRegion.cs" Link="TextRegion.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/OwnershipMask.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/ReadingSessionOptions.cs" Link="ReadingSessionOptions.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/InpaintedArt.cs" Link="InpaintedArt.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/LetteringEraser.cs" Link="LetteringEraser.cs" />
+  <Compile Include="../../src/Tsuzuki/Local/OcrGeometry.cs" /></ItemGroup>
 </Project>
 
 

@@ -15,7 +15,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
-using Translumo.Local;
+using Tsuzuki.Local;
 
 internal static class Program
 {
@@ -558,7 +558,7 @@ internal static class Program
         foreach (bool rejectIntermediate in new[] { false, true })
         {
             string? progressiveTrace = rejectIntermediate
-                ? Path.Combine(Path.GetTempPath(), "translumo-progress-rollback-" + Guid.NewGuid().ToString("N")) : null;
+                ? Path.Combine(Path.GetTempPath(), "tsuzuki-progress-rollback-" + Guid.NewGuid().ToString("N")) : null;
             if (progressiveTrace is not null)
             {
                 Directory.CreateDirectory(progressiveTrace);
@@ -1198,7 +1198,7 @@ internal static class Program
 
     static async Task CheckFinalLayoutRollback()
     {
-        string directory = Path.Combine(Path.GetTempPath(), "translumo-final-layout-" + Guid.NewGuid().ToString("N"));
+        string directory = Path.Combine(Path.GetTempPath(), "tsuzuki-final-layout-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
         File.WriteAllText(Path.Combine(directory, "progress-request"), "");
         var overlay = new SubtitleOverlay();
@@ -1255,7 +1255,7 @@ internal static class Program
 
     static async Task CheckClearedLayoutRollback()
     {
-        string directory = Path.Combine(Path.GetTempPath(), "translumo-cleared-layout-" + Guid.NewGuid().ToString("N"));
+        string directory = Path.Combine(Path.GetTempPath(), "tsuzuki-cleared-layout-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
         File.WriteAllText(Path.Combine(directory, "progress-request"), "");
         var overlay = new SubtitleOverlay();
@@ -1307,7 +1307,7 @@ internal static class Program
 
     static async Task CheckProgressEvidence()
     {
-        string directory = Path.Combine(Path.GetTempPath(), "translumo-emerge-" + Guid.NewGuid().ToString("N"));
+        string directory = Path.Combine(Path.GetTempPath(), "tsuzuki-emerge-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
         var overlay = new SubtitleOverlay { ShowActivated = false, Topmost = false };
         var session = new LiveTranslationSession(new LocalTranslator(), overlay, _ => { }, null, null, directory);
@@ -2317,7 +2317,7 @@ internal static class Program
     [DllImport("user32.dll")] static extern nint GetForegroundWindow();
 }
 
-namespace Translumo.Local
+namespace Tsuzuki.Local
 {
     internal sealed class NavigationInputObserver : IDisposable
     {

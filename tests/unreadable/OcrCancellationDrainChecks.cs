@@ -8,7 +8,7 @@ using System.Reflection;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
-using Translumo.Local;
+using Tsuzuki.Local;
 
 internal static class OcrCancellationDrainChecks
 {

@@ -3,7 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Windows.Media.Imaging;
-using Translumo.Local;
+using Tsuzuki.Local;
 using Drawing = System.Drawing;
 
 internal static partial class Program

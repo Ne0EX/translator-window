@@ -31,7 +31,7 @@ public static class LiveQaNative {
 $root = Split-Path $PSScriptRoot -Parent
 if (-not $AppRoot) { $AppRoot = $root }
 $evidence = if ($Evidence) { $Evidence } else { Join-Path $AppRoot ".cache\live-qa" }
-$settings = Join-Path $env:LOCALAPPDATA "TranslumoLocal\settings.json"
+$settings = Join-Path $env:LOCALAPPDATA "TsuzukiLocal\settings.json"
 $backup = "$settings.live-qa-backup"
 New-Item -ItemType Directory -Force $Out, $evidence | Out-Null
 # The resource sampler is a background job with its own working directory, so it needs an absolute path.
@@ -119,12 +119,12 @@ try {
         Where-Object { -not $Window -and "$($_.Current.Name)".StartsWith("Local manga source viewer") -and $_.Current.ProcessId -ne $viewerProcess.Id } |
         ForEach-Object { [IntPtr]$_.Current.NativeWindowHandle })
     foreach ($handle in $hidden) { [LiveQaNative]::ShowWindow($handle, 6) | Out-Null }
-    $appProcess = Start-Process -FilePath (Join-Path $AppRoot "src\Translumo\bin\Release\net10.0-windows10.0.19041.0\win-x64\Translumo.exe") -PassThru
+    $appProcess = Start-Process -FilePath (Join-Path $AppRoot "src\Tsuzuki\bin\Release\net10.0-windows10.0.19041.0\win-x64\Tsuzuki.exe") -PassThru
     $sampler = Start-Job -ArgumentList $appProcess.Id, (Join-Path $Out "metrics.csv") {
         param($appId, $path)
         "utc,app_mb,translator_mb,ocr_mb,gpu_util,gpu_mem_mb" | Set-Content $path
         while ($true) {
-            $processes = Get-CimInstance Win32_Process -Filter "Name='Translumo.exe' OR Name='llama-server.exe' OR Name='python.exe'"
+            $processes = Get-CimInstance Win32_Process -Filter "Name='Tsuzuki.exe' OR Name='llama-server.exe' OR Name='python.exe'"
             $mb = { param($filter) [int](($processes | Where-Object $filter | Measure-Object WorkingSetSize -Sum).Sum / 1MB) }
             $app = & $mb { $_.ProcessId -eq $appId }
             $translator = & $mb { $_.Name -eq 'llama-server.exe' -or $_.CommandLine -like '*local-model*' }
@@ -134,7 +134,7 @@ try {
             Start-Sleep -Milliseconds 1000
         }
     }
-    $app = Find-Window "Translumo Local" $appProcess.Id
+    $app = Find-Window "Tsuzuki" $appProcess.Id
     # The window can appear before its controls are in the UIA tree; wait up to 30 s for them.
     $capture = $null; $deadline = (Get-Date).AddSeconds(30)
     while (-not $capture) {

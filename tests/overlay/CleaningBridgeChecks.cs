@@ -11,7 +11,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
-using Translumo.Local;
+using Tsuzuki.Local;
 using PixelFormat = System.Drawing.Imaging.PixelFormat;
 
 internal static partial class Program

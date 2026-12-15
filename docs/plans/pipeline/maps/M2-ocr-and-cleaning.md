@@ -1,8 +1,8 @@
 # M2 map: OCR and cleaning side
 
 Checkout read: `D:\Codingspace\translater-window\.cache\implement-spec\qa\latte-tune-20261123\wt-v24-split`, branch `v24-split`, HEAD `b1fea0d502eb29ec5b0ab85d28070bc707d3416e`.
-Read in full: `src/Translumo/Local/SpatialOcr.cs`, `InpaintedArt.cs`, `OwnershipMask.cs`, `ChildProcessJob.cs`, `local-ocr/cleaning.py`; `TextRegion.cs` lines 180-409 (types); `local-ocr/worker.py` lines 1-270, 620-640, 938-1125, 1404-1420, 2970-3741 (model maths skimmed by grep only). Outside the slice, read only to answer the assignment's questions: `LiveTranslationSession.cs` 25-64, 1330-1377, 1560-1743, 885-929; `tests/replay/Program.Reconstruction.cs`, `Program.RenderComplete.cs`, `Program.cs` 1985-2110, `Program.CleaningReplay.cs` 95-130, `Program.ProcessingMeasurement.cs` 69-76; `SubtitleOverlay.cs` 825-905; `local-ocr/manga_recognizer.py` 40-86; `local-ocr/inpainter.py` 118-159.
-All paths below are relative to the checkout. "SO" = `src/Translumo/Local/SpatialOcr.cs`, "W" = `local-ocr/worker.py`, "LTS" = `src/Translumo/Local/LiveTranslationSession.cs`.
+Read in full: `src/Tsuzuki/Local/SpatialOcr.cs`, `InpaintedArt.cs`, `OwnershipMask.cs`, `ChildProcessJob.cs`, `local-ocr/cleaning.py`; `TextRegion.cs` lines 180-409 (types); `local-ocr/worker.py` lines 1-270, 620-640, 938-1125, 1404-1420, 2970-3741 (model maths skimmed by grep only). Outside the slice, read only to answer the assignment's questions: `LiveTranslationSession.cs` 25-64, 1330-1377, 1560-1743, 885-929; `tests/replay/Program.Reconstruction.cs`, `Program.RenderComplete.cs`, `Program.cs` 1985-2110, `Program.CleaningReplay.cs` 95-130, `Program.ProcessingMeasurement.cs` 69-76; `SubtitleOverlay.cs` 825-905; `local-ocr/manga_recognizer.py` 40-86; `local-ocr/inpainter.py` 118-159.
+All paths below are relative to the checkout. "SO" = `src/Tsuzuki/Local/SpatialOcr.cs`, "W" = `local-ocr/worker.py`, "LTS" = `src/Tsuzuki/Local/LiveTranslationSession.cs`.
 
 ## 1. Units of work
 
@@ -30,7 +30,7 @@ Non-Japanese or vertical languages without `-comic` go to Windows OCR or Tessera
 
 ### 1.3 Lifetimes
 
-- Frame pixels: copied per request into a new named `MemoryMappedFile` `Local\TranslumoOcr-<guid>` (SO:666-684) MEASURED; the reply reader owns and disposes it when the reply is drained (SO:553, 862) MEASURED. The worker maps it read-only, converts to a new BGR array and closes the map (W:963-965) MEASURED. So the worker keeps no frame between requests and the inpaint request re-sends the whole frame INFERRED (from SO:666 being in every `EncodeLetteringRequest` and W:941-965).
+- Frame pixels: copied per request into a new named `MemoryMappedFile` `Local\TsuzukiOcr-<guid>` (SO:666-684) MEASURED; the reply reader owns and disposes it when the reply is drained (SO:553, 862) MEASURED. The worker maps it read-only, converts to a new BGR array and closes the map (W:963-965) MEASURED. So the worker keeps no frame between requests and the inpaint request re-sends the whole frame INFERRED (from SO:666 being in every `EncodeLetteringRequest` and W:941-965).
 - `InpaintedArt.Patches`: process-static, session lifetime, capacity 512 entries / 128 MiB, clears ALL on overflow (InpaintedArt.cs:25-29, 132-140) MEASURED; cleared at session start (LTS:182) MEASURED. Per-frame proof table `Prepared` is a `ConditionalWeakTable<BitmapSource,...>` (InpaintedArt.cs:42) MEASURED.
 - `scriptCache` (C#): keyed by crop SHA-256 + size, clear-all at `SourceStyleCache.MaxEntries` (SO:28, 324-325, 361-362) MEASURED.
 - Worker caches (all live on the long-lived `Detector`/`Inpainting` objects, i.e. worker-process lifetime): ownership cache (128 entries or FRAME_PIXELS, clear-all; W:3021-3023, 3130-3131) MEASURED; verified title cache (128, FIFO; W:3452-3454, 3650-3651) MEASURED; inpaint patch cache (512 entries or 64 MiB encoded, clear-all; cleared on unload; W:3264-3266, 3338) MEASURED; `MaskCache` LRU (128 entries, 1 M px, 8 M chars; cleaning.py:221-252) MEASURED.

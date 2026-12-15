@@ -11,7 +11,7 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Markup;
-using Translumo.Local;
+using Tsuzuki.Local;
 
 internal static partial class Program
 {

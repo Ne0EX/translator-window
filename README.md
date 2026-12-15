@@ -1,4 +1,4 @@
-# Translumo Local
+# Tsuzuki
 
 **Version 0.2.0 release candidate · Windows x64 · source build**
 

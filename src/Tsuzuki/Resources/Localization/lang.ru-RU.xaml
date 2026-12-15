@@ -1,0 +1,157 @@
+﻿<ResourceDictionary
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:system="clr-namespace:System;assembly=System.Runtime">
+
+    <!--  Generic  -->
+    <system:String x:Key="Str.Login">Логин</system:String>
+    <system:String x:Key="Str.Password">Пароль</system:String>
+    <system:String x:Key="Str.ExitConfirmation" xml:space="preserve">Хотите выйти из приложения?&#13;Можете использовать кнопку сворачивания для скрытия окна настроек (доступ к приложению останется через трей).</system:String>
+    <system:String x:Key="Str.ExitConfirmationCaption">Подтверждение выхода</system:String>
+    <system:String x:Key="Str.NewVersion">Доступна новая версия!</system:String>
+
+    <!--  Notifications  -->
+
+    <!--  Titles  -->
+    <system:String x:Key="Str.Title.SettingWindow" xml:space="preserve">Настройки - Tsuzuki</system:String>
+
+    <!--  Tray  -->
+    <system:String x:Key="Str.Tray.ShowHideSettings">Показать/Скрыть настройки</system:String>
+    <system:String x:Key="Str.Tray.ShowHideTranslation">Показать/Скрыть окно перевода</system:String>
+    <system:String x:Key="Str.Tray.Exit">Выйти</system:String>
+
+    <!--  Chat  -->
+    <system:String x:Key="Str.Chat.SettingsOpened">Закройте окно настроек чтобы начать перевод</system:String>
+    <system:String x:Key="Str.Chat.WindowLocked">Окно перевода заблокировано</system:String>
+    <system:String x:Key="Str.Chat.WindowUnlocked">Окно перевода разблокировано</system:String>
+
+    <!--  Language settings  -->
+    <system:String x:Key="Str.LangSettings.SourceLang">Исходный язык</system:String>
+    <system:String x:Key="Str.LangSettings.TranslationLang">Язык перевода</system:String>
+    <system:String x:Key="Str.LangSettings.YandexApiKey">Ключ API Яндекса</system:String>
+    <system:String x:Key="Str.LangSettings.DeeplApiKey">Ключ API DeepL</system:String>
+    <system:String x:Key="Str.LangSettings.Translator">Переводчик</system:String>
+    <system:String x:Key="Str.LangSettings.TtsSystem">Синтез речи (TTS)</system:String>
+
+    <!--  Hotkeys descriptions  -->
+    <system:String x:Key="Str.Hotkeys.ChatVisibility">Показать/скрыть окно перевода</system:String>
+    <system:String x:Key="Str.Hotkeys.SettingsVisibility">Показать/закрыть окно настроек</system:String>
+    <system:String x:Key="Str.Hotkeys.SelectArea">Выбрать область перевода</system:String>
+    <system:String x:Key="Str.Hotkeys.OnOffTranslation">Включить/выключить перевод</system:String>
+    <system:String x:Key="Str.Hotkeys.ShowSelectArea">Показать выбранную область перевода</system:String>
+    <system:String x:Key="Str.Hotkeys.OnceTranslate">Выбрать область и перевести текст один раз</system:String>
+    <system:String x:Key="Str.Hotkeys.WindowChangeStyle">Заблокировать/разблокировать окно перевода</system:String>
+    <system:String x:Key="Str.Hotkeys.SettingsShowHelp">Нажмите '{0}' чтобы открыть настройки</system:String>
+    <system:String x:Key="Str.Hotkeys.SelectAreaHelp">Нажмите '{0}' чтобы выбрать область захвата текста</system:String>
+    <system:String x:Key="Str.Hotkeys.OnTranslationHelp">Нажмите '{0}' чтобы начать перевод</system:String>
+    <system:String x:Key="Str.Hotkeys.GeneralHelp">Для управления приложением вы можете использовать контекстное меню из трея или горячие клавиши:</system:String>
+
+    <!--  Appearance settings  -->
+    <system:String x:Key="Str.AppearanceSettings.WindowColor">Цвет окна</system:String>
+    <system:String x:Key="Str.AppearanceSettings.FontColor">Цвет шрифта</system:String>
+    <system:String x:Key="Str.AppearanceSettings.FontSize">Размер шрифта</system:String>
+    <system:String x:Key="Str.AppearanceSettings.Bold">Жирный</system:String>
+    <system:String x:Key="Str.AppearanceSettings.ExcludeFromCaptue">Не захватывать окно перевода</system:String>
+    <system:String x:Key="Str.AppearanceSettings.LineSpacing" xml:space="preserve">Межстрочный&#13;интервал</system:String>
+    <system:String x:Key="Str.AppearanceSettings.WindowOpacity">Прозрачность окна</system:String>
+    <system:String x:Key="Str.AppearanceSettings.FontSizePanelCaption">Цвет окна — изменить</system:String>
+    <system:String x:Key="Str.AppearanceSettings.FontColorPanelCaption">Цвет шрифта — изменить</system:String>
+    <system:String x:Key="Str.AppearanceSettings.KeepFormatting" xml:space="preserve">Сохранять исходное&#13;форматирование</system:String>
+    <system:String x:Key="Str.AppearanceSettings.TextAlignment">Выравнивание текста</system:String>
+    <system:String x:Key="Str.AppearanceSettings.Left">Выравнивать текст по левому краю</system:String>
+    <system:String x:Key="Str.AppearanceSettings.Center">Выравнивать текст по центру</system:String>
+    <system:String x:Key="Str.AppearanceSettings.Right">Выравнивать текст по правому краю</system:String>
+    <system:String x:Key="Str.AppearanceSettings.Justify">Выравнивать текст по ширине</system:String>
+    <system:String x:Key="Str.AppearanceSettings.AutoClearTexts">Автоочистка окна</system:String>
+    <system:String x:Key="Str.AppearanceSettings.AutoClearTexts2">после бездействия</system:String>
+    <system:String x:Key="Str.AppearanceSettings.Ms">мс</system:String>
+
+
+
+    <!--  OCR settings  -->
+    <system:String x:Key="Str.OcrSettings.WindowsOcr">Windows OCR</system:String>
+    <system:String x:Key="Str.OcrSettings.EasyOcr">EasyOCR</system:String>
+    <system:String x:Key="Str.OcrSettings.WindowsOcrDesc" xml:space="preserve">Нативное OCR решение от Microsoft. Хорошо справляется со сложным фоном и шрифтами.&#13;&lt;Bold&gt;Влияние на производительность:&lt;/Bold&gt; минимальное</system:String>
+    <system:String x:Key="Str.OcrSettings.WindowsOcrDesc2">Необходима установка дополнительных языковых пакетов</system:String>
+    <system:String x:Key="Str.OcrSettings.EasyOcrDesc" xml:space="preserve">Наиболее продвинутое open-source OCR решение от Jaided AI.&#13;Высокая точность определение даже со сложным фоном и нестандартными шрифтами.&#13;&lt;Bold&gt;Влияние на производительность:&lt;/Bold&gt; высокое</system:String>
+    <system:String x:Key="Str.OcrSettings.EasyOcrDesc2">Необходима установка дополнительных модулей (Python, PyTorch)</system:String>
+
+    <!--  About window  -->
+    <system:String x:Key="Str.About.Authors">Авторы Алексей Вехов, Данил Юшков и сообщество Tsuzuki</system:String>
+    <system:String x:Key="Str.About.ProjectPage">Страница проекта</system:String>
+    <system:String x:Key="Str.About.ReportIssue">Сообщить о проблеме</system:String>
+
+    <!--  Navigation menu  -->
+    <system:String x:Key="Str.Navigation.Languages">Языки</system:String>
+    <system:String x:Key="Str.Navigation.Appearance">Внешний вид</system:String>
+    <system:String x:Key="Str.Navigation.Ocr">Распознавание текста</system:String>
+    <system:String x:Key="Str.Navigation.HotKeys">Горячие клавиши</system:String>
+
+    <!--  Languages  -->
+    <system:String x:Key="Str.Languages.English">Английский</system:String>
+    <system:String x:Key="Str.Languages.Russian">Русский</system:String>
+    <system:String x:Key="Str.Languages.Japanese">Японский</system:String>
+    <system:String x:Key="Str.Languages.Korean">Корейский</system:String>
+    <system:String x:Key="Str.Languages.Chinese">Китайский (упрощенный)</system:String>
+    <system:String x:Key="Str.Languages.Italian">Итальянский</system:String>
+    <system:String x:Key="Str.Languages.French">Французский</system:String>
+    <system:String x:Key="Str.Languages.German">Немецкий</system:String>
+    <system:String x:Key="Str.Languages.Spanish">Испанский</system:String>
+    <system:String x:Key="Str.Languages.Portuguese">Португальский</system:String>
+    <system:String x:Key="Str.Languages.Vietnamese">Вьетнамский</system:String>
+    <system:String x:Key="Str.Languages.Turkish">Турецкий</system:String>
+    <system:String x:Key="Str.Languages.Thai">Тайский</system:String>
+    <system:String x:Key="Str.Languages.Arabic">Арабский</system:String>
+    <system:String x:Key="Str.Languages.Greek">Греческий</system:String>
+    <system:String x:Key="Str.Languages.PortugueseBrazil">Португальский (бразильский)</system:String>
+    <system:String x:Key="Str.Languages.Polish">Польский</system:String>
+    <system:String x:Key="Str.Languages.Belarusian">Белорусский</system:String>
+    <system:String x:Key="Str.Languages.Persian">Персидский</system:String>
+    <system:String x:Key="Str.Languages.Indonesian">Индонезийский</system:String>
+    <system:String x:Key="Str.Languages.Bulgarian">Болгарский</system:String>
+    <system:String x:Key="Str.Languages.Czech">Чешский</system:String>
+    <system:String x:Key="Str.Languages.Danish">Датский</system:String>
+    <system:String x:Key="Str.Languages.Estonian">Эстонский</system:String>
+    <system:String x:Key="Str.Languages.Finnish">Финский</system:String>
+    <system:String x:Key="Str.Languages.Hungarian">Венгерский</system:String>
+    <system:String x:Key="Str.Languages.Lithuanian">Литовский</system:String>
+    <system:String x:Key="Str.Languages.Latvian">Латышский</system:String>
+    <system:String x:Key="Str.Languages.Dutch">Нидерландский</system:String>
+    <system:String x:Key="Str.Languages.Romanian">Румынский</system:String>
+    <system:String x:Key="Str.Languages.Slovak">Словацкий</system:String>
+    <system:String x:Key="Str.Languages.Slovenian">Словенский</system:String>
+    <system:String x:Key="Str.Languages.Swedish">Шведский</system:String>
+    <system:String x:Key="Str.Languages.Ukrainian">Украинский</system:String>
+
+    <!--  Dialog stages  -->
+    <system:String x:Key="Str.Stages.CheckPyModules">Проверка установленных модулей...</system:String>
+    <system:String x:Key="Str.Stages.PyModulesQuestion" xml:space="preserve">Необходимые Python модули не установлены. Хотите установить сейчас?&#13;Опция доступна только для видеокарт NVIDIA!</system:String>
+    <system:String x:Key="Str.Stages.PyModulesQuestion2" xml:space="preserve">Дополнительные модули потребуют ~5гб свободного дискового пространства.&#13;Установка может занять от нескольких минут до часа.&#13;Хотите продолжить?</system:String>
+    <system:String x:Key="Str.Stages.InstallationPyModule1">(1/3) Установка 'pytorch' модуля...</system:String>
+    <system:String x:Key="Str.Stages.InstallationPyModule2">(2/3) Установка 'easyocr' модуля...</system:String>
+    <system:String x:Key="Str.Stages.InstallationPyModule3">(3/3) Установка 'pillow' модуля...</system:String>
+    <system:String x:Key="Str.Stages.InstallationPyModuleTemplate">Установка '{0}' модуля...</system:String>
+    <system:String x:Key="Str.Stages.PyModulesInstalled">Необходимые модули успешно установлены</system:String>
+    <system:String x:Key="Str.Stages.PyModulesCheckError">Не удалось получить доступ к Python для проверки модулей</system:String>
+    <system:String x:Key="Str.Stages.CheckLangPack">Проверка установленных языковых пакетов...</system:String>
+    <system:String x:Key="Str.Stages.OCRLangPackQuestion" xml:space="preserve">Распознавание текста (OCR) для языка «{0}» не установлено в Windows.&#13;Хотите установить его сейчас?</system:String>
+    <system:String x:Key="Str.Stages.TTSLangPackQuestion" xml:space="preserve">Синтез речи (TTS) для языка «{0}» не установлен в Windows.&#13;Хотите установить его сейчас?</system:String>
+    <system:String x:Key="Str.Stages.InstallationLangPack">Установка языкового пакета...</system:String>
+    <system:String x:Key="Str.Stages.LangPackInstalledRestart">Языковой пакет успешно установлен. Пожалуйста, перезагрузите систему.</system:String>
+    <system:String x:Key="Str.Stages.LangPackInstalledTtsRestart" xml:space="preserve">Языковой пакет успешно установлен.&#13;Если TTS не работает, попробуйте перезапустить приложение.</system:String>
+    <system:String x:Key="Str.Stages.InstallationLangError">Ошибка установки пакета: '{0}'</system:String>
+    <system:String x:Key="Str.Stages.CheckLangPackError" xml:space="preserve">Ошибка проверки дополнительных компонентов Windows.&#13;Пожалуйста, убедитесь, что приложение запущено с правами администратора.</system:String>
+    <system:String x:Key="Str.Stages.SwitchLanguage">Смена языка...</system:String>
+    <system:String x:Key="Str.Stages.SwitchLanguageError">Ошибка смены языка: '{0}'</system:String>
+    <system:String x:Key="Str.Stages.TtsNotSupportLanguageTemplate">{0} '{1}' не поддерживает '{2}' язык</system:String>
+
+    <!--  Buttons  -->
+    <system:String x:Key="Str.Button.ShowText">Показать пример текста</system:String>
+    <system:String x:Key="Str.Button.Apply">Применить</system:String>
+
+    <system:String x:Key="Str.UnhandledError">Произошла непредвиденная ошибка:&#13;&#13;{0}&#13;&#13;Программа продолжит работу, но что-то может работать неправильно. Подробности в файле лога.</system:String>
+    <system:String x:Key="Str.Lookupper.ProjectNote">Мой другой проект</system:String>
+    <system:String x:Key="Str.Lookupper.LinkText">Lookupper — изучение языка через игры →</system:String>
+    <system:String x:Key="Str.Lookupper.Url">https://lookupper.ru</system:String>
+
+</ResourceDictionary>

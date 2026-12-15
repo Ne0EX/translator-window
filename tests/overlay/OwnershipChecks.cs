@@ -6,7 +6,7 @@ using System.Linq;
 using System.Text.Json;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
-using Translumo.Local;
+using Tsuzuki.Local;
 
 internal static partial class Program
 {

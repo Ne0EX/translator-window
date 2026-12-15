@@ -1,5 +1,5 @@
 using System.Collections.Immutable;
-using Translumo.Local;
+using Tsuzuki.Local;
 internal static class RecoveredTitleReuseChecks
 {
     internal static void Run()

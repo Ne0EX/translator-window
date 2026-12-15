@@ -1,0 +1,64 @@
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+
+namespace Tsuzuki.Local;
+
+// Local workers start their own children (llama-server). A kill-on-close job ties the whole tree to this app, so a crash
+// or forced exit cannot leave gigabytes of model memory behind.
+internal static class ChildProcessJob
+{
+    private static readonly Lazy<nint> Job = new(Create);
+
+    public static void Add(Process process)
+    {
+        if (Job.Value != 0 && !AssignProcessToJobObject(Job.Value, process.Handle))
+            throw new Win32Exception(Marshal.GetLastPInvokeError(), "Could not tie the local worker to this app.");
+    }
+
+    private static nint Create()
+    {
+        nint job = CreateJobObject(0, null);
+        if (job == 0) throw new Win32Exception(Marshal.GetLastPInvokeError(), "Could not create the local worker job.");
+        var limits = new ExtendedLimitInformation { BasicLimitInformation = new BasicLimitInformation { LimitFlags = 0x2000 } };
+        int length = Marshal.SizeOf<ExtendedLimitInformation>();
+        nint buffer = Marshal.AllocHGlobal(length);
+        try
+        {
+            Marshal.StructureToPtr(limits, buffer, false);
+            if (!SetInformationJobObject(job, 9, buffer, (uint)length))
+                throw new Win32Exception(Marshal.GetLastPInvokeError(), "Could not configure the local worker job.");
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+        return job;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BasicLimitInformation
+    {
+        public long PerProcessUserTimeLimit, PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public nuint MinimumWorkingSetSize, MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public nuint Affinity;
+        public uint PriorityClass, SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ExtendedLimitInformation
+    {
+        public BasicLimitInformation BasicLimitInformation;
+        public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount, ReadTransferCount, WriteTransferCount, OtherTransferCount;
+        public nuint ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemoryUsed, PeakJobMemoryUsed;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern nint CreateJobObject(nint attributes, string? name);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetInformationJobObject(nint job, int infoClass, nint info, uint length);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool AssignProcessToJobObject(nint job, nint process);
+}

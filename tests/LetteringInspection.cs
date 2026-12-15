@@ -2,7 +2,7 @@ using System.Collections.Generic;
 using System.Windows;
 using System.Windows.Media;
 
-namespace Translumo.Local;
+namespace Tsuzuki.Local;
 
 internal static class LetteringInspection
 {

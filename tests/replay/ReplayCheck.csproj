@@ -6,11 +6,11 @@
     <UseWindowsForms>true</UseWindowsForms>
     <Nullable>enable</Nullable>
     <ImplicitUsings>disable</ImplicitUsings>
-    <ApplicationManifest>../../src/Translumo/app.manifest</ApplicationManifest>
+    <ApplicationManifest>../../src/Tsuzuki/app.manifest</ApplicationManifest>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../LetteringInspection.cs" />
-    <ProjectReference Include="../../src/Translumo/Translumo.csproj" />
+    <ProjectReference Include="../../src/Tsuzuki/Tsuzuki.csproj" />
     <Content Include="fixtures/cases.json" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="fixtures/reconstruction-worker.py" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="fixtures/recorded-translation-worker.py" CopyToOutputDirectory="PreserveNewest" />

@@ -24,13 +24,13 @@ if (Test-Path $exports) {
     New-Item -ItemType Directory -Path $previous -ErrorAction Stop | Out-Null
     Get-ChildItem -LiteralPath $exports -File | Copy-Item -Destination $previous
 }
-& $dotnet build src/Translumo/Translumo.csproj -c Release
+& $dotnet build src/Tsuzuki/Tsuzuki.csproj -c Release
 if ($LASTEXITCODE -ne 0) { throw 'App build failed' }
 ```
 
 The build must be the one the driver launches from `bin/Release`. A check-suite
 `OutRoot` app is not automatically selected. Settings in
-`%LOCALAPPDATA%/TranslumoLocal/settings.json` are backed up/restored by the driver;
+`%LOCALAPPDATA%/TsuzukiLocal/settings.json` are backed up/restored by the driver;
 concurrent live runs would collide. The `-Evidence` parameter only changes driver
 polling/cleanup; the app still exports to its hardcoded `.cache/live-qa`, so do not
 use it as an arbitrary output redirect.

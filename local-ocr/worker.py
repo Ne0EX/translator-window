@@ -27,7 +27,7 @@ import onnxruntime as ort
 ort.disable_telemetry_events()
 
 BLOCKS_SHA256 = "d92958fc0e73fbde5d26e4f8512b2298a7308cb70d2ba1303c4eec67d58aff03"
-MAPPING_NAME = re.compile(r"Local\\TranslumoOcr-[0-9a-f]{32}\Z")
+MAPPING_NAME = re.compile(r"Local\\TsuzukiOcr-[0-9a-f]{32}\Z")
 # Rectified recognition pixels per region; a larger warp falls back to the plain detector crop.
 RECOGNITION_TRANSFORM_PIXELS = 2_000_000
 

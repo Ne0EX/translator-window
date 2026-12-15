@@ -30,7 +30,7 @@ Related records, which hold the detail this log only points to:
 
 **2026-09-22**
 - **Built.**
-  - `6812cc3` replaced the cloud pipeline with a local one. It added `src/Translumo/Local/` (LiveTranslationSession, LocalTranslator, SpatialOcr, SubtitleOverlay, SubtitleLayout, ScreenCapture), a manga OCR worker, a local model worker, and the overlay/layout/manga test projects. See CHG-001 and DEC-001.
+  - `6812cc3` replaced the cloud pipeline with a local one. It added `src/Tsuzuki/Local/` (LiveTranslationSession, LocalTranslator, SpatialOcr, SubtitleOverlay, SubtitleLayout, ScreenCapture), a manga OCR worker, a local model worker, and the overlay/layout/manga test projects. See CHG-001 and DEC-001.
   - Colour manga pages handled (`235ce6f`).
 
 **2026-09-23**

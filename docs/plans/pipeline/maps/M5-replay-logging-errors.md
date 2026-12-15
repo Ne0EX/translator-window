@@ -3,7 +3,7 @@
 Checkout read: `.cache/implement-spec/qa/latte-tune-20261123/wt-v24-split`, branch `v24-split`, HEAD `b1fea0d502eb29ec5b0ab85d28070bc707d3416e`.
 Read-only. Nothing was built or run. Every path below is relative to that checkout.
 Labels: MEASURED = read in the code or doc; INFERRED = follows from cited code; GUESS = not proven.
-Short names: `LTS` = `src/Translumo/Local/LiveTranslationSession.cs`, `SO` = `src/Translumo/Local/SubtitleOverlay.cs`, `OCR` = `src/Translumo/Local/SpatialOcr.cs`, `LT` = `src/Translumo/Local/LocalTranslator.cs`, `R` = `tests/replay/`.
+Short names: `LTS` = `src/Tsuzuki/Local/LiveTranslationSession.cs`, `SO` = `src/Tsuzuki/Local/SubtitleOverlay.cs`, `OCR` = `src/Tsuzuki/Local/SpatialOcr.cs`, `LT` = `src/Tsuzuki/Local/LocalTranslator.cs`, `R` = `tests/replay/`.
 
 ---
 
@@ -70,7 +70,7 @@ The async chain runs on the replay main thread's dispatcher, pumped by `Dispatch
 - `provisionalCurrent` is always true and `_version` stays at 0 in replay, so no staleness drop ever fires (`R/Program.ProgressiveProcessing.cs:40`; `LTS:1401-1402`).
 - Final art preparation: the harness waits for all art passes, re-maps emphasis, then renders once (`R/Program.ProgressiveProcessing.cs:46-76`). Live renders first and re-renders later through the overlay's deferred path. That path passes `task.Result` directly and does not re-run `MapPreparedEmphasisAsync` (`SO:1832-1839`). Whether `PrepareCaptionStylesAsync` keeps emphasis was not checked (M4). GUESS: live deferred re-renders may lose the inline emphasis that replay shows.
 - Translator warm-up: live starts it once at session start (`LTS:186`). The harness starts a new one per view (`R/Program.ProgressiveProcessing.cs:41`), which is cheap when the wrappers are shared.
-- Reading scope: live uses `UiaReadingScope` when a window is selected (`src/Translumo/Local/LocalWindow.cs:320`). The harness has none, so it always runs `chromeEvidence.Resolve` (`LTS:1590-1591`).
+- Reading scope: live uses `UiaReadingScope` when a window is selected (`src/Tsuzuki/Local/LocalWindow.cs:320`). The harness has none, so it always runs `chromeEvidence.Resolve` (`LTS:1590-1591`).
 - Live also runs scroll analysis, a pixel-equality proof and display-fit refresh after the frame (`LTS:686-721`). The harness has no equivalent.
 
 ### 2.2 Serialization primitives seen from this slice
@@ -103,7 +103,7 @@ The async chain runs on the replay main thread's dispatcher, pumped by `Dispatch
 - One OCR worker process with one `recognitionGate` (`OCR:32`), and one translator worker with one `_gate` (`LT:21`). The harness shares both across trials (`R/Program.ProcessingSequence.cs:97-99`). MEASURED
 - The harness lists owners by walking the process tree for `python.exe` and its `llama-server.exe` children (`R/Program.ProcessingMeasurement.cs:102`). Roles come from the command-line path (`:108-111`). MEASURED
 - UI thread: replay pumps its own dispatcher (`R/Program.ProgressiveProcessing.cs:64-67`). In live, all trace writes are marshalled to the UI thread (`LTS:257-260`, see §7). MEASURED
-- Files: `.cache/live-qa` is shared by live evidence, trace and request flags (`src/Translumo/Local/LocalWindow.cs:320`). `live-qa.ps1` deletes every file in it at start (`tests/live-qa.ps1:39`). MEASURED
+- Files: `.cache/live-qa` is shared by live evidence, trace and request flags (`src/Tsuzuki/Local/LocalWindow.cs:320`). `live-qa.ps1` deletes every file in it at start (`tests/live-qa.ps1:39`). MEASURED
 - `InpaintedArt` is a static cache. `RunAsync` clears it at session start (`LTS:182`). The harness clears it only in self-checks (`R/Program.Performance.cs:393,397`), so art can carry across sequence trials. INFERRED
 - Environment variables select the runtime and record or replay the translator: `REPLAY_WORKER`, `REPLAY_MODEL_DIR` (`R/Program.ProcessingSequence.cs:22-25`); `REPLAY_RECORDING_MODE`/`STORE` (`R/Program.RecordedTranslation.cs:10-19`). MEASURED
 
@@ -126,7 +126,7 @@ The async chain runs on the replay main thread's dispatcher, pumped by `Dispatch
 - `Main` catches, prints to stderr and returns 1. Its `finally` always writes the report with `failure` (`R/Program.cs:166-178`). MEASURED
 - Frozen cleaning gets one buffered `cleaning-worker.json` per view and fails if the count differs (`R/Program.CleaningReplay.cs:92-95, 143, 169-170`). MEASURED
 
-### 6.2 (c) `catch` inventory, `src/Translumo/Local/*.cs` (top-level files only)
+### 6.2 (c) `catch` inventory, `src/Tsuzuki/Local/*.cs` (top-level files only)
 
 There are **95 `catch` clauses in 19 files** (grep `\bcatch\b`). Per file: LTS 26, OCR 17, SO 12, LT 7, `LocalWindow` 6, `ScreenCapture` 4, `DesktopDuplicationCapture` 4, `NavigationInputObserver` 3, `LocalTranslator.Canonical` 3, `InpaintedArt` 3, `InlineEmphasis` 2, and one each in `ThaiWordSegmenter`, `ThaiTypefaces`, `ThaiFaceMatcher`, `TextRegion`, `SubtitleLayout`, `ReadingScope`, `OwnershipMask`, `LocalWindowSettings`. MEASURED
 
@@ -146,7 +146,7 @@ All MEASURED from the lines cited. The grouping is my reading of each body.
 3. `SO:1834` (and `SO:807`): a faulted deferred caption preparation is reported only through `Trace.TraceError` and then `return`. The deferred re-render (deferred cleaning) never happens. `SO:733-734`: a failure inside `FinishDeferredRender` silently restores the previous layer. No listener is configured (see 7.2), so the reader keeps the Fast cover and no record of the failure exists. INFERRED
 4. `LTS:189`: `_ = _ocr.WarmAsync(token).ContinueWith(task => _ = task.Exception, OnlyOnFaulted)` discards a failed OCR warm-up; it shows up only on the first page as a slow or failed OCR call. MEASURED (fire-and-forget, not a `catch`). The same pattern appears at `ReadingScope.cs:130` and `LT:320-321`. MEASURED
 5. `OCR:1148`: `try { await reply; } catch (Exception) { }` after killing the worker drops the reply error. MEASURED
-6. `src/Translumo/Local/LocalWindow.cs:330`: any session exception becomes `status.Text = error.Message`. No stack trace or file is kept; `finally` clears the overlay (`:333`). This is the reader's whole view of a fatal error. MEASURED
+6. `src/Tsuzuki/Local/LocalWindow.cs:330`: any session exception becomes `status.Text = error.Message`. No stack trace or file is kept; `finally` clears the overlay (`:333`). This is the reader's whole view of a fatal error. MEASURED
 7. Worker death: `"Local translation worker stopped. " + stderr[..1000]` (`LT:270-274`) and `"Local manga detector stopped. " + stderr` (`OCR:502, 562`). Python stderr is buffered by `ReadToEndAsync` (`LT:303`; `OCR:524`) and surfaces only in this message. MEASURED
 8. `LT:134-138`: any non-cancel failure before the response completes calls `StopWorker()` (kills the process and invalidates the canonical cache, `LT:314-330`) and rethrows. The worker restarts lazily on the next request (`StartWorker` `LT:276`). MEASURED / INFERRED
 
@@ -154,7 +154,7 @@ All MEASURED from the lines cited. The grouping is my reading of each body.
 - A layout failure restores the previous layer or clears it, sets status and traces (`LTS:582-600, 778-795`). MEASURED
 - An output limit blocks the source until it changes and sets the status text (`LTS:660-676`). MEASURED
 - Pixels changed during processing: retried twice, then retry-limit status (`LTS:797-838`). MEASURED
-- A fatal exception ends `RunAsync` and leaves a status message only (`src/Translumo/Local/LocalWindow.cs:330`). MEASURED
+- A fatal exception ends `RunAsync` and leaves a status message only (`src/Tsuzuki/Local/LocalWindow.cs:330`). MEASURED
 
 ---
 
@@ -178,9 +178,9 @@ All MEASURED from the lines cited. The grouping is my reading of each body.
 | Python worker stderr | `local-ocr/worker.py:139, 186, 191, 195, 215, 638, 1796, 3198, 3487`; `local-model/worker.py:85, 110, 136, 361, 412` | Text | Buffered in C# memory and seen only if the worker dies (§6.2 item 7). The `llama-server` stderr keeps its last 100 lines (`local-model/native_server.py:38, 92-96, 112`). So a CPU fallback such as "CUDA detector unavailable; continuing with local CPU inference" (`local-ocr/worker.py:139`) is invisible in a healthy run | INFERRED |
 
 ### 7.2 (d) Global exception hook or app log file
-- There is none. `App.OnStartup` only takes a mutex and shows `LocalWindow` (`src/Translumo/App.xaml.cs:10-21`). A grep of `src` for `DispatcherUnhandledException|UnhandledException|UnobservedTaskException|TraceListener|Trace.Listeners|FirstChanceException|ThreadException` returned nothing. MEASURED
-- There is no app log file. The only files the running app writes are the opt-in `.cache/live-qa` trace and evidence (`src/Translumo/Local/LocalWindow.cs:320`; `LTS:251-252, 937-939`). MEASURED
-- Legacy Translumo files use `ILogger` (for example `src/Translumo/Services/ScreenCapturerFactory.cs`), but the app starts `LocalWindow` directly (`src/Translumo/App.xaml.cs:19`). Whether any `ILogger` is wired was not checked. GUESS: unused on the live path.
+- There is none. `App.OnStartup` only takes a mutex and shows `LocalWindow` (`src/Tsuzuki/App.xaml.cs:10-21`). A grep of `src` for `DispatcherUnhandledException|UnhandledException|UnobservedTaskException|TraceListener|Trace.Listeners|FirstChanceException|ThreadException` returned nothing. MEASURED
+- There is no app log file. The only files the running app writes are the opt-in `.cache/live-qa` trace and evidence (`src/Tsuzuki/Local/LocalWindow.cs:320`; `LTS:251-252, 937-939`). MEASURED
+- Legacy files from the fork base use `ILogger` (for example `src/Tsuzuki/Services/ScreenCapturerFactory.cs`), but the app starts `LocalWindow` directly (`src/Tsuzuki/App.xaml.cs:19`). Whether any `ILogger` is wired was not checked. GUESS: unused on the live path.
 
 ### 7.3 Trace behaviour that affects measurement
 - The trace is written only when a request file exists. With `trace-request` alone it stops after 512 written events; with `progress-request` it is unbounded (`LTS:264-266`). `live-qa.ps1` creates only `request` and `trace-request` (`tests/live-qa.ps1:151`). Pipeline stage events share the same counter (`LTS:1339`). INFERRED: long live-qa reads lose all later trace events, including the `render-*` events `live-metrics.py` needs (`tests/live-metrics.py:13, 50-55`). It was not checked whether the `live-read-qa` skill creates `progress-request`.
@@ -299,7 +299,7 @@ Neither doc measures OCR, translation or end-to-end page time, or overlap. MEASU
 6. Inpainting waits for the final full translation pass (`LTS:1715-1723`).
 7. `PumpProgressAsync` fails the whole page on the first producer or consumer error (`LTS:36-41, 62-63`), so one failed passage cannot stay isolated.
 8. Logging serializes onto the UI thread with synchronous file appends (`LTS:257-268`). It is capped at 512 events without `progress-request` (`:266`). It has no page id shared between C# and Python, and the stage-trace closures are overwritten per frame (`LTS:1348-1349`). Overlapped pages would interleave in the trace with wrong attribution.
-9. There is no global exception hook and no log file (`src/Translumo/App.xaml.cs:10-21`). Failures in deferred or background work go to `Trace`/`Debug` with no listener (`SO:1834`; `LTS:1092`), so failures under concurrency would go unseen.
+9. There is no global exception hook and no log file (`src/Tsuzuki/App.xaml.cs:10-21`). Failures in deferred or background work go to `Trace`/`Debug` with no listener (`SO:1834`; `LTS:1092`), so failures under concurrency would go unseen.
 
 ## Could not determine
 - Which report mode produced the 536 ms `inpainting-gate` median. The trace format suggests the sequential `ReconstructAfterRender` path (GUESS).

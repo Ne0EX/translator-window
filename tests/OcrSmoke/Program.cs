@@ -3,7 +3,7 @@ using System.Drawing;
 using System.Drawing.Text;
 using System.Text;
 using System.Text.Json;
-using Translumo.Local;
+using Tsuzuki.Local;
 
 Console.OutputEncoding = Encoding.UTF8;
 SpatialOcr.SelfCheck();

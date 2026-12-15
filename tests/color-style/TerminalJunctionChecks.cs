@@ -1,6 +1,6 @@
 using System;
 using System.Text.Json;
-using Translumo.Local;
+using Tsuzuki.Local;
 
 internal static class TerminalJunctionChecks
 {

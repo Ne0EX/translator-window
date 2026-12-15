@@ -2,7 +2,7 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
-using Translumo.Local;
+using Tsuzuki.Local;
 
 internal static partial class Program
 {

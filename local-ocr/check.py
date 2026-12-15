@@ -217,7 +217,7 @@ def check_mapping_validation():
     import numpy as np
     import worker
 
-    valid = {"name": "Local\\TranslumoOcr-" + "a" * 32, "width": 4, "height": 4,
+    valid = {"name": "Local\\TsuzukiOcr-" + "a" * 32, "width": 4, "height": 4,
              "stride": 16, "length": 64, "pixelFormat": "bgra32"}
     invalid = [
         {**valid, "width": True},
