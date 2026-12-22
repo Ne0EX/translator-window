@@ -25,6 +25,13 @@
     <Product>$(Product) Nightly</Product>
   </PropertyGroup>
   <ItemGroup Condition="'$(Channel)' == 'nightly'"><Compile Include="Cloud\**\*.cs" /></ItemGroup>
+  <!-- What saves page pixels or text for QA (live evidence, trace files) exists only in a build made with -p:Qa=true. That build
+       stays on the developer's computer. Its own obj and bin folders keep its objects out of every other build. -->
+  <PropertyGroup Condition="'$(Qa)' == 'true'">
+    <DefineConstants>$(DefineConstants);QA</DefineConstants>
+    <IntermediateOutputPath>obj\qa\$(Configuration)\</IntermediateOutputPath>
+    <OutputPath>bin\qa\$(Configuration)\</OutputPath>
+  </PropertyGroup>
   <ItemGroup><InternalsVisibleTo Include="ReplayCheck" /><InternalsVisibleTo Include="UnreadableCheck" /></ItemGroup>
   <ItemGroup><PackageReference Include="Tesseract" Version="5.2.0" /><Content Include="../../models/tessdata/*" Link="tessdata/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <ApplicationDefinition Include="App.xaml" />

@@ -35,6 +35,12 @@ Cancellation drains the remaining reply before another request reuses the worker
 Pages that may need the Windows vertical-column replacement wait for that final
 geometry so captions cannot appear over boxes that will be discarded.
 
+A request may carry the whole numbers `id`, `gen` and `pass`. They change no reply. With
+`TSUZUKI_EVENT_LOG=1` in its environment the worker names them in one JSON line per stage
+on stderr, `{"id":17,"gen":42,"pass":7,"ev":"t","stage":"detect-model","ms":812.4}`,
+which the app writes to its event log. The lines hold numbers and fixed names, never
+page text. Set the variable only for a process that reads this stderr.
+
 An optional `"ownership":true` adds an 8-bit grayscale PNG at `ownership.png` to
 recognized regions, including reused text in the detected header. Each mask is
 sent once: in `recognized` for fresh text, in `detected` for reused text, or in

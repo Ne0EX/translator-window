@@ -2347,6 +2347,154 @@ worker.serve(worker.start_reader(sys.stdin, stop), emit, handle, owner)
     print('PASS: disabled never imports inpainter; page final precedes unload ack; worker lives until stdin closes.')
 
 
+def check_telemetry():
+    import io
+    import os
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import Mock, patch
+    import cv2
+    import numpy as np
+    import cleaning
+    import worker
+    from check_inpainter_channels import FakeTorch, Tensor
+    from inpainter import Inpainter
+
+    spoken = 'つくりばなし'
+    boxes = [dict(x=40 + 75 * index, y=300, width=30, height=80) for index in range(10)]
+    page = np.full((1024, 1024, 3), 60, np.uint8)
+    for index, box in enumerate(boxes):  # no two alike, or their patches would come from the cache
+        page[box['y']+5:box['y']+75:20, box['x']+5:box['x']+25] = 230 + index
+    image = base64.b64encode(cv2.imencode('.png', page)[1]).decode('ascii')
+    blocks = np.float32([[[box['x']+15, box['y']+40, 30, 80, .9, 1] for box in boxes]])
+    support = np.zeros((1, 1, 1024, 1024), np.float32)
+    read = dict(image=image, language='ja', progress=True, cleaningMasks=True, inpaint=True)
+    clean = dict(image=image, language='ja', inpaint=True, inpaintOnly=True)
+    owners = [{'id': number, 'gen': 4, 'pass': 2} for number in range(1, 5)]
+    requests = [dict(read, **owners[0]), dict(clean, known=[dict(box, text=spoken) for box in boxes[:2]], **owners[1]),
+                dict(read, **owners[2]), dict(clean, known=[dict(boxes[9], text=spoken)], **owners[3]),
+                {'image': image, 'id': spoken, 'gen': True, 'pass': 7}]
+    clock = [0.0]
+    inpainting = worker.Inpainting
+
+    def costs(seconds, work):
+        """The same work, taking this long on the check's own clock."""
+        def timed(*args, **kwargs):
+            clock[0] += seconds
+            return work(*args, **kwargs)
+        return timed
+
+    class Errors:
+        def __init__(self, broken): self.broken, self.pending, self.lines = broken, [], []
+        def write(self, text):
+            self.pending.append(text)
+            if self.broken:
+                raise (OSError if len(self.pending) % 2 else ValueError)('simulated closed stderr')
+        def flush(self): self.lines, self.pending = self.lines + self.pending, []
+
+    def run(setting, broken=False):
+        clock[0], painted, painting, stops = 0.0, [], threading.Event(), []
+        network = SimpleNamespace(run=costs(1, lambda outputs, _: [blocks, support][:len(outputs)]),
+                                  get_inputs=lambda: [SimpleNamespace(name='image')])
+        detector = worker.Detector.__new__(worker.Detector)
+        detector.session, detector.line_session = network, None  # the full graph is loaded when a page first asks for ownership
+        detector.input_name, detector.full_model_path, detector.options = 'image', 'full', None
+        # One crop of the second batch stays unread; the third page fails with the text in its message.
+        recognizer = SimpleNamespace(recognize=costs(10, Mock(side_effect=[
+            [spoken] * 8, [spoken, ''], RuntimeError(spoken)])))
+
+        def generator(pixels, _holes):
+            painted.append(pixels)
+            if len(painted) == 9:  # the last patch of the first request; a failed run is LaMa's time as well
+                raise RuntimeError(spoken)
+            if len(painted) == 10:  # the fourth request
+                painting.set()
+                assert stops[0].wait(5)
+            return Tensor(np.zeros_like(pixels.array))
+        lama = Inpainter.__new__(Inpainter)
+        lama.torch, lama.device, lama.generator = FakeTorch(), 'cpu', costs(100, generator)
+
+        def cleaner(*args):
+            owner = inpainting(*args)
+            owner.model = lama
+            stops.append(owner.stop)
+            return owner
+
+        class Incoming:
+            def reconfigure(self, **_): pass
+            def __iter__(self):
+                yield from (json.dumps(request) + '\n' for request in requests[:4])
+                assert painting.wait(5)
+                yield '{"cancel":true}\n'
+                yield json.dumps(requests[4]) + '\n'
+        replies, errors = io.StringIO(), Errors(broken)
+        replies.reconfigure = lambda **_: None
+        with patch.dict(os.environ), patch.object(sys, 'argv', ['worker.py', '--model', 'unused']), \
+                patch.object(sys, 'stdin', Incoming()), patch.object(sys, 'stdout', replies), \
+                patch.object(sys, 'stderr', errors), patch.object(worker.time, 'perf_counter', lambda: clock[0]), \
+                patch.object(worker, 'Detector', return_value=detector), patch.object(worker, 'Inpainting', cleaner), \
+                patch.object(worker, 'create_session', costs(4, lambda *_: network)), \
+                patch.object(worker, 'split_chart_regions', lambda _, regions: regions), \
+                patch.object(worker, 'visual_regions', costs(.5, lambda _, regions: regions)), \
+                patch.object(worker, 'reading_parts', costs(.25, worker.reading_parts)), \
+                patch.object(worker, 'attach_ownership', costs(.125, lambda *args, **_: args[4])), \
+                patch.object(cleaning, 'plan', costs(.0625, cleaning.plan)), \
+                patch.object(cleaning, 'render', costs(.03125, cleaning.render)), \
+                patch.dict(sys.modules, {'manga_recognizer': SimpleNamespace(MangaRecognizer=lambda *_, **__: recognizer)}):
+            os.environ.pop('TSUZUKI_EVENT_LOG', None)
+            if setting is not None:
+                os.environ['TSUZUKI_EVENT_LOG'] = setting
+            worker.main()
+        return replies.getvalue(), errors.lines
+
+    replies, silent = run(None)
+    assert silent == [], silent
+    answers = [json.loads(line) for line in replies.splitlines()]
+    kinds = [next(iter(answer)) for answer in answers]
+    assert kinds == ['detected', 'recognized', 'recognized', 'regions', 'regions', 'detected', 'error', 'error',
+                     'canceled', 'regions'], kinds
+    assert answers[6:8] == [{'error': spoken}, {'error': 'cancelled'}]
+    assert run('0') == (replies, []), 'Only the value 1 turns the timing lines on.'
+    assert run('1', broken=True) == (replies, []), 'A stderr that cannot be written must not change a reply.'
+    told, lines = run('1')
+    assert told == replies, 'Timing lines must not change a reply.'
+    assert all(line.isascii() and line.endswith('\n') and line.count('\n') == 1 for line in lines), lines
+
+    def line(owner, stage, ms=None, **fields):
+        return {**owner, 'ev': 't', 'stage': stage, **({} if ms is None else {'ms': ms}), **fields}
+    detected = 2000.0, 500.0  # two network runs; grouping
+    expected = [
+        line({}, 'start', pid=os.getpid()),
+        line(owners[0], 'request-start'), line(owners[0], 'detect-load', 4000.0),
+        line(owners[0], 'detect-model', detected[0], runs=2), line(owners[0], 'detect-post', detected[1]),
+        line(owners[0], 'read-crop', 2000.0, batch=0, count=8), line(owners[0], 'read-model', 10000.0, batch=0, count=8),
+        line(owners[0], 'read-ownership', 1000.0, batch=0, count=8),
+        line(owners[0], 'read-crop', 500.0, batch=1, count=2), line(owners[0], 'read-model', 10000.0, batch=1, count=2),
+        line(owners[0], 'read-ownership', 125.0, batch=1, count=1),
+        line(owners[0], 'clean-plan', 9 * 62.5, count=9), line(owners[0], 'clean-model', 900000.0, count=9),
+        line(owners[0], 'clean-encode', 9 * 31.25, count=9),
+        # 125 ms more than its stages: the masks of already known regions, looked up before the detected reply.
+        line(owners[0], 'request-end', 931093.75, ok=True),
+        line(owners[1], 'request-start'),  # both patches come from the cache
+        line(owners[1], 'clean-plan', 125.0, count=2), line(owners[1], 'clean-model', 0.0, count=0),
+        line(owners[1], 'clean-encode', 0.0, count=0), line(owners[1], 'request-end', 125.0, ok=True),
+        line(owners[2], 'request-start'),
+        line(owners[2], 'detect-model', detected[0], runs=2), line(owners[2], 'detect-post', detected[1]),
+        line(owners[2], 'read-crop', 2000.0, batch=0, count=8),
+        line(owners[2], 'request-end', 14625.0, ok=False, error='RuntimeError'),
+        line(owners[3], 'request-start'),
+        line(owners[3], 'clean-plan', 62.5, count=1), line(owners[3], 'clean-model', 100000.0, count=1),
+        line(owners[3], 'clean-encode', 31.25, count=1),
+        line(owners[3], 'request-end', 100093.75, ok=False, canceled=True),
+        line({'pass': 7}, 'request-start'),  # an owner field that is not an integer is left out
+        line({'pass': 7}, 'detect-model', 2000.0, runs=2), line({'pass': 7}, 'detect-post', 0.0),
+        line({'pass': 7}, 'request-end', 2000.0, ok=True)]
+    events = [json.loads(line) for line in lines]
+    assert events == expected, [pair for pair in zip(events, expected) if pair[0] != pair[1]] or len(events)
+    print('PASS: timing lines are off by default, name their request, stage, batch and count, hold no page text, '
+          'survive a cancel and a closed stderr, and leave every reply unchanged.')
+
+
 def check_unload_gpu(model, image):
     import time
 
@@ -2996,6 +3144,7 @@ def main():
         check_warm_inpainting()
         check_cancel_protocol()
         check_unload_protocol()
+        check_telemetry()
         check_ownership()
         check_inpainting()
         return

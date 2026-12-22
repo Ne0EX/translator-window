@@ -3,6 +3,7 @@ dreMaz/AnimeMangaInpainting (MIT). The generator below follows LaMa's published 
 strided convolutions, 18 fast-Fourier-convolution residual blocks with three quarters of the channels in the global
 (spectral) branch, and three transposed convolutions back to RGB."""
 from pathlib import Path
+import time
 
 import numpy as np
 
@@ -118,6 +119,10 @@ def build_generator(torch):
 
 
 class Inpainter:
+    # LaMa's own time, for the worker's timing lines. Only this class can measure it: clean_patch also cuts, resizes
+    # and pastes, which takes 0.4 to 50 ms per patch.
+    model_seconds = model_runs = 0
+
     def __init__(self, model_path, device="auto"):
         import torch
         path = Path(model_path)
@@ -144,11 +149,16 @@ class Inpainter:
         pad_h, pad_w = -h % 8, -w % 8
         work = np.pad(work, ((0, pad_h), (0, pad_w), (0, 0)), mode="reflect")
         work_mask = np.pad(work_mask, ((0, pad_h), (0, pad_w)))
-        with torch.inference_mode():
-            # The worker uses OpenCV BGR; the pretrained LaMa generator expects RGB.
-            pixels = torch.from_numpy(np.ascontiguousarray(work[:, :, ::-1])).permute(2, 0, 1)[None].float().div(255).to(self.device)
-            holes = torch.from_numpy((work_mask > 0).astype(np.float32))[None, None].to(self.device)
-            result = self.generator(pixels, holes)[0].permute(1, 2, 0).mul(255).clamp(0, 255).byte().cpu().numpy()[:h, :w, ::-1]
+        started = time.perf_counter()
+        try:
+            with torch.inference_mode():
+                # The worker uses OpenCV BGR; the pretrained LaMa generator expects RGB.
+                pixels = torch.from_numpy(np.ascontiguousarray(work[:, :, ::-1])).permute(2, 0, 1)[None].float().div(255).to(self.device)
+                holes = torch.from_numpy((work_mask > 0).astype(np.float32))[None, None].to(self.device)
+                result = self.generator(pixels, holes)[0].permute(1, 2, 0).mul(255).clamp(0, 255).byte().cpu().numpy()[:h, :w, ::-1]
+        finally:
+            self.model_seconds += time.perf_counter() - started
+            self.model_runs += 1
         if scale < 1:
             result = cv2.resize(result, (width, height), interpolation=cv2.INTER_CUBIC)
         return np.where(mask[..., None] > 0, result, image)

@@ -5,6 +5,7 @@ GPL-3.0; see LICENSE.comic-text-detector and README.md.
 """
 import argparse
 import base64
+from collections import Counter
 from copy import deepcopy
 from functools import partial
 import gc
@@ -30,6 +31,24 @@ BLOCKS_SHA256 = "d92958fc0e73fbde5d26e4f8512b2298a7308cb70d2ba1303c4eec67d58aff0
 MAPPING_NAME = re.compile(r"Local\\TsuzukiOcr-[0-9a-f]{32}\Z")
 # Rectified recognition pixels per region; a larger warp falls back to the plain detector crop.
 RECOGNITION_TRANSFORM_PIXELS = 2_000_000
+# id, gen and pass of the request in hand, repeated on its timing lines.
+request_owner = {}
+
+
+def telemetry(stage, seconds=None, **fields):
+    """Write one timing line to stderr for the app's event log (docs/plans/pipeline/run-structure.md, section 4.10).
+
+    Off unless the app asks for it: a script that never reads stderr would block the worker once the pipe is full.
+    Fields are numbers, booleans and fixed names, never page text. Only the main thread writes, so no lock is needed.
+    """
+    if os.environ.get("TSUZUKI_EVENT_LOG") != "1":
+        return
+    duration = {} if seconds is None else {"ms": round(seconds * 1000, 3)}
+    try:
+        sys.stderr.write(json.dumps({**request_owner, "ev": "t", "stage": stage, **duration, **fields}) + "\n")
+        sys.stderr.flush()
+    except (OSError, ValueError):
+        pass  # A lost timing line must not fail the request.
 
 
 def resolve_detector_model(model):
@@ -109,6 +128,8 @@ def keep_strip_regions(regions, scope, known=(), bands=None, height=0):
 
 
 class Detector:
+    network_seconds = network_runs = load_seconds = 0  # of the detection in hand
+
     def __init__(self, model):
         self.full_model_path = str(model)
         self.line_session = None
@@ -126,19 +147,26 @@ class Detector:
         """Run the blocks or full detector graph; CUDA releases its arena and falls back to CPU on failure."""
         model = lambda: self.model_path if name == "session" else self.full_model_path
         if getattr(self, name, None) is None:
+            started = time.perf_counter()
             setattr(self, name, create_session(ort, model(), self.options, getattr(self, "device", "cpu")))
+            self.load_seconds += time.perf_counter() - started
         session = getattr(self, name)
         feed = {session.get_inputs()[0].name if name == "line_session" else self.input_name: tensor}
-        if "CUDAExecutionProvider" not in getattr(session, "get_providers", list)():
-            return session.run(outputs, feed)
-        shrink = ort.RunOptions()
-        shrink.add_run_config_entry("memory.enable_memory_arena_shrinkage", "gpu:0")
+        started = time.perf_counter()
         try:
-            return session.run(outputs, feed, shrink)
-        except Exception as error:
-            print(f"CUDA detector unavailable; continuing with local CPU inference: {error}", file=sys.stderr, flush=True)
-            setattr(self, name, ort.InferenceSession(model(), self.options, providers=["CPUExecutionProvider"]))
-            return getattr(self, name).run(outputs, feed)
+            if "CUDAExecutionProvider" not in getattr(session, "get_providers", list)():
+                return session.run(outputs, feed)
+            shrink = ort.RunOptions()
+            shrink.add_run_config_entry("memory.enable_memory_arena_shrinkage", "gpu:0")
+            try:
+                return session.run(outputs, feed, shrink)
+            except Exception as error:
+                print(f"CUDA detector unavailable; continuing with local CPU inference: {error}", file=sys.stderr, flush=True)
+                setattr(self, name, ort.InferenceSession(model(), self.options, providers=["CPUExecutionProvider"]))
+                return getattr(self, name).run(outputs, feed)
+        finally:
+            self.network_seconds += time.perf_counter() - started
+            self.network_runs += 1
 
     def detect(self, image, ownership=False, reading_scope=None, chrome_bands=None):
         height, width = image.shape[:2]
@@ -148,6 +176,7 @@ class Detector:
         self.segmentation_span = None  # None: the plane covers the whole frame
         self.last_blocks = scoped_blocks = None
         self.ownership_detection_seconds = 0
+        self.network_seconds = self.network_runs = self.load_seconds = 0
         self.strip_scope = reading_scope
         span = scope_span(reading_scope, width, height) if width > 2048 else None
         if span is not None:
@@ -3202,7 +3231,8 @@ def attach_ownership(image, regions, candidates, detector, used=0, stop=None, cl
     return used
 
 
-def attach_inpainting(image, regions, inpainter, cache, stop=None, mask_cache=None, protected=(), diagnostics=False):
+def attach_inpainting(image, regions, inpainter, cache, stop=None, mask_cache=None, protected=(), diagnostics=False,
+                      spent=None):
     """Rebuilds the art under recognized lettering that sits over art and attaches it to the region as a PNG patch
     covering the box and a margin for the lettering's outline. Repeated pixels (a scrolled page) reuse earlier patches."""
     if inpainter is None:
@@ -3211,6 +3241,7 @@ def attach_inpainting(image, regions, inpainter, cache, stop=None, mask_cache=No
     def check():
         if stop is not None and stop.is_set():
             raise Cancelled()
+    spent = Counter() if spent is None else spent
     for region in regions:
         check()
         if not str(region.get("text", "")).strip():
@@ -3218,6 +3249,7 @@ def attach_inpainting(image, regions, inpainter, cache, stop=None, mask_cache=No
         box = patch_box(region)
         if not (region['needsPatch'] if 'needsPatch' in region else over_art(image, *box)):
             continue
+        planning, patching = time.perf_counter(), None
         try:
             resolved = mask_cache.resolve(image, region, check) if mask_cache is not None else None
             core = tuple(region[key] for key in ('x', 'y', 'width', 'height'))
@@ -3256,6 +3288,7 @@ def attach_inpainting(image, regions, inpainter, cache, stop=None, mask_cache=No
             key = proposal.key(image, check)
             hit = key in cache
             if key not in cache:
+                patching = time.perf_counter()
                 patches = [inpainter.clean_patch(image, proposal, check)]
                 check()
                 cached = None if not patches else (patches[0][0] - proposal.box[0], patches[0][1] - proposal.box[1],
@@ -3290,6 +3323,11 @@ def attach_inpainting(image, regions, inpainter, cache, stop=None, mask_cache=No
                 region['cleaningFailure'] = str(error)
         except Exception:
             region["patchMissing"] = "inference-failed"
+        finally:
+            ended = time.perf_counter()
+            spent.update(plan=(patching or ended) - planning, plans=1)
+            if patching is not None:
+                spent.update(patch=ended - patching, patches=1)
 
 
 class Inpainting:
@@ -3318,10 +3356,17 @@ class Inpainting:
                     except Exception:
                         self.failure = reason = "load-failed"
             if self.model is not None:
+                spent = Counter()
+                self.model.model_seconds = self.model.model_runs = 0
                 try:
                     attach_inpainting(image, regions, self.model, self.cache, self.stop,
-                                      mask_cache, protected, diagnostics)
+                                      mask_cache, protected, diagnostics, spent)
                 finally:
+                    # Also after a cancel: the app gives up on slow cleaning, and that is the case to explain.
+                    telemetry('clean-plan', spent['plan'], count=spent['plans'])
+                    telemetry('clean-model', self.model.model_seconds, count=self.model.model_runs)
+                    # LaMa's own time is part of making a patch: the rest is cutting, resizing, pasting and the PNG.
+                    telemetry('clean-encode', spent['patch'] - self.model.model_seconds, count=spent['patches'])
                     torch = sys.modules.get("torch")
                     if torch is not None and torch.cuda.is_initialized():
                         torch.cuda.empty_cache()
@@ -3494,6 +3539,7 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
             options['chrome_bands'] = chrome_bands
         if ownership or cleaning_masks:
             options['ownership'] = True
+        detection = time.perf_counter()
         regions = detector.detect(image, **options)
         if language == "ja":
             if ownership:
@@ -3530,6 +3576,12 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
         # The renderer asks only for regions it could not cover itself; bright paper around them is no reason to refuse.
         for region in regions:
             region["needsPatch"] = True
+    else:
+        network, loading = getattr(detector, 'network_seconds', 0), getattr(detector, 'load_seconds', 0)
+        if loading:
+            telemetry('detect-load', loading)
+        telemetry('detect-model', network, runs=getattr(detector, 'network_runs', 0))
+        telemetry('detect-post', time.perf_counter() - detection - network - loading)
     if ownership or cleaning_masks:
         attach([region for region in regions if "text" in region])
     if progress and not inpaint_only:
@@ -3553,11 +3605,14 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
             if stop is not None and stop.is_set():
                 raise Cancelled()
             batch = pending[offset:offset + batch_size]
+            started = time.perf_counter()
             # Later crops cannot help this batch; keep its pixels and ordering unchanged while starting it sooner.
             line_parts = [reading_parts(image, region) for _, region in batch]
             groups = [prepare_recognition_images([crop for crop, _ in group]) for group in line_parts]
             crops = [crop for group in groups for crop in group]
+            telemetry('read-crop', time.perf_counter() - started, batch=offset // batch_size, count=len(crops))
             texts = []
+            started = time.perf_counter()
             for crop_offset in range(0, len(crops), 64):
                 if stop is not None and stop.is_set():
                     raise Cancelled()
@@ -3567,7 +3622,10 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
                         or any(not isinstance(text, str) for text in reads)):
                     raise ValueError("Local manga recognizer returned invalid text.")
                 texts.extend(reads)
+            # The recogniser's whole call: scaling the crops and choosing the characters run on the CPU between its runs.
+            telemetry('read-model', time.perf_counter() - started, batch=offset // batch_size, count=len(crops))
             recognized = []
+            earlier_ownership = ownership_seconds
             cursor = 0
             for ((index, region), group, boxes) in zip(batch, groups, line_parts):
                 parts = texts[cursor:cursor + len(group)]
@@ -3617,6 +3675,9 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
                         recognized.append(item)
                     if progress:
                         region.pop("ownership", None)
+            if ownership or cleaning_masks:
+                telemetry('read-ownership', ownership_seconds - earlier_ownership, batch=offset // batch_size,
+                          count=sum('text' in region for _, region in batch))
             if progress and recognized:
                 emit({"recognized": recognized})
         if held:
@@ -3666,6 +3727,7 @@ def main():
     parser.add_argument("--inpainter-model", type=Path,
                         help="Manga inpainting weights; defaults to sibling models/inpainting. Absent weights disable inpainting.")
     args = parser.parse_args()
+    telemetry('start', pid=os.getpid())
     sys.stdout.reconfigure(encoding="utf-8")
     detector = Detector(args.model)
     recognizer = None
@@ -3695,12 +3757,15 @@ def main():
     sys.stdin.reconfigure(encoding="utf-8")
 
     def handle(line):
+        started, outcome = time.perf_counter(), {'ok': True}
         try:
             if len(line) > 150_000_000:
                 raise ValueError("Encoded frame exceeds 150 MB.")
             request = json.loads(line)
             if not isinstance(request, dict):
                 raise ValueError("Expected an object containing a mapped BGRA frame or base64 PNG image.")
+            request_owner.update((key, request[key]) for key in ('id', 'gen', 'pass') if type(request.get(key)) is int)
+            telemetry('request-start')
             image = decode_request_image(request)
             language = request.get("language", "")
             if language not in ("", "ja", "ko", "en", "th"):
@@ -3731,6 +3796,10 @@ def main():
                 get_recognizer().recognize([Image.new("RGB", (64, 64), "white")])
         except Exception as error:
             reply = {"error": str(error)}
+            outcome = {'ok': False, **({'canceled': True} if isinstance(error, Cancelled)
+                                       else {'error': type(error).__name__})}
+        telemetry('request-end', time.perf_counter() - started, **outcome)
+        request_owner.clear()
         return reply
 
     serve(start_reader(sys.stdin, stop), emit, handle, inpainting)

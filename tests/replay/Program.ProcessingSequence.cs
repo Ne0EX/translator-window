@@ -9,7 +9,9 @@ using Tsuzuki.Local;
 internal static partial class Program
 {
     private sealed record ProcessingSequence(int SchemaVersion, ProcessingTrial[] Trials);
-    private sealed record ProcessingTrial(string FixturePath, string TrialClass, string? CaptureIdentity = null);
+    /// <param name="Pass">"rescan" looks at the page a second time with its captions up, "held" draws nothing until the end, as
+    /// while the page moves.</param>
+    private sealed record ProcessingTrial(string FixturePath, string TrialClass, string? CaptureIdentity = null, string? Pass = null);
 
     private static SpatialOcr CreateProcessingOcr(string root) => new(Path.Combine(root, "models", "tessdata"),
         Path.Combine(root, ".venv", "Scripts", "python.exe"), Path.Combine(root, "local-ocr", "worker.py"),
@@ -45,6 +47,7 @@ internal static partial class Program
         return sequence.Trials.Select((trial, index) => {
             ArgumentNullException.ThrowIfNull(trial);
             Require(!string.IsNullOrWhiteSpace(trial.FixturePath), "Each trial needs a fixturePath.");
+            Require(trial.Pass is null or "rescan" or "held", "A trial's pass is rescan, held or left out.");
             string fixture = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(path))!, trial.FixturePath));
             Require(File.Exists(fixture), "Each processing trial must reference an existing frozen development fixture.");
             bool revisit = !seen.Add(fixture);
@@ -81,7 +84,7 @@ internal static partial class Program
                     && trial.CaptureIdentity == previousCapture;
                 if (!sameCapture) chromeEvidence = new ScrollAlignment.ChromeEvidence();
                 RunProcessing(trial.FixturePath, root, diagnostics is null ? null : Path.Combine(diagnostics, $"trial-{index + 1:D2}"),
-                    ocr, translator, sameCapture ? previous : null, chromeEvidence);
+                    ocr, translator, sameCapture ? previous : null, chromeEvidence, trial.Pass);
                 previous?.Dispose();
                 previous = new System.Drawing.Bitmap(Path.GetFullPath(Path.Combine(Path.GetDirectoryName(trial.FixturePath)!, input.CapturedView)));
                 previousCapture = trial.CaptureIdentity;
@@ -100,16 +103,15 @@ internal static partial class Program
         var failures = new List<Exception>();
         for (int index = 0; index < trials.Length; index++)
         {
-            measurement.Trial = new { order = index + 1, trials[index].TrialClass, trials[index].FixturePath,
+            measurement.Trial = new { order = index + 1, trials[index].TrialClass, trials[index].FixturePath, trials[index].Pass,
                 rendererLifetime = "fresh Replay window per trial", workerLifetime = "shared wrapper instances" };
             measurement.SampleCount++;
             measurement.ProcessingCompleted = false;
-            measurement.TranslationOwnersObserved = false;
             measurement.NativeChildObserved = false;
             measurement.Begin("processing");
             string? failure = null;
             bool recoverable = false;
-            try { run(trials[index], index, ocr, translator); }
+            try { LogTrial(index + 1, trials[index].TrialClass, () => run(trials[index], index, ocr, translator)); }
             catch (LocalTranslator.OutputLimitException error) { failure = error.ToString(); failures.Add(error); recoverable = true; }
             catch (Exception error) { failure = error.ToString(); failures.Add(error); }
             finally {
@@ -123,6 +125,15 @@ internal static partial class Program
         measurement.Record("sequence-end", new { attemptedTrials = measurement.SampleCount, declaredTrials = trials.Length,
             unattemptedTrials = trials.Length - measurement.SampleCount });
         if (failures.Count > 0) throw new AggregateException("Processing sequence retained failed trials.", failures);
+    }
+
+    // The event log never says what was read, so the fixture path stays out of it.
+    private static void LogTrial(int order, string trialClass, Action run)
+    {
+        EventLog.Write("app", "trial.start", new { order, trialClass }, scope: new(0, 0));
+        bool succeeded = false;
+        try { run(); succeeded = true; }
+        finally { EventLog.Write("app", "trial.end", new { succeeded }, scope: new(0, 0)); }
     }
 
     private static void VerifyProcessingSequence()
@@ -188,6 +199,8 @@ internal static partial class Program
             var measurement = new ProcessingMeasurement(new { mode = "sequence-self-check" }, folder) { IsSequence = true, SampleCount = 0 };
             SpatialOcr? firstOcr = null; LocalTranslator? firstTranslator = null;
             int calls = 0, warmCalls = 0;
+            EventLog.Open(Path.Combine(folder, "log"));
+            string log = EventLog.FilePath ?? throw new InvalidOperationException("This check needs the event log; unset " + EventLog.Switch + ".");
             try {
                 RunProcessingTrials(trials, folder, measurement, ocr => {
                     warmCalls++;
@@ -203,6 +216,15 @@ internal static partial class Program
                     if (index == 0) throw new InvalidOperationException("intentional post-processing assertion");
                 });
             } catch (AggregateException) { }
+            EventLog.Close();
+            Require(File.ReadLines(log).Select(line => JsonSerializer.Deserialize<JsonElement>(line))
+                .Where(item => item.GetProperty("ev").GetString()!.StartsWith("trial.", StringComparison.Ordinal))
+                .Select(item => $"{item.GetProperty("ev")} {item.GetProperty("gen")}/{item.GetProperty("pass")} {item.GetProperty("data").GetRawText()}")
+                .SequenceEqual(new[] {
+                    """trial.start 0/0 {"order":1,"trialClass":"warmup"}""", """trial.end 0/0 {"succeeded":false}""",
+                    """trial.start 0/0 {"order":2,"trialClass":"warm-uncached"}""", """trial.end 0/0 {"succeeded":true}""",
+                    """trial.start 0/0 {"order":3,"trialClass":"cached-revisit"}""", """trial.end 0/0 {"succeeded":false}""" }),
+                "The event log must frame each attempted trial with its order, class and outcome, and nothing else.");
             string report = Path.Combine(folder, "report.json"); measurement.Write(report, "intentional retained failures");
             using var document = JsonDocument.Parse(File.ReadAllText(report));
             var events = document.RootElement.GetProperty("events").EnumerateArray().ToArray();
@@ -226,12 +248,20 @@ internal static partial class Program
             bool rejected = false;
             try { ReadProcessingSequence(manifest); } catch (InvalidOperationException) { rejected = true; }
             Require(rejected, "A revisit must not be relabeled as warm-uncached.");
+            foreach (string pass in new[] { "rescan", "held", "again" })
+            {
+                File.WriteAllText(manifest, JsonSerializer.Serialize(new ProcessingSequence(1, new[] {
+                    new ProcessingTrial("first.json", "warmup"), new ProcessingTrial("second.json", "warm-uncached", Pass: pass) }), _jsonOptions));
+                rejected = false;
+                try { Require(ReadProcessingSequence(manifest)[1].Pass == pass, "A trial keeps its pass."); } catch (InvalidOperationException) { rejected = true; }
+                Require(rejected == (pass == "again"), $"The pass {pass} must be {(rejected ? "accepted" : "rejected")}.");
+            }
             File.WriteAllText(first, "{\"intendedPassages\":[{\"id\":\"oracle\",\"sourceText\":\"independent\"}]}");
             rejected = false;
             try { ReadProcessingInput(first); } catch (InvalidOperationException) { rejected = true; }
             Require(rejected, "Missing expectedStage must reject before worker processing.");
             Console.WriteLine("PASS processing sequence: shared lazy worker lifetime, ordered classes, retained assertion/cancellation failures and invalid revisit label; no models.");
         }
-        finally { _processingMeasurement = saved; Directory.Delete(folder, recursive: true); }
+        finally { EventLog.Close(); _processingMeasurement = saved; Directory.Delete(folder, recursive: true); }
     }
 }

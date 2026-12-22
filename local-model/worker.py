@@ -8,8 +8,9 @@ import os
 import re
 from pathlib import Path
 import sys
+import time
 
-from native_server import NativeServer, NativeServerError, OutputLimitError
+from native_server import NativeServer, NativeServerError, OutputLimitError, notice, request_owner, telemetry
 import names
 import vocabulary
 
@@ -81,8 +82,7 @@ class Translator:
                 self.native_failed = True
                 if self.device != 'auto':
                     raise
-                print('Native CUDA translation unavailable; using the local Python runtime.',
-                      file=sys.stderr, flush=True)
+                notice('Native CUDA translation unavailable; using the local Python runtime.')
         self._load_legacy(model)
 
     def _load_legacy(self, model):
@@ -107,7 +107,7 @@ class Translator:
         except (RuntimeError, ValueError, OSError):
             if self.device != 'auto' or not use_cuda:
                 raise
-            print('CUDA unavailable; using local CPU translation.', file=sys.stderr, flush=True)
+            notice('CUDA unavailable; using local CPU translation.')
             self.device = 'cpu'
             self.engine = None
             self._load_legacy(model)
@@ -133,7 +133,7 @@ class Translator:
         except (RuntimeError, ValueError, OSError):
             if self.device != 'auto' or not self.using_cuda:
                 raise
-            print('CUDA inference unavailable; using local CPU translation.', file=sys.stderr, flush=True)
+            notice('CUDA inference unavailable; using local CPU translation.')
             self.engine.close()
             self.device, self.engine, self.using_cuda = 'cpu', None, False
             self.load()
@@ -204,7 +204,11 @@ class Translator:
             import llama_cpp
             from llama_cpp import llama_cpp as runtime
             assets.extend([Path(llama_cpp.__file__), Path(runtime._lib._name)])
-        configuration = {'assets': [asset(path) for path in assets],
+        started, known = time.perf_counter(), len(self.asset_hashes)
+        hashes = [asset(path) for path in assets]
+        if len(self.asset_hashes) > known:
+            telemetry('hash', started)
+        configuration = {'assets': hashes,
                          'backend': 'native' if self.using_native else 'compatibility',
                          'cuda': self.using_cuda, 'context': CANONICAL_CONTEXT_TOKENS,
                          'temperature': 0, 'topP': 0.6, 'topK': 20, 'repeatPenalty': 1.05,
@@ -335,7 +339,7 @@ class Translator:
         missing = list(dict.fromkeys(
             key for key, text in zip(keys, texts) if text.strip() and source != target and (canonical or key not in self.cache)))
         def prepare_jobs():
-            prepared = []
+            started, prepared = time.perf_counter(), []
             for key in missing:
                 context, text = key[-2:]
                 input_tokens = len(self._tokens(text))
@@ -350,6 +354,7 @@ class Translator:
                         raise ValueError('The complete prompt and requested output exceed the pinned runtime context; no passage was dispatched.')
                     capacities[key] = {'promptTokens': len(tokens), 'outputTokenLimit': max_tokens, 'contextTokenLimit': CANONICAL_CONTEXT_TOKENS}
                 prepared.append((key, prompt, max_tokens))
+            telemetry('tokenize', started, count=len(prepared))
             return prepared
 
         try:
@@ -357,8 +362,7 @@ class Translator:
         except NativeServerError:
             if self.device != 'auto' or not self.using_native:
                 raise
-            print('Native CUDA tokenization unavailable; using the local Python runtime.',
-                  file=sys.stderr, flush=True)
+            notice('Native CUDA tokenization unavailable; using the local Python runtime.')
             self._fallback_from_native()
             jobs = prepare_jobs()
 
@@ -394,10 +398,16 @@ class Translator:
             elif not canonical and key in self.cache:
                 publish_key(key, self.cache[key])
 
+        def generated(key, timing):
+            index = keys.index(key)
+            passage = {'passage': self.source_revision(scopes[index], blocks[index])} if canonical else {}
+            telemetry('generate', ms=timing['httpMs'], **passage,
+                      **{name: timing[name] for name in ('queueMs', 'promptMs', 'predictedMs', 'attempts')})
+
         completed = set()
         if self.using_native and jobs:
             try:
-                for key, translated in self.engine.complete_many(jobs, grammar=grammar,
+                for key, translated in self.engine.complete_many(jobs, grammar=grammar, finished=generated,
                         **({'strict_completion': True} if canonical else {})):
                     if key in completed or key not in missing:
                         raise ValueError('Native translation returned an unexpected or duplicate job completion.')
@@ -408,8 +418,7 @@ class Translator:
             except NativeServerError:
                 if self.device != 'auto':
                     raise
-                print('Native CUDA inference unavailable; using the local Python runtime.',
-                      file=sys.stderr, flush=True)
+                notice('Native CUDA inference unavailable; using the local Python runtime.')
                 self._fallback_from_native()
 
         for key, prompt, max_tokens in jobs:
@@ -441,8 +450,14 @@ class Translator:
 def serve(translator, input_stream, output_stream):
     try:
         for line in input_stream:
+            started, outcome = time.perf_counter(), {'ok': True}
+            request_owner.clear()
             try:
                 request = json.loads(line)
+                fields = request if isinstance(request, dict) else {}
+                request_owner.update({name: fields[name] for name in ('id', 'gen', 'pass') if type(fields.get(name)) is int})
+                texts = fields.get('texts')
+                telemetry('request-start', count=len(texts) if isinstance(texts, list) else 0)
 
                 def progress(index, translation, canonical=None):
                     value = {'index': index, 'translation': translation}
@@ -457,9 +472,12 @@ def serve(translator, input_stream, output_stream):
                     reply['canonical'] = translator.reply_metadata
                     reply['activeConfigurationIdentity'] = translator._configuration_identity()
             except Exception as error:
+                outcome = {'ok': False, 'error': type(error).__name__}
                 reply = {'error': str(error)}
                 if isinstance(error, OutputLimitError):
                     reply['errorCode'] = 'output_limit'
+            # Before the reply, because the app stops the worker as soon as it reads an error.
+            telemetry('request-end', started, **outcome)
             print(json.dumps(reply, ensure_ascii=False), file=output_stream, flush=True)
     finally:
         translator.close()
@@ -473,6 +491,7 @@ def main():
     args = parser.parse_args()
     sys.stdin.reconfigure(encoding='utf-8')
     sys.stdout.reconfigure(encoding='utf-8')
+    telemetry('start', pid=os.getpid())
     serve(Translator(args.model, args.device), sys.stdin, sys.stdout)
 
 

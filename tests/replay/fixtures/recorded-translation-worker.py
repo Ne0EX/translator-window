@@ -196,7 +196,10 @@ def serve(store, mode, worker, model, device, reverse=False):
     child = None
     try:
         for line in sys.stdin:
-            request = json.loads(line)
+            message = json.loads(line)
+            # id, gen and pass name the page pass that asks. A recording made in one pass must serve any other.
+            request = ({name: value for name, value in message.items() if name not in ('id', 'gen', 'pass')}
+                       if isinstance(message, dict) else message)
             # The progressive pipeline sends an empty noncanonical warmup before its passages.
             if isinstance(request, dict) and request.get('texts') == [] and not request.get('canonical'):
                 require(not set(request) - {'texts', 'source', 'target', 'contexts', 'progress'}, 'unknown warmup settings')
@@ -211,7 +214,7 @@ def serve(store, mode, worker, model, device, reverse=False):
                 child = subprocess.Popen([sys.executable, '-u', str(worker), '--model', str(model), '--device', device],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr, encoding='utf-8',
                     creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-            child.stdin.write(encoded(request) + '\n')
+            child.stdin.write(encoded(message) + '\n')
             child.stdin.flush()
             staged = {}
             while True:

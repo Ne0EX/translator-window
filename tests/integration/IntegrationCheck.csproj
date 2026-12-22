@@ -5,5 +5,5 @@
     <UseWPF>true</UseWPF><UseWindowsForms>true</UseWindowsForms><Nullable>enable</Nullable>
     <ApplicationManifest>../../src/Tsuzuki/app.manifest</ApplicationManifest>
   </PropertyGroup>
-  <ItemGroup><ProjectReference Include="../../src/Tsuzuki/Tsuzuki.csproj" /></ItemGroup>
+  <ItemGroup><ProjectReference Include="../../src/Tsuzuki/Tsuzuki.csproj" AdditionalProperties="Qa=true" /></ItemGroup>
 </Project>

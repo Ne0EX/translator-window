@@ -10,7 +10,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../LetteringInspection.cs" />
-    <ProjectReference Include="../../src/Tsuzuki/Tsuzuki.csproj" />
+    <ProjectReference Include="../../src/Tsuzuki/Tsuzuki.csproj" AdditionalProperties="Qa=true" />
     <Content Include="fixtures/cases.json" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="fixtures/reconstruction-worker.py" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="fixtures/recorded-translation-worker.py" CopyToOutputDirectory="PreserveNewest" />

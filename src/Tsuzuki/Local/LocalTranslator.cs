@@ -66,7 +66,7 @@ public sealed partial class LocalTranslator : IDisposable
         if (canonical is null && texts.Any(text => !string.IsNullOrWhiteSpace(text))) InvalidateCanonicalCache();
         var stageTrace = StageTrace;
         long requestId = Interlocked.Increment(ref _requestSequence), queuedAt = Stopwatch.GetTimestamp();
-        TraceStage(stageTrace, "translation-request-enqueued", new { requestId, count = texts.Count, canonical = canonical is not null });
+        TraceStage(stageTrace, "translation-request-enqueued", requestId, new { requestId, count = texts.Count, canonical = canonical is not null });
         await _gate.WaitAsync(token).ConfigureAwait(false);
         bool responseComplete = false;
         try
@@ -83,18 +83,25 @@ public sealed partial class LocalTranslator : IDisposable
             long admittedAt = Stopwatch.GetTimestamp();
             Process process = StartWorker();
             string? series = canonicalSeries;
+            static bool SuppressSheet(CanonicalSourcePassage passage) => passage.NoSheet || passage.VerifiedTitle is not null;
+            // The worker repeats these on its timing lines, so its work can be matched to the page that asked for it.
+            var owner = EventLog.Context;
+            int gen = owner?.Gen ?? 0, pass = owner?.Pass ?? 0;
             string request = canonical is not null
-                ? JsonSerializer.Serialize(new { texts, source, target, canonical = true, cache = false, progress = true,
+                ? JsonSerializer.Serialize(new { id = requestId, gen, pass, texts, source, target, canonical = true, cache = false, progress = true,
                     blocks = canonical.Select(passage => passage.Blocks).ToArray(), scopes = canonical.Select(passage => passage.Scope).ToArray(),
-                    suppressSheet = canonical.Select(passage => passage.NoSheet || passage.VerifiedTitle is not null).ToArray() })
-                : progress is null ? JsonSerializer.Serialize(new { texts, source, target, contexts })
-                : JsonSerializer.Serialize(new { texts, source, target, contexts, progress = true });
+                    suppressSheet = canonical.Select(SuppressSheet).ToArray() })
+                : progress is null ? JsonSerializer.Serialize(new { id = requestId, gen, pass, texts, source, target, contexts })
+                : JsonSerializer.Serialize(new { id = requestId, gen, pass, texts, source, target, contexts, progress = true });
             await process.StandardInput.WriteLineAsync(request).ConfigureAwait(false);
             await process.StandardInput.FlushAsync().ConfigureAwait(false);
             long dispatchedAt = Stopwatch.GetTimestamp();
-            TraceStage(stageTrace, "translation-request-dispatched", new { requestId, count = texts.Count,
+            TraceStage(stageTrace, "translation-request-dispatched", requestId, new { requestId, count = texts.Count,
                 queueMilliseconds = Stopwatch.GetElapsedTime(queuedAt, admittedAt).TotalMilliseconds,
                 preparationMilliseconds = Stopwatch.GetElapsedTime(admittedAt, dispatchedAt).TotalMilliseconds });
+            if (canonical is not null)
+                EventLog.Write("app", "llm.passages", (Func<object?>)(() => new { passages = canonical.Select(passage =>
+                    new { revision = passage.SourceRevision, noSheet = SuppressSheet(passage), accent = passage.NoSheet }).ToArray() }), id: requestId);
             // Validation belongs to the drain too: cancellation must not hide a malformed final proof.
             async Task<TranslationReply> ReadValidatedResponseAsync()
             {
@@ -110,7 +117,7 @@ public sealed partial class LocalTranslator : IDisposable
                         _ = CanonicalValue(canonical[index], source, target, reply.Translations[index], reply.CanonicalProofs[index], series);
                     }
                 }
-                TraceStage(stageTrace, "translation-request-complete", new { requestId, count = texts.Count,
+                TraceStage(stageTrace, "translation-request-complete", requestId, new { requestId, count = texts.Count,
                     elapsedMilliseconds = Stopwatch.GetElapsedTime(dispatchedAt).TotalMilliseconds });
                 return reply;
             }
@@ -126,7 +133,7 @@ public sealed partial class LocalTranslator : IDisposable
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
-            TraceStage(stageTrace, "translation-request-canceled", new { requestId,
+            TraceStage(stageTrace, "translation-request-canceled", requestId, new { requestId,
                 elapsedMilliseconds = Stopwatch.GetElapsedTime(queuedAt).TotalMilliseconds });
             throw;
         }
@@ -222,7 +229,7 @@ public sealed partial class LocalTranslator : IDisposable
                 var timing = ReadNativeTiming(proof);
                 // Each passage is shown once its own proof validates; caching still waits for the final reply.
                 passageReady?.Invoke(responseIndex, translation, progressProofs[responseIndex]!.Value);
-                TraceStage(stageTrace, "translation-passage-received", new { requestId, index = responseIndex,
+                TraceStage(stageTrace, "translation-passage-received", requestId, new { requestId, index = responseIndex,
                     sourceRevision = proof.GetProperty("sourceRevision").GetString(), nativeTiming = timing,
                     elapsedMilliseconds = Stopwatch.GetElapsedTime(dispatchedAt).TotalMilliseconds,
                     canceled = callerToken.IsCancellationRequested });
@@ -239,8 +246,9 @@ public sealed partial class LocalTranslator : IDisposable
     private static InvalidOperationException InvalidResponse()
         => new("Local translation worker returned an invalid response.");
 
-    private static void TraceStage(Action<string, object?>? trace, string stage, object detail)
+    private static void TraceStage(Action<string, object?>? trace, string stage, long requestId, object detail)
     {
+        EventLog.Write("app", stage.Replace("translation-", "llm."), detail, id: requestId);
         try { trace?.Invoke(stage, detail); }
         catch (Exception error) { Debug.WriteLine("Translation stage trace failed: " + error.Message); }
     }
@@ -297,10 +305,12 @@ public sealed partial class LocalTranslator : IDisposable
             info.Environment["HF_HUB_OFFLINE"] = "1";
             info.Environment["TRANSFORMERS_OFFLINE"] = "1";
             info.Environment["HF_HUB_DISABLE_TELEMETRY"] = "1";
+            info.Environment[EventLog.Switch] = EventLog.WorkerSwitch;
             _process = Process.Start(info) ?? throw new InvalidOperationException("Could not start the local translation worker.");
             ChildProcessJob.Add(_process);
             _workerLaunchIdentity = RuntimeLaunchIdentity();
-            _standardError = _process.StandardError.ReadToEndAsync();
+            _standardError = EventLog.ForwardAsync("llm", _process.StandardError);
+            EventLog.Write("app", "llm.worker-start", new { processId = _process.Id });
             return _process;
         }
     }

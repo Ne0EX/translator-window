@@ -32,7 +32,8 @@ if ($buildExit -ne 0) { throw "Build failed; see $out/build.log" }
 Remove-Item Env:REPLAY_WORKER, Env:REPLAY_MODEL_DIR, Env:PRODUCT_ROOT -ErrorAction SilentlyContinue
 $replay = Join-Path $out 'replay'
 $ErrorActionPreference = 'Continue'
-& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'gpu-lane.ps1') $dotnet (Join-Path $build 'ReplayCheck.dll') --processing-sequence (Join-Path $out 'sequence.json') --processing-report (Join-Path $replay 'report.json') --root $root --diagnostics $replay --reading best *> (Join-Path $out 'replay.log')
+# The app's page order. Passes made before 2026-12-23, and the baseline that pass 1 is compared with, ran step by step: their titles are not comparable.
+& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'gpu-lane.ps1') $dotnet (Join-Path $build 'ReplayCheck.dll') --processing-sequence (Join-Path $out 'sequence.json') --processing-report (Join-Path $replay 'report.json') --root $root --diagnostics $replay --reading best --processing-progressive *> (Join-Path $out 'replay.log')
 $replayExit = $LASTEXITCODE
 $ErrorActionPreference = 'Stop'
 if ($replayExit -ne 0) { throw "Replay failed ($replayExit); preserved in $out" }

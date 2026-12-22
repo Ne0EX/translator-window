@@ -11,6 +11,7 @@
     <PackageReference Include="Tesseract" Version="5.2.0" />
     <Compile Include="../../src/Tsuzuki/Local/SpatialOcr.cs" Link="SpatialOcr.cs" />
     <Compile Include="../../src/Tsuzuki/Local/ChildProcessJob.cs" Link="ChildProcessJob.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/EventLog.cs" Link="EventLog.cs" />
     <Compile Include="../../src/Tsuzuki/Local/ScreenCapture.cs" Link="ScreenCapture.cs" />
     <Compile Include="../../src/Tsuzuki/Local/DesktopDuplicationCapture.cs" Link="DesktopDuplicationCapture.cs" />
     <Compile Include="../../src/Tsuzuki/Local/TextRegion.cs" Link="TextRegion.cs" />

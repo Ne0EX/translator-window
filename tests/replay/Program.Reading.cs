@@ -38,6 +38,11 @@ internal static partial class Program
             try { ParseReading(invalid); } catch (ArgumentException) { rejected = true; }
             Require(rejected, "Malformed reading modes must fail before starting workers.");
         }
+        Require(AppOrder(Array.Empty<string>()) && AppOrder(new[] { "--processing-progressive" }) && !AppOrder(new[] { "--processing-step-by-step" }),
+            "Processing must follow the app's order unless the step-by-step control is asked for.");
+        bool bothRejected = false;
+        try { AppOrder(new[] { "--processing-progressive", "--processing-step-by-step" }); } catch (InvalidOperationException) { bothRejected = true; }
+        Require(bothRejected, "Asking for both processing orders must fail before starting workers.");
         var core = new Drawing.Rectangle(280, 90, 40, 120);
         var lettering = new Drawing.Rectangle(275, 85, 50, 130);
         var fixture = new ReplayCase("reading-free-art", "reading-combinations", 600, 300, 96, 1, "ja", "th", "private",

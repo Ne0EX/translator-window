@@ -22,6 +22,7 @@ internal static partial class Program
         string report = Path.GetFullPath(Value(args, "--processing-report") ?? throw new ArgumentException("--processing-report is required."));
         string adapter = Path.GetFullPath(Value(args, "--cleaning-worker") ?? throw new ArgumentException("--cleaning-worker is required."));
         Require(_reading is { Inpainting: true, AutoStyling: true }, "Frozen cleaning replay requires --reading best.");
+        Require(!args.Contains("--processing-progressive"), "--cleaning-replay starts from frozen text and runs step by step only; leave out --processing-progressive.");
         Require(File.Exists(adapter), "Frozen cleaning adapter is missing.");
         var manifest = Read<CleaningReplayInput>(manifestPath);
         Require(manifest.SchemaVersion == 1 && manifest.Views is { Length: > 0 }, "Frozen cleaning manifest needs views.");
@@ -57,7 +58,7 @@ internal static partial class Program
             {
                 _processingMeasurement.SampleCount++;
                 _processingMeasurement.Trial = new { order = _processingMeasurement.SampleCount, view.ScenePath, view.SavedView, trialClass = "frozen-ocr-warm" };
-                RunFrozenCleaningView(view, root, output, ocr, translator, cancellation.Token);
+                LogTrial(_processingMeasurement.SampleCount, "frozen-ocr-warm", () => RunFrozenCleaningView(view, root, output, ocr, translator, cancellation.Token));
             }
         }
         catch (Exception error) { failure = error.ToString(); throw; }

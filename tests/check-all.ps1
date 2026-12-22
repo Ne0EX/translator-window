@@ -26,6 +26,7 @@ function Step([string]$name, [scriptblock]$body) {
     Write-Host ("{0,-22} {1} {2:n1}s" -f $name, $results[$name], $watch.Elapsed.TotalSeconds)
 }
 Step build { & $Dotnet build src/Tsuzuki/Tsuzuki.csproj -c Release --nologo -p:UseSharedCompilation=false (Out app) }
+Step event-log { Run tests/event-log/EventLogCheck.csproj event-log @() }
 Step overlay { Run tests/overlay/OverlayCheck.csproj overlay @() }
 Step overlay-vertical { Run tests/overlay/OverlayCheck.csproj overlay @("--vertical") -NoBuild }
 Step overlay-margin-emphasis { Run tests/overlay/OverlayCheck.csproj overlay @("--check-margin-emphasis") -NoBuild }
@@ -46,7 +47,22 @@ if (-not $SkipPython) {
     Step model-contract { & $Python -B local-model/check.py }
     Step ocr-contract { & $Python -B local-ocr/check.py --device-self-check }
     Step unreadable { Run tests/unreadable/UnreadableCheck.csproj unreadable @() }
+    # The build step made the app without the QA writers; the unreadable step made the QA build it runs against.
+    Step content-free {
+        & $Python -B tests/check-content-free.py --self-check
+        if ($LASTEXITCODE -ne 0) { return }
+        & $Python -B tests/check-content-free.py sources --root .
+        if ($LASTEXITCODE -ne 0) { return }
+        $ship, $qa = if ($OutRoot) { "$OutRoot/app", "$OutRoot/unreadable" }
+            else { "src/Tsuzuki/bin/Release/net10.0-windows10.0.19041.0/win-x64", "tests/unreadable/bin/Release/net10.0-windows10.0.19041.0" }
+        & $Python -B tests/check-content-free.py assembly --ship "$ship/Tsuzuki.dll" --qa "$qa/Tsuzuki.dll"
+    }
     Step evaluation { & $Python tests/replay/check-evaluation.py --self-check }
+    Step pipeline-scripts {
+        & $Python -B tests/pipeline-timeline.py --self-check
+        if ($LASTEXITCODE -ne 0) { return }
+        & $Python -B tests/pipeline-equivalence.py --self-check
+    }
     Step style-evaluation {
         & $Python -B tests/style-eval.py --self-check
         if ($LASTEXITCODE -ne 0) { return }

@@ -10,7 +10,7 @@
     <ApplicationManifest>../../src/Tsuzuki/app.manifest</ApplicationManifest>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="../../src/Tsuzuki/Tsuzuki.csproj" />
+    <ProjectReference Include="../../src/Tsuzuki/Tsuzuki.csproj" AdditionalProperties="Qa=true" />
     <Compile Include="../replay/*.cs" />
     <Compile Include="../LetteringInspection.cs" />
     <Compile Include="SprintLayoutChecks.csx" />

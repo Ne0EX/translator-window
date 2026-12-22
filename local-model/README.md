@@ -47,6 +47,12 @@ Example request and reply:
 The legacy fallback reports `"parallelism":1`; the final reply therefore identifies
 the active capability instead of making callers assume native execution.
 
+A request may carry the whole numbers `id`, `gen` and `pass`. They change no reply and
+no prompt. With `TSUZUKI_EVENT_LOG=1` in its environment the worker names them in one
+JSON line per stage on stderr, and forwards the lines of `llama-server`. The app writes
+both to its event log. A stage line holds numbers, hashes and fixed names, never text.
+Set the variable only for a process that reads this stderr.
+
 Supported UI codes are `ja`, `ko`, `en`, and `th`; tags such as `ja-vert`,
 `en-US`, and `th-TH` normalize to their language prefix. Each request supports
 up to 64 regions. Each region is limited to 4,000 characters and 512 model tokens.

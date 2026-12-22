@@ -15,6 +15,7 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using Tsuzuki.Local;
 using Drawing = System.Drawing;
+using EventLog = Tsuzuki.Local.EventLog;
 using Forms = System.Windows.Forms;
 
 internal static partial class Program
@@ -118,7 +119,7 @@ internal static partial class Program
                 VerifyPerformanceReporting();
                 return 0;
             }
-            _progressiveProcessing = args.Contains("--processing-progressive");
+            _progressiveProcessing = AppOrder(args);
             processingReport = Value(args, "--processing-report");
             string? processingSequence = Value(args, "--processing-sequence");
             Require(processingSequence is null || (processingReport is not null && Value(args, "--processing") is null),
@@ -171,6 +172,7 @@ internal static partial class Program
         }
         finally
         {
+            EventLog.Close();
             if (performanceReport is not null && _performanceIdentity is not null)
                 WritePerformanceReport(performanceReport, failure);
             if (processingReport is not null && _processingMeasurement is not null)
@@ -1979,8 +1981,9 @@ internal static partial class Program
 
     private static void RunProcessing(string manifestPath, string root, string? diagnostics,
         SpatialOcr? sharedOcr = null, LocalTranslator? sharedTranslator = null, Drawing.Bitmap? previous = null,
-        ScrollAlignment.ChromeEvidence? chromeEvidence = null)
+        ScrollAlignment.ChromeEvidence? chromeEvidence = null, string? pass = null)
     {
+        Require(pass is null || _progressiveProcessing, "Only the app's page order can look twice at a page or hold its captions.");
         var input = ReadProcessingInput(manifestPath);
         string viewPath = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(manifestPath))!, input.CapturedView));
         _processingMeasurement?.Record("source-input", new { input.Id, input.Dpi, input.Zoom, input.AutoStyle, reading = _reading, input.SourceLanguage, input.TargetLanguage, image = ProcessingFileIdentity(viewPath), settingsSha256 = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(input, _jsonOptions))) });
@@ -1991,9 +1994,14 @@ internal static partial class Program
         using var ownedOcr = sharedOcr is null ? CreateProcessingOcr(root) : null;
         var ocr = sharedOcr ?? ownedOcr!;
         ocr.TitleCandidates = () => ReadingSeries.TitleCandidates(input.WindowTitle);
+        int replies = 0;
         ocr.CleaningDiagnostics = diagnostics is not null && ocr.Reading.Inpainting ? response => {
             Directory.CreateDirectory(diagnostics);
-            File.WriteAllText(Path.Combine(diagnostics, input.Id + ".cleaning-worker.json"), response);
+            string path = Path.Combine(diagnostics, input.Id + ".cleaning-worker.json");
+            // The last reply keeps the plain name: a second look at the page is cleaned again.
+            if (replies > 0) File.Move(path, Path.Combine(diagnostics, $"{input.Id}.{replies}.cleaning-worker.json"), overwrite: true);
+            File.WriteAllText(path, response);
+            replies++;
         } : null;
         Box[]? detected = null;
         IReadOnlyList<TextRegion> regions;
@@ -2009,7 +2017,7 @@ internal static partial class Program
         {
             try
             {
-                var (progressive, rendered) = ProcessProgressively(bitmap, input, ocr, translator, cancellation.Token, previous, chromeEvidence,
+                var (progressive, rendered) = ProcessProgressively(bitmap, input, ocr, translator, cancellation.Token, previous, chromeEvidence, pass,
                     placementTrace is null ? null : placementTrace.Add, coverOnlyPath);
                 progressiveRender = rendered;
                 regions = progressive.Regions;
@@ -2022,8 +2030,6 @@ internal static partial class Program
                 _processingMeasurement?.TranslationRequest(bindings.Select(binding => binding.Source.SourceText).ToArray(),
                     bindings.Select(binding => binding.Source.Scope).ToArray(), input.SourceLanguage, input.TargetLanguage);
                 _processingMeasurement?.TranslationCompleted();
-                _processingMeasurement?.Inventory("progressive-complete");
-                RecordTranslationRuntime(translator);
             }
             finally
             {
@@ -2051,7 +2057,6 @@ internal static partial class Program
             throw;
         }
         _processingMeasurement?.End("ocr-call", true);
-        _processingMeasurement?.Inventory("ocr-ready");
         _processingMeasurement?.Begin("translation-call");
         try
         {
@@ -2060,7 +2065,6 @@ internal static partial class Program
                 bindings.Select(binding => binding.Source.Scope).ToArray(), input.SourceLanguage, input.TargetLanguage);
             canonical = translator.TranslatePassagesAsync(regions, input.SourceLanguage, input.TargetLanguage, cancellation.Token, passage => {
                 _processingMeasurement?.Record("translation-region-ready", new { index = passage.RegionIndices[0], characterCount = passage.Translation.Text.Length });
-                if (_processingMeasurement is { TranslationOwnersObserved: false }) { _processingMeasurement.TranslationOwnersObserved = true; _processingMeasurement.Inventory("first-translation-ready"); }
                 return System.Threading.Tasks.Task.CompletedTask;
             }).GetAwaiter().GetResult();
             canonical = System.Collections.Immutable.ImmutableArray.CreateRange(canonical.Select(passage => ThaiPassageDistribution.Lobes(passage)));
@@ -2078,7 +2082,6 @@ internal static partial class Program
         }
         _processingMeasurement?.End("translation-call", true);
         _processingMeasurement?.TranslationCompleted();
-        RecordTranslationRuntime(translator);
         if (ocr.Reading.Inpainting)
         {
             _processingMeasurement?.Begin("inpaint-call");
@@ -2154,6 +2157,9 @@ internal static partial class Program
         }
         layoutClock.Stop();
         _processingMeasurement?.End("processing", true);
+        // The workers are still alive here, and no span is open.
+        _processingMeasurement?.Inventory(_progressiveProcessing ? "progressive-complete" : "step-by-step-complete");
+        RecordTranslationRuntime(translator);
         _processingMeasurement?.Record("source-coverage", SourceCoverage(fixture));
         _processingMeasurement?.Record("renderer-result", new { captionCount = result.Items.Count(item => item.Kind == "caption"), fonts = result.Items.Where(item => item.Kind == "caption").Select(item => new { item.Typeface, item.FontWeight, item.FontSize }).Distinct().ToArray() });
         if (diagnostics is not null) WriteDiagnostics(diagnostics, fixture, frame, result, "complete-processing");

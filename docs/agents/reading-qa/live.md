@@ -24,11 +24,12 @@ if (Test-Path $exports) {
     New-Item -ItemType Directory -Path $previous -ErrorAction Stop | Out-Null
     Get-ChildItem -LiteralPath $exports -File | Copy-Item -Destination $previous
 }
-& $dotnet build src/Tsuzuki/Tsuzuki.csproj -c Release
+& $dotnet build src/Tsuzuki/Tsuzuki.csproj -c Release -p:Qa=true
 if ($LASTEXITCODE -ne 0) { throw 'App build failed' }
 ```
 
-The build must be the one the driver launches from `bin/Release`. A check-suite
+The driver launches this build from `bin/qa/Release`. Only the QA build can save pixels
+or text, and it stays on this computer. A check-suite
 `OutRoot` app is not automatically selected. Settings in
 `%LOCALAPPDATA%/TsuzukiLocal/settings.json` are backed up/restored by the driver;
 concurrent live runs would collide. The `-Evidence` parameter only changes driver
@@ -76,6 +77,8 @@ The existing `baseline-check` worktree lacked `.venv` at this audit and would re
 to the main checkout, loading its workers and exporting where the driver is not
 polling. Resolve that mismatch before using it as a baseline; `-AppRoot` alone is
 insufficient. Check the intended root's files and the actual binary's ancestor path.
+The baseline needs its own QA build. A checkout from before the QA property has none, so
+the driver refuses it.
 
 ```powershell
 & powershell -NoProfile -ExecutionPolicy Bypass -File tests/gpu-lane.ps1 powershell -NoProfile -ExecutionPolicy Bypass -File tests/live-qa.ps1 -Window $sourceWindow -Out $liveOut -AppRoot $candidateRoot -Steps 'wait:25,pgdn,wait:12,pgup,wait:12' -Stationary 300

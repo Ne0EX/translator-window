@@ -22,7 +22,7 @@ using Media = System.Windows.Media;
 namespace Tsuzuki.Local;
 
 /// <summary>One active frame and one inference. Obsolete results never reach the overlay.</summary>
-public sealed class LiveTranslationSession
+public sealed partial class LiveTranslationSession
 {
     private readonly SpatialOcr _ocr;
     private readonly LocalTranslator _translator;
@@ -147,8 +147,11 @@ public sealed class LiveTranslationSession
     private readonly NavigationInputObserver? _navigation;
     private readonly string? _diagnosticsDirectory;
     private Task _progressWrites = Task.CompletedTask;
-    private Task _fullEvidenceWrite = Task.CompletedTask;
     private int _version;
+    // Saves what the reader sees, pixels and text included. Only a QA build has a body for it (LiveTranslationSession.Evidence.cs);
+    // in every other build the calls compile to nothing.
+    partial void TryWriteLiveEvidence(Rectangle capture, int generation, string phase, CancellationToken token,
+        TranslatedFrame? accepted = null, bool rendered = true);
     /// <summary>Source content within each capture; text outside it is browser or website UI and is not translated.</summary>
     internal IReadingScopeProvider? Scope { get; init; }
 
@@ -177,6 +180,9 @@ public sealed class LiveTranslationSession
         SubtitleStyle style, int padding, CancellationToken token, bool hideOriginals = false,
         CaptionStyleOptions? captionStyle = null)
     {
+        EventLog.BeginSession();
+        EventLog.Write("app", "session.settings", new { source, target, style = style.ToString(), padding, hideOriginals,
+            _ocr.Reading.Inpainting, _ocr.Reading.AutoStyling });
         using var captureSession = new ScreenCapture.Session();
         // Art rebuilt in an earlier session belongs to that session's options and pages.
         InpaintedArt.Clear();
@@ -246,24 +252,25 @@ public sealed class LiveTranslationSession
             if (!ReferenceEquals(pendingFrame, lastScanFrame)) pendingFrame?.Dispose();
             pendingFrame = null;
         }
-        // DEBUG-flicker-1012: temporary, opt-in transition trace; no text/images or per-frame writes.
+        bool? traceFrameChanged = null, traceTextChanged = null, traceBoundsChanged = null, traceScanDue = null;
+#if QA
+        // DEBUG-flicker-1012: opt-in transition trace; no text/images or per-frame writes.
         int traceEvents = 0;
         string? tracePath = _diagnosticsDirectory is null ? null : Path.Combine(_diagnosticsDirectory,
             $"flicker-trace-{DateTime.UtcNow:yyyyMMdd-HHmmssfff}.jsonl");
-        bool? traceFrameChanged = null, traceTextChanged = null, traceBoundsChanged = null, traceScanDue = null;
-        void TraceFlicker(string reason, object? detail = null)
+        void QaTrace(string reason, object? detail)
         {
             if (tracePath is null) return;
             if (!_overlay.Dispatcher.CheckAccess())
             {
-                _overlay.Dispatcher.BeginInvoke(new Action(() => TraceFlicker(reason, detail)));
+                _overlay.Dispatcher.BeginInvoke(new Action(() => QaTrace(reason, detail)));
                 return;
             }
             try
             {
                 // Progressive video needs every hide/clear through the end of the recording.
-                bool progress = File.Exists(Path.Combine(_diagnosticsDirectory!, "progress-request"));
-                if (!progress && (traceEvents >= 512 || !File.Exists(Path.Combine(_diagnosticsDirectory!, "trace-request")))) return;
+                if (!File.Exists(Path.Combine(_diagnosticsDirectory!, "progress-request"))
+                    && !File.Exists(Path.Combine(_diagnosticsDirectory!, "trace-request"))) return;
                 var current = stableTranslation ?? recognizedFrame;
                 File.AppendAllText(tracePath, JsonSerializer.Serialize(new {
                     tag = "DEBUG-flicker-1012", utc = DateTime.UtcNow, tickMs = Environment.TickCount64,
@@ -284,6 +291,17 @@ public sealed class LiveTranslationSession
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException
                 or System.Security.SecurityException) { /* Optional tracing must not interrupt translation. */ }
+        }
+#else
+        static void QaTrace(string reason, object? detail) { }
+#endif
+        void TraceFlicker(string reason, object? detail = null)
+        {
+            var shown = stableTranslation ?? recognizedFrame;
+            EventLog.Write("ui", "session." + reason, new { regions = shown?.Regions.Count ?? 0, translated = shown?.TranslatedBlockCount ?? 0,
+                frameChanged = traceFrameChanged, textChanged = traceTextChanged, boundsChanged = traceBoundsChanged, scanDue = traceScanDue, detail },
+                scope: new(_version, 0));
+            QaTrace(reason, detail);
         }
         void NavigationStarted()
         {
@@ -464,8 +482,9 @@ public sealed class LiveTranslationSession
                                 captionsSuppressedForMotion = true;
                                 _overlay.Suspend();
                                 TraceFlicker("suspend-pixel-text-change");
+#if QA
                                 // DEBUG-flicker-1012: opt-in frame pair for an input-free suspension; at most six pairs.
-                                if (tracePath is not null && traceEvents < 512 && _navigation?.Generation == navigationGeneration
+                                if (tracePath is not null && _navigation?.Generation == navigationGeneration
                                     && File.Exists(Path.Combine(_diagnosticsDirectory!, "trace-request"))
                                     && Directory.GetFiles(_diagnosticsDirectory!, "suspend-*.png").Length < 12)
                                 {
@@ -473,6 +492,7 @@ public sealed class LiveTranslationSession
                                     bitmap.Save(stem + "-current.png", ImageFormat.Png);
                                     previousFrame?.Save(stem + "-previous.png", ImageFormat.Png);
                                 }
+#endif
                                 _status("Scrolling detected; captions will return when the page stops.");
                             }
                             int expectedVersion = _version;
@@ -864,7 +884,7 @@ public sealed class LiveTranslationSession
                                 frame => recognizedFrame is { } current && current.Version == _version
                                     && scanScrollRevision == scrollRevision
                                     && ReferenceEquals(current.Frame, frame) && !captionsSuppressedForMotion,
-                                warmup, captionProfile, TraceFlicker, priorScan, chromeEvidence, frame => acceptedLayer = frame);
+                                warmup, captionProfile, QaTrace, priorScan, chromeEvidence, frame => acceptedLayer = frame);
                         }
                         if (frameChanged)
                         {
@@ -928,205 +948,11 @@ public sealed class LiveTranslationSession
         _ => null
     };
 
-    private void TryWriteLiveEvidence(Rectangle capture, int generation, string phase, CancellationToken token,
-        TranslatedFrame? accepted = null, bool rendered = true)
-    {
-        if (_diagnosticsDirectory is null) return;
-        try
-        {
-            string request = Path.Combine(_diagnosticsDirectory, "request");
-            bool fullEvidence = accepted?.Frame is not null && _fullEvidenceWrite.IsCompleted && File.Exists(request);
-            bool progressEvidence = rendered && File.Exists(Path.Combine(_diagnosticsDirectory, "progress-request"));
-            if ((!fullEvidence && !progressEvidence) || token.IsCancellationRequested || generation != _version
-                || _navigation?.IsActive == true || !_overlay.IsVisible) return;
-            var utc = DateTime.UtcNow;
-            long tickMs = Environment.TickCount64;
-            _overlay.Dispatcher.VerifyAccess();
-            var canvas = (Canvas)_overlay.Content;
-            var desktop = System.Windows.Forms.SystemInformation.VirtualScreen;
-            var layerBounds = fullEvidence ? desktop : Rectangle.Intersect(desktop, capture);
-            const long maximumPixels = 16_000_000;
-            if (canvas.Children.Count == 0 || (long)desktop.Width * desktop.Height > maximumPixels
-                || capture.Width <= 0 || capture.Height <= 0 || layerBounds.Width <= 0 || layerBounds.Height <= 0
-                || (long)capture.Width * capture.Height > maximumPixels
-                || fullEvidence && (accepted!.Frame!.PixelWidth != capture.Width || accepted.Frame.PixelHeight != capture.Height)) return;
-            _overlay.UpdateLayout();
-            if (token.IsCancellationRequested || generation != _version || _navigation?.IsActive == true
-                || !_overlay.IsVisible) return;
-            var transform = System.Windows.PresentationSource.FromVisual(_overlay)?.CompositionTarget?.TransformFromDevice
-                ?? throw new InvalidOperationException("The live caption display transform is unavailable.");
-            double scaleX = transform.M11, scaleY = transform.M22;
-            if (!double.IsFinite(scaleX) || !double.IsFinite(scaleY) || scaleX <= 0 || scaleY <= 0) return;
-            var layer = new RenderTargetBitmap(desktop.Width, desktop.Height, 96 / scaleX, 96 / scaleY,
-                Media.PixelFormats.Pbgra32);
-            _overlay.RenderSettledLayer(layer);
-            layer.Freeze();
-            if (token.IsCancellationRequested || generation != _version || _navigation?.IsActive == true) return;
-            string id = utc.ToString("yyyyMMdd-HHmmssfff", System.Globalization.CultureInfo.InvariantCulture)
-                + "-" + Guid.NewGuid().ToString("N")[..8];
-            string prefix = Path.Combine(_diagnosticsDirectory, id);
-            string? progressLine = null;
-            if (progressEvidence)
-            {
-                progressLine = JsonSerializer.Serialize(new {
-                    id, phase, utc, tickMs, generation, revealMs = _overlay.LastRevealDurationMs,
-                    staggerMs = _overlay.LastRevealDurationMs == 0 ? 0 : SubtitleOverlay.RevealStaggerMs,
-                    newCaptions = RevealEvidence(),
-                    captureBounds = new[] { capture.X, capture.Y, capture.Width, capture.Height },
-                    virtualScreen = new[] { desktop.X, desktop.Y, desktop.Width, desktop.Height },
-                    layerBounds = new[] { layerBounds.X, layerBounds.Y, layerBounds.Width, layerBounds.Height }
-                });
-            }
-            if (!fullEvidence)
-            {
-                // A copy owns only the crop's pixels; a CroppedBitmap would keep the whole desktop render alive while queued.
-                var cropped = new WriteableBitmap(new CroppedBitmap(layer, new System.Windows.Int32Rect(layerBounds.X - desktop.X,
-                    layerBounds.Y - desktop.Y, layerBounds.Width, layerBounds.Height)));
-                cropped.Freeze();
-                QueueProgressEvidence(cropped, prefix + ".layer.png", progressLine!);
-                return;
-            }
-            var frame = accepted!.Frame!;
-            var compositeDrawing = new Media.DrawingVisual();
-            using (var drawing = compositeDrawing.RenderOpen())
-            {
-                drawing.DrawImage(frame, new System.Windows.Rect(0, 0, capture.Width, capture.Height));
-                drawing.DrawImage(layer, new System.Windows.Rect(desktop.X - capture.X, desktop.Y - capture.Y,
-                    desktop.Width, desktop.Height));
-            }
-            var composite = new RenderTargetBitmap(capture.Width, capture.Height, 96, 96, Media.PixelFormats.Pbgra32);
-            composite.Render(compositeDrawing);
-            composite.Freeze();
-            if (token.IsCancellationRequested || generation != _version || _navigation?.IsActive == true) return;
-            var assembly = typeof(LiveTranslationSession).Assembly;
-            var borders = canvas.Children.OfType<Border>().ToArray();
-            var contexts = TextRegion.Contexts(accepted.Regions);
-            var ready = TextRegion.TranslationReady(accepted.Regions);
-            var report = new {
-                schemaVersion = 1, id, capturedUtc = DateTime.UtcNow, phase, acceptedGeneration = generation,
-                sourceGeneration = accepted.Version,
-                preparedStyling = accepted.CaptionStyles?.Export(accepted.Regions),
-                // Unset ImmutableArray members (BlockTexts, ProtectedTargetUnits) throw when serialized directly.
-                canonicalPassages = accepted.CanonicalPassages?.Select(passage => new {
-                    passage.Translation, passage.RegionIndices, passage.SourceOrders, passage.AssociationId,
-                    protectedTargetUnits = passage.ProtectedTargetUnits.IsDefault ? null : passage.ProtectedTargetUnits.ToArray(),
-                    passage.LayoutEvidenceIdentity,
-                    blockTexts = passage.BlockTexts.IsDefault ? null : passage.BlockTexts.ToArray() }).ToArray(),
-                assemblyInformationalVersion = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion,
-                assemblyModuleVersionId = assembly.ManifestModule.ModuleVersionId,
-                source = id + ".source.png", layer = id + ".layer.png", rendered = id + ".rendered.png",
-                sourceSha256 = (string?)null,
-                captureBounds = new[] { capture.X, capture.Y, capture.Width, capture.Height },
-                virtualScreen = new[] { desktop.X, desktop.Y, desktop.Width, desktop.Height },
-                dpi = new[] { 96 / scaleX, 96 / scaleY },
-                transformFromDevice = new[] { transform.M11, transform.M12, transform.M21, transform.M22, transform.OffsetX, transform.OffsetY },
-                overlayVisible = _overlay.IsVisible, overlayOpacity = _overlay.Opacity,
-                canvasClip = canvas.Clip?.GetFlattenedPathGeometry().ToString(System.Globalization.CultureInfo.InvariantCulture),
-                regions = accepted.Regions.Select((region, index) => new {
-                    id = index.ToString(), bounds = new[] { region.Bounds.X, region.Bounds.Y, region.Bounds.Width, region.Bounds.Height },
-                    recognizedText = region.Text, translation = accepted.Translations[index],
-                    titleSubstitution = region.TitleSubstitution, titleUnreadable = region.TitleUnreadable, recognitionScore = region.RecognitionScore,
-                    latinDisposition = region.LatinDisposition,
-                    scriptEvidence = region.ScriptEvidence,
-                    cleaning = region.Cover.Parts.Select(part => part.Cleaning).ToArray(),
-                    passageId = region.PassageId, passageOrder = region.PassageOrder, passageCount = region.PassageCount,
-                    textCompleteness = region.TextCompleteness.ToString(), containerCompleteness = region.ContainerCompleteness.ToString(),
-                    membershipEvidence = region.MembershipEvidence.ToString(), membershipConfidence = region.MembershipConfidence.ToString(),
-                    sourceAssociationId = region.SourceAssociationId, contentRevision = region.ContentRevision,
-                    sourceEvidenceBounds = region.SourceEvidenceBounds is { } evidence
-                        ? new[] { evidence.X, evidence.Y, evidence.Width, evidence.Height } : null,
-                    coverOutcome = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].Cover : "unreviewed",
-                    coverKind = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].CoverKind : "unreviewed",
-                    coverReason = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].CoverReason : null,
-                    coverComplete = index >= _overlay.Outcomes.Count || _overlay.Outcomes[index].CoverComplete,
-                    captionBranch = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].CaptionBranch : "none",
-                    styleEvidence = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].StyleEvidence : null,
-                    maskKind = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].MaskKind : region.MaskKind,
-                    ownershipKind = region.Ownership?.Kind, ownershipReason = region.OwnershipReason,
-                    measuredStyle = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].MeasuredStyle : null,
-                    faceMatch = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].FaceMatch : null,
-                    displayFit = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].DisplayFit : null,
-                    placementOutcome = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].Placement : "unreviewed",
-                    passageContext = contexts[index], semanticAccuracy = "unreviewed",
-                    groupingOutcome = region.TitleUnreadable ? "title-unreadable" : region.KeepOriginal ? "latin-kept" : !ready[index] ? "unresolved-passage" : region.PassageId is null ? "independent"
-                        : contexts[index].Length == 0 ? "incomplete-passage" : "ordered-passage"
-                }).ToArray(),
-                captions = borders.Select(border => {
-                    var text = border.Child as TextBlock;
-                    var drawn = text is null ? (System.Windows.Rect?)null : SubtitleOverlay.DrawnCaptionBounds(border);
-                    int index = border.Tag is int value ? value : -1;
-                    return new {
-                        kind = border.Uid == "association-badge" ? "association-badge" : text is null ? "cover" : "caption",
-                        regionId = index >= 0 && index < accepted.Regions.Count ? index.ToString() : null, uid = border.Uid,
-                        bounds = new[] { (int)Math.Round(Canvas.GetLeft(border) / scaleX) + desktop.X - capture.X,
-                            (int)Math.Round(Canvas.GetTop(border) / scaleY) + desktop.Y - capture.Y,
-                            (int)Math.Round(border.Width / scaleX), (int)Math.Round(border.Height / scaleY) },
-                        drawnBounds = drawn is { } actual ? new[] {
-                            (int)Math.Round(actual.X / scaleX) + desktop.X - capture.X,
-                            (int)Math.Round(actual.Y / scaleY) + desktop.Y - capture.Y,
-                            (int)Math.Round(actual.Width / scaleX), (int)Math.Round(actual.Height / scaleY) } : null,
-                        text = text?.Text, typeface = text?.FontFamily.Source, fontSize = text?.FontSize,
-                        fontWeight = text?.FontWeight.ToString(),
-                        fallbackReason = text is not null && border.Uid != "association-badge"
-                            && borders.Any(other => other.Uid == "association-badge" && Equals(other.Tag, border.Tag))
-                            ? "readable-margin" : null
-                    };
-                }).ToArray()
-            };
-            // Snapshot UI-owned metadata before encoding frozen pixels on the ordered evidence queue.
-            var snapshot = JsonSerializer.SerializeToNode(report)!;
-            _fullEvidenceWrite = _progressWrites = _progressWrites.ContinueWith(_ =>
-            {
-                try
-                {
-                    SaveEvidenceImage(frame, prefix + ".source.png");
-                    SaveEvidenceImage(layer, prefix + ".layer.png");
-                    SaveEvidenceImage(composite, prefix + ".rendered.png");
-                    using var sourceFile = File.OpenRead(prefix + ".source.png");
-                    snapshot["sourceSha256"] = Convert.ToHexString(SHA256.HashData(sourceFile));
-                    File.WriteAllText(prefix + ".json", snapshot.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
-                    File.Delete(request);
-                    if (progressLine is not null)
-                        File.AppendAllText(Path.Combine(_diagnosticsDirectory, "progress-layers.jsonl"), progressLine + Environment.NewLine);
-                }
-                catch (Exception error) { Debug.WriteLine("Live caption evidence was not saved: " + error.Message); }
-            }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
-        }
-        catch (Exception error)
-        {
-            // Optional diagnostics must never end translation or consume a failed request.
-            Debug.WriteLine("Live caption evidence was not saved: " + error.Message);
-        }
-    }
-
     private object[] RevealEvidence() => _overlay.NewCaptions.Select(caption => (object)new {
         index = caption.Index,
         bounds = new[] { caption.Bounds.X, caption.Bounds.Y, caption.Bounds.Width, caption.Bounds.Height },
         center = new[] { caption.Bounds.X + caption.Bounds.Width / 2.0, caption.Bounds.Y + caption.Bounds.Height / 2.0 }
     }).ToArray();
-
-    private void QueueProgressEvidence(BitmapSource? image, string path, string line)
-    {
-        string log = Path.Combine(_diagnosticsDirectory!, "progress-layers.jsonl");
-        // Keep render order even when an earlier PNG takes longer to encode.
-        _progressWrites = _progressWrites.ContinueWith(_ =>
-        {
-            try
-            {
-                if (image is not null) SaveEvidenceImage(image, path);
-                File.AppendAllText(log, line + Environment.NewLine);
-            }
-            catch (Exception error) { Debug.WriteLine("Progressive caption evidence was not saved: " + error.Message); }
-        }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
-    }
-
-    private static void SaveEvidenceImage(BitmapSource image, string path)
-    {
-        using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write);
-        var encoder = new PngBitmapEncoder();
-        encoder.Frames.Add(BitmapFrame.Create(image));
-        encoder.Save(file);
-    }
 
     private static Task<(Bitmap Bitmap, byte[] Hash, long ElapsedMs, bool? ChangedFromPrevious, bool? ChangedFromScan)> CaptureFrameAsync(
         ScreenCapture.Session session, Rectangle bounds, Bitmap? previous, byte[]? previousHash,
@@ -1326,6 +1152,7 @@ public sealed class LiveTranslationSession
         return result.ToArray();
     }
 
+    /// <summary>One pass over one captured frame, on record from start to end whatever its outcome.</summary>
     internal async Task<TranslatedFrame?> TranslateFrameAsync(Bitmap bitmap, Rectangle bounds, int version,
         string source, string target, SubtitleStyle style, int padding, CancellationToken token,
         bool hideOriginals, TranslatedFrame? reusableTranslation, bool renderProvisionalMasks,
@@ -1334,19 +1161,69 @@ public sealed class LiveTranslationSession
         CaptionStyleProfile captionProfile, Action<string, object?> traceFlicker, Bitmap? priorScan,
         ScrollAlignment.ChromeEvidence chromeEvidence, Action<TranslatedFrame?>? accepted = null)
     {
+        EventLog.BeginPass(version);
+        long started = Stopwatch.GetTimestamp();
+        EventLog.Write("app", "pass.start", new { bounds.Width, bounds.Height, captureMs, rescan = reusableTranslation is not null });
+        using var resources = ResourceProbe.Start();
+        using var ui = new UiProbe(_overlay.Dispatcher);
+        string outcome = "failed";
+        try
+        {
+            var result = await ui.Path(() => RunPassAsync(bitmap, bounds, version, source, target, style, padding, token, hideOriginals,
+                reusableTranslation, renderProvisionalMasks, captureMs, frameHash, scanStarted, recognized, provisionalCurrent,
+                translatorReady, captionProfile, traceFlicker, priorScan, chromeEvidence, accepted, ui)).ConfigureAwait(false);
+            outcome = result is null ? "dropped" : "ready";
+            return result;
+        }
+        catch (OperationCanceledException) { outcome = "canceled"; throw; }
+        catch (Exception error) { EventLog.WriteFault("pass", error); throw; }
+        finally
+        {
+            EventLog.Write("ui", "ui.busy", ui.Totals());
+            EventLog.Write("app", "pass.end", new { outcome }, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+            EventLog.WriteCost();
+        }
+    }
+
+    private async Task<TranslatedFrame?> RunPassAsync(Bitmap bitmap, Rectangle bounds, int version,
+        string source, string target, SubtitleStyle style, int padding, CancellationToken token,
+        bool hideOriginals, TranslatedFrame? reusableTranslation, bool renderProvisionalMasks,
+        long captureMs, byte[] frameHash, long scanStarted,
+        Action<TranslatedFrame> recognized, Func<BitmapSource?, bool> provisionalCurrent, Task translatorReady,
+        CaptionStyleProfile captionProfile, Action<string, object?> traceFlicker, Bitmap? priorScan,
+        ScrollAlignment.ChromeEvidence chromeEvidence, Action<TranslatedFrame?>? accepted, UiProbe ui)
+    {
         using var previousScan = priorScan;
         long frameStarted = Stopwatch.GetTimestamp();
-        void Stage(string stage, object? detail) => traceFlicker("pipeline-" + stage,
-            new { version, utc = DateTime.UtcNow, elapsedMs = Stopwatch.GetElapsedTime(frameStarted).TotalMilliseconds, detail });
+        // The QA trace and the replay report repeat the log's own stamp and values in the shape their readers expect.
+        void Repeat(string stage, object? detail, DateTime utc) => traceFlicker("pipeline-" + stage,
+            new { version, utc, elapsedMs = Stopwatch.GetElapsedTime(frameStarted).TotalMilliseconds, detail });
+        void Stage(string stage, object? detail, double? ms = null)
+            => Repeat(stage, detail, EventLog.Write("app", "pass." + stage, detail, ms));
+        void Shown(string reason, object? detail)
+        {
+            EventLog.Write("ui", "session." + reason, detail);
+            traceFlicker(reason, detail);
+        }
+        // Which passages have all their text, by source revision. Beside the translator's own events this tells how long a
+        // passage waited while a slot was free.
+        void Passages(string stage, IReadOnlyList<TextRegion> current) => EventLog.Write("app", "passage." + stage, (Func<object?>)(() =>
+            new { passages = CanonicalPassages.Bind(current).Select(passage => passage.Source.SourceRevision).ToArray() }));
         async Task<T> Timed<T>(string stage, Func<Task<T>> work)
         {
             long start = Stopwatch.GetTimestamp();
             Stage(stage + "-start", null);
             try { return await work(); }
-            finally { Stage(stage + "-end", new { milliseconds = Stopwatch.GetElapsedTime(start).TotalMilliseconds }); }
+            finally
+            {
+                double milliseconds = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                Stage(stage + "-end", new { milliseconds }, milliseconds);
+            }
         }
-        _ocr.StageTrace = Stage;
-        _translator.StageTrace = Stage;
+        Task<T> OnUi<T>(Func<T> work) => _overlay.Dispatcher.InvokeAsync(() => ui.Block(work)).Task;
+        Task OnUiDo(Action work) => OnUi<object?>(() => { work(); return null; });
+        // Both clients write their own events to the log; these sinks only repeat them.
+        _ocr.StageTrace = _translator.StageTrace = (stage, detail) => Repeat(stage, detail, DateTime.UtcNow);
         _status("Recognizing text on this computer\u2026");
         var ocrTimer = Stopwatch.StartNew();
         // Read after this capture: a later scroll changes the frame and rescans with a fresh scope.
@@ -1420,13 +1297,14 @@ public sealed class LiveTranslationSession
                     captionStyle: captionProfile, cancellationToken: workToken, canonicalPassages: canonicalPassages.ToArray(),
                     reveal: true, preparedCaptions: preparedCaptions);
                 _overlay.ConfirmRender();
-                Stage("render", new { milliseconds = Stopwatch.GetElapsedTime(renderStarted).TotalMilliseconds, ready, regions = currentRegions.Count });
+                double milliseconds = Stopwatch.GetElapsedTime(renderStarted).TotalMilliseconds;
+                Stage("render", new { milliseconds, ready, regions = currentRegions.Count }, milliseconds);
                 accepted?.Invoke(RetainPlacedCaptions(new(version, bounds, currentRegions.ToArray(), currentTranslations.ToArray(),
                     captureMs, ocrTimer.ElapsedMilliseconds, 0, frame,
                     currentRegions.Count(region => string.IsNullOrWhiteSpace(region.Text)),
                     FingerprintRegions(bitmap, currentRegions), ScrollAlignment.FingerprintOcrInputs(bitmap, currentRegions),
                     frameHash, scanStarted, canonicalPassages.ToArray(), styles, preparedCaptions), _overlay.Outcomes));
-                traceFlicker("render-progressive", new { newCaptions = RevealEvidence() });
+                Shown("render-progressive", new { newCaptions = RevealEvidence() });
                 TryWriteLiveEvidence(bounds, version, "progressive", workToken);
             }
             catch (SubtitleLayoutException error)
@@ -1434,7 +1312,7 @@ public sealed class LiveTranslationSession
                 if (version == _version && !workToken.IsCancellationRequested && provisionalCurrent(frame))
                 {
                     _overlay.RestorePrevious();
-                    traceFlicker("rollback-progressive-layout-failed", new { limit = error.Limit });
+                    Shown("rollback-progressive-layout-failed", new { limit = error.Limit });
                 }
             }
             lastProvisionalRender = Stopwatch.GetTimestamp();
@@ -1449,7 +1327,7 @@ public sealed class LiveTranslationSession
                 ? TitleLettering.TranslationCandidates(currentRegions, preparedCaptions.Evidence) : currentRegions;
             if (!TextRegion.TranslationReady(candidates).Any(ready => ready))
             {
-                if (finalPass) await _overlay.Dispatcher.InvokeAsync(() => RenderProgress(currentRegions, currentTranslations, true, workToken));
+                if (finalPass) await OnUiDo(() => RenderProgress(currentRegions, currentTranslations, true, workToken));
                 return;
             }
             if (!translatorReadyObserved)
@@ -1458,6 +1336,7 @@ public sealed class LiveTranslationSession
                 if (version != _version || workToken.IsCancellationRequested) return;
                 translatorReadyObserved = true;
             }
+            Passages("offered", candidates);
             var retained = canonicalPassages.Concat(reusableTranslation?.CanonicalPassages ?? Array.Empty<CanonicalPassageResult>()).ToArray();
             var arrivals = Channel.CreateUnbounded<CanonicalPassageResult>(new UnboundedChannelOptions {
                 SingleReader = true, SingleWriter = false, AllowSynchronousContinuations = false });
@@ -1486,7 +1365,7 @@ public sealed class LiveTranslationSession
                     batch.Add(passage);
                 }
                 if (batch.Count == 0) continue;
-                await _overlay.Dispatcher.InvokeAsync(() =>
+                await OnUiDo(() =>
                 {
                     if (version != _version || deliveryToken.IsCancellationRequested) return;
                     foreach (var passage in batch)
@@ -1507,7 +1386,7 @@ public sealed class LiveTranslationSession
                         styles, captionProfile, deliveryToken, currentRegions, held)),
                     () => version == _version && !deliveryToken.IsCancellationRequested, deliveryToken);
                 if (preparedCaptions is null) continue;
-                await _overlay.Dispatcher.InvokeAsync(() =>
+                await OnUiDo(() =>
                 {
                     if (version != _version || deliveryToken.IsCancellationRequested || !_overlay.DisplayFitsCurrent(preparedCaptions)) return;
                     int completed = canonicalPassages.SelectMany(value => value.RegionIndices).Distinct().Count();
@@ -1524,7 +1403,7 @@ public sealed class LiveTranslationSession
                 }
             }, workToken);
             if (finalPass && version == _version && !workToken.IsCancellationRequested)
-                await _overlay.Dispatcher.InvokeAsync(() => RenderProgress(currentRegions, currentTranslations, true, workToken));
+                await OnUiDo(() => RenderProgress(currentRegions, currentTranslations, true, workToken));
         }
 
         async Task RecognizedProgressAsync(IReadOnlyList<TextRegion> currentRegions, CancellationToken workToken)
@@ -1542,7 +1421,7 @@ public sealed class LiveTranslationSession
                     SubtitleOverlay.CaptionTargets(currentRegions, progressiveTranslations ?? new string[currentRegions.Count], canonicalPassages),
                     styles, captionProfile, workToken));
                 currentRegions = GroupTitles(currentRegions);
-                await _overlay.Dispatcher.InvokeAsync(() =>
+                await OnUiDo(() =>
                 {
                     if (version != _version || workToken.IsCancellationRequested) return;
                     if (progressiveRegions is null)
@@ -1594,17 +1473,18 @@ public sealed class LiveTranslationSession
             AllowSynchronousContinuations = false });
         var ocrResult = await PumpProgressAsync<TextRegion[], (IReadOnlyList<TextRegion> Regions, bool HasOcrInputProof)>(snapshots,
             (publish, readToken) => Timed("ocr", () => _ocr.RecognizeTextFrameAsync(bitmap, source, readToken, knownRegions,
-                progressiveOcr ? current => publish(current.ToArray()) : null, localScope, chromeBands)),
+                progressiveOcr ? current => { Passages("read", current); return publish(current.ToArray()); } : null, localScope, chromeBands)),
             async (reader, readToken) => {
                 while (await reader.WaitToReadAsync(readToken))
                     if (reader.TryRead(out var current)) await RecognizedProgressAsync(current, readToken);
             }, token);
         ocrResult = (ReadingScope.Keep(ocrResult.Regions, await scope, bounds), ocrResult.HasOcrInputProof);
+        Passages("read", ocrResult.Regions);
         // Reads of one column merged after progress (duplicates) shorten the final list: its indices no longer match the
         // progressive ones, so the final regions are translated afresh (the translator's cache makes repeats cheap).
         if (progressiveRegions is not null && progressiveRegions.Length != ocrResult.Regions.Count)
         {
-            await _overlay.Dispatcher.InvokeAsync(() => canonicalPassages.Clear());
+            await OnUiDo(() => canonicalPassages.Clear());
             progressiveRegions = null;
             progressiveTranslations = null;
         }
@@ -1622,9 +1502,9 @@ public sealed class LiveTranslationSession
         {
             if (hideOriginals)
             {
-                await _overlay.Dispatcher.InvokeAsync(() => {
+                await OnUiDo(() => {
                     _overlay.Clear(); accepted?.Invoke(null);
-                    traceFlicker("clear-ocr-no-readable-text", null);
+                    Shown("clear-ocr-no-readable-text", null);
                 });
                 _status(regions.Count == 0
                     ? "No text detected on the changed view; watching for text."
@@ -1675,13 +1555,13 @@ public sealed class LiveTranslationSession
             }
         }
         if (reusableTranslation?.Frame is { } previousFrame && knownRegions.Length > 0)
-            await _overlay.Dispatcher.InvokeAsync(() => {
+            await OnUiDo(() => {
                 if (version == _version && !token.IsCancellationRequested)
                     _overlay.RetainSizeCalibration(previousFrame, frame, knownRegions, knownRegions);
             });
         if (!progressiveManga && renderProvisionalMasks)
         {
-            await _overlay.Dispatcher.InvokeAsync(() =>
+            await OnUiDo(() =>
             {
                 if (version != _version || token.IsCancellationRequested || _navigation?.IsActive == true
                     || !_overlay.DisplayFitsCurrent(preparedCaptions)) return;
@@ -1691,14 +1571,14 @@ public sealed class LiveTranslationSession
                     _overlay.RenderPrepared(bounds, regions, regions.Select(_ => overwrite ? "" : "…").ToArray(),
                         style, styles, padding, frame, allowMissingTranslations: overwrite, captionStyle: captionProfile, cancellationToken: token,
                         preparedCaptions: preparedCaptions);
-                    traceFlicker("render-provisional", null);
+                    Shown("render-provisional", null);
                 }
                 catch (SubtitleLayoutException) { /* Continue translating; the final caption may fit differently. */ }
             });
         }
         if (!progressFramePublished)
         {
-            await _overlay.Dispatcher.InvokeAsync(() =>
+            await OnUiDo(() =>
             {
                 if (version == _version && !token.IsCancellationRequested && !progressFramePublished)
                 {
@@ -1718,7 +1598,7 @@ public sealed class LiveTranslationSession
         if (_ocr.Reading.Inpainting)
         {
             // Complete captions already use the Fast cover while optional reconstruction runs.
-            var unused = await _overlay.Dispatcher.InvokeAsync(() => _overlay.UnusedInpainting(frame, regions, preparedCaptions, token));
+            var unused = await OnUi(() => _overlay.UnusedInpainting(frame, regions, preparedCaptions, token));
             Stage("inpainting-gate", new { regions = regions.Count, unused = unused.Count });
             regions = await Timed("inpainting", () => _ocr.InpaintFrameAsync(bitmap, regions, token, unused));
             if (version != _version || token.IsCancellationRequested) return null;

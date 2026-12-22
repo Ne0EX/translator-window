@@ -79,14 +79,22 @@ A sequence has `schemaVersion: 1` and at least two `trials`, each with `fixtureP
 For one scene use `--processing <scene.json>` instead of `--processing-sequence`.
 Retain the same report gate and artifact checks for direct invocations.
 
-For saved-frame pipeline timing, also append `--processing-progressive`. This runs
-the production OCR/progress/translation queues and exports their final overlay,
-including placement traces and the cleaned-only image. The report records the
-resolved caption profile, OCR and native translation stages, preparation and render
-durations; `TIMING` log lines preserve events if the run is interrupted. Compare
-identical inputs and reading modes, exclude warmups, and use `progressive-pipeline`
-and `render-final` durations. This does not measure live capture, browser page turns
-or compositor visibility. The default processing path remains sequential.
+A replay runs the app's own page order: the production OCR/progress/translation
+queues, with their final overlay exported, including placement traces and the
+cleaned-only image. `--processing-progressive` is still accepted and means this
+default. `--processing-step-by-step` selects the control, which ends each stage before
+the next begins and has no title grouping or lettering recovery. Folders made before
+23 December 2026 without `--processing-progressive` are step by step: do not compare
+their pages with title lettering to a new run.
+
+Each run with `--processing-report` also writes the app's event log beside the report,
+as `session-<utc>-<pid>.jsonl`. For pipeline timing, fold it with
+`& $python tests/pipeline-timeline.py $out`. The report records the resolved caption
+profile, OCR and native translation stages, preparation and render durations; `TIMING`
+log lines preserve events if the run is interrupted. Compare identical inputs and
+reading modes, exclude warmups, and use `progressive-pipeline` and `render-final`
+durations. This does not measure live capture, browser page turns or compositor
+visibility.
 
 To replay a reading mode, append `--reading fast`, `--reading best`,
 `--reading custom:on:off` (inpainting only), or `--reading custom:off:on`

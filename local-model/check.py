@@ -3,11 +3,13 @@
 import argparse
 import io
 import json
+import os
 import re
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import hashlib
 from unittest import mock
@@ -68,6 +70,19 @@ class Engine:
         self.closed = True
 
 
+class CanonicalNative:
+    def __init__(self): self.calls = []; self.job_timings = {}
+    def tokenize(self, text): return [1, 2]
+    def chat_prompt_tokens(self, text): return list(range(40))
+    def complete_many(self, jobs, grammar=None, strict_completion=False, **_):
+        assert strict_completion
+        self.calls.extend(jobs)
+        self.job_timings = {key: {'queueMs': index, 'httpMs': 10, 'promptMs': None,
+                                 'predictedMs': 5, 'attempts': 1} for index, (key, _, _) in enumerate(jobs)}
+        for key, prompt, _ in reversed(jobs): yield key, '**ครบ:** ' + key[-1]
+    def close(self): pass
+
+
 def check_native_client():
     class Response:
         def __init__(self, value):
@@ -103,8 +118,10 @@ def check_native_client():
             raise AssertionError(path)
 
     class Process:
-        def __init__(self):
-            self.stderr = io.StringIO('')
+        pid = 4321
+
+        def __init__(self, errors):
+            self.stderr = io.StringIO(errors)
             self.returncode = None
             self.terminated = False
 
@@ -126,8 +143,10 @@ def check_native_client():
         executable, model = directory / 'llama-server.exe', directory / 'model.gguf'
         executable.touch()
         model.touch()
-        process = Process()
+        process, errors, owner = Process('first line\nบรรทัด "two"\n'), io.StringIO(), {'id': 17, 'gen': 42, 'pass': 7}
         with mock.patch.object(NativeServer, '_free_port', return_value=43127), \
+             mock.patch.dict(os.environ, {'TSUZUKI_EVENT_LOG': '1'}), mock.patch('sys.stderr', errors), \
+             mock.patch.dict(native_server.request_owner, owner, clear=True), \
              mock.patch.object(native_server.subprocess, 'Popen', return_value=process) as popen:
             server = NativeServer(executable, model)
             server.opener = Opener(model)
@@ -172,11 +191,17 @@ def check_native_client():
                 except OutputLimitError:
                     pass
             assert penalties == [1.05, 1.3, 1.05, 1.3], penalties
+            told, both = [], threading.Event()
+
+            def finished(key, timing):
+                told.append((key, timing))
+                if len(told) == 2:
+                    both.set()
             for strict in (False, True):
                 with mock.patch.object(server, '_complete', side_effect=OutputLimitError('output limit')), \
                         mock.patch.object(server, 'close'):
                     try:
-                        list(server.complete_many([('k', 'p', 64)], strict_completion=strict))
+                        list(server.complete_many([('k', 'p', 64)], strict_completion=strict, finished=finished))
                         raise AssertionError('Output limit must retain its type through native jobs.')
                     except OutputLimitError:
                         pass
@@ -195,6 +220,13 @@ def check_native_client():
             timing = server.job_timings['timed']
             assert timing['queueMs'] >= 0 and timing['httpMs'] >= 0
             assert timing['attempts'] == 2 and timing['promptMs'] == 8 and timing['predictedMs'] == 16
+            assert told == [], 'A failed job must not be told as finished'
+            with mock.patch.object(server, '_complete', lambda key, *_, **__: (key, 'complete')):
+                results = server.complete_many([('one', 'p', 64), ('two', 'p', 64)], finished=finished)
+                next(results)
+                assert both.wait(10), 'A finished job waits until its caller asks for the next result'
+                assert sorted(told, key=str) == [(key, server.job_timings[key]) for key in ('one', 'two')], told
+                results.close()
             for invalid in (None, -1, float('nan'), float('inf'), True, 'unknown', 180_001, 10**400):
                 response = {'choices': [{'finish_reason': 'stop', 'message': {'content': 'complete'}}],
                             'timings': {'prompt_ms': invalid, 'predicted_ms': invalid}}
@@ -212,6 +244,20 @@ def check_native_client():
             server.close()
             server.close()
             assert process.terminated
+            assert errors.getvalue().isascii()
+            events = [json.loads(line) for line in errors.getvalue().splitlines()]
+            assert events[0] == {**owner, 'ev': 't', 'stage': 'server-start', 'pid': 4321}, events
+            ready, = (event for event in events if event.get('stage') == 'server-ready')
+            assert ready.pop('ms') >= 0 and ready == {**owner, 'ev': 't', 'stage': 'server-ready'}, ready
+            assert list(server.stderr_lines) == ['first line', 'บรรทัด "two"']
+            assert events.count({'ev': 'llama', 'text': 'first line'}) == 1
+            assert events.count({'ev': 'llama', 'text': 'บรรทัด "two"'}) == 1 and len(events) == 4, events
+
+            def taken_away():
+                yield 'last line'
+                raise ValueError('I/O operation on closed file.')
+            server._drain_stderr(taken_away())
+            assert server.stderr_lines[-1] == 'last line'
 
 
 def check_emphasis():
@@ -248,7 +294,7 @@ def check_translator_protocol():
         def tokenize(self, text):
             return [1, 2]
 
-        def complete_many(self, jobs, grammar=None):
+        def complete_many(self, jobs, grammar=None, **_):
             self.calls.append(list(jobs))
             jobs = list(jobs)
             for key, _, _ in reversed(jobs):
@@ -293,7 +339,7 @@ def check_translator_protocol():
             pass
 
     class FailingNative(FakeNative):
-        def complete_many(self, jobs, grammar=None):
+        def complete_many(self, jobs, grammar=None, **_):
             jobs = list(jobs)
             yield jobs[0][0], 'native-first'
             self.close()
@@ -347,7 +393,7 @@ def check_translator_protocol():
         assert failed.closed and probe.native_failed
 
     class TruncatedNative(FakeNative):
-        def complete_many(self, jobs, grammar=None):
+        def complete_many(self, jobs, grammar=None, **_):
             self.close()
             raise NativeServerError('Translation reached its output limit')
             yield
@@ -414,6 +460,91 @@ def check_translator_protocol():
         {'translations': ['first', 'second'], 'parallelism': 4},
     ], lines
     assert serving.closed
+
+
+def check_telemetry():
+    """The app reads stderr only when it sets the variable to 1. No line may change a reply or hold page text."""
+    class Native(CanonicalNative):
+        def complete_many(self, jobs, finished, **_):
+            results = list(super().complete_many(jobs, strict_completion=True))
+            for key, _ in results:  # every slot is done before the first result is looked at
+                if 'too long' in key[-1]:
+                    raise OutputLimitError('No room for ' + key[-1])
+                finished(key, self.job_timings[key])
+            yield from results
+
+    class Broken(io.StringIO):
+        def write(self, text):
+            raise OSError('The reader is gone.')
+
+    owner, late = {'id': 17, 'gen': 42, 'pass': 7}, {'id': 18, 'gen': 0, 'pass': 0}
+    blocks = [['MADEUP first', 'MADEUP ต้นฉบับ'], ['MADEUP second']]
+    lines = '\n'.join([
+        json.dumps({**owner, 'texts': ['\n'.join(passage) for passage in blocks], 'blocks': blocks,
+                    'scopes': ['joined:2', 'independent'], 'source': 'en', 'target': 'th',
+                    'canonical': True, 'cache': False, 'progress': True}),
+        json.dumps({**late, 'texts': ['MADEUP third'], 'source': 'en', 'target': 'th', 'progress': True}),
+        json.dumps({**late, 'texts': ['MADEUP too long'], 'source': 'en', 'target': 'th'}),
+        json.dumps({'id': 'MADEUP', 'gen': True, 'texts': [], 'source': 'en', 'target': 'th'}),
+        'MADEUP not JSON', '[]', ''])
+    with tempfile.TemporaryDirectory() as directory:
+        model = Path(directory)
+        (model / 'model.gguf').write_bytes(b'fake model: never loaded')
+        native_path = model / 'fake-native.exe'
+        native_path.write_bytes(b'fake executable: never launched')
+
+        def served(errors, output=None, **switch):
+            probe = Translator(model, 'auto', native_path)
+            probe.engine, probe.using_native, probe.using_cuda = Native(), True, True
+            output = output or io.StringIO()
+            with mock.patch.dict(os.environ), mock.patch('sys.stderr', errors), \
+                 mock.patch('time.perf_counter', return_value=0):
+                os.environ.pop('TSUZUKI_EVENT_LOG', None)
+                os.environ.update(switch)
+                serve(probe, io.StringIO(lines), output)
+            return output.getvalue()
+
+        quiet, logged, closed = io.StringIO(), io.StringIO(), io.StringIO()
+        closed.close()
+        replies = served(quiet)
+        assert served(quiet, TSUZUKI_EVENT_LOG='0') == replies and quiet.getvalue() == '', quiet.getvalue()
+        for errors in (logged, closed, Broken()):
+            assert served(errors, TSUZUKI_EVENT_LOG='1') == replies, 'Timing lines changed a reply'
+        both = io.StringIO()
+        merged = served(both, both, TSUZUKI_EVENT_LOG='1').splitlines()
+        assert all('"request-end"' in merged[index - 1] for index, text in enumerate(merged)
+                   if text.startswith(('{"error"', '{"translations"'))), 'The app may stop the worker before it says how a request ended'
+        final = [json.loads(line) for line in replies.splitlines()][2]
+        first, second = (proof['sourceRevision'] for proof in final['canonical'])
+        assert all(set(proof['timing']) == {'queueMs', 'httpMs', 'promptMs', 'predictedMs', 'attempts'}
+                   for proof in final['canonical'])
+
+        def line(owner, stage, **fields):
+            return {**owner, 'ev': 't', 'stage': stage, **fields}
+        generated = {'ms': 10, 'promptMs': None, 'predictedMs': 5, 'attempts': 1}
+        assert logged.getvalue().isascii() and 'MADEUP' not in logged.getvalue()
+        assert [json.loads(event) for event in logged.getvalue().splitlines()] == [
+            line(owner, 'request-start', count=2), line(owner, 'tokenize', ms=0, count=2),
+            line(owner, 'generate', passage=second, queueMs=1, **generated),
+            line(owner, 'generate', passage=first, queueMs=0, **generated),
+            line(owner, 'hash', ms=0), line(owner, 'request-end', ms=0, ok=True),
+            line(late, 'request-start', count=1), line(late, 'tokenize', ms=0, count=1),
+            line(late, 'generate', queueMs=0, **generated), line(late, 'request-end', ms=0, ok=True),
+            line(late, 'request-start', count=1), line(late, 'tokenize', ms=0, count=1),
+            line(late, 'request-end', ms=0, ok=False, error='OutputLimitError'),
+            line({}, 'request-start', count=0), line({}, 'tokenize', ms=0, count=0), line({}, 'request-end', ms=0, ok=True),
+            line({}, 'request-end', ms=0, ok=False, error='JSONDecodeError'),
+            line({}, 'request-start', count=0), line({}, 'request-end', ms=0, ok=False, error='ValueError'),
+        ], logged.getvalue()
+
+    with tempfile.TemporaryDirectory() as empty:
+        quiet, logged = (subprocess.run(command(empty), input=lines.encode('utf-8'), capture_output=True, timeout=180,
+                                        env={**os.environ, 'TSUZUKI_EVENT_LOG': switch}) for switch in ('0', '1'))
+    assert quiet.stdout == logged.stdout and quiet.stderr == b'', quiet.stderr
+    events = [json.loads(event) for event in logged.stderr.decode('ascii').splitlines()]
+    assert events[0] == {'ev': 't', 'stage': 'start', 'pid': events[0]['pid']} and type(events[0]['pid']) is int, events
+    assert events[1] == line(owner, 'request-start', count=2) and events[2]['ms'] > 0, events
+    print('PASS: timing lines leave replies unchanged, name their request, hold no page text and cannot fail a request.')
 
 
 def main():
@@ -515,6 +646,7 @@ def main():
     check_translator_protocol()
     check_emphasis()
     check_canonical_protocol()
+    check_telemetry()
     print('PASS: invalid input stays in sync; native runtime is authenticated and loopback-only; '
           'bounded batches, indexed progress, duplicate/cache mapping, fallback, truncation, close and EOF pass.')
     if not args.model:
@@ -616,7 +748,7 @@ def check_manga_output_language():
     assert all(allowed.fullmatch(char) is None for char in '。「」〜あア漢한')
     class Native:
         def tokenize(self, text): return [1, 2]
-        def complete_many(self, jobs, grammar=None):
+        def complete_many(self, jobs, grammar=None, **_):
             assert grammar is None or grammar == THAI_MANGA_GRAMMAR
             for key, _, _ in jobs:
                 yield key, 'กด “ชอบ♥”' if grammar else 'กด “いいね♥”'
@@ -665,17 +797,6 @@ def check_canonical_protocol():
             assert options['prompt'] == list(range(self.prompt_size)), 'Different prompt dispatched from checked template'
             self.completions.append(options)
             return {'choices': [{'finish_reason': self.reason, 'text': '**ข้อความครบทั้งหมด**'}]}
-    class CanonicalNative:
-        def __init__(self): self.calls = []; self.job_timings = {}
-        def tokenize(self, text): return [1, 2]
-        def chat_prompt_tokens(self, text): return list(range(40))
-        def complete_many(self, jobs, grammar=None, strict_completion=False):
-            assert strict_completion
-            self.calls.extend(jobs)
-            self.job_timings = {key: {'queueMs': index, 'httpMs': 10, 'promptMs': None,
-                                     'predictedMs': 5, 'attempts': 1} for index, (key, _, _) in enumerate(jobs)}
-            for key, prompt, _ in reversed(jobs): yield key, '**ครบ:** ' + key[-1]
-        def close(self): pass
     with tempfile.TemporaryDirectory() as directory:
         model = Path(directory)
         (model / 'model.gguf').write_bytes(b'fake model: never loaded')
@@ -717,7 +838,7 @@ def check_canonical_protocol():
         assert frames[-1]['activeConfigurationIdentity'] == original_identity
 
         class SheetNative(CanonicalNative):
-            def complete_many(self, jobs, grammar=None, strict_completion=False):
+            def complete_many(self, jobs, grammar=None, strict_completion=False, **_):
                 assert strict_completion
                 self.calls.extend(jobs)
                 for key, _, _ in jobs: yield key, '**ผิด.**'

@@ -18,6 +18,35 @@ import urllib.request
 
 RETRY_REPEAT_PENALTY = 1.3
 
+request_owner = {}  # id, gen and pass of the request that worker.serve is handling
+stderr_lock = threading.Lock()
+
+
+def write_event(event):
+    """Write one line for the app's event log. The app sets the variable to 1 only when it reads this stderr."""
+    if os.environ.get('TSUZUKI_EVENT_LOG') != '1':
+        return
+    try:
+        with stderr_lock:
+            sys.stderr.write(json.dumps(event) + '\n')
+            sys.stderr.flush()
+    except (OSError, ValueError):
+        pass  # A lost line must not fail a translation.
+
+
+def notice(message):
+    """Print a message for the app's log without breaking a line that the drain thread is writing."""
+    with stderr_lock:
+        print(message, file=sys.stderr, flush=True)
+
+
+def telemetry(stage, started=None, **fields):
+    """Report a stage of the request in hand: numbers, hashes and fixed names, never page text, paths or messages."""
+    if started is not None:
+        fields = {'ms': (time.perf_counter() - started) * 1000, **fields}
+    write_event({**request_owner, 'ev': 't', 'stage': stage, **fields})
+
+
 class OutputLimitError(ValueError):
     """A complete translation was not produced within this request's output budget."""
 
@@ -74,12 +103,14 @@ class NativeServer:
             startup = subprocess.STARTUPINFO()
             startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
             creation_flags = subprocess.CREATE_NO_WINDOW
+        started = time.perf_counter()
         self.process = subprocess.Popen(
             command, cwd=self.executable.parent, env=environment,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             startupinfo=startup, creationflags=creation_flags, text=True, encoding='utf-8',
             errors='replace',
         )
+        telemetry('server-start', pid=self.process.pid)
         self.stderr_thread = threading.Thread(
             target=self._drain_stderr, args=(self.process.stderr,), daemon=True)
         self.stderr_thread.start()
@@ -88,12 +119,17 @@ class NativeServer:
         except Exception:
             self.close()
             raise
+        telemetry('server-ready', started)
 
     def _drain_stderr(self, stream):
         if stream is None:
             return
-        for line in stream:
-            self.stderr_lines.append(line.rstrip())
+        try:
+            for line in stream:
+                self.stderr_lines.append(line.rstrip())
+                write_event({'ev': 'llama', 'text': line.rstrip()})
+        except ValueError:
+            pass  # close() waits one second for the last lines and then takes the stream away.
 
     def _request(self, path, body=None, timeout=180, authenticated=True):
         data = None if body is None else json.dumps(body, ensure_ascii=False).encode('utf-8')
@@ -203,15 +239,19 @@ class NativeServer:
             raise ValueError('The local model returned an empty translation.')
         return key, translated
 
-    def complete_many(self, jobs, grammar=None, strict_completion=False):
+    def complete_many(self, jobs, grammar=None, strict_completion=False, finished=None):
+        """Yield results as they arrive; finished(key, timing) runs at that moment, however busy the caller is."""
         self.job_timings = {}
         def complete(job, queued_at):
             timing = {'queueMs': (time.perf_counter() - queued_at) * 1000, 'httpMs': 0,
                       'promptMs': 0, 'predictedMs': 0, 'attempts': 0}
             try:
-                return self._complete(*job, grammar=grammar, timing=timing)
+                result = self._complete(*job, grammar=grammar, timing=timing)
             finally:
                 self.job_timings[job[0]] = timing
+            if finished is not None:
+                finished(job[0], timing)
+            return result
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=self.parallelism)
         futures = [executor.submit(complete, job, time.perf_counter()) for job in jobs]
         failed = False

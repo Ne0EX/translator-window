@@ -22,6 +22,7 @@ THAI_MANGA_GRAMMAR = 'test'
 Path(__file__).with_suffix('.started').touch()
 for line in sys.stdin:
     r = json.loads(line)
+    Path(__file__).with_suffix('.owner').write_text(json.dumps([r['id'], r['gen'], r['pass']]))
     texts, proofs = [], []
     for blocks, scope in zip(r['blocks'], r['scopes']):
         value = ''.join(f'{len(v.encode("utf-8"))}:{v}' for v in [scope, *blocks])
@@ -60,13 +61,15 @@ def check(folder):
         return subprocess.run([sys.executable, str(Path(recorded.__file__)), '--model', str(folder)],
             input=json.dumps(payload, ensure_ascii=False) + '\n', capture_output=True, encoding='utf-8',
             env=dict(env, REPLAY_RECORDING_MODE=mode), timeout=30)
-    result = run(request, 'record')
+    result = run({**request, 'id': 17, 'gen': 42, 'pass': 7}, 'record')
     assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(worker.with_suffix('.owner').read_text()) == [17, 42, 7], 'the real worker lost the owner fields'
     assert worker.with_suffix('.started').exists()
     worker.with_suffix('.started').unlink()
     config = recorded.identity(worker, folder, env.get('LOCAL_TRANSLATOR_DEVICE', 'auto'))
     store = recorded.Store(store_path, config)
     assert len(store.entries) == 2 and len(store.exchanges) == 1
+    assert store.exchanges[0]['request'] == request, 'the recording holds the pass that made it'
     normal, shuffled = store.replay(request), store.replay(request, reverse=True)
     assert [item['index'] for item in normal[:-1]] == [0, 1]
     assert [item['index'] for item in shuffled[:-1]] == [1, 0]
@@ -74,8 +77,10 @@ def check(folder):
     assert all('timing' not in item for item in normal[-1]['canonical'])
     assert all('timing' in item for item in store.exchanges[0]['response']['canonical'])
     assert normal[-1]['parallelism'] == 1 and normal[-1]['performanceEligible'] is False
-    assert run(request).returncode == 0
-    warmup = run(dict(texts=[], source='ja-comic', target='th', contexts=None))
+    replayed, other = run(request), run({**request, 'id': 3, 'gen': 0, 'pass': 0})
+    assert replayed.returncode == other.returncode == 0 and replayed.stdout == other.stdout, other.stdout
+    assert run({**request, 'priority': 1}).returncode == 2, 'an unknown request setting was accepted'
+    warmup = run({'id': 1, 'gen': 0, 'pass': 0, 'texts': [], 'source': 'ja-comic', 'target': 'th', 'contexts': None})
     assert warmup.returncode == 0 and json.loads(warmup.stdout)['translations'] == []
     assert not worker.with_suffix('.started').exists(), 'replay started a worker'
     mutations = [dict(source='en'), dict(target='ko'), dict(scopes=['independent', 'independent']),
@@ -115,7 +120,7 @@ def check(folder):
     (legacy / 'view.json').write_text('{"regions":[],"captions":[]}', encoding='utf-8')
     rejected(lambda: recorded.import_outputs([legacy], legacy / 'invalid.jsonl'), 'legacy lobe export accepted')
     assert not (legacy / 'invalid.jsonl').exists()
-    print('PASS recorded-worker checks: real transport with fake child, replay without child, shuffled/rebatched associations, six request mismatches, five identity mismatches, changed model bytes, budget/conflict rejection, loud miss, import and legacy refusal.')
+    print('PASS recorded-worker checks: real transport with fake child, replay without child, shuffled/rebatched associations, any page pass, six request mismatches, five identity mismatches, changed model bytes, budget/conflict rejection, loud miss, import and legacy refusal.')
 
 
 if __name__ == '__main__':

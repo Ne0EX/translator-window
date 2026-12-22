@@ -1,4 +1,4 @@
-# record-progressive.ps1 -Name <out-name> -Flow <steps> -Mode <Best quality|Fast>: one progressive-video live recording of the t20-surgical build.
+# record-progressive.ps1 -Name <out-name> -Flow <steps> -Mode <Best quality|Fast>: one progressive-video live recording of this checkout's QA build, which live-qa.ps1 starts.
 param([string]$Name, [string]$Flow, [string]$Mode, [string]$Window = ' - Comet')
 $W = Split-Path $PSScriptRoot -Parent
 $Q = Join-Path (Split-Path $W -Parent) 'qa'

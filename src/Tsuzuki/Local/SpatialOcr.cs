@@ -59,17 +59,25 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
     internal TimeSpan InpaintDeadline { get; init; } = TimeSpan.FromSeconds(8);
     public WorkerShutdown? Shutdown { get; private set; }
 
-    private Action<string, object?>? BeginStageTrace(string kind)
+    // One worker request, in the log and in the sink its caller had when it was made.
+    private sealed class RequestTrace(long id, string kind, Action<string, object?>? sink)
     {
-        var sink = StageTrace;
-        if (sink is null) return null;
-        long requestId = Interlocked.Increment(ref stageRequestId);
-        var startedUtc = DateTimeOffset.UtcNow;
-        var timer = Stopwatch.StartNew();
-        void Emit(string stage, object? detail) => sink(stage,
-            new { requestId, kind, startedUtc, elapsedMs = timer.Elapsed.TotalMilliseconds, detail });
-        Emit("enqueued", null);
-        return Emit;
+        private readonly DateTimeOffset startedUtc = DateTimeOffset.UtcNow;
+        private readonly Stopwatch timer = Stopwatch.StartNew();
+        internal long Id => id;
+        internal void Invoke(string stage, object? detail)
+        {
+            double elapsedMs = timer.Elapsed.TotalMilliseconds;
+            EventLog.Write("app", $"{kind}.{stage}", detail, elapsedMs, id);
+            sink?.Invoke(stage, new { requestId = id, kind, startedUtc, elapsedMs, detail });
+        }
+    }
+
+    private RequestTrace BeginStageTrace(string kind)
+    {
+        var trace = new RequestTrace(Interlocked.Increment(ref stageRequestId), kind, StageTrace);
+        trace.Invoke("enqueued", null);
+        return trace;
     }
 
     public static IReadOnlyList<OcrLanguage> AvailableLanguages => OcrEngine.AvailableRecognizerLanguages
@@ -479,7 +487,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
         Func<IReadOnlyList<TextRegion>, Task>? progress, bool warm = false, bool deferInpainting = false,
         bool inpaintOnly = false, IReadOnlyList<Rectangle>? protectedRegions = null, Rectangle[]? readingScope = null,
         (int Top, int Bottom)? chromeBands = null, CancellationToken pageCancellation = default,
-        Action<string, object?>? stageTrace = null, IReadOnlyList<object>? letteringRecovery = null)
+        RequestTrace? stageTrace = null, IReadOnlyList<object>? letteringRecovery = null)
     {
         ThrowIfStopping();
         if (!File.Exists(detectorPython) || !File.Exists(detectorWorker) || !File.Exists(detectorModel))
@@ -519,9 +527,11 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                     };
                     info.ArgumentList.Add("-u"); info.ArgumentList.Add(detectorWorker!);
                     info.ArgumentList.Add("--model"); info.ArgumentList.Add(detectorModel!);
+                    info.Environment[EventLog.Switch] = EventLog.WorkerSwitch;
                     detectorProcess = Process.Start(info) ?? throw new InvalidOperationException("Could not start local manga detector.");
                     ChildProcessJob.Add(detectorProcess);
-                    detectorErrors = detectorProcess.StandardError.ReadToEndAsync();
+                    detectorErrors = EventLog.ForwardAsync("ocr", detectorProcess.StandardError);
+                    EventLog.Write("app", "ocr.worker-start", new { processId = detectorProcess.Id });
                 }
                 process = detectorProcess;
             }
@@ -529,7 +539,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                 progress is not null, warm, Reading.Inpainting && !deferInpainting, inpaintOnly,
                 !warm && !inpaintOnly && Reading.AutoStyling,
                 !warm && !inpaintOnly && Reading.Inpainting && CleaningDiagnostics is not null, protectedRegions,
-                CleaningDiagnostics is not null && Reading.Inpainting && !deferInpainting, readingScope, chromeBands, letteringRecovery), token);
+                CleaningDiagnostics is not null && Reading.Inpainting && !deferInpainting, readingScope, chromeBands, letteringRecovery, stageTrace?.Id), token);
             ComicReply? response;
             try
             {
@@ -656,7 +666,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
         IReadOnlyList<TextRegion> knownRegions, bool progressive, bool warm = false, bool inpaint = false,
         bool inpaintOnly = false, bool ownership = false, bool cleaningMasks = false,
         IReadOnlyList<Rectangle>? protectedRegions = null, bool cleaningDiagnostics = false, Rectangle[]? readingScope = null,
-        (int Top, int Bottom)? chromeBands = null, IReadOnlyList<object>? lettering = null)
+        (int Top, int Bottom)? chromeBands = null, IReadOnlyList<object>? lettering = null, long? id = null)
     {
         if (bitmap.Width < 4 || bitmap.Height < 4 || bitmap.Width > 20000 || bitmap.Height > 20000
             || (long)bitmap.Width * bitmap.Height > 100_000_000)
@@ -705,6 +715,9 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
             object shape = warm ? new { mapping, language, known, warm = true }
                 : progressive ? new { mapping, language, known, progress = true } : new { mapping, language, known };
             var body = JsonSerializer.SerializeToNode(shape)!.AsObject();
+            // The worker repeats these on its timing lines, so its work can be matched to the page that asked for it.
+            if (id is not null) body["id"] = id;
+            if (EventLog.Context is { } owner) { body["gen"] = owner.Gen; body["pass"] = owner.Pass; }
             if (lettering is not null) body["lettering"] = JsonSerializer.SerializeToNode(lettering);
             if (!inpaintOnly && TitleCandidates?.Invoke() is { } titleCandidates)
                 body["titleCandidates"] = JsonSerializer.SerializeToNode(titleCandidates.Where(value => value is { Length: >= 2 and <= 24 }).Distinct(StringComparer.Ordinal).Take(8).ToArray());
@@ -737,7 +750,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
 
     private static async Task<ComicReply?> ReadDetectorReplyAsync(Process process, ComicRequest request, Size image,
         bool suppressGiantProgress, Func<IReadOnlyList<TextRegion>, Task>? progress, CancellationToken callerToken,
-        bool retainOwnership, Action<string, object?>? stageTrace, bool inpaintOnly)
+        bool retainOwnership, RequestTrace? stageTrace, bool inpaintOnly)
     {
         try
         {

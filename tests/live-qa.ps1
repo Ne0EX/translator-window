@@ -30,6 +30,9 @@ public static class LiveQaNative {
 "@
 $root = Split-Path $PSScriptRoot -Parent
 if (-not $AppRoot) { $AppRoot = $root }
+# Only the QA build can save the evidence this driver collects.
+$appPath = Join-Path $AppRoot "src\Tsuzuki\bin\qa\Release\net10.0-windows10.0.19041.0\win-x64\Tsuzuki.exe"
+if (-not (Test-Path -LiteralPath $appPath)) { throw "No QA build at $appPath. Build it in that checkout: dotnet build src/Tsuzuki/Tsuzuki.csproj -c Release -p:Qa=true" }
 $evidence = if ($Evidence) { $Evidence } else { Join-Path $AppRoot ".cache\live-qa" }
 $settings = Join-Path $env:LOCALAPPDATA "TsuzukiLocal\settings.json"
 $backup = "$settings.live-qa-backup"
@@ -119,7 +122,7 @@ try {
         Where-Object { -not $Window -and "$($_.Current.Name)".StartsWith("Local manga source viewer") -and $_.Current.ProcessId -ne $viewerProcess.Id } |
         ForEach-Object { [IntPtr]$_.Current.NativeWindowHandle })
     foreach ($handle in $hidden) { [LiveQaNative]::ShowWindow($handle, 6) | Out-Null }
-    $appProcess = Start-Process -FilePath (Join-Path $AppRoot "src\Tsuzuki\bin\Release\net10.0-windows10.0.19041.0\win-x64\Tsuzuki.exe") -PassThru
+    $appProcess = Start-Process -FilePath $appPath -PassThru
     $sampler = Start-Job -ArgumentList $appProcess.Id, (Join-Path $Out "metrics.csv") {
         param($appId, $path)
         "utc,app_mb,translator_mb,ocr_mb,gpu_util,gpu_mem_mb" | Set-Content $path

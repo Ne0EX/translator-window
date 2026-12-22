@@ -9,6 +9,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Threading;
 using Tsuzuki.Local;
+using EventLog = Tsuzuki.Local.EventLog;
 
 internal static partial class Program
 {
@@ -23,6 +24,8 @@ internal static partial class Program
     private static void StartProcessingMeasurement(string[] args, string manifest, string root, bool sequence = false)
     {
         ValidateRecordingEnvironment();
+        // Before any worker starts: a worker writes its timing lines only when the log was on at its start.
+        EventLog.Open(Path.GetDirectoryName(Path.GetFullPath(Value(args, "--processing-report")!))!);
         root = Path.GetFullPath(root);
         _processingMeasurement = new ProcessingMeasurement(new {
             commit = Commit(), commandArguments = args, root,
@@ -57,7 +60,6 @@ internal static partial class Program
         public int SampleCount { get; set; } = 1;
         public object? Trial { get; set; }
         public bool ProcessingCompleted { get; set; }
-        public bool TranslationOwnersObserved { get; set; }
         public bool NativeChildObserved { get; set; }
         public ProcessingMeasurement(object identity, string root) { this.identity = identity; this.root = root; }
         public void Record(string stage, object? data = null)
@@ -92,6 +94,8 @@ internal static partial class Program
         public void TranslationCompleted() { foreach (string key in translationKeys) completedTranslationKeys.Add(key); }
         public void Inventory(string stage)
         {
+            // This takes about half a second and at most two.
+            Require(active.Count == 0, "The process inventory must run outside every timed span.");
             var watch = Stopwatch.StartNew();
             try
             {
@@ -130,9 +134,9 @@ internal static partial class Program
                 limitations = new[] {
                     IsSequence ? "Ordered offline sequence with shared worker wrappers; PID continuity/cache hits are only evidenced where exposed. Renderer window is fresh each trial; no live caption restoration or live-navigation budget evidence." : "Fresh replay process/worker instances; OCR remains resident during translation. No warm/cache/live-navigation evidence.",
                     "OCR call includes worker/model initialization, transport, detection and recognition. Optional inpainting is timed separately after translation; older reports included it in OCR. Recognition progress does not expose detection-only completion.",
-                    "Translation callback times are region arrivals after shared/concurrent jobs, not isolated per-region inference duration. Callback inventory overhead remains in the translation call and is reported separately.",
+                    "Translation callback times are region arrivals after shared/concurrent jobs, not isolated per-region inference duration. The process inventory runs after processing-end, outside every span.",
                     "WPF render/layout completion is measured; replay-call also includes renderer setup, snapshot generation and assertions. Neither is live publication or compositor visibility.",
-                    "Configured asset hashing warms OS file caches and precedes processing-start. Processing duration excludes diagnostic file exports and final quality Verify; it includes inventory/setup and replay-internal assertions. Event/report clock continues through diagnostics.",
+                    "Configured asset hashing warms OS file caches and precedes processing-start. Processing duration excludes the process inventory, diagnostic file exports and final quality Verify; it includes setup and replay-internal assertions. Event/report clock continues through diagnostics.",
                     "One sample has no independently sampled median/p95 distribution. Pair/count/noise declaration and sustained resource sampling remain separate.",
                     "Configured assets/source settings are hashed; actual loaded provider/precision/effective expanded prompt and worker runtime versions remain unobserved where worker APIs do not expose them."
                 }
@@ -148,6 +152,9 @@ internal static partial class Program
             var measurement = new ProcessingMeasurement(new { mode = "self-check" }, Directory.GetCurrentDirectory());
             measurement.Begin("processing"); measurement.Begin("ocr-call"); Thread.Sleep(1);
             measurement.Record("recognition-progress", new { recognizedIndices = new[] { 0 } }); measurement.End("ocr-call", false);
+            bool rejected = false;
+            try { measurement.Inventory("inside-processing"); } catch (InvalidOperationException) { rejected = true; }
+            Require(rejected, "The process inventory must not run while a span is open.");
             measurement.Write(path, "intentional processing failure");
             using var report = JsonDocument.Parse(File.ReadAllText(path)); var root = report.RootElement;
             Require(root.GetProperty("schemaVersion").GetInt32() == 1 && !root.GetProperty("succeeded").GetBoolean()

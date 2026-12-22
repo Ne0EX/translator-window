@@ -5,10 +5,11 @@ This check replays redistribution-safe synthetic captured views through the real
 translations, renders every case twice, and compares geometry, line breaks,
 font sizes, colors, and output pixels.
 
-Sequential processing prepares and renders its first covers before consulting
-`UnusedInpainting`, then reconstructs rejected covers and rerenders the result.
-The existing `inpaint-outcomes` event includes `reconstructionRegions` (distinct
-owners sent through the second-pass gate, including terminal failures).
+The step-by-step order (`--processing-step-by-step`, the control) prepares and
+renders its first covers before consulting `UnusedInpainting`, then reconstructs
+rejected covers and rerenders the result. Its `inpaint-outcomes` event includes
+`reconstructionRegions` (distinct owners sent through the second-pass gate,
+including terminal failures).
 
 `--layout-bench` loads a view's sibling `.cleaning-worker.json` when present and
 validates delivered patches against the saved core, text, lettering and mask
@@ -148,16 +149,19 @@ claiming support or assigning an unevidenced detector fault.
 
 ## Actual live caption evidence
 
-For the approved live-reading check, the normal app can export its current
-accepted caption layer once. From the repository root, create the request before
-starting a translation session or navigating to another captured view:
+For the approved live-reading check, the QA build of the app can export its current
+accepted caption layer once. Every other build leaves this export out. From the
+repository root, build it and create the request before starting a translation
+session or navigating to another captured view:
 
 ```powershell
+.\.tools\dotnet10\dotnet.exe build src/Tsuzuki/Tsuzuki.csproj -c Release -p:Qa=true
 New-Item -ItemType Directory -Force .cache/live-qa | Out-Null
 New-Item -ItemType File -Force .cache/live-qa/request | Out-Null
 ```
 
-Use the app's normal controls to start translation and leave the source still.
+Start `src\Tsuzuki\bin\qa\Release\net10.0-windows10.0.19041.0\win-x64\Tsuzuki.exe`,
+use its normal controls to start translation and leave the source still.
 The next confirmed complete or restored caption state writes four files with a
 shared timestamp and ID: `.source.png`, `.layer.png`, `.rendered.png`, and `.json`.
 The app removes `request` only after successful output. All files remain ignored
@@ -434,6 +438,24 @@ under ignored local paths.
 .\.tools\dotnet\dotnet.exe run --project tests\replay\ReplayCheck.csproj -- `
   --processing .cache\replay\ex12.json --root . --diagnostics .cache\replay\result
 ```
+
+`--processing` and `--processing-sequence` run the app's own page order: one call of
+the app's `TranslateFrameAsync` per view, in which reading, translation and cleaning
+overlap. `--processing-progressive` is still accepted and means this default.
+`--processing-step-by-step` selects the control, which ends each stage before the next
+begins and has no title grouping or lettering recovery. Both switches together are an
+error.
+
+The control was the default until 23 December 2026, so earlier results in this file
+come from it. Add the switch to repeat one, and do not compare a page with title
+lettering across the two orders. In the app's order a view whose pass fails leaves no
+`<id>.json`; the error is on the console and in the timing report. The control also
+writes that file, with the stage that failed.
+
+A trial of a sequence can ask for more than the first look at a page. `"pass": "rescan"`
+looks at the page a second time with its captions up, as after a change in the background,
+and exports the second result. `"pass": "held"` draws nothing until the end, as while the
+page is moving.
 
 Example local manifest:
 
@@ -821,14 +843,20 @@ Add `--processing-report` to the existing saved-view processing command:
 
 Use a fresh report/diagnostics path for every declared run; root owns the single
 heavy lane. Normal processing without the option retains its original requests.
-The opt-in report retains raw Stopwatch ticks, OCR call/progress, per-region
-translation arrival, combined translation/replay call times and WPF render/layout
-completion. Recognition progress arrives after recognized text; detection-only
+The opt-in report retains raw Stopwatch ticks. In the app's order it holds the pass's
+own `pipeline-*` stages and the `progressive-pipeline` and `render-final` times. In
+the step-by-step order it holds OCR call/progress, per-region translation arrival,
+combined translation/replay call times and WPF render/layout completion.
+Recognition progress arrives after recognized text; detection-only
 cost is unmeasured. Translation callbacks add progress messages to the same jobs;
-arrival times are not isolated inference durations. Point inventories identify
-observed worker descendants/PIDs after OCR and the first translation, print them
-for the existing resource sampler, and retain inventory overhead. Its first-result
-callback cost remains inside translation wall time. No transient peak is inferred.
+arrival times are not isolated inference durations. One point inventory per view,
+`owner-point/progressive-complete` or `owner-point/step-by-step-complete`, identifies
+observed worker descendants/PIDs and prints them for the existing resource sampler.
+It runs after `processing-end`, outside every timed span. No transient peak is inferred.
+
+The app's event log is written beside the report as `session-<utc>-<pid>.jsonl`, with
+`trial.start` and `trial.end` around each trial of a sequence. It names no fixture.
+`tests/pipeline-timeline.py <that file>` shows how long each part of a page took.
 
 Binary/module/runtime, configured model/worker/native assets, source/settings hashes
 and actual rendered fonts are retained. Asset hashing occurs before processing
@@ -869,6 +897,7 @@ Missing keys/stores, changed assets/settings, incomplete responses, invalid budg
 and conflicting responses for one key fail explicitly (worker exit 2; ReplayCheck
 exits nonzero). There is no model fallback on a replay miss. New OCR/grouping output
 can legitimately require a new recording; do not substitute an old lobe string.
+The stored requests leave out `id`, `gen` and `pass`, which differ in every run.
 One writer owns a store. Successful exchanges are flushed before their final reply;
 an interrupted/truncated JSONL fails validation rather than silently losing its tail.
 Record mode can append after validating the same identity; a different response for
@@ -880,7 +909,9 @@ excluded from inference and end-to-end performance comparisons. Replay reports
 `nativeModeObserved=false`. Historical native timing stays in the store but is
 removed from replay protocol proofs. Record mode is labeled `recording-live` and
 retains the real worker's parallelism, with recording overhead disqualifying timing
-claims. These markers also apply to `--processing-progressive`.
+claims. These markers apply to both processing orders. Record and replay a store in
+the same order: only the app's order groups titles and recovers lettering, so a store
+from the other order can miss passages, and a miss fails the run.
 
 PowerShell, from a fully provisioned candidate worktree (use fresh private output
 folders; the record command below runs real models and needs the normal GPU lane):
@@ -1002,7 +1033,7 @@ at its end; owner points provide actual process evidence. OCR reruns every trial
 without known-region reuse. Translation uses its existing worker cache; this is
 not the live session's caption restoration. Every Replay window is fresh, so
 renderer cache lifetime is fresh per trial. Stage events carry trial order/class
-and known request-key history; raw per-trial timings retain observer overhead.
+and known request-key history; the process inventory runs between the timed trials.
 Identity hashing precedes the first trial, warming OS caches. Diagnostics are
 separated under `trial-01`, `trial-02`, etc. Completed-phase quality assertion
 failures remain failures and permit later trials; failed/canceled processing

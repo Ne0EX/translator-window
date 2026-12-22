@@ -17,6 +17,17 @@ internal static class ChildProcessJob
             throw new Win32Exception(Marshal.GetLastPInvokeError(), "Could not tie the local worker to this app.");
     }
 
+    /// <summary>Every process the app started that still runs, workers and their children alike.</summary>
+    internal static int[] ProcessIds()
+    {
+        if (!Job.IsValueCreated) return Array.Empty<int>();
+        // Two counts, then one pointer-sized id each. shortcut: at most 64 processes, the app starts four to six.
+        var list = new nint[1 + 64];
+        if (!QueryInformationJobObject(Job.Value, 3, list, list.Length * nint.Size, 0)) return Array.Empty<int>();
+        int count = (int)((long)list[0] >> 32);
+        return Array.ConvertAll(list[1..(1 + count)], id => (int)id);
+    }
+
     private static nint Create()
     {
         nint job = CreateJobObject(0, null);
@@ -61,4 +72,7 @@ internal static class ChildProcessJob
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool AssignProcessToJobObject(nint job, nint process);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool QueryInformationJobObject(nint job, int infoClass, [Out] nint[] info, int length, nint returnedLength);
 }

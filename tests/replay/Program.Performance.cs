@@ -251,6 +251,7 @@ internal static partial class Program
         VerifyFrameComparisonReporting();
         VerifyProcessingMeasurement();
         VerifyProcessingSequence();
+        VerifyDispatcherRun();
         Require(Summarize(Array.Empty<double>()) is null, "Empty samples must not fabricate a baseline.");
         var nine = Enumerable.Range(1, RepeatedSampleCount).Select(value => (double)value).ToArray();
         Require(Percentile(nine, 0.5) == (RepeatedSampleCount + 1) / 2 && Percentile(nine, 0.95) == RepeatedSampleCount,

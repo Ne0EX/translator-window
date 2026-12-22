@@ -403,7 +403,7 @@ Always on. Local only.
   - trace lines: `reason`, `version`, `tickMs`, `utc`, `detail`, `regionCount` and `translatedCount` on every line, and the reasons `inference-start`, `render-progressive`, `render-complete`, `render-restored`, `clear-*`, `suspend-*` (`tests/live-metrics.py:36, 53-54, 71`);
   - report: top-level `succeeded`, `failure`, `sampleCount`; events with `trial.order`, `trial.fixturePath`, `trial.trialClass`, `observedUtc`; `trial-end` with `data.succeeded`; the `pipeline-*` envelope `{utc, elapsedMs, detail}`; `translation-runtime.observedParallelism` (`.agents/skills/verify-tsuzuki/gates.py:42-55, 405-411`).
 - **The live evidence export stays its own writer, in a QA build only (Q13).** It holds text and images, which the log must not hold, and `tests/live-qa.ps1:184-199` polls its `phase` (`TryWriteLiveEvidence`, `LiveTranslationSession.cs:931`; `tests/replay/check-live-evidence.py:14-20, 95-124`). The 512-event cap on the trace goes away.
-- **A reader for it.** `tests/pipeline-timeline.py` folds a session log into one table per pass: the milestones of section 2.2, lane busy time, slot occupancy, time with a free slot and a ready passage, UI-thread busy time and faults. It also compares two logs for the equivalence checks of section 5. It replaces `<tools>\trace_milestones.py` and `<tools>\compare_orders.py`, which read today's two formats.
+- **A reader for it.** `tests/pipeline-timeline.py` folds a session log into one table per pass: the milestones of section 2.2, lane busy time, slot occupancy, time with a free slot and a ready passage, UI-thread busy time and faults. `tests/pipeline-equivalence.py` compares a replay with recorded baselines for the equivalence checks of section 5.1. The two replace `<tools>\trace_milestones.py` and `<tools>\compare_orders.py`, which read today's two formats.
 
 ### 4.11 Fault policy
 
@@ -611,30 +611,23 @@ One row per finished phase. Evidence stays under `<qa>`; this table holds the nu
 - .NET: SDK 10.0.405 in `D:\Codingspace\translater-window\.tools\dotnet10`. Machine-wide only runtimes 3.1, 8 and 9 are installed, so run builds of this branch with that `dotnet.exe` or with `DOTNET_ROOT` set to it. Shared QA tools under `<qa>\tools` still point at SDK 8.
 - Tools: `<tools>`. They live outside the repository. Phase 0 moves the ones it keeps into `tests/`.
 
-**The gate for a commit.** The worktree must be clean at the commit.
+**The gate for a commit.** Run it on a clean checkout of the commit, for example the spare worktree `<qa>\latte-tune-20261123\wt-v25-gate`.
 
 ```
-powershell -File <tools>\desktop-lane.ps1 powershell -File <tools>\net10-gate.ps1 -Sha <short sha> [-LayoutBaseline <dir>]
+powershell -File <tools>\desktop-lane.ps1 powershell -File <checkout>\tests\pipeline-gate.ps1 -Tag <new tag> [-LayoutBaseline <dir>] [-Equivalence <dir>]
 ```
 
-It builds with SDK 10, builds the two extra overlay check projects, runs `check-all` in the GPU lane, lays out 205 views and compares them with the baseline, runs Doctor, replays the 13 views, and runs the report and coverage gates. It refuses to overwrite an earlier output.
+It builds with SDK 10, builds the two extra overlay check projects, runs `check-all` in the GPU lane, lays out 205 views and compares them with the baseline, and runs Doctor. Then it replays three sets in the app's order: the 13 dense views, 6 views with coloured words, and 9 views with a second look or a page held during a scroll. On those it runs the report and coverage gates, searches the event log for page text (E9), prints the timeline and compares every set with its recorded baseline (E3, E4, E6, E8). All steps run even when one fails. The script exits non-zero when a step failed, and it never overwrites an earlier output.
 
-Until phase 0 item 4 changes it, the script always exits 0 and replays in the step-by-step order. So read its log. The gate passes only when all of these hold: every `exit=` line is 0 except the coverage line; `check-all` has at least 22 pass lines; the layout line says `views 205 changed 0`; the report gate prints `VERDICT PASS`. Then replay once more in the app's order and require `VERDICT PASS` from both the report gate and the coverage gate:
-
-```
-<tools>\userchapter-replay.ps1 -Tag <tag> -Dll <ReplayCheck.dll> -Root <worktree> -Dotnet <dotnet.exe> -Progressive     inside both lanes
-python -I -B -X utf8 D:\Codingspace\translater-window\.agents\skills\verify-tsuzuki\gates.py report <out> --expect 13
-python -I -B -X utf8 D:\Codingspace\translater-window\.agents\skills\verify-tsuzuki\gates.py coverage <out>
-```
-
-**Timing today, before the event log exists.**
+**Timing.**
 
 ```
-python -I -B -X utf8 <tools>\trace_milestones.py --report <out>\report.json
-python -I -B -X utf8 <tools>\compare_orders.py --alone <report.json>... --app <report.json>...
+<tools>\timing-runs.ps1 -Scenario T1|T2|T4|colour|states -Builds '<name>=<ReplayCheck.dll>'[,'<name>=<dll>'] -Root <checkout>     inside the desktop lane
+python -I -B -X utf8 tests\pipeline-timeline.py <run folder>...
+python -I -B -X utf8 tests\pipeline-equivalence.py record --out <dir>\dense.json <run folder>...
 ```
 
-Both have `--self-check`. `bench-hosts.ps1` compares two builds on the model-free layout bench with one .NET host each.
+The first runs one or two builds five times each, alternating sides; the first page of every run is the cold sample of T3. The second folds the event log into the table of section 2.2 and compares two builds. The third writes a baseline for the gate. Builds older than phase 0 have no event log; for those `<tools>\trace_milestones.py --report <out>\report.json` still works. `bench-hosts.ps1` compares two builds on the model-free layout bench with one .NET host each.
 
 **`verify-tsuzuki` on this branch.** The skill and its Doctor point at the SDK 8 host (`doctor.ps1:17`, `SKILL.md` Setup), which cannot build this branch. In the skill's Setup set `$dotnet` to `D:/Codingspace/translater-window/.tools/dotnet10/dotnet.exe` and `$root` to this worktree. Doctor only checks that the SDK 8 host exists; its lane, memory and process checks are valid for any branch.
 

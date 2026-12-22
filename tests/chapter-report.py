@@ -32,7 +32,9 @@ def main():
             data = json.loads(reports[0].read_text(encoding='utf-8'))
             page['stages'] = {s['id']: s['observedStage'] for s in data.get('stageOutcomes', [])}
             page['regions'] = [{'text': r['recognizedText'], 'thai': r['translation']} for r in data.get('regions', [])]
-            totals.update(page['stages'].values())
+        else:   # a page that failed leaves no JSON, and its passages still count
+            page['stages'] = {p['id']: 'page-failed' for p in json.loads(scene.read_text(encoding='utf-8-sig')).get('intendedPassages') or ()}
+        totals.update(page['stages'].values())
         pages.append(page)
         print(f"{scene.name}: exit {run.returncode} {collections.Counter(page.get('stages', {}).values())} {page['failure'] or ''}")
     (out / 'chapter-report.json').write_text(json.dumps({'pages': pages, 'totals': totals}, ensure_ascii=False, indent=1),
