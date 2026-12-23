@@ -469,20 +469,20 @@ Translator wording varies from run to run (`docs/agents/reading-qa/README.md`). 
 
 ### 5.3 Targets
 
-Hypotheses from section 2. Phase 0 replaces them with targets set from five-run baselines.
+Set on 2026-12-23 from five runs of phase 0 (60 warm views). The numbers are medians on that day's machine: a later build is compared with runs of phase 0 that alternate with its own, because the GPU slows when it is hot.
 
-| Scenario | Number | Target | Bound from section 1 |
-|---|---|---|---|
-| T1 | time to last new caption | at least 12% lower median | 15 to 27% |
-| T1 | time to pass end | at least 18% lower median | 23 to 34% |
-| T1 | from the reader's reply to the cleaning request | under 2.0 s median, from 3.6 s | 0.7 to 1.6 s |
-| T1, T2 | time to first caption | not worse | |
-| T1 | the reader's time | not more than 10% above phase 0 | |
-| T2, 1 to 8 regions | first caption and completion | measured and compared with the 1 s and 3 s proposed in `reading-quality-performance.md:185-194`; no promise yet | |
-| T3 | first caption on the first page | set in phase 0 | |
-| T4 | the old page's work after a turn | stops at its next stop check; the cost of a turn inside detection is measured, not promised | |
-| all | time with a free slot and a ready passage | under 10% of the translation window, not counting slots held back by `llmJobsWhileOcrActive` | |
-| all | Q10 | holds | |
+| Scenario | Number | Phase 0 | Target | Bound from section 1 |
+|---|---|---|---|---|
+| T1 | time to last new caption | 7831 ms | at least 12% lower: 6890 ms | 15 to 27% |
+| T1 | time to the final render | 10088 ms | at least 18% lower: 8270 ms | 23 to 34% |
+| T1 | from the reader's reply to the cleaning step | 3462 ms | under 2000 ms | 0.7 to 1.6 s |
+| T1, T2 | time to first caption | 2901 ms | not worse; the runs of phase 0 spread by 168 ms | |
+| T1 | the reader's time | 5025 ms | not more than 10% above phase 0: 5530 ms | |
+| T2, 1 to 8 regions | first caption and completion | phase 6 | measured and compared with the 1 s and 3 s proposed in `reading-quality-performance.md:185-194`; no promise yet | |
+| T3 | first caption on the first page | 9000 ms | not more than 25% above the warm median of T1: 3630 ms | |
+| T4 | the old page's work after a turn | phase 1 | stops at its next stop check; the cost of a turn inside detection is measured, not promised | |
+| all | time with a free slot and a ready passage | 66% | under 10% of the translation window, not counting slots held back by `llmJobsWhileOcrActive` | |
+| all | Q10: peak GPU memory, app and workers | 5127 MB (first page 5566), 3425 MB | not more than 100 and 150 MB above | |
 
 ## 6. Phases
 
@@ -600,6 +600,28 @@ One row per finished phase. Evidence stays under `<qa>`; this table holds the nu
 | Phase | Commit | Gate | T1 first, last, end (median ms) | Notes |
 |---|---|---|---|---|
 | Branch base | `ab62aed` | section 9 | 2798, 7380, 9684 | two runs, 24 view samples; not a five-run baseline |
+| 0 | `00c3df6`, `50d2444`, `08fe885` | pass, 12 of 12 steps; 205 views unchanged | 2901, 7831, 10088 | five runs, 60 warm views; first page 9000, 15409, 18994 |
+| 1 | `49c14c6`, `99d8c21` | pass, 14 of 14 steps; 205 views unchanged; regions, prompts and patches as in phase 0 on all 28 replayed views | 2881, 7693, 9949 | five runs alternating with phase 0; first page 9199, 15434, 19065; the window's thread is busy 2992 ms a page instead of 3493 |
+
+"End" is the final render. The runs are in `<qa>\pipeline-design-20261214\timing\p0` and `p1`, the recorded baselines for the gate in `equivalence-p0`.
+
+**Phase 0.**
+
+- The recorded baselines hold what one build does. The reader's regions, the prompts and the patches were the same in every run of a set; the translations are not, because the model samples and four slots share it.
+- The models account for 43% of the reader's time on a warm view. Most of the rest is `detect-post` (1338 ms) and `read-ownership` (849 ms), both plain computing on the processor.
+- The log costs about 0.3% of a pass.
+- The phase found one defect, older than the plan: a second look at a page with a title of several columns failed. `50d2444` repairs it.
+- T2 has no baseline yet. Phase 6 measures it with phase 0 and the final build alternating.
+
+**Phase 1.**
+
+- The owner of the state is a lock with pure transitions, not a loop that reads a channel. No step needs an answer from another one, so a loop would only have added a hop.
+- Only `99d8c21` went through the gate. `49c14c6` had its own checks.
+- `ReconstructAfterRender` stays as the helper of `--reconstruction-check` and `--reconstruction-memory-check`. `--cleaning-replay` keeps its own order. Everything else that replays a page runs `PagePass`.
+- Differences on purpose: every published state is a copy; the state is published before the marks of waiting passages are drawn, and those respect a scroll that holds the page; the number of unreadable passages is counted after the lettering is recovered; a page that is gone gets no status and no marks.
+- The replay of phase 0 cannot turn a page, so T4 is compared with this build.
+- Known cost: the budgets for measuring styles hold for a whole page, so on a dense page the order of the reader's steps decides which regions get a measured style. One title of the test chapter lost its white fill that way, in 2 of 10 runs before this phase and in 10 of 11 since. The repair belongs to the reading line: limits per region instead of per page.
+- Known limits of the replay: a trial that turns a page gets the image of the trial before as its earlier scan, and a second look starts without the captions that the app would keep in place.
 
 ## 8. For the session that executes this
 
