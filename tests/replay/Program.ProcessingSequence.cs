@@ -83,7 +83,7 @@ internal static partial class Program
             fixtures = trials.SelectMany(trial => new[] { trial.TurnFrom, trial.FixturePath }).OfType<string>().Distinct().Select(ProcessingFileIdentity).ToArray(),
             workerLifetime = "Same OCR/translation wrapper instances across trials; OCR receives the session-start warmup before trials; observed owner points, not assumed PID continuity.",
             ocrCache = "OCR reads each view anew; only the second look of a rescan is given the regions of the first. No OCR-result or live-caption cache reuse between trials.",
-            translationCache = "Existing worker cache may serve previously completed matching keys; hits/eviction/restarts are not exposed."
+            translationCache = "The app's cache may serve previously completed matching keys; the event log says which passages were sent and when a worker started."
         });
         System.Drawing.Bitmap? previous = null;
         string? previousCapture = null;
@@ -136,7 +136,7 @@ internal static partial class Program
                 measurement.Record("trial-end", new { succeeded = failure is null, processingCompleted = measurement.ProcessingCompleted,
                     recoverable, failureCode = recoverable ? "output_limit" : null, failure });
             }
-            // Output limits reset the translator; other incomplete processing still stops the sequence.
+            // An output limit ends its page only; other incomplete processing still stops the sequence.
             if (failure is not null && !measurement.ProcessingCompleted && !recoverable) break;
         }
         measurement.Record("sequence-end", new { attemptedTrials = measurement.SampleCount, declaredTrials = trials.Length,

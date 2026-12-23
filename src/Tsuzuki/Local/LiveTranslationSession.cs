@@ -72,7 +72,7 @@ public sealed partial class LiveTranslationSession
         var captionProfile = CaptionStyles.ResolveInstalled(captionStyle ?? new CaptionStyleOptions())
             with { AutoStyling = _ocr.Reading.AutoStyling };
         bool progressiveManga = hideOriginals && style == SubtitleStyle.Overwrite;
-        var warmup = _translator.TranslateAsync(Array.Empty<string>(), source, target, token);
+        var warmup = _translator.StartAsync(token);
         // The manga worker loads alongside the translator; the first page then only waits for real work.
         if (source.EndsWith("-comic", StringComparison.OrdinalIgnoreCase) || source.EndsWith("-vert", StringComparison.OrdinalIgnoreCase))
             _ = _ocr.WarmAsync(token).ContinueWith(task => _ = task.Exception, TaskContinuationOptions.OnlyOnFaulted);
@@ -512,7 +512,7 @@ public sealed partial class LiveTranslationSession
                                 retryLimitFrame = null;
                             }
                             _version++;
-                            // Stop obsolete page preparation/queuing; dispatched worker replies drain without a reload.
+                            // Stop obsolete page preparation/queuing; what a worker still has of it is canceled there, without a reload.
                             if (boundsChanged || textChanged) pendingCancellation?.Cancel();
                             if (scanDue)
                             {

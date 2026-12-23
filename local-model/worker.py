@@ -1,16 +1,17 @@
-"""Offline JSON-lines translation worker. stdout is reserved for protocol replies."""
+"""Offline JSON-lines translation worker, protocol 2. stdout is reserved for protocol replies."""
 
 import argparse
+import bisect
 import hashlib
-from collections import OrderedDict
 import json
 import os
 import re
 from pathlib import Path
 import sys
+import threading
 import time
 
-from native_server import NativeServer, NativeServerError, OutputLimitError, notice, request_owner, telemetry
+from native_server import Caller, NativeServer, NativeServerError, OutputLimitError, complete_text, notice, telemetry
 import names
 import vocabulary
 
@@ -37,27 +38,107 @@ def normalize_emphasis(text, source):
                   else match[0], text)
 
 
+class InvalidRequest(ValueError):
+    """The request itself cannot be served. Asking again gives the same answer."""
+
+
+class Job(Caller):
+    """One request: a complete passage to translate, or the start of the engine."""
+
+    def __init__(self, request, arrived):
+        super().__init__()
+        self.request, self.arrived = request, arrived
+        self.owner = {name: request[name] for name in ('id', 'gen', 'pass') if type(request.get(name)) is int}
+        self.fault = False
+
+    def validate(self):
+        text, blocks, scope = (self.request.get(name) for name in ('text', 'blocks', 'scope'))
+        source, target, suppress_sheet = self.request.get('source'), self.request.get('target'), self.request.get('suppressSheet', False)
+        if (not isinstance(blocks, list) or not 1 <= len(blocks) <= 16
+                or any(not isinstance(block, str) or not block.strip() for block in blocks)
+                or '\n'.join(blocks) != text or len(text) > 4000
+                or not isinstance(scope, str) or not scope or len(scope) > 64):
+            raise InvalidRequest('Invalid complete passage; at most 4000 characters in unchanged and ordered source blocks.')
+        if not isinstance(suppress_sheet, bool):
+            raise InvalidRequest('suppressSheet must be true or false.')
+        if not isinstance(source, str) or not isinstance(target, str):
+            raise InvalidRequest('source and target must be language codes.')
+        self.comic = source.lower().endswith(('-comic', '-vert'))
+        self.source, self.target = source.split('-', 1)[0].lower(), target.split('-', 1)[0].lower()
+        if self.source not in LANGUAGES or self.target not in LANGUAGES or self.source == self.target:
+            raise InvalidRequest('source and target must be two of the supported languages: ja, ko, en, th.')
+        try:
+            data = ''.join(f'{len(value.encode("utf-8"))}:{value}' for value in [scope, *blocks])
+            self.revision = hashlib.sha256(data.encode('utf-8')).hexdigest().upper()
+        except UnicodeEncodeError as error:
+            raise InvalidRequest('The passage has characters that UTF-8 cannot hold.') from error
+        self.text, self.scope, self.suppress_sheet = text, scope, suppress_sheet
+
+
+class PythonRuntime:
+    """The engine without llama-server."""
+    parallelism, backend = 1, 'compatibility'
+
+    def __init__(self, llama, cuda):
+        self.llama, self.cuda = llama, cuda
+
+    @property
+    def assets(self):
+        import llama_cpp
+        from llama_cpp import llama_cpp as runtime
+        return [Path(llama_cpp.__file__), Path(runtime._lib._name)]
+
+    def tokenize(self, job, text):
+        return self.llama.tokenize(text.encode('utf-8'))
+
+    def _formatted(self, prompt):
+        from llama_cpp.llama_chat_format import Jinja2ChatFormatter
+        template = self.llama.metadata.get('tokenizer.chat_template')
+        if not isinstance(template, str) or not template:
+            raise ValueError('The compatibility runtime has no qualified chat template; no passage was dispatched.')
+        formatter = Jinja2ChatFormatter(template=template,
+            eos_token=self.llama._model.token_get_text(self.llama.token_eos()),
+            bos_token=self.llama._model.token_get_text(self.llama.token_bos()),
+            stop_token_ids=[self.llama.token_eos()])
+        formatted = formatter(messages=[{'role': 'user', 'content': prompt}])
+        tokens = self.llama.tokenize(formatted.prompt.encode('utf-8'),
+                                     add_bos=not formatted.added_special, special=True)
+        return tokens, formatted
+
+    def chat_prompt_tokens(self, job, prompt):
+        return self._formatted(prompt)[0]
+
+    def complete(self, job, prompt, max_tokens, grammar, timing):
+        # Dispatch exactly the tokenized template used for capacity checking.
+        tokens, formatted = self._formatted(prompt)
+        options = {}
+        if grammar:
+            from llama_cpp import LlamaGrammar
+            options['grammar'] = LlamaGrammar.from_string(grammar, verbose=False)
+        job.check()
+        ends = formatted.stopping_criteria
+        # Asked at every token: on a CPU a long passage takes 40 s, and the app ends a worker that keeps a canceled one for 30.
+        response = self.llama.create_completion(prompt=tokens, stop=formatted.stop,
+            stopping_criteria=lambda *state: job.canceled or ends is not None and ends(*state), temperature=0, top_p=0.6, top_k=20,
+            repeat_penalty=1.05, max_tokens=max_tokens, **options)
+        job.check()
+        try:
+            return complete_text(response['choices'][0]['text'], response['choices'][0]['finish_reason'])
+        except (KeyError, IndexError, TypeError, AttributeError) as error:
+            raise ValueError('The local model returned an invalid translation.') from error
+
+
 class Translator:
     def __init__(self, model_path, device, native_path=None):
         self.model_path = Path(model_path).resolve()
         self.device = device
         self.native_path = (Path(native_path).resolve() if native_path is not None else
                             Path(__file__).resolve().parent.parent / '.tools/llama-server/llama-server.exe')
-        self.engine = None
-        self.using_cuda = False
-        self.using_native = False
-        self.native_failed = False
-        self.cache = OrderedDict()
-        self.cache_bytes = 0
-        self.cache_entry_limit = 2048
-        self.cache_byte_limit = 2 * 1024 * 1024
-        self.reply_metadata = None
+        self.native = None
+        self.closed = False
         self.asset_hashes = {}
+        self.hashing = threading.Lock()
         self.dll_directories = []
-
-    @property
-    def parallelism(self):
-        return 4 if self.using_native else 1
 
     def _model_file(self):
         models = list(self.model_path.glob('*.gguf'))
@@ -66,24 +147,22 @@ class Translator:
         return models[0]
 
     def load(self):
-        if self.engine is not None:
-            return
+        """The engine for the jobs from now on: llama-server, or the Python runtime once the server failed or died."""
         model = self._model_file()
-        if self.device != 'cpu' and not self.native_failed and self.native_path.is_file():
-            native = NativeServer(self.native_path, model)
+        if self.native is None and self.device != 'cpu' and self.native_path.is_file():
+            self.native = NativeServer(self.native_path, model)
             try:
-                native.start()
-                self.engine = native
-                self.using_cuda = True
-                self.using_native = True
-                return
+                if self.closed:  # close() did not see this server.
+                    raise NativeServerError('The worker is closing.')
+                self.native.start()
+                return self.native
             except Exception:
-                native.close()
-                self.native_failed = True
-                if self.device != 'auto':
+                if self.device != 'auto' or self.closed:
                     raise
-                notice('Native CUDA translation unavailable; using the local Python runtime.')
-        self._load_legacy(model)
+        if self.native is not None:
+            self.native.close()
+            notice('Native CUDA translation unavailable; using the local Python runtime.')
+        return self._load_legacy(model)
 
     def _load_legacy(self, model):
         # Full CUDA setup also installs the OCR Torch wheel, which carries CUDA runtime DLLs.
@@ -98,119 +177,49 @@ class Translator:
         if self.device == 'cuda' and not use_cuda:
             raise RuntimeError('The installed local runtime has no CUDA support. Run setup with -Cuda.')
         try:
-            self.engine = Llama(model_path=str(model), n_ctx=2048,
-                                n_gpu_layers=-1 if use_cuda else 0, n_threads=4,
-                                n_batch=128, n_ubatch=64, flash_attn=use_cuda,
-                                verbose=False)
-            self.using_cuda = use_cuda
-            self.using_native = False
+            return PythonRuntime(Llama(model_path=str(model), n_ctx=2048,
+                                       n_gpu_layers=-1 if use_cuda else 0, n_threads=4,
+                                       n_batch=128, n_ubatch=64, flash_attn=use_cuda,
+                                       verbose=False), use_cuda)
         except (RuntimeError, ValueError, OSError):
             if self.device != 'auto' or not use_cuda:
                 raise
             notice('CUDA unavailable; using local CPU translation.')
             self.device = 'cpu'
-            self.engine = None
-            self._load_legacy(model)
+            return self._load_legacy(model)
 
     def close(self):
-        engine, self.engine = self.engine, None
-        self.using_cuda = False
-        self.using_native = False
-        if engine is not None:
-            engine.close()
+        """End the server, also one that starts. The Python runtime ends with the process: it may still run a job."""
+        self.closed = True
+        if self.native is not None:
+            self.native.close()
 
-    def complete(self, prompt, max_tokens=512, grammar=None):
-        options = {}
-        if grammar:
-            from llama_cpp import LlamaGrammar
-            options['grammar'] = LlamaGrammar.from_string(grammar, verbose=False)
+    def _hashes(self, paths):
+        paths = [path.resolve() for path in paths]
+        with self.hashing:  # One thread hashes a file, the others wait for the result.
+            started, known = time.perf_counter(), len(self.asset_hashes)
+            for path in paths:
+                if path not in self.asset_hashes:
+                    with path.open('rb') as stream:
+                        self.asset_hashes[path] = hashlib.file_digest(stream, 'sha256').hexdigest()
+            if len(self.asset_hashes) > known:
+                telemetry('hash', started)
+            return [self.asset_hashes[path] for path in paths]
+
+    def _assets(self):
+        return [self._model_file(), Path(__file__), Path(__file__).with_name('native_server.py'), Path(sys.executable)]
+
+    def hash_assets(self):
+        """Hash ahead what every proof names: reading the model file takes seconds."""
         try:
-            return self.engine.create_chat_completion(
-                messages=[{'role': 'user', 'content': prompt}], temperature=0, top_p=0.6,
-                top_k=20, repeat_penalty=1.05, max_tokens=max_tokens,
-                **options,
-            )
-        except (RuntimeError, ValueError, OSError):
-            if self.device != 'auto' or not self.using_cuda:
-                raise
-            notice('CUDA inference unavailable; using local CPU translation.')
-            self.engine.close()
-            self.device, self.engine, self.using_cuda = 'cpu', None, False
-            self.load()
-            return self.complete(prompt, max_tokens, grammar)
+            self._hashes([*self._assets(), self.native_path])
+        except (OSError, ValueError):
+            pass  # The first job reports what is missing.
 
-    @staticmethod
-    def _prompt(source, target, comic, text, context=''):
-        if context:
-            # Hy-MT2's documented contextual template: the passage informs the block, but only the block is translated.
-            pairs = dict(vocabulary.matches(text, context) if source == 'ja' else [])
-            reference = ''.join(f'{name} translates to {thai}\n' for name, thai in pairs.items())
-            prefix = f'Reference the following translations:\n{reference}\n' if reference else ''
-            return (f'{prefix}{context}\nReference the above information and translate the following text into '
-                    f'{LANGUAGES[target]}. Do not translate the above information, and ONLY output the translated result '
-                    f'without any additional explanation:\n\n{text}')
-        kind = 'manga text' if comic else 'text'
-        shared = (f'The following source passage is context only. Preserve its subjects and relationships. '
-                  f'Translate only the current block below; do not repeat neighboring blocks.\n{context}\n'
-                  if context else '')
-        return (f'Translate the following {LANGUAGES[source]} {kind} into natural {LANGUAGES[target]}. '
-                f'Preserve meaning, tone, names and numbers. Transliterate {LANGUAGES[source]} proper names '
-                f'into {LANGUAGES[target]}. {shared}Only output the current block translation:\n{text}')
-
-    def _tokens(self, text):
-        if self.using_native:
-            return self.engine.tokenize(text)
-        return self.engine.tokenize(text.encode('utf-8'))
-
-    @staticmethod
-    def _legacy_result(response):
-        try:
-            choice = response['choices'][0]
-            if choice.get('finish_reason') == 'length':
-                raise OutputLimitError('Translation reached its output limit; select a smaller text region.')
-            if choice.get('finish_reason') != 'stop':
-                raise ValueError('The local model returned an invalid finish reason.')
-            translated = choice['message']['content'].strip()
-        except (KeyError, IndexError, TypeError, AttributeError) as error:
-            raise ValueError('The local model returned an invalid translation.') from error
-        if not translated:
-            raise ValueError('The local model returned an empty translation.')
-        return translated
-
-    def _fallback_from_native(self):
-        self.close()
-        self.native_failed = True
-        self.load()
-
-    @staticmethod
-    def source_revision(scope, blocks):
-        data = ''.join(f'{len(value.encode("utf-8"))}:{value}' for value in [scope, *blocks])
-        return hashlib.sha256(data.encode('utf-8')).hexdigest().upper()
-
-    def _configuration_identity(self):
-        def asset(path):
-            path = Path(path).resolve()
-            if path not in self.asset_hashes:
-                digest = hashlib.sha256()
-                with path.open('rb') as stream:
-                    for chunk in iter(lambda: stream.read(1024 * 1024), b''):
-                        digest.update(chunk)
-                self.asset_hashes[path] = digest.hexdigest()
-            return self.asset_hashes[path]
-        assets = [self._model_file(), Path(__file__), Path(__file__).with_name('native_server.py'), Path(sys.executable)]
-        if self.using_native:
-            assets.append(self.native_path)
-        else:
-            import llama_cpp
-            from llama_cpp import llama_cpp as runtime
-            assets.extend([Path(llama_cpp.__file__), Path(runtime._lib._name)])
-        started, known = time.perf_counter(), len(self.asset_hashes)
-        hashes = [asset(path) for path in assets]
-        if len(self.asset_hashes) > known:
-            telemetry('hash', started)
-        configuration = {'assets': hashes,
-                         'backend': 'native' if self.using_native else 'compatibility',
-                         'cuda': self.using_cuda, 'context': CANONICAL_CONTEXT_TOKENS,
+    def _configuration_identity(self, engine):
+        configuration = {'assets': self._hashes([*self._assets(), *engine.assets]),
+                         'backend': engine.backend,
+                         'cuda': engine.cuda, 'context': CANONICAL_CONTEXT_TOKENS,
                          'temperature': 0, 'topP': 0.6, 'topK': 20, 'repeatPenalty': 1.05,
                          'promptRevision': CANONICAL_PROMPT_REVISION, 'grammarRevision': THAI_MANGA_GRAMMAR_REVISION,
                          'glossary': vocabulary.identity()}
@@ -236,251 +245,193 @@ class Translator:
         count = int(scope.split(':', 1)[1]) if isinstance(scope, str) and re.fullmatch(r'joined:\d+', scope) else 1
         return count if count > 1 and len(text.split('\n')) == count else 1
 
-    def _legacy_chat_tokens(self, prompt):
-        from llama_cpp.llama_chat_format import Jinja2ChatFormatter
-        template = self.engine.metadata.get('tokenizer.chat_template')
-        if not isinstance(template, str) or not template:
-            raise ValueError('The compatibility runtime has no qualified chat template; no passage was dispatched.')
-        formatter = Jinja2ChatFormatter(template=template,
-            eos_token=self.engine._model.token_get_text(self.engine.token_eos()),
-            bos_token=self.engine._model.token_get_text(self.engine.token_bos()),
-            stop_token_ids=[self.engine.token_eos()])
-        formatted = formatter(messages=[{'role': 'user', 'content': prompt}])
-        tokens = self.engine.tokenize(formatted.prompt.encode('utf-8'),
-                                      add_bos=not formatted.added_special, special=True)
-        return tokens, formatted
-
-    def _canonical_complete(self, prompt, max_tokens, grammar):
-        tokens, formatted = self._legacy_chat_tokens(prompt)
-        if len(tokens) + max_tokens > CANONICAL_CONTEXT_TOKENS:
-            raise ValueError('The complete prompt and requested output exceed the pinned runtime context.')
-        options = {}
-        if grammar:
-            from llama_cpp import LlamaGrammar
-            options['grammar'] = LlamaGrammar.from_string(grammar, verbose=False)
-        # Dispatch exactly the tokenized template used for capacity checking.
-        response = self.engine.create_completion(prompt=tokens, stop=formatted.stop,
-            stopping_criteria=formatted.stopping_criteria, temperature=0, top_p=0.6, top_k=20,
-            repeat_penalty=1.05, max_tokens=max_tokens, **options)
-        try:
-            choice = response['choices'][0]
-            return {'choices': [{'finish_reason': choice['finish_reason'], 'message': {'content': choice['text']}}]}
-        except (KeyError, IndexError, TypeError) as error:
-            raise ValueError('Invalid complete-passage response.') from error
-
-    def _remember(self, key, text):
-        def retained(item, value):
-            return len(json.dumps(item, ensure_ascii=False).encode('utf-8')) + len(value.encode('utf-8'))
-        previous = self.cache.pop(key, None)
-        if previous is not None:
-            self.cache_bytes -= retained(key, previous)
-        size = retained(key, text)
-        if size > self.cache_byte_limit:
-            return
-        while self.cache and (len(self.cache) >= self.cache_entry_limit or self.cache_bytes + size > self.cache_byte_limit):
-            old_key, old_text = self.cache.popitem(last=False)
-            self.cache_bytes -= retained(old_key, old_text)
-        self.cache[key] = text
-        self.cache_bytes += size
-
-    def translate(self, request, progress_callback=None):
-        if not isinstance(request, dict):
-            raise ValueError('Request must be a JSON object.')
-        texts, source, target = request.get('texts'), request.get('source'), request.get('target')
-        canonical = request.get('canonical', False)
-        if not isinstance(canonical, bool):
-            raise ValueError('canonical must be true or false.')
-        self.reply_metadata = None
-        progress = request.get('progress', False)
-        if not isinstance(progress, bool):
-            raise ValueError('progress must be true or false.')
-        if not isinstance(texts, list) or len(texts) > 64 or any(
-            not isinstance(text, str) or len(text) > 4000 for text in texts
-        ):
-            raise ValueError('texts must contain at most 64 strings, each at most 4000 characters.')
-        contexts = request.get('contexts')
-        if contexts is None:
-            contexts = [''] * len(texts)
-        if (not isinstance(contexts, list) or len(contexts) != len(texts)
-                or any(not isinstance(context, str) or len(context) > 16000 for context in contexts)):
-            raise ValueError('contexts must contain one bounded string per text.')
-        if not isinstance(source, str) or not isinstance(target, str):
-            raise ValueError('source and target must be language codes.')
-        comic = source.lower().endswith(('-comic', '-vert'))
-        source, target = source.split('-', 1)[0].lower(), target.split('-', 1)[0].lower()
-        if source not in LANGUAGES or target not in LANGUAGES:
-            raise ValueError('Supported language codes: ja, ko, en, th.')
-        blocks, scopes = request.get('blocks'), request.get('scopes')
-        suppress_sheet = request.get('suppressSheet', [False] * len(texts))
-        if (not isinstance(suppress_sheet, list) or len(suppress_sheet) != len(texts)
-                or any(not isinstance(value, bool) for value in suppress_sheet)
-                or not canonical and any(suppress_sheet)):
-            raise ValueError('suppressSheet must contain one boolean per canonical passage.')
-        if canonical:
-            if (any(contexts) or request.get('cache') is not False or not isinstance(blocks, list)
-                    or not isinstance(scopes, list) or len(blocks) != len(texts) or len(scopes) != len(texts)):
-                raise ValueError('Canonical jobs require unchanged ordered blocks, scopes, no contextual neighbors and caller-owned cancellation-safe caching.')
-            for text, passage, scope in zip(texts, blocks, scopes):
-                if (not isinstance(passage, list) or not 1 <= len(passage) <= 16
-                        or any(not isinstance(block, str) or not block.strip() or len(block) > 4000 for block in passage)
-                        or '\n'.join(passage) != text or not isinstance(scope, str) or not scope or len(scope) > 64):
-                    raise ValueError('Invalid complete canonical passage; source blocks must remain unchanged and ordered.')
+    def translate(self, job, engine):
+        """The translation of one complete passage and its proof."""
         # The overlay removes Japanese lettering; constrain generation before it can lose words.
-        grammar = THAI_MANGA_GRAMMAR if comic and source == 'ja' and target == 'th' else None
-        self.load()
-
-        keys = [(source, target, comic, False, context, text) for text, context in zip(texts, contexts)]
-        capacities = {}
-        if canonical:
-            if source == target:
-                raise ValueError('Canonical model completion requires different source and target languages; source passthrough is not a generated stop result.')
-            keys = [(source, target, comic, suppress_sheet[index], scopes[index], text) for index, text in enumerate(texts)]
-            self.reply_metadata = [None] * len(texts)
-        missing = list(dict.fromkeys(
-            key for key, text in zip(keys, texts) if text.strip() and source != target and (canonical or key not in self.cache)))
-        def prepare_jobs():
-            started, prepared = time.perf_counter(), []
-            for key in missing:
-                context, text = key[-2:]
-                input_tokens = len(self._tokens(text))
-                if (input_tokens if canonical else len(self._tokens(text + '\n' + context))) > 512:
-                    raise ValueError('A text region and its passage context exceed 512 model tokens.')
-                max_tokens = min(512, max(128, input_tokens * 3 + 32))
-                prompt = (self._canonical_prompt(source, target, comic, text, self._balloon_count(context, text), not key[-3])
-                          if canonical else self._prompt(source, target, comic, text, context))
-                if canonical:
-                    tokens = self.engine.chat_prompt_tokens(prompt) if self.using_native else self._legacy_chat_tokens(prompt)[0]
-                    if len(tokens) + max_tokens > CANONICAL_CONTEXT_TOKENS:
-                        raise ValueError('The complete prompt and requested output exceed the pinned runtime context; no passage was dispatched.')
-                    capacities[key] = {'promptTokens': len(tokens), 'outputTokenLimit': max_tokens, 'contextTokenLimit': CANONICAL_CONTEXT_TOKENS}
-                prepared.append((key, prompt, max_tokens))
-            telemetry('tokenize', started, count=len(prepared))
-            return prepared
-
-        try:
-            jobs = prepare_jobs()
-        except NativeServerError:
-            if self.device != 'auto' or not self.using_native:
-                raise
-            notice('Native CUDA tokenization unavailable; using the local Python runtime.')
-            self._fallback_from_native()
-            jobs = prepare_jobs()
-
-        output = [None] * len(texts)
-        emitted = set()
-
-        def publish_key(key, translated):
-            if isinstance(translated, str) and source != target:
-                translated = normalize_emphasis(translated, key[-1])
-            if isinstance(translated, str) and target == 'th' and not key[-3]:
-                translated = vocabulary.edit(translated, key[-1] if source == 'ja' else '', key[-2] if source == 'ja' else '')
-            if canonical and (not isinstance(translated, str) or not translated.strip() or len(translated) > 16000):
-                raise ValueError('Invalid or over-budget canonical output.')
-            for index, item_key in enumerate(keys):
-                if item_key == key:
-                    output[index] = translated
-                    if canonical:
-                        metadata = {'sourceRevision': self.source_revision(scopes[index], blocks[index]),
-                                    'configurationIdentity': self._configuration_identity(),
-                                    'promptRevision': CANONICAL_PROMPT_REVISION, 'glossaryIdentity': vocabulary.identity(),
-                                    'finishReason': 'stop', 'mangaMode': comic, **capacities[key]}
-                        timing = getattr(self.engine, 'job_timings', {}).get(key) if self.using_native else None
-                        if timing is not None:
-                            metadata['timing'] = dict(timing)
-                        self.reply_metadata[index] = metadata
-                    if progress and progress_callback is not None and index not in emitted:
-                        progress_callback(index, translated, metadata) if canonical else progress_callback(index, translated)
-                        emitted.add(index)
-
-        for key, text in zip(keys, texts):
-            if not text.strip() or source == target:
-                publish_key(key, text)
-            elif not canonical and key in self.cache:
-                publish_key(key, self.cache[key])
-
-        def generated(key, timing):
-            index = keys.index(key)
-            passage = {'passage': self.source_revision(scopes[index], blocks[index])} if canonical else {}
-            telemetry('generate', ms=timing['httpMs'], **passage,
+        grammar = THAI_MANGA_GRAMMAR if job.comic and job.source == 'ja' and job.target == 'th' else None
+        started = time.perf_counter()
+        input_tokens = len(engine.tokenize(job, job.text))
+        if input_tokens > 512:
+            raise InvalidRequest('The passage exceeds 512 model tokens.')
+        max_tokens = min(512, max(128, input_tokens * 3 + 32))
+        prompt = self._canonical_prompt(job.source, job.target, job.comic, job.text,
+                                        self._balloon_count(job.scope, job.text), not job.suppress_sheet)
+        prompt_tokens = len(engine.chat_prompt_tokens(job, prompt))
+        if prompt_tokens + max_tokens > CANONICAL_CONTEXT_TOKENS:
+            raise InvalidRequest('The complete prompt and requested output exceed the pinned runtime context.')
+        telemetry('tokenize', started, job.owner, count=1)
+        if job.fault:
+            complete_text('', 'length')  # Raises what a second output limit raises.
+        timing = {'queueMs': (time.perf_counter() - job.arrived) * 1000, 'httpMs': 0,
+                  'promptMs': 0, 'predictedMs': 0, 'attempts': 0}
+        translated = engine.complete(job, prompt, max_tokens, grammar, timing)
+        measured = {}
+        if timing['attempts']:  # Only llama-server reports times.
+            measured = {'timing': timing}
+            telemetry('generate', owner=job.owner, ms=timing['httpMs'], passage=job.revision,
                       **{name: timing[name] for name in ('queueMs', 'promptMs', 'predictedMs', 'attempts')})
+        translated = normalize_emphasis(translated, job.text)
+        if job.target == 'th' and not job.suppress_sheet:
+            translated = vocabulary.edit(translated, *((job.text, job.scope) if job.source == 'ja' else ()))
+        if not translated.strip() or len(translated) > 16000:
+            raise ValueError('Invalid or over-budget canonical output.')
+        return translated, {'sourceRevision': job.revision, 'configurationIdentity': self._configuration_identity(engine),
+                            'promptRevision': CANONICAL_PROMPT_REVISION, 'glossaryIdentity': vocabulary.identity(),
+                            'finishReason': 'stop', 'mangaMode': job.comic, 'promptTokens': prompt_tokens,
+                            'outputTokenLimit': max_tokens, 'contextTokenLimit': CANONICAL_CONTEXT_TOKENS, **measured}
 
-        completed = set()
-        if self.using_native and jobs:
-            try:
-                for key, translated in self.engine.complete_many(jobs, grammar=grammar, finished=generated,
-                        **({'strict_completion': True} if canonical else {})):
-                    if key in completed or key not in missing:
-                        raise ValueError('Native translation returned an unexpected or duplicate job completion.')
-                    if not canonical:
-                        self._remember(key, translated)
-                    completed.add(key)
-                    publish_key(key, translated)
-            except NativeServerError:
-                if self.device != 'auto':
-                    raise
-                notice('Native CUDA inference unavailable; using the local Python runtime.')
-                self._fallback_from_native()
 
-        for key, prompt, max_tokens in jobs:
-            if key in completed:
-                continue
-            if canonical:
-                # A native fallback needs a fresh check against the effective compatibility template.
-                prompt_tokens, _ = self._legacy_chat_tokens(prompt)
-                if len(self._tokens(key[-1])) > 512 or len(prompt_tokens) + max_tokens > CANONICAL_CONTEXT_TOKENS:
-                    raise ValueError('The complete passage exceeds the effective fallback runtime capacity.')
-                capacities[key] = {'promptTokens': len(prompt_tokens), 'outputTokenLimit': max_tokens,
-                                   'contextTokenLimit': CANONICAL_CONTEXT_TOKENS}
-                response = self._canonical_complete(prompt, max_tokens, grammar)
+class Service:
+    """Protocol 2. The thread that reads the app's lines hands jobs to four others, one per slot of llama-server."""
+
+    def __init__(self, translator, output, fault=0):
+        self.translator, self.output, self.fault = translator, output, fault
+        self.seen, self.translations = set(), 0
+        self.writing = threading.Lock()
+        self.changed = threading.Condition()  # Guards everything below. Nobody writes a line while holding it.
+        self.waiting, self.running = [], []
+        self.engine, self.loading, self.closed = None, False, False
+        self.threads = [threading.Thread(target=self._work, daemon=True) for _ in range(NativeServer.parallelism)]
+        for thread in self.threads:
+            thread.start()
+
+    def read(self, line):
+        """Take one line of the app. Whatever takes time happens on the other threads, so a cancel is never late."""
+        arrived, problem = time.perf_counter(), None
+        try:
+            request = json.loads(line)
+        except (ValueError, RecursionError):
+            request = None
+        if not isinstance(request, dict):
+            request = {}
+        current, op, number = request.get('v') == 2, request.get('op'), request.get('id')
+        if current and op == 'cancel' and isinstance(request.get('ids'), list):
+            return self._cancel(request['ids'])
+        if type(number) is not int or number < 1:
+            number, problem = 0, 'A line must be a JSON object with a positive id.'
+        elif number in self.seen:
+            problem = 'This id was used before.'
+        elif not current or op not in ('start', 'translate'):
+            problem = 'This protocol version or operation is unknown.'
+        self.seen.add(number)
+        if problem:
+            return self._write({'id': number, 'ev': 'error', 'code': 'protocol', 'message': problem})
+        job = Job(request, arrived)
+        telemetry('request-start', owner=job.owner, count=int(op == 'translate'))
+        try:
+            if op == 'translate':
+                job.validate()
+                self.translations += 1
+                job.fault = self.translations == self.fault
+        except InvalidRequest as error:
+            return self._end(job, error)
+        with self.changed:
+            self.waiting.append(job)
+            self.changed.notify_all()
+
+    def _cancel(self, numbers):
+        with self.changed:
+            gone = [job for job in self.waiting if job.owner['id'] in numbers]
+            self.waiting = [job for job in self.waiting if job not in gone]
+            for job in gone + [job for job in self.running if job.owner['id'] in numbers]:
+                job.cancel()
+        for job in gone:
+            self._end(job)
+
+    def close(self):
+        """End of stdin. Perhaps nobody reads the last lines, so this thread writes none and waits a second at most."""
+        deadline = time.monotonic() + 1
+        with self.changed:
+            self.closed = True
+            for job in self.waiting + self.running:
+                job.cancel()
+            self.changed.notify_all()
+        self.translator.close()
+        for thread in self.threads:
+            thread.join(max(0, deadline - time.monotonic()))
+
+    def _write(self, reply):
+        with self.writing:
+            print(json.dumps(reply, ensure_ascii=False), file=self.output, flush=True)
+
+    def _end(self, job, outcome=None):
+        """Write the only last line of a request. The outcome is the fields of its result or what stopped it."""
+        if job.canceled:
+            event, fields, logged = 'canceled', {}, {'ok': False, 'canceled': True}
+        elif isinstance(outcome, Exception):
+            code = {OutputLimitError: 'output_limit', InvalidRequest: 'invalid'}.get(type(outcome), 'failed')
+            event, fields = 'error', {'code': code, 'message': str(outcome)}
+            logged = {'ok': False, 'error': type(outcome).__name__}
+        else:
+            event, fields, logged = 'result', outcome, {'ok': True}
+        # Before the reply, because the app may stop the worker as soon as it reads it.
+        telemetry('request-end', job.arrived, job.owner, **logged)
+        self._write({'id': job.owner['id'], 'ev': event, **fields})
+
+    def _ready(self):
+        return self.closed or self.waiting and not self.loading and (
+            self.engine is None or len(self.running) < self.engine.parallelism)
+
+    def _work(self):
+        while True:
+            with self.changed:
+                self.changed.wait_for(self._ready)
+                if self.closed and not self.waiting:
+                    return
+                engine, job = self.engine, None
+                if engine is None and not self.closed:
+                    self.loading = True
+                else:
+                    job = self.waiting.pop(0)
+                    self.running.append(job)
+            if job is None:
+                self._load()
             else:
-                response = self.complete(prompt, max_tokens, grammar)
-            translated = self._legacy_result(response)
-            if not canonical:
-                self._remember(key, translated)
-            publish_key(key, translated)
+                self._run(job, engine)
 
-        for key in keys:
-            if key in self.cache:
-                self.cache.move_to_end(key)
-        if any(value is None for value in output):
-            raise RuntimeError('Translation did not produce every requested result.')
-        return output
+    def _load(self):
+        engine, failed = None, []
+        try:
+            engine = self.translator.load()
+        except Exception as error:
+            outcome = error
+        with self.changed:
+            self.engine, self.loading = engine, False
+            if engine is None:
+                failed, self.waiting = self.waiting, []
+            self.changed.notify_all()
+        for job in failed:
+            self._end(job, outcome)
 
+    def _run(self, job, engine):
+        outcome = self._serve(job, engine)
+        job.hang_up()
+        with self.changed:
+            self.running.remove(job)
+            again = outcome is None and not job.canceled
+            if again:
+                bisect.insort(self.waiting, job, key=lambda waiting: waiting.arrived)
+                if self.engine is engine:
+                    self.engine = None  # The first thread that is free loads another.
+            self.changed.notify_all()
+        if not again:
+            self._end(job, outcome)
 
-def serve(translator, input_stream, output_stream):
-    try:
-        for line in input_stream:
-            started, outcome = time.perf_counter(), {'ok': True}
-            request_owner.clear()
+    def _serve(self, job, engine):
+        """The fields of the result, what stopped the job, or None if its server died and the next engine shall run it."""
+        try:
+            job.check()
+            if job.request['op'] == 'start':
+                return {'parallelism': engine.parallelism}
             try:
-                request = json.loads(line)
-                fields = request if isinstance(request, dict) else {}
-                request_owner.update({name: fields[name] for name in ('id', 'gen', 'pass') if type(fields.get(name)) is int})
-                texts = fields.get('texts')
-                telemetry('request-start', count=len(texts) if isinstance(texts, list) else 0)
-
-                def progress(index, translation, canonical=None):
-                    value = {'index': index, 'translation': translation}
-                    if canonical is not None:
-                        value['canonical'] = canonical
-                    print(json.dumps(value, ensure_ascii=False),
-                          file=output_stream, flush=True)
-
-                translations = translator.translate(request, progress)
-                reply = {'translations': translations, 'parallelism': translator.parallelism}
-                if request.get('canonical') is True:
-                    reply['canonical'] = translator.reply_metadata
-                    reply['activeConfigurationIdentity'] = translator._configuration_identity()
-            except Exception as error:
-                outcome = {'ok': False, 'error': type(error).__name__}
-                reply = {'error': str(error)}
-                if isinstance(error, OutputLimitError):
-                    reply['errorCode'] = 'output_limit'
-            # Before the reply, because the app stops the worker as soon as it reads an error.
-            telemetry('request-end', started, **outcome)
-            print(json.dumps(reply, ensure_ascii=False), file=output_stream, flush=True)
-    finally:
-        translator.close()
+                translation, proof = self.translator.translate(job, engine)
+            except NativeServerError:
+                if self.translator.device == 'cuda' or engine.alive(job):
+                    raise
+                return None
+            return {'translation': translation, 'parallelism': engine.parallelism, 'canonical': proof}
+        except Exception as error:
+            return error
 
 
 def main():
@@ -489,10 +440,28 @@ def main():
     parser.add_argument('--device', choices=('auto', 'cpu', 'cuda'),
                         default=os.environ.get('LOCAL_TRANSLATOR_DEVICE', 'auto'))
     args = parser.parse_args()
-    sys.stdin.reconfigure(encoding='utf-8')
-    sys.stdout.reconfigure(encoding='utf-8')
+    fault = os.environ.get('TSUZUKI_FAULT', '')
+    numbered = re.fullmatch('output-limit@([1-9][0-9]*)', fault)
+    if fault and not numbered:
+        parser.error('TSUZUKI_FAULT must be output-limit@<n>.')
+    # The Python runtime points the standard output of the process at nothing while it reads a model file, so the replies
+    # go through a copy.
+    replies = os.fdopen(os.dup(1), 'w', encoding='utf-8', errors='replace')
+    # A DLL that loads while a thread waits for a line asks Windows about standard input and hangs until the line comes.
+    # So the DLLs of the Python runtime find an empty standard input, and the lines come through a copy of the real one.
+    lines = os.fdopen(os.dup(0), 'rb')
+    with open(os.devnull, 'rb') as nothing:
+        os.dup2(nothing.fileno(), 0)
     telemetry('start', pid=os.getpid())
-    serve(Translator(args.model, args.device), sys.stdin, sys.stdout)
+    translator = Translator(args.model, args.device)
+    threading.Thread(target=translator.hash_assets, daemon=True).start()
+    service = Service(translator, replies, int(numbered[1]) if numbered else 0)
+    try:
+        for line in lines:
+            service.read(line)
+    finally:
+        service.close()
+    os._exit(0)  # Threads may still load, hash or generate.
 
 
 if __name__ == '__main__':

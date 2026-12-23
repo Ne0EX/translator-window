@@ -41,6 +41,7 @@ internal static partial class Program
         try
         {
             Deliveries();
+            await ChannelChecks.Run(args[0]);
             using (var stage = new Stage(args[0]))
             {
                 await Order(stage);
@@ -140,7 +141,7 @@ internal static partial class Program
         await stage.Until(() => stage.Requests("reader").Any(request => request.GetProperty("kind").GetString() == "clean"), "the cleaning request");
         string[] texts = { Speech.Text, Shout.Text, LobeOne.Text + "\n" + LobeTwo.Text, TitleOne.Text + "\n" + TitleTwo.Text, ShoutReadAgain };
         Require(stage.Asked().SequenceEqual(texts), "Q9: each passage is sent once, whole and in page order; sent: " + string.Join(" | ", stage.Asked()));
-        Require(stage.Requests("translator").SelectMany(request => request.GetProperty("scopes").EnumerateArray()).Select(scope => scope.GetString())
+        Require(stage.Requests("translator").Select(request => request.GetProperty("scope").GetString())
             .SequenceEqual(new[] { "independent", "independent", "joined:2", "joined:2", "independent" }), "A connected balloon or title was not sent as one passage.");
         int recovered = stage.At("pipeline-lettering-recovery-end");
         Require(recovered < stage.At("evidence-recovered") && recovered < stage.At("pipeline-translation-request-dispatched", last: true),
@@ -153,7 +154,7 @@ internal static partial class Program
         Require(stage.At("pipeline-inpainting-end") < stage.At("prepare", last: true)
             && stage.At("prepare", last: true) < stage.At("pipeline-translation-request-dispatched", last: true)
             && stage.Asked().Length == texts.Length + 1 && stage.Asked()[^1].Contains("<em>赤い</em>")
-            && stage.Requests("translator")[^1].GetProperty("plain")[0].GetBoolean(), "Q12: accents were not mapped once, after the last preparation.");
+            && stage.Requests("translator")[^1].GetProperty("plain").GetBoolean(), "Q12: accents were not mapped once, after the last preparation.");
         Require(stage.Events[stage.At("pipeline-inpainting-end")..].Count(item => item.What == "prepare") == 3 && !final.CaptionStyles!.PendingInpaint,
             "The pass ended while some rebuilt art was still unproved.");
         foreach (var frame in stage.Frames("publish").Concat(stage.Frames("present")).Append(final))
@@ -356,6 +357,13 @@ internal static partial class Program
             "The outcomes on record are not those of the passes that ran: " + string.Join(", ", outcomes));
         Require(lines.Where(line => Event(line)!.StartsWith("llm.request", StringComparison.Ordinal) || Event(line)!.StartsWith("ocr.", StringComparison.Ordinal) && Event(line) != "ocr.worker-start")
             .All(line => line.TryGetProperty("pass", out var pass) && pass.GetInt32() > 0), "A worker request on record does not name its pass.");
+        // By id: the lines of requests that leave together may mix.
+        Dictionary<long, int> Passages(string name, Func<JsonElement, int> count) => lines.Where(line => Event(line) == name)
+            .ToDictionary(line => line.GetProperty("id").GetInt64(), line => count(line.GetProperty("data")));
+        var sent = Passages("llm.request-dispatched", data => data.GetProperty("count").GetInt32());
+        var named = Passages("llm.passages", data => data.GetProperty("passages").GetArrayLength());
+        Require(sent.Count > 0 && sent.Values.Concat(named.Values).All(count => count == 1) && sent.Keys.ToHashSet().SetEquals(named.Keys),
+            "A translation request on record does not name its one passage.");
         Console.WriteLine("PASS: every pass is on record with one start, one end and its requests.");
     }
 

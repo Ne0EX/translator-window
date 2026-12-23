@@ -7,7 +7,6 @@ import argparse
 import base64
 from collections import Counter
 from copy import deepcopy
-from functools import partial
 import gc
 import hashlib
 import json
@@ -129,6 +128,7 @@ def keep_strip_regions(regions, scope, known=(), bands=None, height=0):
 
 class Detector:
     network_seconds = network_runs = load_seconds = 0  # of the detection in hand
+    check = staticmethod(lambda: None)  # the stop check of the request in hand, set by process_image
 
     def __init__(self, model):
         self.full_model_path = str(model)
@@ -145,6 +145,7 @@ class Detector:
 
     def _run(self, name, outputs, tensor):
         """Run the blocks or full detector graph; CUDA releases its arena and falls back to CPU on failure."""
+        self.check()
         model = lambda: self.model_path if name == "session" else self.full_model_path
         if getattr(self, name, None) is None:
             started = time.perf_counter()
@@ -214,10 +215,12 @@ class Detector:
         except Exception as error:
             print(f"Text refinement unavailable; keeping block detections: {error}", file=sys.stderr, flush=True)
             recovered = regions
+        self.check()
         try:
             recovered += outlined_regions(image, recovered)
         except Exception as error:
             print(f"Outline recovery unavailable; keeping detected text: {error}", file=sys.stderr, flush=True)
+        self.check()
         try:
             return recovered + narrow_container_regions(image, recovered)
         except Exception as error:
@@ -2360,7 +2363,8 @@ def notch_corridor(silhouette, ink, dark, offset, corners, reach):
     return None
 
 
-def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _recover=True, _gray=None, _paragraphs=True):
+def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _recover=True, _gray=None, _paragraphs=True,
+                   check=lambda: None):
     # Crop reductions revisit the same page pixels; one scalar plane preserves every contour decision.
     if not regions:
         return []
@@ -2369,6 +2373,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
         _gray = np.minimum(np.minimum(image[..., 0], image[..., 1]), image[..., 2])
     result = []
     for region in regions:
+        check()
         x, y, width, height = (region[key] for key in ('x', 'y', 'width', 'height'))
         pad = max(32, min(width, height)*2)
         # Keep detector bounds intact and budget the context with its eight-pixel OCR proof border.
@@ -2888,7 +2893,7 @@ def recognition_images(image, region):
     return prepare_recognition_images([crop for crop, _ in reading_parts(image, region)])
 
 
-def page_candidate_texts(image, regions, recognizer):
+def page_candidate_texts(image, regions, recognizer, check=lambda: None):
     """Read separate page lines without changing the regions' canonical recognition."""
     candidates, pending = {}, []
     median_height = float(np.median([min(r['width'], r['height']) for r in regions])) if regions else 0
@@ -2924,6 +2929,7 @@ def page_candidate_texts(image, regions, recognizer):
             if len(pending) < 128 and heights[0] >= 1.2 * max(heights[1:]) and heights[0] >= 8:
                 pending.append((index, prepare_recognition_images([parts[0][0]])[0]))
     for offset in range(0, len(pending), 32):
+        check()
         batch = pending[offset:offset+32]
         texts = recognizer.recognize([crop for _, crop in batch])
         if len(texts) != len(batch) or any(not isinstance(text, str) for text in texts):
@@ -3013,9 +3019,15 @@ def over_art(image, x, y, width, height, core=None):
     return not (flat and paper.mean() >= 200)
 
 
-class Cancelled(Exception):
-    def __init__(self):
-        super().__init__("cancelled")
+class Cancelled(BaseException):
+    """The app gave the request up. Not an Exception, so that no fallback takes it for a failure and goes on."""
+
+
+def stop_check(stop):
+    def check():
+        if stop is not None and stop.is_set():
+            raise Cancelled()
+    return check
 
 
 def patch_box(region):
@@ -3238,9 +3250,7 @@ def attach_inpainting(image, regions, inpainter, cache, stop=None, mask_cache=No
     if inpainter is None:
         return
     from cleaning import plan, AllocationLimit
-    def check():
-        if stop is not None and stop.is_set():
-            raise Cancelled()
+    check = stop_check(stop)
     spent = Counter() if spent is None else spent
     for region in regions:
         check()
@@ -3315,8 +3325,6 @@ def attach_inpainting(image, regions, inpainter, cache, stop=None, mask_cache=No
                 if diagnostics:
                     region['cleaning']['cacheHit'] = hit
                 region['maskKind'] = proposal.kind
-        except Cancelled:
-            raise
         except AllocationLimit as error:
             region["patchMissing"] = "inference-failed"
             if diagnostics:
@@ -3331,11 +3339,11 @@ def attach_inpainting(image, regions, inpainter, cache, stop=None, mask_cache=No
 
 
 class Inpainting:
-    def __init__(self, model_path, device, stop):
-        self.model_path, self.device, self.stop = Path(model_path), device, stop
+    def __init__(self, model_path, device):
+        self.model_path, self.device = Path(model_path), device
         self.model, self.failure, self.cache = None, None, {}
 
-    def finish(self, image, regions, enabled, mask_cache=None, protected=(), diagnostics=False):
+    def finish(self, image, regions, enabled, mask_cache=None, protected=(), diagnostics=False, stop=None):
         for region in regions:
             region.pop("inpaint", None)
             region.pop("patchMissing", None)
@@ -3343,8 +3351,7 @@ class Inpainting:
             region.pop('cleaningFailure', None)
         reason = "disabled"
         if enabled:
-            if self.stop.is_set():
-                raise Cancelled()
+            stop_check(stop)()
             reason = self.failure
             if self.model is None and reason is None:
                 if not self.model_path.is_file():
@@ -3359,7 +3366,7 @@ class Inpainting:
                 spent = Counter()
                 self.model.model_seconds = self.model.model_runs = 0
                 try:
-                    attach_inpainting(image, regions, self.model, self.cache, self.stop,
+                    attach_inpainting(image, regions, self.model, self.cache, stop,
                                       mask_cache, protected, diagnostics, spent)
                 finally:
                     # Also after a cancel: the app gives up on slow cleaning, and that is the case to explain.
@@ -3388,37 +3395,80 @@ class Inpainting:
                 "reservedBytesAfter": cuda.memory_reserved() if cuda is not None else None}
 
 
-def start_reader(stream, stop):
-    requests = queue.Queue()
+def serve(stream, emit, handle):
+    """Answer worker protocol 2 (README.md): one request at a time, in the order they came.
+
+    A thread of its own reads the lines, so that a cancel is seen while a page is in hand.
+    """
+    arrived, waiting = queue.Queue(), {}
+    stops = {}  # by request id: its stop flag, and None once it has ended, because an id is never used twice
+
+    def cancel(numbers):
+        for number in numbers:
+            stop = stops.get(number)
+            if stop is None:
+                continue
+            stop.set()
+            # Taken here, a waiting request never runs: at this line the app frees the frame it would read.
+            if waiting.pop(number, None) is not None:
+                stops[number] = None
+                emit({"id": number, "ev": "canceled"})
+
+    def accept(line):
+        number = 0
+        try:
+            if len(line) > 150_000_000:
+                raise ValueError("A request line exceeds 150 MB.")
+            request = json.loads(line)
+            if not isinstance(request, dict):
+                raise ValueError("Expected a JSON object.")
+            if type(request.get("id")) is int and request["id"] > 0:
+                number = request["id"]
+            if request.get("v") != 2:
+                raise ValueError("Expected worker protocol 2.")
+            if request.get("op") == "cancel":
+                numbers = request.get("ids")
+                if not isinstance(numbers, list) or any(type(item) is not int for item in numbers):
+                    raise ValueError("Expected a list of request ids.")
+                cancel(numbers)
+                return
+            if number == 0 or number in stops:
+                raise ValueError("Expected a new positive request id.")
+            stops[number] = None
+            if request.get("op") not in ("read", "unload"):
+                raise ValueError("Unknown operation.")
+        except Exception as error:
+            emit({"id": number, "ev": "error", "code": "protocol", "message": str(error)})
+            return
+        if request["op"] == "unload":
+            cancel(list(stops))
+        stops[number], waiting[number] = threading.Event(), request
+        arrived.put(number)
 
     def read():
         try:
             for line in stream:
-                if line.strip() in ('{"unload":true}', '{"cancel":true}'):
-                    stop.set()
-                requests.put(line)
+                accept(line)
         finally:
-            requests.put(None)
-    threading.Thread(target=read, daemon=True).start()
-    return requests
-
-
-def serve(requests, emit, handle, inpainting):
-    while True:
-        line = requests.get()
-        if line is None:
-            return
-        if line.strip() == '{"unload":true}':
-            emit({"unloaded": inpainting.unload()})
-        elif line.strip() == '{"cancel":true}':
-            inpainting.stop.clear()
-            emit({"canceled": True})
-        else:
             try:
-                reply = handle(line)
-            except Exception as error:
-                reply = {"error": str(error)}
-            emit(reply)
+                cancel(list(stops))
+            finally:
+                arrived.put(None)
+
+    threading.Thread(target=read, daemon=True).start()
+    while (number := arrived.get()) is not None:
+        request = waiting.pop(number, None)
+        if request is None:
+            continue
+        try:
+            reply = {"ev": "result", **handle(request, stops[number])}
+        except Cancelled:
+            reply = {"ev": "canceled"}
+        except Exception as error:
+            # What a request asks wrongly is raised as a ValueError everywhere; the same request would fail again.
+            reply = {"ev": "error", "code": "invalid" if isinstance(error, ValueError) else "failed", "message": str(error)}
+        stops[number] = None
+        emit({"id": number, **reply})
 
 
 def recover_lettering(image, known, hints, detector, get_recognizer, stop=None):
@@ -3429,8 +3479,7 @@ def recover_lettering(image, known, hints, detector, get_recognizer, stop=None):
     if not isinstance(hints,list) or not 1<=len(hints)<=16 or len(regions)!=len(hints):
         raise ValueError('Invalid lettering recovery batch.')
     if not hasattr(detector,'cleaning_cache'):detector.cleaning_cache=MaskCache()
-    def check():
-        if stop is not None and stop.is_set():raise Cancelled()
+    check=stop_check(stop)
     for region,hint in zip(regions,hints):
         check()
         if (not isinstance(hint,dict) or hint.get('role') not in ('Title','Heading','Display','Banner')
@@ -3493,6 +3542,7 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
     if (not isinstance(title_candidates, list) or len(title_candidates) > 8
             or any(not isinstance(text, str) or not 2 <= len(text) <= 24 for text in title_candidates)):
         raise ValueError('Invalid title candidates.')
+    detector.check = check = stop_check(stop)
     detector.ownership_cache_hits = 0
     if not hasattr(detector, 'verified_title_cache'):
         detector.verified_title_cache = {}
@@ -3544,9 +3594,10 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
         if language == "ja":
             if ownership:
                 from lettering import sibling_boxes
-                regions += sibling_boxes(image,regions)
+                regions += sibling_boxes(image, regions, check)
             regions = split_chart_regions(image, regions)
-            regions = visual_regions(image, regions)
+            regions = visual_regions(image, regions, check=check)
+            check()
             regions = reconcile_lettering_owners(image, regions)
             regions = part_shared_bands(image, regions)
         strip_scope = getattr(detector, 'strip_scope', reading_scope)
@@ -3602,8 +3653,7 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
         held = []
         batch_size = 8 if progress else 32
         for offset in range(0, len(pending), batch_size):
-            if stop is not None and stop.is_set():
-                raise Cancelled()
+            check()
             batch = pending[offset:offset + batch_size]
             started = time.perf_counter()
             # Later crops cannot help this batch; keep its pixels and ordering unchanged while starting it sooner.
@@ -3614,8 +3664,7 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
             texts = []
             started = time.perf_counter()
             for crop_offset in range(0, len(crops), 64):
-                if stop is not None and stop.is_set():
-                    raise Cancelled()
+                check()
                 chunk = crops[crop_offset:crop_offset+64]
                 reads = recognizer.recognize(chunk)
                 if (not isinstance(reads, (list, tuple)) or len(reads) != len(chunk)
@@ -3645,6 +3694,7 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
                     if len(lines) == len(parts):
                         region['accentLines'] = lines
                     elif ownership:
+                        check()
                         aligned=colour_accent_lines(image,region,recognizer)
                         if aligned is not None:region['accentLines']=aligned
                     if ownership or cleaning_masks:
@@ -3681,10 +3731,9 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
             if progress and recognized:
                 emit({"recognized": recognized})
         if held:
-            candidates = page_candidate_texts(image, regions, recognizer)
+            candidates = page_candidate_texts(image, regions, recognizer, check)
             for index, region, group, item in held:
-                if stop is not None and stop.is_set():
-                    raise Cancelled()
+                check()
                 substitution, score = verify_page_title(image, index, regions, candidates, group, recognizer,
                                                         title_candidates)
                 if substitution is not None:
@@ -3731,9 +3780,8 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8")
     detector = Detector(args.model)
     recognizer = None
-    stop = threading.Event()
     path = args.inpainter_model or Path(args.model).resolve().parent.parent / "inpainting" / "lama_large_512px.ckpt"
-    inpainting = Inpainting(path, os.environ.get("LOCAL_OCR_DEVICE", "auto"), stop)
+    inpainting = Inpainting(path, os.environ.get("LOCAL_OCR_DEVICE", "auto"))
 
     def get_recognizer():
         nonlocal recognizer
@@ -3745,8 +3793,13 @@ def main():
             )
         return recognizer
 
+    # Loading the CUDA libraries points sys.stdout at stderr for a moment, and the reader thread may answer just then.
+    stdout, writing = sys.stdout, threading.Lock()
+
     def emit(reply):
-        print(json.dumps(reply, ensure_ascii=False), flush=True)
+        line = json.dumps(reply, ensure_ascii=False)
+        with writing:
+            print(line, file=stdout, flush=True)
 
     if args.image:
         image = cv2.imread(args.image)
@@ -3754,16 +3807,12 @@ def main():
             raise ValueError("Could not read diagnostic image.")
         print(json.dumps(process_image(image, args.language, None, detector, get_recognizer), ensure_ascii=False))
         return
-    sys.stdin.reconfigure(encoding="utf-8")
 
-    def handle(line):
+    def handle(request, stop):
+        if request["op"] == "unload":
+            return {"unloaded": inpainting.unload()}
         started, outcome = time.perf_counter(), {'ok': True}
         try:
-            if len(line) > 150_000_000:
-                raise ValueError("Encoded frame exceeds 150 MB.")
-            request = json.loads(line)
-            if not isinstance(request, dict):
-                raise ValueError("Expected an object containing a mapped BGRA frame or base64 PNG image.")
             request_owner.update((key, request[key]) for key in ('id', 'gen', 'pass') if type(request.get(key)) is int)
             telemetry('request-start')
             image = decode_request_image(request)
@@ -3785,25 +3834,35 @@ def main():
             if type(diagnostics) is not bool:
                 raise ValueError('Cleaning diagnostics must be a boolean.')
             def finish(page, items):
-                inpainting.finish(page, items, inpaint, getattr(detector, 'cleaning_cache', None), protection, diagnostics)
+                inpainting.finish(page, items, inpaint, getattr(detector, 'cleaning_cache', None), protection, diagnostics, stop)
+            def report(event):
+                emit({"id": request["id"], "ev": "progress", **event})
             reply = process_image(image, language, request.get("known"), detector, get_recognizer,
-                                  progress, emit, finish, stop, inpaint_only,
+                                  progress, report, finish, stop, inpaint_only,
                                   request.get("ownership", False), request.get('cleaningMasks', False), scope, bands,
                                   request.get('titleCandidates'),request.get('lettering'))
             if request.get("warm") is True and language == "ja":
                 # Session start: load the recognizer and run it once so the first page skips model and kernel setup.
                 from PIL import Image
+                stop_check(stop)()
                 get_recognizer().recognize([Image.new("RGB", (64, 64), "white")])
-        except Exception as error:
-            reply = {"error": str(error)}
+            return reply
+        except BaseException as error:
             outcome = {'ok': False, **({'canceled': True} if isinstance(error, Cancelled)
                                        else {'error': type(error).__name__})}
-        telemetry('request-end', time.perf_counter() - started, **outcome)
-        request_owner.clear()
-        return reply
+            raise
+        finally:
+            telemetry('request-end', time.perf_counter() - started, **outcome)
+            request_owner.clear()
 
-    serve(start_reader(sys.stdin, stop), emit, handle, inpainting)
+    # shortcut: lines wait until the detector has loaded (about 3 s), read them first if a cancel must not wait for a process to start.
+    serve(sys.stdin.buffer, emit, handle)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        sys.excepthook(*sys.exc_info())
+        sys.stderr.flush()
+        os._exit(1)  # A thread may still wait in stdin, and an interpreter that ends beside it crashes.

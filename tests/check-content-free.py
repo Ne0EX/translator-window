@@ -35,7 +35,7 @@ ALLOWED = {
         'File.WriteAllText(SettingsPath + ".tmp", text)': 'the settings file: languages, paths and caption choices',
         'File.Move(SettingsPath + ".tmp", SettingsPath, true)': 'the settings file'},
     'src/Tsuzuki/Local/SpatialOcr.cs': {
-        'bitmap.Save(stream, ImageFormat.Bmp)': 'into a MemoryStream, for Windows OCR and for Tesseract'},
+        'bitmap.Save(stream, BmpEncoder, null)': 'into a MemoryStream, for Windows OCR and for Tesseract'},
 }
 
 # A FileStream that can write always names a FileMode or a FileAccess, also as new(...) without its type.

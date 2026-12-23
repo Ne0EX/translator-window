@@ -150,6 +150,11 @@ the private exports; they do not run models or qualify fresh OCR/translation.
 
 ## Sonnet comparison and cache provenance
 
+The adapters below speak worker protocol 1 and build on `worker.serve`, which no
+longer exists. Until they are ported to protocol 2 (`local-model/README.md`), run
+both sides of such a comparison with a build of commit `678d036` or older and set
+`PRODUCT_ROOT` to that checkout.
+
 Use the same build and scene set as the Hy-MT2 run. Set a fresh tag and log:
 
 ```powershell

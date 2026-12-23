@@ -10,6 +10,7 @@
   <ItemGroup>
     <PackageReference Include="Tesseract" Version="5.2.0" />
     <Compile Include="../../src/Tsuzuki/Local/SpatialOcr.cs" Link="SpatialOcr.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/WorkerChannel.cs" Link="WorkerChannel.cs" />
     <Compile Include="../../src/Tsuzuki/Local/ChildProcessJob.cs" Link="ChildProcessJob.cs" />
     <Compile Include="../../src/Tsuzuki/Local/EventLog.cs" Link="EventLog.cs" />
     <Compile Include="../../src/Tsuzuki/Local/ScreenCapture.cs" Link="ScreenCapture.cs" />

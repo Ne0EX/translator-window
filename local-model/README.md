@@ -10,8 +10,8 @@ portable. Rerunning setup without `-Cuda` neither downloads nor removes an insta
 native CUDA runtime.
 
 The app launches `.venv/Scripts/python.exe local-model/worker.py --model models/hy-mt2`.
-The persistent worker reads JSON lines from stdin and writes progress events followed
-by one final reply. With CUDA setup it prefers the bundled `llama-server.exe`, started
+The persistent worker reads JSON lines from stdin and ends each request with one line
+on stdout. With CUDA setup it prefers the bundled `llama-server.exe`, started
 as a hidden child on a random `127.0.0.1` port with a per-process API key, proxies
 disabled, and network downloads disabled. Captured text stays on the computer: it
 passes through the worker pipe and authenticated local loopback only. No service or
@@ -26,51 +26,66 @@ increased private commit by about 248 MiB for the host model buffer. GPU allocat
 generation throughput, and effective model settings were unchanged. Automatic
 memory fitting remains enabled.
 
-The native server schedules at most four independent region translations together.
-Each completed region becomes a progress event so its caption can render without
-waiting for the other regions; the final reply must match every emitted event.
-Its RAM prompt-state cache is disabled because requests do not reuse server prompts;
-the worker keeps completed translations in its own bounded cache instead.
-An empty text list loads the model without generating text. A cancelled frame stops
-new caption callbacks and its remaining reply is drained before another request.
+Requests and replies (protocol 2), one JSON object per line:
+
+```json
+{"v":2,"id":1,"op":"start"}
+{"id":1,"ev":"result","parallelism":4}
+{"v":2,"id":2,"op":"translate","text":"Hello.","blocks":["Hello."],"scope":"independent","source":"en","target":"th","suppressSheet":false}
+{"id":2,"ev":"result","translation":"สวัสดี","parallelism":4,"canonical":{"sourceRevision":"..."}}
+{"v":2,"op":"cancel","ids":[2]}
+```
+
+- `start` loads the model without generating text. Without it the first `translate`
+  loads it.
+- `translate` takes one complete passage. `text` is its `blocks` joined with line
+  breaks. The scope `joined:N` marks N connected balloons, translated as one utterance.
+  `suppressSheet` leaves the term sheet out. `canonical` is the proof of the result:
+  source, configuration, prompt and glossary revisions, token budgets, and the times
+  that `llama-server` reports.
+- Each `id` is a new positive number and ends once, with `result`, `error` or
+  `canceled`. Requests end in the order in which they are ready.
+- Four passages run at a time, one per slot of the server, and the next one starts when
+  one ends. The legacy fallback runs one at a time and reports `"parallelism":1`.
+- `cancel` takes requests back and has no reply of its own. A waiting request ends at
+  once. For a running one the worker closes the streamed completion, and the server
+  frees the slot at the next token. The legacy fallback stops at its next token too.
+- `error` has a `code`: `output_limit` (the translation reached its token limit, with
+  `llama-server` also in the stricter second attempt), `invalid` (the request cannot be
+  served, now or later), `protocol` (an unusable line) or `failed`. An error costs its
+  own request only.
+- The end of stdin cancels everything and ends the server and the worker.
+
+The server's RAM prompt-state cache is disabled because requests do not reuse server
+prompts. The worker keeps no translations, the app does.
 Stop, worker EOF, and app close release the worker and its native child. Protocol
 failures restart the worker.
 
-Example request and reply:
+A request may carry the whole numbers `gen` and `pass`. They change no reply and no
+prompt. With `TSUZUKI_EVENT_LOG=1` in its environment the worker names them and the
+`id` in one JSON line per stage on stderr, and forwards the lines of `llama-server`. The
+app writes both to its event log. A stage line holds numbers, hashes and fixed names,
+never text. Set the variable only for a process that reads this stderr.
 
-```json
-{"texts":["Hello."],"source":"en","target":"th","progress":true}
-{"index":0,"translation":"สวัสดี"}
-{"translations":["สวัสดี"],"parallelism":4}
-```
-
-The legacy fallback reports `"parallelism":1`; the final reply therefore identifies
-the active capability instead of making callers assume native execution.
-
-A request may carry the whole numbers `id`, `gen` and `pass`. They change no reply and
-no prompt. With `TSUZUKI_EVENT_LOG=1` in its environment the worker names them in one
-JSON line per stage on stderr, and forwards the lines of `llama-server`. The app writes
-both to its event log. A stage line holds numbers, hashes and fixed names, never text.
-Set the variable only for a process that reads this stderr.
+For checks of the app, `TSUZUKI_FAULT=output-limit@<n>` ends the n-th `translate` request
+as a second output limit would. With any other value the worker does not start.
 
 Supported UI codes are `ja`, `ko`, `en`, and `th`; tags such as `ja-vert`,
-`en-US`, and `th-TH` normalize to their language prefix. Each request supports
-up to 64 regions. Each region is limited to 4,000 characters and 512 model tokens.
-The model folder must contain exactly one `.gguf` file. The worker keeps at most
-2,048 translations, keyed by language pair, normal/comics prompt, and source text. A generation that
-reaches its token limit returns an error and never enters the cache.
+`en-US`, and `th-TH` normalize to their language prefix. A passage is limited to
+16 blocks, 4,000 characters and 512 model tokens.
+The model folder must contain exactly one `.gguf` file.
 
-The model uses source-language-aware translation prompts, with
-no page-specific glossary or replacement text. Tags ending in `-comic` or `-vert`
-use the measured manga prompt; ordinary text uses a general translation prompt.
-Requests translate each region
-separately, preserving one output per input. Full-page context and JSON generation
+The prompts are the model's documented templates. A Japanese passage names the terms of
+`vocabulary-ja-th.tsv` that occur in it; there is no page-specific glossary. With a
+source tag that ends in `-comic` or `-vert`, Japanese to Thai is generated without source
+script and accented Latin letters. Full-page context and JSON generation
 were slower or less reliable in the local comparison and are not used.
 
-GPU model allocation or inference failures fall back to the legacy runtime and then
-CPU in `auto` mode. Set `LOCAL_TRANSLATOR_DEVICE=cpu` to force the embedded CPU
+In `auto` mode a server that does not start, or that no longer answers, is replaced by
+the legacy runtime on the GPU or else the CPU, and the passages it held run again.
+Set `LOCAL_TRANSLATOR_DEVICE=cpu` to force the embedded CPU
 runtime, or `cuda` to require GPU acceleration and surface an error if it is
-unavailable. The current source-aware natural manga prompt and output limits are the
+unavailable. The prompts and output limits are the
 same on both paths. The approved four-slot native trial reduced dense translation
 time, but one saved phrase meaning "father to child" changed to "father to student."
 This is a known fidelity tradeoff, and no one-second end-to-end result is claimed.
@@ -87,9 +102,11 @@ Checks:
 ```
 
 The Python worker rejects non-loopback connections, and the native child is launched
-with its web UI, proxies, and network downloads disabled. The check covers all twelve
-directions between the four UI languages, malformed requests, missing files, cache
-behavior, simulated CUDA failure, and output truncation.
+with its web UI, proxies, and network downloads disabled. Without `--model` the check
+needs no model: a stand-in plays `llama-server`. It covers replies out of order, the
+four slots, a cancel at every step, failing and dying servers, simulated CUDA failure,
+output truncation, malformed lines and requests, missing files and the end of stdin.
+`--model` adds all twelve directions between the four UI languages and a real cancel.
 The bridge check verifies prewarming, in-flight cancellation, worker reuse,
 response isolation, and process cleanup on disposal. The WPF manga check needs an unscaled local page fitting
 within 1300 by 1800 pixels and an unobstructed desktop. Its captures verify

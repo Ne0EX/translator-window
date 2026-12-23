@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 
 
 def check_device_selection():
@@ -177,7 +178,7 @@ def check_wide_detection():
         grouped = [dict(region, text=region.get('text', f'chart-{i}')) for i, region in enumerate(chart + joined)]
         fake = SimpleNamespace(detect=lambda _image, **_options: [grouped[0]])
         with patch.object(worker, 'split_chart_regions', return_value=grouped), \
-                patch.object(worker, 'visual_regions', side_effect=lambda _image, items: items), \
+                patch.object(worker, 'visual_regions', side_effect=lambda _image, items, **_: items), \
                 patch.object(worker, 'annotate_source_evidence', side_effect=lambda _image, items: items), \
                 patch.object(worker, 'classify_patch_need'):
             result = worker.process_image(image, 'ja', None, fake, lambda: None,
@@ -588,7 +589,7 @@ def check_title_progress():
         index = (region['x'] - 10) // 100
         crop = np.full((20, 20, 3), index, dtype=np.uint8)
         return [(crop, None)] * (2 if index == 2 else 1)
-    def candidates(_image, current, _recognizer):
+    def candidates(_image, current, _recognizer, _check):
         assert all(r.get('text') for r in current), 'Title candidates require the complete page context'
         events.append(('candidates', None))
         return {10: ['本当の題名']}
@@ -606,7 +607,7 @@ def check_title_progress():
             if cancel_first and item['index'] == 3: stop.set()
 
     with patch.object(worker, 'split_chart_regions', side_effect=lambda _image, items: items), \
-            patch.object(worker, 'visual_regions', side_effect=lambda _image, items: items), \
+            patch.object(worker, 'visual_regions', side_effect=lambda _image, items, **_: items), \
             patch.object(worker, 'annotate_source_evidence', side_effect=lambda _image, items: items), \
             patch.object(worker, 'classify_patch_need'), \
             patch.object(worker, 'recognition_parts', side_effect=parts), \
@@ -710,7 +711,7 @@ def check_title_verification():
         def parts(page, region):
             return [(page[10:30, 10:90], (10, 10, 80, 20))] if region['x'] == 10 else original_parts(page, region)
         with patch.object(worker, 'split_chart_regions', side_effect=lambda _image, items: items), \
-                patch.object(worker, 'visual_regions', side_effect=lambda _image, items: items), \
+                patch.object(worker, 'visual_regions', side_effect=lambda _image, items, **_: items), \
                 patch.object(worker, 'recognition_parts', side_effect=parts), \
                 patch.object(worker, 'page_candidate_texts', return_value={1: [title]}):
             detector = Detector()
@@ -759,7 +760,7 @@ def check_title_verification():
             def recognize(self, crops): return [text, '本文です', '別の本文'][:len(crops)]
         small = [regions[0], dict(x=120, y=10, width=10, height=10), dict(x=180, y=10, width=10, height=10)]
         with patch.object(worker, 'split_chart_regions', side_effect=lambda _image, items: items), \
-                patch.object(worker, 'visual_regions', side_effect=lambda _image, items: items), \
+                patch.object(worker, 'visual_regions', side_effect=lambda _image, items, **_: items), \
                 patch.object(worker, 'page_candidate_texts', return_value={}):
             result = worker.process_image(image, 'ja', None,
                 type('Detector', (), {'detect': lambda self, *_args, **_kwargs: [r.copy() for r in small]})(),
@@ -2051,13 +2052,13 @@ def check_patch_outcomes():
     stop = threading.Event()
     regions = [dict(box, text='kept'), dict(box, x=110, text='second'), box.copy()]
     worker.classify_patch_need(dark, regions)
-    owner = worker.Inpainting(Path(tempfile.gettempdir()) / 't18-no-such-model', 'cpu', stop)
+    owner = worker.Inpainting(Path(tempfile.gettempdir()) / 't18-no-such-model', 'cpu')
     owner.finish(dark, regions, True)
     assert [r['patchMissing'] for r in regions] == ['weights-missing'] * 3
     with tempfile.NamedTemporaryFile() as weights:
         loader = Mock(side_effect=RuntimeError('load failed'))
         with patch.dict(sys.modules, {'inpainter': SimpleNamespace(Inpainter=loader)}):
-            owner = worker.Inpainting(weights.name, 'cpu', stop)
+            owner = worker.Inpainting(weights.name, 'cpu')
             for _ in range(2):
                 owner.finish(dark, regions, True)
                 assert [r['patchMissing'] for r in regions] == ['load-failed'] * 3
@@ -2075,10 +2076,10 @@ def check_patch_outcomes():
             stop.set()
             loader.reset_mock()
             try:
-                worker.Inpainting(weights.name, 'cpu', stop).finish(dark, regions, True)
+                worker.Inpainting(weights.name, 'cpu').finish(dark, regions, True, stop=stop)
                 assert False, 'Expected cancellation'
-            except worker.Cancelled as error:
-                assert str(error) == 'cancelled'
+            except worker.Cancelled:
+                pass
             assert loader.call_count == 0
             stop.clear()
 
@@ -2091,7 +2092,7 @@ def check_patch_outcomes():
                 x, y, w, h = proposal.box
                 return (x, y, np.full((h, w, 3), 128, np.uint8))
         with patch.dict(sys.modules, {'inpainter': SimpleNamespace(Inpainter=lambda *a, **k: Fake()), 'torch': None}):
-            owner = worker.Inpainting(weights.name, 'cpu', stop)
+            owner = worker.Inpainting(weights.name, 'cpu')
             owner.finish(dark, regions, True)
             assert regions[0]['patchMissing'] == 'inference-failed' and regions[0]['text'] == 'kept'
             assert set(regions[1]['inpaint']) == {'x', 'y', 'png'} and 'patchMissing' not in regions[1]
@@ -2115,7 +2116,7 @@ def check_patch_outcomes():
         stop.set()
         return ['text'] * len(crops)
     detector = SimpleNamespace(detect=lambda _: [dict(box, x=i * 20, width=10) for i in range(9)])
-    with patch.object(worker, 'split_chart_regions', side_effect=lambda _, r: r), patch.object(worker, 'visual_regions', side_effect=lambda _, r: r), \
+    with patch.object(worker, 'split_chart_regions', side_effect=lambda _, r: r), patch.object(worker, 'visual_regions', side_effect=lambda _, r, **_kw: r), \
             patch.object(worker, 'prepare_recognition_images', wraps=worker.prepare_recognition_images) as prepared:
         try:
             worker.process_image(dark, 'ja', None, detector, lambda: SimpleNamespace(recognize=recognize),
@@ -2135,9 +2136,83 @@ def check_patch_outcomes():
     print('PASS: patch classification, all missing reasons, load failure containment, stop checkpoints and model release.')
 
 
-def check_inpaint_only():
+def run_worker(requests):
+    """Run worker.main() on these requests in this process; stdin ends once each of them has. Returns what it wrote."""
     import io
     import threading
+    import time
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import worker
+
+    ended = threading.Semaphore(0)
+
+    class Replies(io.StringIO):
+        def reconfigure(self, **_):
+            pass
+
+        def write(self, text):
+            if text.startswith('{') and json.loads(text)['ev'] != 'progress':
+                ended.release()
+            done = super().write(text)
+            time.sleep(.0002)  # The other thread gets its turn between a line and its end.
+            return done
+
+    def lines():
+        asked = 0
+        for number, request in enumerate(requests, 1):
+            request = {'v': 2, 'id': number, 'op': 'read', **request}
+            asked += request['op'] != 'cancel'
+            yield json.dumps(request).encode() + b'\n'
+        for _ in range(asked):
+            assert ended.acquire(timeout=30), 'A request never ended.'
+
+    with patch.object(sys, 'argv', ['worker.py', '--model', 'unused']), \
+            patch.object(sys, 'stdin', SimpleNamespace(buffer=lines())), patch.object(sys, 'stdout', Replies()) as replies:
+        worker.main()
+    return replies.getvalue()
+
+
+def check_two_threads():
+    """Through main(): a cancel reaches the read in hand, and the two threads do not write into each other's lines."""
+    import base64
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import cv2
+    import numpy as np
+    import worker
+
+    page = base64.b64encode(cv2.imencode('.png', np.full((200, 900, 3), 255, np.uint8))[1]).decode('ascii')
+    boxes = [dict(x=10 + 60 * index, y=10, width=30, height=80) for index in range(12)]
+    reading, told, calls = threading.Event(), threading.Event(), []
+
+    def recognize(crops):
+        calls.append(len(crops))
+        if len(calls) == 1:
+            reading.set()
+            assert told.wait(5)
+        return ['字'] * len(crops)
+
+    def turned():
+        yield dict(image=page, language='ja', progress=True)
+        assert reading.wait(5)
+        yield {'op': 'cancel', 'ids': [1]}
+        told.set()
+    detector = SimpleNamespace(detect=lambda *_, **__: [dict(box) for box in boxes])
+    with patch.object(worker, 'Detector', return_value=detector), \
+            patch.object(worker, 'visual_regions', lambda _, regions, **_kw: regions), \
+            patch.object(worker, 'split_chart_regions', lambda _, regions: regions), \
+            patch.dict(sys.modules, {'manga_recognizer': SimpleNamespace(MangaRecognizer=lambda *_, **__: SimpleNamespace(recognize=recognize))}):
+        answers = [json.loads(line) for line in run_worker(turned()).splitlines()]
+        assert answers[-1] == {'id': 1, 'ev': 'canceled'} and len(calls) == 1, (answers[-1], calls)
+        # No picture: the main thread answers. No ids: the reading thread does.
+        refused = run_worker([{'language': 'ja'}, {'op': 'cancel'}] * 60).splitlines()
+    assert sum(json.loads(line)['ev'] == 'error' for line in refused) >= 60
+    print('PASS: a cancel stops the read in hand, and both threads write whole lines.')
+
+
+def check_inpaint_only():
     from types import SimpleNamespace
     from unittest.mock import Mock, patch
     import numpy as np
@@ -2171,7 +2246,7 @@ def check_inpaint_only():
         x, y, w, h = proposal.box
         calls.append(proposal.box)
         return (x, y, np.full((h, w, 3), 128, np.uint8))
-    owner = worker.Inpainting('unused', 'cpu', threading.Event())
+    owner = worker.Inpainting('unused', 'cpu')
     owner.model = SimpleNamespace(clean_patch=clean_patch)
     forbidden = Mock(side_effect=AssertionError('Patch-only processing must not detect, group, annotate or recognize.'))
     detector = SimpleNamespace(detect=forbidden)
@@ -2190,21 +2265,15 @@ def check_inpaint_only():
     patch_only = worker.process_image(image, 'ja', cached_strip, detector, forbidden, inpaint_only=True)
     assert patch_only['reused'] == 1 and patch_only['regions'][0]['stripOnly'], patch_only
 
-    class JsonStream(io.StringIO):
-        def reconfigure(self, **kwargs):
-            pass
     encoded = base64.b64encode(worker.cv2.imencode('.png', image)[1]).decode('ascii')
     request = dict(image=encoded, language='ja', known=known, inpaint=True, inpaintOnly=True)
-    replies = JsonStream()
-    incoming = JsonStream('\n'.join(json.dumps(item) for item in
-                         (request, dict(request, inpaintOnly='true'), dict(request, known=[dict(known[0], x=999)]))) + '\n')
-    with patch.object(sys, 'argv', ['worker.py', '--model', 'unused']), patch.object(sys, 'stdin', incoming), \
-            patch.object(sys, 'stdout', replies), patch.object(worker, 'Detector', return_value=detector), \
-            patch.object(worker, 'Inpainting', return_value=owner), \
+    with patch.object(worker, 'Detector', return_value=detector), patch.object(worker, 'Inpainting', return_value=owner), \
             patch.dict(sys.modules, {'manga_recognizer': SimpleNamespace(MangaRecognizer=forbidden)}):
-        worker.main()
-    protocol = [json.loads(line) for line in replies.getvalue().splitlines()]
-    assert protocol[0] == result and all('error' in reply for reply in protocol[1:]), protocol
+        replies = run_worker([request, dict(request, inpaintOnly='true'), dict(request, known=[dict(known[0], x=999)])])
+    protocol = [json.loads(line) for line in replies.splitlines()]
+    assert protocol[0] == {'id': 1, 'ev': 'result', **result}, protocol
+    assert [(reply['id'], reply['ev'], reply['code']) for reply in protocol[1:]] == [
+        (2, 'error', 'invalid'), (3, 'error', 'invalid')], protocol
 
     for invalid in ({}, [dict(known[0], x=-1)], [dict(known[0], width=0)],
                     [dict(known[0], width=100)], [dict(known[0], x=True)], [dict(known[0], text='')],
@@ -2226,6 +2295,7 @@ def check_inpaint_only():
 
 
 def check_warm_inpainting():
+    from contextlib import redirect_stdout
     import io
     import threading
     from types import SimpleNamespace
@@ -2233,84 +2303,144 @@ def check_warm_inpainting():
     import numpy as np
     import worker
 
-    class JsonStream(io.StringIO):
-        def reconfigure(self, **kwargs):
-            pass
-
     encoded = base64.b64encode(worker.cv2.imencode('.png', np.full((64, 64, 3), 255, np.uint8))[1]).decode('ascii')
     warm = dict(image=encoded, language='ja', warm=True)
     recognize = Mock(return_value=[''])
     model = SimpleNamespace(clean_patch=Mock(side_effect=AssertionError('Warmup has no lettering to patch.')))
     loader = Mock(return_value=model)
     with tempfile.NamedTemporaryFile() as weights:
-        owner = worker.Inpainting(weights.name, 'cpu', threading.Event())
+        owner = worker.Inpainting(weights.name, 'cpu')
         def run(requests):
-            replies = JsonStream()
-            with patch.object(sys, 'argv', ['worker.py', '--model', 'unused']), \
-                    patch.object(sys, 'stdin', JsonStream(''.join(json.dumps(request)+'\n' for request in requests))), \
-                    patch.object(sys, 'stdout', replies), \
-                    patch.object(worker, 'Detector', return_value=SimpleNamespace(detect=lambda _: [])), \
+            with patch.object(worker, 'Detector', return_value=SimpleNamespace(detect=lambda _: [])), \
                     patch.object(worker, 'Inpainting', return_value=owner), \
                     patch.dict(sys.modules, {'inpainter': SimpleNamespace(Inpainter=loader), 'torch': None,
                         'manga_recognizer': SimpleNamespace(MangaRecognizer=lambda *a, **k: SimpleNamespace(recognize=recognize))}):
-                worker.main()
-            return [json.loads(line) for line in replies.getvalue().splitlines()]
+                return [json.loads(line) for line in run_worker(requests).splitlines()]
 
-        assert run([warm]) == [{'regions': [], 'reused': 0}]
+        done = {'ev': 'result', 'regions': [], 'reused': 0}
+        assert run([warm]) == [{'id': 1, **done}]
         assert loader.call_count == 0 and owner.model is None, 'Fast warmup must not load LaMa.'
-        assert run([dict(warm, inpaint=True), dict(warm, inpaint=True)]) == [
-            {'regions': [], 'reused': 0}, {'regions': [], 'reused': 0}]
+        assert run([dict(warm, inpaint=True), dict(warm, inpaint=True)]) == [{'id': 1, **done}, {'id': 2, **done}]
         assert loader.call_count == 1 and owner.model is model, 'Best warmup must load and reuse LaMa before a page.'
         assert recognize.call_count == 3
-    print('PASS: Best warmup preloads LaMa once before any page; Fast warmup keeps it unloaded.')
+
+        loading, canceled = threading.Event(), threading.Event()
+        def load(*_, **__):
+            # onnx_recognizer turns sys.stdout away like this as it loads: the reader's answers must not go there.
+            with redirect_stdout(io.StringIO()):
+                loading.set()
+                assert canceled.wait(10)
+            return model
+        def requests():
+            yield dict(warm, inpaint=True)
+            assert loading.wait(10)
+            yield warm
+            yield {'op': 'cancel', 'ids': [1, 2]}
+            canceled.set()
+        owner.model, loader.side_effect = None, load
+        assert run(requests()) == [{'id': 2, 'ev': 'canceled'}, {'id': 1, 'ev': 'canceled'}]
+        assert recognize.call_count == 3, 'A warmup cancelled while one model loads must not load the next.'
+    print('PASS: Best warmup preloads LaMa once before any page; Fast warmup keeps it unloaded; a cancel ends it between two loads.')
 
 
-def check_cancel_protocol():
-    import io
+def check_request_protocol():
+    import queue
     import threading
     import worker
 
-    stop = threading.Event()
-    owner = worker.Inpainting('unused', 'cpu', stop)
-    model = owner.model = object()
-    owner.cache['kept'] = 'patch'
-    replies = []
-    def handle(line):
-        if line == 'page\n':
-            assert stop.wait(5)
-            raise worker.Cancelled()
-        assert line == 'next\n' and not stop.is_set()
-        assert owner.model is model and owner.cache == {'kept': 'patch'}
+    lines, answers, begun, ran = queue.Queue(), queue.Queue(), queue.Queue(), []
+    done = {'ev': 'result', 'regions': [], 'reused': 0}
+
+    def handle(request, stop):
+        ran.append(request['id'])
+        begun.put(request['id'])
+        if request['op'] == 'unload':
+            return {'unloaded': {}}
+        if 'fault' in request:
+            raise {'request': ValueError, 'worker': RuntimeError}[request['fault']]('made up')
+        if 'page' in request:  # work that ends at its next stop check
+            assert stop.wait(10)
+            worker.stop_check(stop)()
         return {'regions': [], 'reused': 0}
-    worker.serve(worker.start_reader(io.StringIO('page\n{"cancel":true}\nnext\n'), stop),
-                 replies.append, handle, owner)
-    assert replies == [{'error': 'cancelled'}, {'canceled': True}, {'regions': [], 'reused': 0}]
-    assert owner.model is model and owner.cache == {'kept': 'patch'} and not stop.is_set()
-    print('PASS: cooperative cancellation acknowledges after the page and reuses the loaded model/cache on the next page.')
+
+    def send(line):
+        lines.put(line if isinstance(line, bytes) else json.dumps({'v': 2, **line}).encode())
+
+    def read(number, **fields):
+        send({'id': number, 'op': 'read', **fields})
+        if 'page' in fields:
+            while begun.get(timeout=10) != number:
+                pass
+
+    def answer():
+        return answers.get(timeout=10)
+
+    class Long(bytes):
+        def __len__(self):
+            return 150_000_001
+
+    loop = threading.Thread(target=worker.serve, args=(iter(lines.get, None), answers.put, handle), daemon=True)
+    loop.start()
+    for line, number in ((b'no json', 0), (b'', 0), (b'[]', 0), (b'"\xff"', 0), (b'[' * 100_000, 0), (Long(b'{}'), 0),
+                         ({'v': 1, 'id': 1, 'op': 'read'}, 1), ({'id': 2, 'op': 'write'}, 2), ({'id': 2, 'op': 'read'}, 2),
+                         ({'op': 'read'}, 0), ({'id': 0, 'op': 'read'}, 0), ({'id': True, 'op': 'read'}, 0),
+                         ({'id': '3', 'op': 'read'}, 0), ({'op': 'cancel'}, 0), ({'op': 'cancel', 'ids': ['3']}, 0)):
+        send(line)
+        reply = answer()
+        message = reply.pop('message')
+        assert reply == {'id': number, 'ev': 'error', 'code': 'protocol'}, (line[:30] if isinstance(line, bytes) else line, reply)
+        assert '150 MB' in message or not isinstance(line, Long), 'A line is measured before it is parsed.'
+    read(3)
+    read(4, fault='request')
+    read(5, fault='worker')
+    assert [answer() for _ in range(3)] == [{'id': 3, **done}, {'id': 4, 'ev': 'error', 'code': 'invalid', 'message': 'made up'},
+                                            {'id': 5, 'ev': 'error', 'code': 'failed', 'message': 'made up'}]
+
+    read(6, page=True)
+    read(7)
+    read(8)
+    send({'op': 'cancel', 'ids': [3, 7, 99]})  # one that has ended, one that waits, one that never came
+    assert answer() == {'id': 7, 'ev': 'canceled'}, 'A waiting request ends while the page before it is still in hand.'
+    send({'op': 'cancel', 'ids': [6, 7]})
+    assert [answer(), answer()] == [{'id': 6, 'ev': 'canceled'}, {'id': 8, **done}]
+
+    read(9, page=True)
+    read(10)
+    send({'id': 11, 'op': 'unload'})
+    read(12)
+    ends = [answer() for _ in range(4)]
+    assert sorted(ends[:2], key=lambda end: end['id']) == [{'id': 9, 'ev': 'canceled'}, {'id': 10, 'ev': 'canceled'}], ends
+    assert ends[2:] == [{'id': 11, 'ev': 'result', 'unloaded': {}}, {'id': 12, **done}], ends
+    assert ran == [3, 4, 5, 6, 8, 9, 11, 12], 'A cancelled request that waited must never run: its frame is gone.'
+
+    # A cancel right behind its request: one of the two threads takes it, and only that one answers. They take turns so
+    # often that either can come between two steps of the other.
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    for number in range(100, 300):
+        read(number)
+        send({'op': 'cancel', 'ids': [number]})
+    ends = [answer() for _ in range(200)]
+    sys.setswitchinterval(interval)
+    assert sorted(end['id'] for end in ends) == list(range(100, 300))
+    assert all((end['ev'] == 'result') == (end['id'] in ran) for end in ends), ends
+
+    read(300, page=True)
+    read(301)
+    lines.put(None)
+    loop.join(10)
+    assert not loop.is_alive() and 301 not in ran, 'The end of stdin cancels everything and ends the worker.'
+    assert sorted((answer()['id'], answer()['id'])) == [300, 301] and answers.empty()
+    print('PASS: unusable lines, error codes, cancels of waiting, running, ended and unknown requests, unload order, '
+          'one answer per request, end of stdin.')
 
 
 def check_unload_protocol():
-    import io
-    import threading
-    import worker
-
-    stop = threading.Event()
-    replies = []
-    def handle(line):
-        assert line == 'page\n'
-        assert stop.wait(5)
-        raise worker.Cancelled()
-    worker.serve(worker.start_reader(io.StringIO('page\n{"unload":true}\n'), stop), replies.append,
-                 handle, worker.Inpainting('unused', 'cpu', stop))
-    assert replies == [{'error': 'cancelled'}, {'unloaded': {
-        'modelReleased': False, 'reservedBytesBefore': None, 'reservedBytesAfter': None}}]
-    runner = r"""import json, sys, threading
-from pathlib import Path
+    runner = r"""import json, sys
 sys.path.insert(0, sys.argv[1])
 import numpy as np
 import worker
-stop = threading.Event()
-owner = worker.Inpainting('unused', 'cpu', stop)
+owner = worker.Inpainting('unused', 'cpu')
 page = np.full((200, 200, 3), 255, np.uint8)
 page[:, 100:] = 60
 regions = [dict(x=20, y=40, width=20, height=100), dict(x=140, y=40, width=20, height=100)]
@@ -2319,32 +2449,187 @@ owner.finish(page, regions, False)
 assert 'inpaint' not in regions[0] and 'patchMissing' not in regions[0]
 assert regions[1]['patchMissing'] == 'disabled'
 assert 'inpainter' not in sys.modules
-assert owner.unload() == {'modelReleased': False, 'reservedBytesBefore': None, 'reservedBytesAfter': None}
-assert 'inpainter' not in sys.modules
 def emit(reply): print(json.dumps(reply), flush=True)
-def handle(line):
-    assert line == 'page\n'
-    emit({'detected': []})
+def handle(request, stop):
+    if request['op'] == 'unload':
+        return {'unloaded': owner.unload()}
+    emit({'id': request['id'], 'ev': 'progress', 'detected': []})
     assert stop.wait(5)
-    raise worker.Cancelled()
-worker.serve(worker.start_reader(sys.stdin, stop), emit, handle, owner)
+    worker.stop_check(stop)()
+worker.serve(sys.stdin.buffer, emit, handle)
+assert 'inpainter' not in sys.modules
 """
     with subprocess.Popen([sys.executable, '-B', '-c', runner, str(Path(__file__).parent.resolve())],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           text=True, encoding='utf-8') as process:
-        process.stdin.write('page\n')
-        process.stdin.flush()
-        assert json.loads(process.stdout.readline()) == {'detected': []}
-        process.stdin.write('{"unload":true}\n')
-        process.stdin.flush()
-        assert json.loads(process.stdout.readline()) == {'error': 'cancelled'}
-        assert json.loads(process.stdout.readline()) == {'unloaded': {
+        def send(number, op):
+            process.stdin.write(json.dumps({'v': 2, 'id': number, 'op': op}) + '\n')
+            process.stdin.flush()
+        def answer():
+            return json.loads(process.stdout.readline())
+        send(1, 'read')
+        assert answer() == {'id': 1, 'ev': 'progress', 'detected': []}
+        send(2, 'unload')
+        assert answer() == {'id': 1, 'ev': 'canceled'}
+        assert answer() == {'id': 2, 'ev': 'result', 'unloaded': {
             'modelReleased': False, 'reservedBytesBefore': None, 'reservedBytesAfter': None}}
-        assert process.poll() is None
+        send(3, 'read')
+        assert answer() == {'id': 3, 'ev': 'progress', 'detected': []}
         process.stdin.close()
+        assert answer() == {'id': 3, 'ev': 'canceled'}
         assert process.wait(timeout=10) == 0, process.stderr.read()
         assert process.stdout.read() == ''
-    print('PASS: disabled never imports inpainter; page final precedes unload ack; worker lives until stdin closes.')
+    print('PASS: disabled never imports inpainter; the page ends before the unload does; the worker lives until stdin closes.')
+
+
+def cancel_everywhere(image, detector, recognizer, painter):
+    """Cancel a request at each place that looks at its stop flag; the next ones must get the replies of a fresh worker.
+
+    Returns the names of the functions that looked.
+    """
+    import numpy as np
+    import worker
+
+    built, looked = list(vars(detector)), set()  # what a start gives the detector; the rest is left there by requests
+    # The next request is for other pixels with another scope, or what a cancelled one left behind could pass for its own.
+    height, width = image.shape[:2]
+    turned = np.ascontiguousarray(image[:, ::-1])
+    read = dict(progress=True, ownership=True, cleaning_masks=True)
+    scoped = dict(read, reading_scope=((width // 4, 0, width // 2, height),))
+
+    class StopAt:
+        """A stop flag that is set from one look on. It keeps where each look came from."""
+        def __init__(self, turn=None):
+            self.turn, self.places = turn, []
+
+        def is_set(self):
+            frame, place = sys._getframe(1), []
+            while frame.f_code.co_name != 'process_image':
+                place.append((frame.f_code.co_name, frame.f_lineno))
+                frame = frame.f_back
+            self.places.append((*place, frame.f_lineno))
+            return self.turn is not None and len(self.places) > self.turn
+
+    def cleaner():
+        owner = worker.Inpainting('unused', 'cpu')
+        owner.model = painter
+        return owner
+
+    def fresh():
+        started = worker.Detector.__new__(worker.Detector)
+        vars(started).update((name, getattr(detector, name)) for name in built)
+        return started, cleaner()
+
+    def ask(state, page, request, stop=None):
+        events, enabled = [], request.get('inpaint_only', False)
+        final = worker.process_image(
+            page, 'ja', detector=state[0], get_recognizer=lambda: recognizer, emit=events.append, stop=stop,
+            finish=lambda page, items: state[1].finish(page, items, enabled, getattr(state[0], 'cleaning_cache', None), stop=stop),
+            **{'known': None, **request})
+        return json.loads(json.dumps([*events, final]))
+
+    def agree(reply, expected):
+        # A title verified before stays known, as after a whole request: its text then comes with the detection.
+        reused, titles = reply[-1]['reused'], sum('titleSubstitution' in region for region in expected[-1]['regions'])
+        return reply == expected or 0 < reused <= titles and reply[-1] == dict(expected[-1], reused=reused)
+
+    def in_turn(request, renew):
+        probe = StopAt()
+        expected = ask((detector, cleaner()), image, request, probe)
+        # Of a loop the last round: the earlier ones have left something behind by then.
+        turns = {place: turn for turn, place in enumerate(probe.places)}
+        for place, turn in turns.items():
+            state = renew()
+            try:
+                ask(state, image, request, StopAt(turn))
+            except worker.Cancelled:
+                pass
+            else:
+                raise AssertionError(f'A cancel was swallowed at {place}')
+            assert agree(ask(state, turned, scoped), elsewhere), f'After a cancel at {place} another page is read differently'
+            assert agree(ask(state, image, request), expected), f'After a cancel at {place} the same page is read differently'
+        looked.update(name for place in turns for name, _ in place[:-1])
+        print(f'  {len(probe.places)} looks at the stop flag from {len(turns)} places')
+        return expected[-1]['regions']
+
+    elsewhere = ask(fresh(), turned, scoped)
+    assert elsewhere[-1]['regions'], 'The page turned round shows nothing in its middle.'
+    known = [region for region in in_turn(read, fresh) if region.get('text', '').strip()]
+    in_turn(dict(known=known, inpaint_only=True), lambda: (detector, cleaner()))
+    title = max(known, key=lambda region: min(region['width'], region['height']))
+    x, y, width, height = (title[key] for key in ('x', 'y', 'width', 'height'))
+    in_turn(dict(known=[title], lettering=[dict(role='Title', height=min(width, height), colour=[0, 0, 0], stroke=None,
+                                                extent=[x, y, width, height])]), lambda: (detector, cleaner()))
+    return looked
+
+
+def check_cancel():
+    from types import SimpleNamespace
+    import cv2
+    import numpy as np
+    import worker
+    from check_inpainter_channels import FakeTorch, Tensor
+    from inpainter import Inpainter
+
+    page = np.full((320, 2080, 3), 255, np.uint8)  # wide enough for the strips
+    page[:, 1200:] = np.linspace(60, 160, 880, dtype=np.uint8)[None, :, None]  # art: lettering here needs a patch
+
+    def letters(x, y, count, size, colour, down=False):
+        """Squares with a slot. The darkest channel tells the reader below which lettering a crop shows."""
+        for step in range(0, count * size * 4 // 3, size * 4 // 3):
+            a, b = (x, y + step) if down else (x + step, y)
+            page[b:b+size, a:a+size] = colour
+            page[b+size//3:b+size//2, a+size//4:a+size*3//4] = page[0, a]
+    for index, x in enumerate((100, 160, 220, 1300, 1600)):
+        letters(x, 40 + 10 * index, 8 - index // 3, 21, index, down=True)
+    letters(560, 40, 4, 48, (16, 16, 200))  # one title in two halves
+    letters(816, 40, 4, 48, (17, 17, 200))
+    letters(560, 150, 5, 27, 18)  # the same title as the heading of a paragraph
+    letters(560, 186, 9, 15, 20)
+    letters(560, 210, 9, 15, 20)
+
+    def network(outputs, feed):
+        canvas = next(iter(feed.values()))[0].transpose(1, 2, 0)
+        ink = np.uint8(canvas.min(axis=2) < .15)
+        _, _, stats, _ = cv2.connectedComponentsWithStats(cv2.dilate(ink, np.ones((13, 13), np.uint8)))
+        boxes = [[x + w/2, y + h/2, w - 12, h - 12, .9, 1] for x, y, w, h, _ in stats[1:] if min(w, h) > 14]
+        planes = {'blk': np.float32([boxes]), 'seg': np.float32(ink)[None, None], 'det': np.float32(ink)[None, None]}
+        return [planes[name] for name in outputs]
+
+    class Reader:
+        def recognize(self, crops):
+            texts = {16: 'みほんの', 17: 'だいめい', 18: 'みほんのだいめい'}
+            shades = [np.bincount(np.asarray(crop).ravel(), minlength=256)[:30].tolist() for crop in crops]
+            # Both halves in one crop: the whole title, and it is misread.
+            return ['ほみのんめだいい' if min(shade[16:18]) > max(shade[16:18]) / 2 else
+                    texts.get(shade.index(max(shade)), 'あいうえお'[shade.index(max(shade)) % 5] * 5) for shade in shades]
+
+        def score_candidates(self, _crop, texts):
+            return [-1.2, -.8]
+
+    detector = worker.Detector.__new__(worker.Detector)
+    detector.session = detector.line_session = SimpleNamespace(run=network, get_inputs=lambda: [SimpleNamespace(name='image')])
+    detector.input_name = 'image'
+    painter = Inpainter.__new__(Inpainter)
+    painter.torch, painter.device, painter.generator = FakeTorch(), 'cpu', lambda pixels, _holes: Tensor(1 - pixels.array)
+    looked = cancel_everywhere(page, detector, Reader(), painter)
+    assert detector.verified_title_cache, 'The made-up page must bring a verified title.'
+    missing = {'_detect_regions', 'refine_regions', 'detect', 'sibling_boxes', 'recover', 'visual_regions', 'attach_ownership',
+               'page_candidate_texts', 'resolve', 'plan', 'key', 'render', 'attach_inpainting', 'finish', 'recover_lettering'} - looked
+    assert not missing, f'The made-up page no longer reaches the stop checks of {missing}'
+    print('PASS: a cancel at any stop check ends the request and leaves the next one the reply of a fresh worker (stand-in models).')
+
+
+def check_cancel_models(model, image):
+    import cv2
+    import worker
+    from inpainter import Inpainter
+    from manga_recognizer import MangaRecognizer
+
+    models = model.resolve().parent.parent
+    cancel_everywhere(cv2.imread(str(image)), worker.Detector(model), MangaRecognizer(models / 'manga-ocr', device='auto'),
+                      Inpainter(models / 'inpainting/lama_large_512px.ckpt', device='auto'))
+    print('PASS: a cancel at any stop check ends the request and leaves the next one the reply of a fresh worker (real models).')
 
 
 def check_telemetry():
@@ -2370,10 +2655,10 @@ def check_telemetry():
     support = np.zeros((1, 1, 1024, 1024), np.float32)
     read = dict(image=image, language='ja', progress=True, cleaningMasks=True, inpaint=True)
     clean = dict(image=image, language='ja', inpaint=True, inpaintOnly=True)
-    owners = [{'id': number, 'gen': 4, 'pass': 2} for number in range(1, 5)]
+    owners = [{'id': number, 'gen': 4, 'pass': 2} for number in range(1, 5)] + [{'id': 5, 'pass': 7}]
     requests = [dict(read, **owners[0]), dict(clean, known=[dict(box, text=spoken) for box in boxes[:2]], **owners[1]),
                 dict(read, **owners[2]), dict(clean, known=[dict(boxes[9], text=spoken)], **owners[3]),
-                {'image': image, 'id': spoken, 'gen': True, 'pass': 7}]
+                dict(image=image, **owners[4], gen=spoken)]  # an owner field that is not an integer is left out
     clock = [0.0]
     inpainting = worker.Inpainting
 
@@ -2393,7 +2678,7 @@ def check_telemetry():
         def flush(self): self.lines, self.pending = self.lines + self.pending, []
 
     def run(setting, broken=False):
-        clock[0], painted, painting, stops = 0.0, [], threading.Event(), []
+        clock[0], painted, painting, canceled = 0.0, [], threading.Event(), threading.Event()
         network = SimpleNamespace(run=costs(1, lambda outputs, _: [blocks, support][:len(outputs)]),
                                   get_inputs=lambda: [SimpleNamespace(name='image')])
         detector = worker.Detector.__new__(worker.Detector)
@@ -2409,7 +2694,7 @@ def check_telemetry():
                 raise RuntimeError(spoken)
             if len(painted) == 10:  # the fourth request
                 painting.set()
-                assert stops[0].wait(5)
+                assert canceled.wait(5)
             return Tensor(np.zeros_like(pixels.array))
         lama = Inpainter.__new__(Inpainter)
         lama.torch, lama.device, lama.generator = FakeTorch(), 'cpu', costs(100, generator)
@@ -2417,25 +2702,21 @@ def check_telemetry():
         def cleaner(*args):
             owner = inpainting(*args)
             owner.model = lama
-            stops.append(owner.stop)
             return owner
 
-        class Incoming:
-            def reconfigure(self, **_): pass
-            def __iter__(self):
-                yield from (json.dumps(request) + '\n' for request in requests[:4])
-                assert painting.wait(5)
-                yield '{"cancel":true}\n'
-                yield json.dumps(requests[4]) + '\n'
-        replies, errors = io.StringIO(), Errors(broken)
-        replies.reconfigure = lambda **_: None
-        with patch.dict(os.environ), patch.object(sys, 'argv', ['worker.py', '--model', 'unused']), \
-                patch.object(sys, 'stdin', Incoming()), patch.object(sys, 'stdout', replies), \
-                patch.object(sys, 'stderr', errors), patch.object(worker.time, 'perf_counter', lambda: clock[0]), \
+        def incoming():
+            yield from requests[:4]
+            assert painting.wait(5)
+            yield {'op': 'cancel', 'ids': [4]}
+            canceled.set()
+            yield requests[4]
+        errors = Errors(broken)
+        with patch.dict(os.environ), patch.object(sys, 'stderr', errors), \
+                patch.object(worker.time, 'perf_counter', lambda: clock[0]), \
                 patch.object(worker, 'Detector', return_value=detector), patch.object(worker, 'Inpainting', cleaner), \
                 patch.object(worker, 'create_session', costs(4, lambda *_: network)), \
                 patch.object(worker, 'split_chart_regions', lambda _, regions: regions), \
-                patch.object(worker, 'visual_regions', costs(.5, lambda _, regions: regions)), \
+                patch.object(worker, 'visual_regions', costs(.5, lambda _, regions, **_kw: regions)), \
                 patch.object(worker, 'reading_parts', costs(.25, worker.reading_parts)), \
                 patch.object(worker, 'attach_ownership', costs(.125, lambda *args, **_: args[4])), \
                 patch.object(cleaning, 'plan', costs(.0625, cleaning.plan)), \
@@ -2444,16 +2725,17 @@ def check_telemetry():
             os.environ.pop('TSUZUKI_EVENT_LOG', None)
             if setting is not None:
                 os.environ['TSUZUKI_EVENT_LOG'] = setting
-            worker.main()
-        return replies.getvalue(), errors.lines
+            replies = run_worker(incoming())
+        return replies, errors.lines
 
     replies, silent = run(None)
     assert silent == [], silent
     answers = [json.loads(line) for line in replies.splitlines()]
-    kinds = [next(iter(answer)) for answer in answers]
-    assert kinds == ['detected', 'recognized', 'recognized', 'regions', 'regions', 'detected', 'error', 'error',
-                     'canceled', 'regions'], kinds
-    assert answers[6:8] == [{'error': spoken}, {'error': 'cancelled'}]
+    kinds = [(answer['id'], answer['ev'], *list(answer)[2:3]) for answer in answers]
+    assert kinds == [(1, 'progress', 'detected'), (1, 'progress', 'recognized'), (1, 'progress', 'recognized'),
+                     (1, 'result', 'regions'), (2, 'result', 'regions'), (3, 'progress', 'detected'), (3, 'error', 'code'),
+                     (4, 'canceled'), (5, 'result', 'regions')], kinds
+    assert answers[6] == {'id': 3, 'ev': 'error', 'code': 'failed', 'message': spoken}
     assert run('0') == (replies, []), 'Only the value 1 turns the timing lines on.'
     assert run('1', broken=True) == (replies, []), 'A stderr that cannot be written must not change a reply.'
     told, lines = run('1')
@@ -2486,13 +2768,24 @@ def check_telemetry():
         line(owners[3], 'clean-plan', 62.5, count=1), line(owners[3], 'clean-model', 100000.0, count=1),
         line(owners[3], 'clean-encode', 31.25, count=1),
         line(owners[3], 'request-end', 100093.75, ok=False, canceled=True),
-        line({'pass': 7}, 'request-start'),  # an owner field that is not an integer is left out
-        line({'pass': 7}, 'detect-model', 2000.0, runs=2), line({'pass': 7}, 'detect-post', 0.0),
-        line({'pass': 7}, 'request-end', 2000.0, ok=True)]
+        line(owners[4], 'request-start'),
+        line(owners[4], 'detect-model', 2000.0, runs=2), line(owners[4], 'detect-post', 0.0),
+        line(owners[4], 'request-end', 2000.0, ok=True)]
     events = [json.loads(line) for line in lines]
     assert events == expected, [pair for pair in zip(events, expected) if pair[0] != pair[1]] or len(events)
     print('PASS: timing lines are off by default, name their request, stage, batch and count, hold no page text, '
           'survive a cancel and a closed stderr, and leave every reply unchanged.')
+
+
+def ask(process, request):
+    """Send one line to a worker process and return the event that ends the request."""
+    if isinstance(request, dict):
+        request = json.dumps({"v": 2, "op": "read", **request})
+    process.stdin.write(request + "\n")
+    process.stdin.flush()
+    while (reply := json.loads(process.stdout.readline()))["ev"] == "progress":
+        pass
+    return reply
 
 
 def check_unload_gpu(model, image):
@@ -2507,14 +2800,10 @@ def check_unload_gpu(model, image):
     with subprocess.Popen([sys.executable, '-B', str(Path(__file__).with_name('worker.py')), '--model', str(model)],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding='utf-8') as process:
         try:
-            process.stdin.write(json.dumps({'image': base64.b64encode(image.read_bytes()).decode('ascii'), 'inpaint': True}) + '\n')
-            process.stdin.flush()
-            reply = json.loads(process.stdout.readline())
+            reply = ask(process, {'id': 1, 'image': base64.b64encode(image.read_bytes()).decode('ascii'), 'inpaint': True})
             assert 'regions' in reply, reply
             before = memory(process.pid)
-            process.stdin.write('{"unload":true}\n')
-            process.stdin.flush()
-            ack = json.loads(process.stdout.readline())['unloaded']
+            ack = ask(process, {'id': 2, 'op': 'unload'})['unloaded']
             assert ack['modelReleased'] is True and ack['reservedBytesAfter'] < ack['reservedBytesBefore'], ack
             after = memory(process.pid)
             deadline = time.monotonic() + 5
@@ -3078,6 +3367,7 @@ def main():
     parser.add_argument("--language", default="", choices=("", "ja", "ko", "en", "th"))
     parser.add_argument("--device-self-check", action="store_true")
     parser.add_argument("--unload-gpu-check", action="store_true")
+    parser.add_argument("--check-cancel", action="store_true", help="Cancel at every stop check, with the real models")
     parser.add_argument("--check-ownership", action="store_true")
     parser.add_argument("--check-cleaning", action="store_true")
     parser.add_argument("--visual-source-check", type=Path)
@@ -3095,6 +3385,11 @@ def main():
         if not args.model or not args.image:
             parser.error("--unload-gpu-check requires --model and --image")
         check_unload_gpu(args.model, args.image)
+        return
+    if args.check_cancel:
+        if not args.model or not args.image:
+            parser.error("--check-cancel requires --model and --image")
+        check_cancel_models(args.model, args.image)
         return
     if args.device_self_check or (not args.model and not args.image):
         check_device_selection()
@@ -3142,8 +3437,10 @@ def main():
         check_inpaint_only()
         check_cleaning(existing_checks=False)
         check_warm_inpainting()
-        check_cancel_protocol()
+        check_request_protocol()
+        check_two_threads()
         check_unload_protocol()
+        check_cancel()
         check_telemetry()
         check_ownership()
         check_inpainting()
@@ -3161,13 +3458,18 @@ sys.path.insert(0, str(pathlib.Path(sys.argv[0]).resolve().parent))
 runpy.run_path(sys.argv[0], run_name='__main__')
 """
     frame = base64.b64encode(args.image.read_bytes()).decode("ascii")
-    requests = ["invalid json", "[]", '{"image":"not-base64"}', json.dumps({"image": frame, "language": args.language}), json.dumps({"image": frame, "language": args.language})]
-    result = subprocess.run([sys.executable, "-c", runner, str(Path(__file__).with_name("worker.py")), "--model", str(args.model)],
-                            input="\n".join(requests)+"\n", capture_output=True, text=True, encoding="utf-8", timeout=120)
-    assert result.returncode == 0, result.stderr
-    replies = [json.loads(line) for line in result.stdout.splitlines()]
-    assert len(replies) == len(requests), result.stdout
-    assert all("error" in reply for reply in replies[:3]), replies
+    page = {"image": frame, "language": args.language}
+    with subprocess.Popen([sys.executable, "-c", runner, str(Path(__file__).with_name("worker.py")), "--model", str(args.model)],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8") as process:
+        watchdog = threading.Timer(120, process.kill)
+        watchdog.daemon = True
+        watchdog.start()
+        replies = [ask(process, request) for request in (
+            "invalid json", "[]", {"id": 1, "image": "not-base64"}, {"id": 2, **page}, {"id": 3, **page})]
+        process.stdin.close()
+        assert process.wait() == 0
+        watchdog.cancel()
+    assert [(reply["id"], reply["code"]) for reply in replies[:3]] == [(0, "protocol"), (0, "protocol"), (1, "invalid")], replies
     import cv2
     image = cv2.imread(str(args.image))
     height, width = image.shape[:2]
@@ -3178,7 +3480,7 @@ runpy.run_path(sys.argv[0], run_name='__main__')
                 assert region.get("text"), region
             assert 0 <= region["x"] < region["x"] + region["width"] <= width, region
             assert 0 <= region["y"] < region["y"] + region["height"] <= height, region
-    assert replies[3] == replies[4], "Warmed detector changed regions for an identical frame"
+    assert replies[3]["regions"] == replies[4]["regions"], "Warmed detector changed regions for an identical frame"
     print(f"PASS: invalid requests recover, {len(replies[3]['regions'])} valid regions, repeat frame stable, sockets blocked.")
 
 

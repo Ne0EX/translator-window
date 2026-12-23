@@ -89,7 +89,7 @@ internal static partial class Program
                 .Distinct().ToArray();
             Record("translation-cache-condition", new { requestKeysSha256 = translationKeys,
                 eligibleDistinctKeys = translationKeys.Length, previouslyCompletedDistinctKeys = translationKeys.Count(completedTranslationKeys.Contains),
-                cacheHits = (int?)null, condition = "Matching keys from completed calls in this sequence; worker cache hit/eviction/restart not exposed. Not live caption restoration." });
+                cacheHits = (int?)null, condition = "Matching keys from completed calls in this sequence; the event log says which passages were sent. Not live caption restoration." });
         }
         public void TranslationCompleted() { foreach (string key in translationKeys) completedTranslationKeys.Add(key); }
         public void Inventory(string stage)

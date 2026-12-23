@@ -200,8 +200,7 @@ public sealed class LocalWindow : Window
             preparedOcr = new SpatialOcr(Path.Combine(root, "models", "tessdata"), saved.Python,
                 Path.Combine(root, "local-ocr", "worker.py"), Path.Combine(root, "models", "comic-text-detector", "comictextdetector.onnx"),
                 saved.Session());
-            string sourceCode = saved.Source + (saved.Comics ? "-comic" : "");
-            await Task.WhenAll(translator.TranslateAsync(Array.Empty<string>(), sourceCode, saved.Target, lifetime.Token),
+            await Task.WhenAll(translator.StartAsync(lifetime.Token),
                 saved.Comics ? preparedOcr.WarmAsync(lifetime.Token) : Task.CompletedTask);
             ready = true;
         }

@@ -70,8 +70,7 @@ internal static partial class Program
             {
                 Environment.SetEnvironmentVariable("REPLAY_RECORDING_REVERSE", order);
                 using var translator = new LocalTranslator(python, worker, folder);
-                Require(translator.TranslateAsync(Array.Empty<string>(), "ja-comic", "th", default).GetAwaiter().GetResult().Length == 0,
-                    "Progressive empty warmup must not request a model response.");
+                translator.StartAsync(default).GetAwaiter().GetResult(); // The warm-up must not ask for a recorded response.
                 var values = translator.TranslatePassagesAsync(regions, "ja-comic", "th", default).GetAwaiter().GetResult();
                 Require(values.Length == 2 && values[0].RegionIndices.SequenceEqual(new[] { 0, 1 })
                     && values[0].AssociationId == "joined" && values[0].Translation.Source.Blocks.Length == 2

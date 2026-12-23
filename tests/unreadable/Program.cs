@@ -8,6 +8,7 @@ using System.IO.MemoryMappedFiles;
 using System.Linq;
 using System.Reflection;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Controls;
@@ -48,7 +49,7 @@ internal static class Program
         {
             string focusedOutput = Path.Combine(root, "artifacts/unreadable-check");
             Directory.CreateDirectory(focusedOutput);
-            await OcrCancellationDrainChecks.Run(root, focusedOutput);
+            await OcrCancellationChecks.Run(root, focusedOutput);
             return;
         }
         if (args.Contains("--inpaint-only", StringComparer.Ordinal))
@@ -56,7 +57,7 @@ internal static class Program
             string focusedOutput = Path.Combine(root, "artifacts/unreadable-check");
             Directory.CreateDirectory(focusedOutput);
             await CheckDeferredInpainting(root, focusedOutput);
-            await OcrCancellationDrainChecks.Run(root, focusedOutput);
+            await OcrCancellationChecks.Run(root, focusedOutput);
             return;
         }
         CheckChromeTransport();
@@ -76,7 +77,7 @@ internal static class Program
         await CleaningTransportChecks.Run(root, output);
         await CheckLatinRecognition(root, output);
         await CheckDeferredInpainting(root, output);
-        await OcrCancellationDrainChecks.Run(root, output);
+        await OcrCancellationChecks.Run(root, output);
         string transportMarker = Path.Combine(output, "ui-returned.marker");
         File.Delete(transportMarker);
         const string knownText = "\"quoted\" + plus / slash";
@@ -108,7 +109,7 @@ for line in sys.stdin:
         assert image.shape == (2088, 3840, 3), image.shape
         assert image[0, :4].tolist() == [[59,41,31],[89,71,61],[103,101,97],[127,109,107]], image[0, :4]
         assert np.all(image[:, 4:] == np.array([201, 83, 17], dtype=np.uint8))
-    print(json.dumps({'regions': [{'x':10,'y':10,'width':100,'height':40,
+    print(json.dumps({'id':request['id'], 'ev':'result', 'regions': [{'x':10,'y':10,'width':100,'height':40,
                                   'vertical':False,'text':'transport-ok'}]}), flush=True)
 """);
         var recognizeFrame = typeof(SpatialOcr).GetMethod("RecognizeFrameAsync",
@@ -137,21 +138,17 @@ independent = {'vertical':False, 'textCompleteness':'Complete', 'membershipEvide
 for line in sys.stdin:
     request = json.loads(line)
     if 'mapping' in request:
-        reply = {'regions': [dict(independent, x=25, y=25, width=250, height=75),
+        reply = {'id': request['id'], 'ev': 'result', 'regions': [dict(independent, x=25, y=25, width=250, height=75),
                              dict(independent, x=400, y=25, width=250, height=75)]}
-    elif request.get('canonical'):
-        proofs = []
-        for blocks, scope in zip(request['blocks'], request['scopes']):
-            value = ''.join(f'{len(text.encode("utf-8"))}:{text}' for text in [scope, *blocks])
-            proofs.append({'sourceRevision': hashlib.sha256(value.encode('utf-8')).hexdigest().upper(),
-                'configurationIdentity': 'A' * 64, 'promptRevision': 'canonical-passage-v5',
-                'glossaryIdentity': 'none', 'finishReason': 'stop',
-                'mangaMode': request['source'].endswith(('-comic', '-vert')),
-                'promptTokens': 40, 'outputTokenLimit': 128, 'contextTokenLimit': 2048})
-        reply = {'translations': ['translated text' for _ in request['texts']], 'canonical': proofs,
-                 'activeConfigurationIdentity': 'A' * 64}
-    else:
-        reply = {'translations': ['translated text' if text.strip() else '' for text in request['texts']]}
+    elif request.get('op') == 'translate':
+        value = ''.join(f'{len(text.encode("utf-8"))}:{text}' for text in [request['scope'], *request['blocks']])
+        reply = {'id': request['id'], 'ev': 'result', 'translation': 'translated text', 'parallelism': 1,
+                 'canonical': {'sourceRevision': hashlib.sha256(value.encode('utf-8')).hexdigest().upper(),
+                     'configurationIdentity': 'A' * 64, 'promptRevision': 'canonical-passage-v5',
+                     'glossaryIdentity': 'none', 'finishReason': 'stop',
+                     'mangaMode': request['source'].endswith(('-comic', '-vert')),
+                     'promptTokens': 40, 'outputTokenLimit': 128, 'contextTokenLimit': 2048}}
+    else: continue
     print(json.dumps(reply), flush=True)
 """);
         string bridgeWorker = Path.Combine(output, "bridge_worker.py");
@@ -163,6 +160,7 @@ mapping_log = {{JsonSerializer.Serialize(mappingLog)}}
 count = 0
 for line in sys.stdin:
     request = json.loads(line)
+    if request['op'] != 'read': continue
     count += 1
     frame = request['mapping']
     with open(mapping_log, 'a', encoding='utf-8') as log:
@@ -173,7 +171,7 @@ for line in sys.stdin:
         time.sleep(5)
     with mmap.mmap(-1, frame['length'], tagname=frame['name'], access=mmap.ACCESS_READ) as shared:
         assert shared[0] == 149
-    print(json.dumps({'regions': [{'x':10,'y':10,'width':100,'height':40,
+    print(json.dumps({'id':request['id'], 'ev':'result', 'regions': [{'x':10,'y':10,'width':100,'height':40,
                                   'vertical':False,'text':f'{count}|{os.getpid()}|{frame["name"]}'}]}), flush=True)
 """);
         using (var bridgeOcr = new SpatialOcr(Path.Combine(root, "models/tessdata"),
@@ -186,7 +184,7 @@ for line in sys.stdin:
             string first = firstRegion.Text;
             string[] firstParts = first.Split('|');
             int workerPid = int.Parse(firstParts[1]);
-            Require(!MappingExists(firstParts[2]), "Completed OCR retained its named mapping.");
+            await Until(() => !MappingExists(firstParts[2])); // Completed OCR lets its named mapping go.
             using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
             try
             {
@@ -199,10 +197,9 @@ for line in sys.stdin:
             string[] nextParts = next.Split('|');
             Require(nextParts[0] == "3" && nextParts[1] == workerPid.ToString(),
                 "Canceled OCR response was reused or the warm worker was restarted.");
-            Require(!MappingExists(nextParts[2]), "Completed OCR retained its named mapping.");
-            string[] drainedMappings = File.ReadAllLines(mappingLog);
-            Require(drainedMappings.Length == 3 && drainedMappings.All(name => !MappingExists(name)),
-                "A completed or drained OCR request retained its named mapping.");
+            string[] endedMappings = File.ReadAllLines(mappingLog);
+            Require(endedMappings.Length == 3, "Three requests must reach the worker.");
+            await Until(() => endedMappings.All(name => !MappingExists(name))); // The canceled one too, once the worker is done with it.
             using var workerProcess = System.Diagnostics.Process.GetProcessById(workerPid);
             using var stopCancellation = new CancellationTokenSource();
             var stopped = bridgeOcr.RecognizeAsync(bitmap, "en-comic", stopCancellation.Token);
@@ -212,6 +209,7 @@ for line in sys.stdin:
             stopCancellation.Cancel();
             try { await stopped; throw new Exception("Stopped OCR did not cancel its caller."); }
             catch (OperationCanceledException) when (stopCancellation.IsCancellationRequested) { }
+            Require(MappingExists(stoppedMapping), "A canceled OCR request took its mapping from a worker that may still open it.");
             bridgeOcr.Dispose();
             Require(workerProcess.WaitForExit(5000), "Dispose did not stop the OCR worker.");
             await Until(() => !MappingExists(stoppedMapping));
@@ -224,43 +222,52 @@ def mask_png():
         return struct.pack('>I',len(data))+kind+data+struct.pack('>I',zlib.crc32(kind+data))
     return base64.b64encode(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',104,44,8,0,0,0,0))
         +chunk(b'IDAT',zlib.compress((b'\0'+bytes([1])*104)*44))+chunk(b'IEND',b'')).decode()
+def say(ev, **body): print(json.dumps({'id':request['id'], 'ev':ev, **body}), flush=True)
 for line in sys.stdin:
     request = json.loads(line)
+    if request['op'] != 'read': continue
     assert request.get('progress') is True
     mode = request.get('known', [{'text':'valid'}])[0]['text']
     pid = os.getpid()
     if mode == 'ambiguous':
-        print(json.dumps({'detected': [], 'recognized': []}), flush=True)
+        say('progress', detected=[], recognized=[])
         continue
     if mode == 'overflow':
-        print(json.dumps({'detected':[{'x':2147483647,'y':0,'width':2,'height':2,'vertical':False}]}), flush=True)
+        say('progress', detected=[{'x':2147483647,'y':0,'width':2,'height':2,'vertical':False}])
+        continue
+    if mode == 'error':
+        say('error', code='failed', message='expected worker failure')
         continue
     header = {'x':10,'y':10,'width':100,'height':40,'vertical':False}
     if mode.startswith('ownership'):
         header.update(needsPatch=False, letteringBounds=[8,8,104,44])
-        print(json.dumps({'detected':[header]}), flush=True)
+        say('progress', detected=[header])
         recognized = {'index':0,'text':f'{mode}|{pid}', 'vertical':False,
             'letteringBounds':[7 if mode == 'ownership-wrong' else 8,8,104,44], 'ownership':{'png':mask_png()}}
-        print(json.dumps({'recognized':[recognized]}), flush=True)
+        say('progress', recognized=[recognized])
         if mode == 'ownership-final-moved': header['letteringBounds'] = [7,8,104,44]
-        print(json.dumps({'regions':[dict(header,text=recognized['text'])], 'reused':0}), flush=True)
+        say('result', regions=[dict(header,text=recognized['text'])], reused=0)
         continue
     if mode == 'next':
         reused = {'x':10,'y':10,'width':100,'height':40,'text':f'next|{pid}'}
-        print(json.dumps({'detected':[reused]}), flush=True)
-        print(json.dumps({'regions':[reused], 'reused':1}), flush=True)
+        say('progress', detected=[reused])
+        say('result', regions=[reused], reused=1)
         continue
-    print(json.dumps({'detected':[header]}), flush=True)
+    say('progress', detected=[header])
     text = f'{mode}|{pid}'
     if mode == 'duplicate':
-        print(json.dumps({'recognized':[{'index':0,'text':text},{'index':0,'text':text}]}), flush=True)
+        say('progress', recognized=[{'index':0,'text':text},{'index':0,'text':text}])
         continue
     if mode != 'missing-progress':
-        print(json.dumps({'recognized':[{'index':0,'text':text}]}), flush=True)
+        say('progress', recognized=[{'index':0,'text':text}])
     if mode == 'callback-error':
-        time.sleep(0.5)
+        assert json.loads(sys.stdin.readline()) == {'v':2, 'op':'cancel', 'ids':[request['id']]}
+        say('canceled')
+        continue
+    if mode == 'valid':
+        time.sleep(0.2)
     final_text = 'different' if mode == 'mismatch' else text
-    print(json.dumps({'regions':[dict(header, text=final_text)], 'reused':1 if mode == 'bad-reused' else 0}), flush=True)
+    say('result', regions=[dict(header, text=final_text)], reused=1 if mode == 'bad-reused' else 0)
 """);
         var recognizeProgressive = typeof(SpatialOcr).GetMethod("RecognizeFrameProgressiveAsync",
             BindingFlags.Instance | BindingFlags.NonPublic)!;
@@ -301,22 +308,19 @@ for line in sys.stdin:
                     "Live progress must check established lettering bounds and retain a once-delivered mask through final publication.");
             }
 
-            var callbackReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            using var callbackCancellation = new CancellationTokenSource();
-            var canceled = Start("callback-error", callbackCancellation.Token, regions =>
+            // Neither a callback that fails nor an error of the worker costs more than its own request.
+            foreach (var (mode, message) in new[] { ("callback-error", "expected callback failure"), ("error", "Local manga detector: expected worker failure") })
             {
-                if (!regions[0].Text.StartsWith("callback-error|", StringComparison.Ordinal)) return Task.CompletedTask;
-                callbackReached.TrySetResult();
-                throw new InvalidOperationException("expected callback failure");
-            });
-            await callbackReached.Task.WaitAsync(TimeSpan.FromSeconds(2));
-            await Task.Delay(100);
-            callbackCancellation.Cancel();
-            try { await canceled; throw new Exception("Progressive OCR cancellation did not interrupt the caller."); }
-            catch (OperationCanceledException) when (callbackCancellation.IsCancellationRequested) { }
-            var resumed = await Start("next", CancellationToken.None, _ => Task.CompletedTask);
-            Require(resumed.Regions[0].Text == $"next|{workerPid}",
-                "A canceled callback failure poisoned the next reply or restarted the detector.");
+                try
+                {
+                    await Start(mode, CancellationToken.None, _ => throw new InvalidOperationException("expected callback failure"))
+                        .WaitAsync(TimeSpan.FromSeconds(5));
+                    throw new Exception($"OCR mode '{mode}' did not fail.");
+                }
+                catch (InvalidOperationException error) { Require(error.Message == message, $"OCR mode '{mode}' failed with another error: {error.Message}"); }
+                var resumed = await Start("next", CancellationToken.None, _ => Task.CompletedTask);
+                Require(resumed.Regions[0].Text == $"next|{workerPid}", $"OCR mode '{mode}' poisoned the next reply or restarted the detector.");
+            }
 
             foreach (string mode in new[] { "duplicate", "mismatch", "missing-progress", "bad-reused", "ambiguous", "overflow", "ownership-final-moved" })
             {
@@ -326,6 +330,9 @@ for line in sys.stdin:
                     throw new Exception($"Malformed progressive OCR mode '{mode}' was accepted.");
                 }
                 catch (InvalidOperationException) { }
+                int replacedPid = int.Parse((await Start("next", CancellationToken.None, _ => Task.CompletedTask)).Regions[0].Text.Split('|')[1]);
+                Require(replacedPid != workerPid, $"The worker that sent the malformed mode '{mode}' was asked again.");
+                workerPid = replacedPid;
             }
         }
         string tessdata = Path.Combine(root, "models/tessdata"), python = Path.Combine(root, ".venv/Scripts/python.exe");
@@ -340,28 +347,31 @@ with open(__file__ + '.pid', 'w') as pid: pid.write(str(os.getpid()))
 lines, stop = queue.Queue(), threading.Event()
 def read():
     for line in sys.stdin:
-        if line.strip() == '{"unload":true}': stop.set()
-        lines.put(line)
+        request = json.loads(line)
+        if request['op'] == 'read': lines.put(request); continue
+        stop.set() # A cancel, or the unload that cancels everything before it.
+        if request['op'] == 'unload': lines.put(request)
     lines.put(None)
 threading.Thread(target=read, daemon=True).start()
-def emit(value): print(json.dumps(value), flush=True)
-ack = {'unloaded': {'modelReleased': True, 'reservedBytesBefore': 1073741824, 'reservedBytesAfter': 402653184}}
-while (line := lines.get()) is not None:
-    request = json.loads(line)
-    if 'mapping' in request:
-        emit({'detected': [{'x':10,'y':10,'width':100,'height':40,'vertical':False}]})
-        emit({'recognized': [{'index':0,'text':'shutdown-page'}]})
+def emit(ev, **body): print(json.dumps({'id':request['id'], 'ev':ev, **body}), flush=True)
+ack = {'modelReleased': True, 'reservedBytesBefore': 1073741824, 'reservedBytesAfter': 402653184}
+while (request := lines.get()) is not None:
+    if request['op'] == 'read':
+        emit('progress', detected=[{'x':10,'y':10,'width':100,'height':40,'vertical':False}])
+        emit('progress', recognized=[{'index':0,'text':'shutdown-page'}])
         stop.wait()
-        if mode == 'swapped': emit(ack)
-        emit({'error': 'cancelled'})
-    elif mode == 'ok': emit(ack)
-    elif mode == 'bool-ack': emit({'unloaded': True})
+        emit('canceled')
+    elif mode == 'ok': emit('result', unloaded=ack)
+    elif mode == 'other-id': request['id'] += 1; emit('result', unloaded=ack)
+    elif mode == 'bool-ack': emit('result', unloaded=True)
+    elif mode == 'error': emit('error', code='failed', message='expected unload failure')
+    elif mode == 'taken-back': emit('progress', unloaded=ack); emit('error', code='failed', message='expected unload failure')
     elif mode == 'exit': sys.exit(0)
 """);
             return path;
         }
-        // Stop in the middle of a page: the caller cancels after the first recognized chunk, then the session shuts down.
-        async Task<(WorkerShutdown Shutdown, System.Diagnostics.Process Worker)> StopDuringPage(string mode, TimeSpan deadline)
+        // Stop in the middle of a page: after the first recognized chunk the session shuts down, as a rule once the caller has canceled.
+        async Task<(WorkerShutdown Shutdown, System.Diagnostics.Process Worker)> StopDuringPage(string mode, TimeSpan deadline, bool cancel = true)
         {
             string path = ShutdownWorker(mode);
             var stopping = new SpatialOcr(tessdata, python, path, path) { ShutdownDeadline = deadline };
@@ -374,15 +384,21 @@ while (line := lines.get()) is not None:
                 return Task.CompletedTask;
             });
             await recognized.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            cancellation.Cancel();
-            try { await page; throw new Exception("The stopped page did not cancel its caller."); }
-            catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+            if (cancel)
+            {
+                cancellation.Cancel();
+                try { await page; throw new Exception("The stopped page did not cancel its caller."); }
+                catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+            }
             var worker = System.Diagnostics.Process.GetProcessById(int.Parse(File.ReadAllText(path + ".pid")));
             _ = worker.Handle; // Keeps the exit code readable after the worker exits.
             var shutdown = stopping.DisposeAsync();
             try { await stopping.WarmAsync(CancellationToken.None); throw new Exception("A warm-up was written after shutdown began."); }
             catch (ObjectDisposedException) { }
             await shutdown;
+            if (!cancel)
+                try { await page.WaitAsync(TimeSpan.FromSeconds(5)); throw new Exception("A page went on after its reader was closed."); }
+                catch (InvalidOperationException) { }
             return (stopping.Shutdown!, worker);
         }
         var (acknowledged, acknowledgedWorker) = await StopDuringPage("ok", TimeSpan.FromSeconds(10));
@@ -391,9 +407,14 @@ while (line := lines.get()) is not None:
             $"The worker's acknowledgement after the abandoned page's final reply must stand: {acknowledged}.");
         Require(acknowledgedWorker.WaitForExit(5000) && acknowledgedWorker.ExitCode == 0,
             "An acknowledged worker must exit by itself once stdin closes.");
-        var (swapped, _) = await StopDuringPage("swapped", TimeSpan.FromSeconds(10));
-        Require(swapped is { Outcome: "failed", Failure: "malformed-ack" },
-            $"An acknowledgement before the page's final reply must fail the shutdown: {swapped}.");
+        var (running, runningWorker) = await StopDuringPage("ok", TimeSpan.FromSeconds(10), cancel: false);
+        Require(running is { Outcome: "unloaded", ModelReleased: true, Failure: null } && running.Elapsed < TimeSpan.FromSeconds(10)
+            && runningWorker.WaitForExit(5000), $"Closing during a page must end the page and still get the acknowledgement: {running}.");
+        foreach (string mode in new[] { "other-id", "error", "taken-back" })
+        {
+            var (refused, _) = await StopDuringPage(mode, TimeSpan.FromSeconds(10));
+            Require(refused is { Outcome: "failed", Failure: "malformed-ack" }, $"'{mode}' in place of the acknowledgement must fail the shutdown: {refused}.");
+        }
         var (silent, silentWorker) = await StopDuringPage("silent", TimeSpan.FromSeconds(1));
         Require(silent is { Outcome: "failed", Failure: "timeout" } && silent.Elapsed < TimeSpan.FromSeconds(2)
             && silentWorker.WaitForExit(2000), $"A worker that never acknowledges must be killed at the deadline: {silent}.");
@@ -409,6 +430,19 @@ while (line := lines.get()) is not None:
         await idle.DisposeAsync();
         Require(idleShutdown is { Outcome: "not-started" } && ReferenceEquals(idleShutdown, idle.Shutdown),
             "A never-started worker must report not-started once, however often it is shut down.");
+        string goneWorker = ShutdownWorker("gone");
+        var gone = new SpatialOcr(tessdata, python, goneWorker, goneWorker);
+        using (var bitmap = new Bitmap(200, 100))
+        {
+            var recognized = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var page = gone.RecognizeProgressiveAsync(bitmap, "en-comic", CancellationToken.None, _ => { recognized.TrySetResult(); return Task.CompletedTask; });
+            await recognized.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            using (var victim = System.Diagnostics.Process.GetProcessById(int.Parse(File.ReadAllText(goneWorker + ".pid")))) victim.Kill();
+            try { await page.WaitAsync(TimeSpan.FromSeconds(5)); throw new Exception("A page outlived its worker."); }
+            catch (InvalidOperationException error) { Require(error.Message.StartsWith("Local manga detector stopped.", StringComparison.Ordinal), error.Message); }
+        }
+        await gone.DisposeAsync();
+        Require(gone.Shutdown is { Outcome: "failed", Failure: "worker-exited" }, $"A worker that is gone released nothing: {gone.Shutdown}.");
         string coverWorker = Path.Combine(output, "cover_worker.py");
         File.WriteAllText(coverWorker, """
 import json, sys
@@ -425,7 +459,7 @@ for line in sys.stdin:
     if count == 1: regions = [rejected, missing, paper]
     elif count == 2: regions = [dict(paper, text=f'alive|{count}')]
     else: regions = [{key: value for key, value in missing.items() if key != 'patchMissing'}]
-    print(json.dumps({'regions': regions}), flush=True)
+    print(json.dumps({'id':request['id'], 'ev':'result', 'regions': regions}), flush=True)
 """);
         using (var coverOcr = new SpatialOcr(tessdata, python, coverWorker, coverWorker))
         using (var bitmap = new Bitmap(200, 100))
@@ -521,7 +555,7 @@ for line in sys.stdin:
         Require(await Process(false) is null, "An entirely unreadable page must not publish a translated frame.");
         Require(statuses.Any(text => text.Contains("could not be read") && text.Contains("try zooming in")),
             "Unreadable frame must explain why the changed view was cleared.");
-        Console.WriteLine("PASS: mapped BGRA transport and progressive OCR preserve protocol alignment, drain canceled callback failures on the same worker, reject malformed progress, release mappings, retain unreadable source bounds, keep rejected patches region-local, and record acknowledged or failed worker shutdowns. "
+        Console.WriteLine("PASS: mapped BGRA transport and progressive OCR keep every reply with its request, survive callback failures and worker errors on the same worker, replace a worker after malformed progress, release mappings, retain unreadable source bounds, keep rejected patches region-local, and record acknowledged or failed worker shutdowns. "
             + (visual ? "The test-owned desktop overlay rendered ready captions only; no GPU used."
                 : "No desktop or GPU used."));
     }
@@ -533,9 +567,9 @@ for line in sys.stdin:
         using var bitmap = new Bitmap(200, 100);
         JsonDocument Request(Rectangle[]? scope)
         {
-            using var request = (IDisposable)encode.Invoke(ocr, new object?[] { bitmap, "ja", Array.Empty<TextRegion>(),
-                false, false, false, false, false, false, null, false, scope, (10, 90) })!;
-            return JsonDocument.Parse((string)request.GetType().GetProperty("Payload")!.GetValue(request)!);
+            var (body, frame) = ((JsonObject, MemoryMappedFile))encode.Invoke(ocr, new object?[] { bitmap, "ja", Array.Empty<TextRegion>(),
+                false, false, false, false, false, false, null, false, scope, (10, 90), null })!;
+            using (frame) return JsonDocument.Parse(body.ToJsonString());
         }
         using var unknown = Request(null);
         Require(unknown.RootElement.GetProperty("chromeBands").EnumerateArray().Select(value => value.GetInt32())
@@ -553,6 +587,7 @@ for line in sys.stdin:
 import json, sys
 requests = {{JsonSerializer.Serialize(requests)}}
 texts = ['Kineingotame_Nokichoneが', 'Bobが来た', '行く']
+def say(ev, **body): print(json.dumps({'id':request['id'], 'ev':ev, **body}), flush=True)
 for line in sys.stdin:
     request = json.loads(line)
     with open(requests, 'a', encoding='utf-8') as log: log.write(json.dumps(request) + '\n')
@@ -562,9 +597,9 @@ for line in sys.stdin:
     if request.get('inpaintOnly'):
         rows = [dict(row, patchMissing='not-produced') for row in rows if any(row['text'] == known['text'] for known in request['known'])]
     elif request.get('progress'):
-        print(json.dumps({'detected': [{key:value for key,value in row.items() if key not in ('text','patchMissing')} for row in rows]}), flush=True)
-        print(json.dumps({'recognized': [dict(index=i,text=text) for i,text in enumerate(texts)]}), flush=True)
-    print(json.dumps({'regions':rows, 'reused':0}), flush=True)
+        say('progress', detected=[{key:value for key,value in row.items() if key not in ('text','patchMissing')} for row in rows])
+        say('progress', recognized=[dict(index=i,text=text) for i,text in enumerate(texts)])
+    say('result', regions=rows, reused=0)
 """);
         using var bitmap = new Bitmap(360, 240, PixelFormat.Format32bppArgb);
         using var ocr = new SpatialOcr(Path.Combine(root, "models/tessdata"), Path.Combine(root, ".venv/Scripts/python.exe"),
@@ -607,30 +642,33 @@ mode_file = {{JsonSerializer.Serialize(modeFile)}}
 marker = {{JsonSerializer.Serialize(marker)}}
 requests = {{JsonSerializer.Serialize(requests)}}
 png = {{JsonSerializer.Serialize(Convert.ToBase64String(png.ToArray()))}}
-lines, stop = queue.Queue(), threading.Event()
+lines, stops = queue.Queue(), {}
 def read():
     for line in sys.stdin:
-        if line.strip() == '{"cancel":true}': stop.set()
-        lines.put(line)
+        request = json.loads(line)
+        if request['op'] == 'read':
+            stops[request['id']] = threading.Event()
+            lines.put(request)
+        for number in request.get('ids', []): stops[number].set()
     lines.put(None)
 threading.Thread(target=read, daemon=True).start()
-while (line := lines.get()) is not None:
-    request = json.loads(line)
-    if request == {'cancel':True}:
-        stop.clear()
-        print(json.dumps({'canceled':True}), flush=True)
+def say(ev, **body): print(json.dumps({'id':request['id'], 'ev':ev, **body}), flush=True)
+while (request := lines.get()) is not None:
+    stop = stops[request['id']]
+    if stop.is_set():
+        say('canceled')
         continue
     frame = request['mapping']
     with open(requests, 'a', encoding='utf-8') as log:
         log.write(json.dumps(request) + '\n')
     if request.get('warm'):
-        print(json.dumps({'regions':[]}), flush=True)
+        say('result', regions=[])
         continue
     if not request.get('inpaintOnly'):
         assert not request.get('inpaint'), 'Text recognition started inpainting before translation'
-        print(json.dumps({'regions': [{'x':10, 'y':10, 'width':30, 'height':20, 'vertical':False,
+        say('result', regions=[{'x':10, 'y':10, 'width':30, 'height':20, 'vertical':False,
             'text':f'text|{os.getpid()}', 'needsPatch':True, 'letteringBounds':[8,8,34,24],
-            'patchMissing':'disabled'}]}), flush=True)
+            'patchMissing':'disabled'}])
         continue
     assert request.get('inpaint') is True
     assert [(r['x'], r['y'], r['width'], r['height']) for r in request['known']] == [(10,10,30,20), (75,10,20,20)]
@@ -645,7 +683,7 @@ while (line := lines.get()) is not None:
             else:
                 assert stop.wait(60), 'No stop reached the inpainting worker'
                 if mode == 'slow-stop': time.sleep(2.5)
-                print(json.dumps({'error':'cancelled'}), flush=True)
+                say('canceled')
                 continue
         regions = []
         for index, region in enumerate(request['known']):
@@ -659,7 +697,7 @@ while (line := lines.get()) is not None:
             for value in regions:
                 value.pop('patchMissing', None); value['inpaint'] = {'x':0, 'y':0, 'png':png}
             regions[0]['letteringBounds'] = {'wider':[6,6,38,28], 'shifted':[9,8,34,24], 'oversized':[0,0,200,100]}[mode]
-        print(json.dumps({'regions':regions}), flush=True)
+        say('result', regions=regions)
 """);
         string tessdata = Path.Combine(root, "models/tessdata"), python = Path.Combine(root, ".venv/Scripts/python.exe");
         var owner = new TextRegion("merged text", new Rectangle(10, 10, 85, 20), "passage", 1, 2,
@@ -772,8 +810,8 @@ while (line := lines.get()) is not None:
             var timedOut = await pending.WaitAsync(TimeSpan.FromSeconds(5));
             SameOwner(timedOut);
             Require(timedOut[0].Cover.Parts.All(part => part.Patch is PatchState.Missing { Reason: PatchFailure.DeadlineExceeded })
-                && !process.HasExited && !MappingExists(mapping),
-                "An honored patch deadline must release its mapped capture and retain the warm worker.");
+                && !process.HasExited, "An honored patch deadline must retain the warm worker.");
+            await Until(() => !MappingExists(mapping));
         }
         int nextPid = await TextWorker();
         Require(nextPid == firstPid, "OCR after an honored patch deadline must retain its worker PID and receive its own reply.");
@@ -791,7 +829,7 @@ while (line := lines.get()) is not None:
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
             Require(!process.HasExited, "Navigation cancellation must preserve the worker that honors stop.");
             Require(await TextWorker() == firstPid && !MappingExists(mapping),
-                "The next OCR request must drain the canceled capture before receiving its own reply.");
+                "The worker must be done with the canceled capture before it answers the next OCR request.");
         }
         Require(await TextWorker() == firstPid, "OCR after navigation must use the same warm worker PID.");
         File.WriteAllText(modeFile, "slow-stop");
@@ -815,19 +853,21 @@ while (line := lines.get()) is not None:
             EventLog.BeginPass(0, (stage, data) => { lock (nextStages) nextStages.Add((stage, JsonSerializer.SerializeToElement(data))); });
             using (var nextPage = new CancellationTokenSource(TimeSpan.FromMilliseconds(100)))
             {
-                try { await ocr.InpaintFrameAsync(bitmap, regions, nextPage.Token); throw new Exception("Canceled drain returned a result."); }
+                try { await ocr.InpaintFrameAsync(bitmap, regions, nextPage.Token); throw new Exception("Inpainting canceled while it waited returned a result."); }
                 catch (OperationCanceledException) when (nextPage.IsCancellationRequested) { }
             }
             Require(await TextWorker().WaitAsync(TimeSpan.FromSeconds(5)) == firstPid && !MappingExists(mapping),
-                "A stop slower than the old two-second grace must drain once and keep the worker PID across navigation.");
+                "A worker that is slow to stop must keep its PID across navigation and serve the next page.");
             lock (stages) lock (nextStages)
-                Require(stages.Any(item => item.Stage == "inpaint-end" && item.Data.GetProperty("requestId").GetInt64() == canceledRequest)
-                    && nextStages.All(item => item.Data.GetProperty("requestId").GetInt64() != canceledRequest),
-                    "An abandoned reply must retain its captured trace sink instead of reporting against the next page.");
+                Require(stages.All(item => item.Stage != "inpaint-end" || item.Data.GetProperty("requestId").GetInt64() != canceledRequest)
+                    && nextStages.Count > 0 && nextStages.All(item => item.Data.GetProperty("requestId").GetInt64() != canceledRequest),
+                    "The end of an abandoned request must not be reported as a finished patch, least of all against the next page.");
             EventLog.BeginPass(0, firstPage);
         }
         File.WriteAllText(modeFile, "hang");
         File.Delete(marker);
+        var channel = (WorkerChannel)typeof(SpatialOcr).GetField("detector", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(ocr)!;
+        typeof(WorkerChannel).GetProperty("CancelLimit", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(channel, TimeSpan.FromSeconds(1));
         using (var process = Process.GetProcessById(firstPid))
         {
             _ = process.Handle;
@@ -838,15 +878,17 @@ while (line := lines.get()) is not None:
             var timedOut = await pending.WaitAsync(TimeSpan.FromSeconds(5));
             SameOwner(timedOut);
             Require(timedOut[0].Cover.Parts.All(part => part.Patch is PatchState.Missing { Reason: PatchFailure.DeadlineExceeded })
-                && process.HasExited && !MappingExists(mapping),
-                "A worker that ignores stop must be killed after the grace and release its mapped capture.");
+                && !process.HasExited && MappingExists(mapping), "A patch deadline must not wait for a worker that ignores its stop.");
+            await Until(() => process.HasExited && !MappingExists(mapping)); // The channel's own limit ends that worker.
         }
-        Require(await TextWorker() != firstPid, "OCR after an ignored stop must replace the hung worker.");
+        int replacedPid = await TextWorker();
+        Require(replacedPid != firstPid, "OCR after an ignored stop must replace the hung worker.");
         File.WriteAllText(modeFile, "malformed");
         var rejected = await ocr.InpaintFrameAsync(bitmap, regions, CancellationToken.None);
         SameOwner(rejected);
         Require(rejected[0].Cover.Parts.All(part => part.Patch is PatchState.Missing { Reason: PatchFailure.InferenceFailed }),
             "A patch reply that changes an original core must fall back without attaching partially validated art.");
+        Require(await TextWorker() != replacedPid, "A worker that changed an original core must be replaced.");
         int requestsBeforeLongText = File.ReadAllLines(requests).Length;
         var longOwner = owner with { Text = new string('x', 4097) };
         var longResult = await ocr.InpaintFrameAsync(bitmap, new[] { longOwner }, CancellationToken.None);
@@ -864,8 +906,10 @@ while (line := lines.get()) is not None:
             Require(warm.RootElement.GetProperty("warm").GetBoolean()
                 && !warm.RootElement.TryGetProperty("inpaint", out _),
                 "Fast warm-up must never request an inpainter.");
+        long[] ids = File.ReadAllLines(requests).Select(line => JsonNode.Parse(line)!["id"]!.GetValue<long>()).ToArray();
+        Require(ids[0] > 0 && ids.Zip(ids.Skip(1)).All(pair => pair.First < pair.Second), "Request ids must rise and never repeat, whichever reader asks.");
         await CheckOptionalInpaintingFailures(bitmap, regions, tessdata, worker, output);
-        Console.WriteLine("PASS: Best warm-up requests inpainting; honored deadline/navigation preserve the worker PID; ignored stop replaces it; mappings drain; optional startup/disposal and malformed patches fall back; Fast never requests inpainting.");
+        Console.WriteLine("PASS: Best warm-up requests inpainting; honored deadline/navigation preserve the worker PID; a deadline never waits for the worker; ignored stop replaces it; mappings go with their requests; optional startup/disposal and malformed patches fall back; Fast never requests inpainting.");
     }
 
     private static async Task CheckOptionalInpaintingFailures(Bitmap bitmap, IReadOnlyList<TextRegion> regions,

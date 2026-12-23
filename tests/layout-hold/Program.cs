@@ -2055,7 +2055,6 @@ internal static class Program
         var statuses = new List<string>();
         using var cancellation = new CancellationTokenSource();
         LocalTranslator.Requests.Clear();
-        LocalTranslator.ContextBatches.Clear();
         ScreenCapture.Marker = 22;
         ScreenCapture.ZoomScale = 1;
         var running = new LiveTranslationSession(new LocalTranslator(), overlay, statuses.Add)
@@ -2364,41 +2363,17 @@ namespace Tsuzuki.Local
         public static TaskCompletionSource? RescanFinalGate;
         public static List<string> Requests { get; } = new();
         public static List<string[]> RequestBatches { get; } = new();
-        public static List<string[]> ContextBatches { get; } = new();
         private int _parallelism = 1;
         internal int Parallelism => _parallelism;
-        public async Task<string[]> TranslateAsync(string[] texts, string source, string target, CancellationToken token,
-            IReadOnlyList<string>? contexts = null)
+        public async Task StartAsync(CancellationToken token)
         {
-            if (texts.Length == 0)
-            {
-                if (WarmupGate is { } warmupGate) await warmupGate.Task.WaitAsync(token);
-                _parallelism = 4;
-                return Array.Empty<string>();
-            }
-            Requests.AddRange(texts);
-            RequestBatches.Add(texts.ToArray());
-            ContextBatches.Add(contexts?.ToArray() ?? Array.Empty<string>());
-            if (texts.Any(text => text is "8-B" or "8-C") && RescanGate is { } rescanGate)
-            {
-                RescanStarted?.TrySetResult();
-                await rescanGate.Task.WaitAsync(token);
-            }
-            return texts.Select(text => text.StartsWith("7-", StringComparison.Ordinal) ? $"Read {text[2..]}"
-                : text switch {
-                    "1" => "First translated caption", "2" => new string('W', 5000),
-                    "3" => "Recovered caption", "5" => "Colored caption",
-                    "8-A" => "Known A", "8-B" => "Known B", "8-B-new" => "New B", "8-C" => "New C",
-                    "9-A" => "Progress 1", "9-B" => "Progress 2", "9-C" => "Progress 3",
-                    "9-D" => "Progress 4", "9-E" => "Progress 5", _ => ""
-                }).ToArray();
+            if (WarmupGate is { } warmupGate) await warmupGate.Task.WaitAsync(token);
+            _parallelism = 4;
         }
-        internal async Task<string[]> TranslateProgressiveAsync(IReadOnlyList<string> texts, string source, string target,
-            Func<int, string, Task> progress, CancellationToken token, IReadOnlyList<string>? contexts = null)
+        private static async Task DeliverTextsAsync(string[] texts, Func<int, string, Task> progress, CancellationToken token)
         {
             Requests.AddRange(texts);
-            RequestBatches.Add(texts.ToArray());
-            ContextBatches.Add(contexts?.ToArray() ?? Array.Empty<string>());
+            RequestBatches.Add(texts);
             var translations = texts.Select(text => text.Contains('\n') ? string.Join(" ", text.Split('\n').Select(Fake))
                 : Fake(text)).ToArray();
             static string Fake(string text) => RejectFinalCaption && text == "7-4" ? new string('W', 1000)
@@ -2443,7 +2418,6 @@ namespace Tsuzuki.Local
                     if (ProgressiveGate is { } gate) await gate.Task.WaitAsync(token);
                 }
             }
-            return translations;
         }
         public static List<string[]> PassageBatches { get; } = new();
         internal bool SeriesMatches(CanonicalSourcePassage passage, string? series) => series is null;
@@ -2468,7 +2442,7 @@ namespace Tsuzuki.Local
             for (int offset = 0; offset < bindings.Count;)
             {
                 int count = Math.Min(Math.Clamp(Parallelism, 1, 4), bindings.Count - offset), start = offset;
-                await TranslateProgressiveAsync(bindings.Skip(start).Take(count).Select(binding => binding.Source.SourceText).ToArray(), source, target,
+                await DeliverTextsAsync(bindings.Skip(start).Take(count).Select(binding => binding.Source.SourceText).ToArray(),
                 async (index, text) => {
                     if (string.IsNullOrWhiteSpace(text)) return;
                     var binding = bindings[start + index];

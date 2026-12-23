@@ -246,7 +246,7 @@ animation. Full evidence remains in
 
 Auto now supplies only the related visual blocks in a confirmed passage, in
 reading order, with the current block identified. Each response still contains
-one block's translation. Ordered context is part of both worker cache and live
+one block's translation. Ordered context is part of the app's cache and live
 reuse keys. Independent and incomplete groups receive no invented neighboring
 context; oversized context fails explicitly instead of being truncated.
 

@@ -110,7 +110,7 @@ def check_batching():
         assert len(crops) <= 64
         return [str(int(crop[0, 0, 0]))+'|' for crop in crops]
 
-    with patch.object(worker, 'visual_regions', side_effect=lambda _image, rows: rows), \
+    with patch.object(worker, 'visual_regions', side_effect=lambda _image, rows, **_: rows), \
             patch.object(worker, 'split_chart_regions', side_effect=lambda _image, rows: rows), \
             patch.object(worker, 'annotate_source_evidence', side_effect=lambda _image, rows: rows), \
             patch.object(worker, 'classify_patch_need'), \

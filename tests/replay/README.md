@@ -877,28 +877,36 @@ feasible budgets, meaning, source safety or chapter acceptance.
 
 `fixtures/recorded-translation-worker.py` is a QA-only `REPLAY_WORKER`. Record one
 real run, then replay the same whole-passage responses on later candidates. The
-product worker and its four-slot inference are unchanged. Replay imports no model
-runtime and starts no translation child; OCR/reconstruction in a processing run
-still use their normal models. Empty progressive warmup is a no-op. Nonempty
-noncanonical requests fail rather than freezing final lobe strings.
+product worker and its four-slot inference are unchanged. The wrapper speaks worker
+protocol 2 on both sides: recording passes every line on, cancels included, while
+several passages are open. Replay imports no model
+runtime and starts no translation child; it answers `start` itself. OCR/reconstruction
+in a processing run still use their normal models. A request with a setting that the
+store does not know fails.
 
-The JSONL store holds a pinned identity header and complete wire request/response
-exchanges. Its per-passage lookup uses ordered source blocks, scope, languages and
-glossary suppression, independent of request batching or completion order. Identity
+The JSONL store holds a pinned identity header and complete exchanges, one passage
+each. They keep the request and response shape of protocol 1 (schema 1), so a store
+that a protocol 1 build recorded, with several passages per exchange, replays too. Its
+per-passage lookup uses ordered source blocks, scope, languages and
+glossary suppression, independent of completion order. Identity
 pins model bytes, Python/native/compatibility assets, worker implementation, prompt,
 grammar, glossary and output-budget policy. Actual prompt/output/context token
 budgets and all canonical provenance are validated and retained. Model files must
 remain available for hashing in replay; hashing does not load them for inference.
-Use the candidate's real worker path so a changed configuration fails validation.
+Use the candidate's real worker path so a changed configuration fails validation. To
+compare two builds of the app on one recording, keep `REPLAY_REAL_WORKER` on the worker
+that made it, beside its own `.tools`: replay hashes that worker and does not start it.
 Whole canonical text returns through `LocalTranslator` and lobe distribution runs
 again with the candidate's geometry.
 
-Missing keys/stores, changed assets/settings, incomplete responses, invalid budgets
-and conflicting responses for one key fail explicitly (worker exit 2; ReplayCheck
-exits nonzero). There is no model fallback on a replay miss. New OCR/grouping output
+A missing key ends its request with the error "lookup miss". While recording, an
+invalid proof or a conflicting response for one key ends its request with an error too.
+A missing or damaged store, changed assets/settings and a real worker that stops end
+the wrapper (exit 2, the reason on stderr). In each case ReplayCheck
+exits nonzero. There is no model fallback on a replay miss. New OCR/grouping output
 can legitimately require a new recording; do not substitute an old lobe string.
 The stored requests leave out `id`, `gen` and `pass`, which differ in every run.
-One writer owns a store. Successful exchanges are flushed before their final reply;
+One writer owns a store. Successful exchanges are flushed before the app gets the result;
 an interrupted/truncated JSONL fails validation rather than silently losing its tail.
 Record mode can append after validating the same identity; a different response for
 an existing key fails instead of choosing one. Preserve failed-run evidence.
@@ -953,8 +961,10 @@ $replayArgs = @($dotnet, "$build/ReplayCheck.dll",
 `REPLAY_REAL_WORKER` defaults to this checkout's `local-model/worker.py`; explicitly
 set it when using a copied build. `REPLAY_MODEL_DIR` uses the existing replay seam.
 `LOCAL_TRANSLATOR_DEVICE` defaults to `auto` and is part of the identity.
-`REPLAY_RECORDING_REVERSE=1` reverses replay progress order for QA only. Unset it
+`REPLAY_RECORDING_REVERSE=1` collects the requests of 100 ms and answers the last one
+first, for QA only. Unset it
 for normal comparisons. Clear all `REPLAY_*` overrides when returning to live QA.
+`TSUZUKI_FAULT` works while recording; replay refuses to start with it.
 
 Import/inspect existing outputs (model-free):
 
@@ -979,11 +989,12 @@ Model-free checks (no GPU lane needed):
 & $dotnet "$build/ReplayCheck.dll" --recorded-translation-check --root $repo
 ```
 
-The Python check records a synthetic child, then verifies replay starts no child,
-rebatching/order stability, source/configuration/budget rejection, conflicting
+The Python check records a synthetic child with several requests open and one canceled,
+then verifies replay starts no child, both completion orders, a protocol 1 store,
+source/configuration/budget rejection, conflicting
 responses, loud misses and import refusal. The C# check passes recorded replies
 through the real `LocalTranslator`, validates whole-passage associations and lobe
-distribution under both completion orders, exercises empty warmup/misses, and checks
+distribution under both completion orders, exercises warmup/misses, and checks
 report markers. These checks establish transport repeatability, not translation
 quality, the Sen-dev acceptance gate or preservation of named artwork crops.
 
@@ -1023,15 +1034,18 @@ expectations were added; source/visual expectations remain unchanged.
 The first trial is explicit warmup, a first-use fixture is declared warm-uncached,
 and an earlier fixture is declared cached-revisit. These labels describe the
 recipe: unchanged source/settings and matching completed translation request keys
-are recorded separately. Existing worker cache hits, eviction and restart state
-are not exposed and remain unknown. A new scene can share some prior keys.
+are recorded separately. The event log beside the report says which passages were
+sent (`llm.passages`) and when a worker started (`llm.worker-start`,
+`ocr.worker-start`); a passage that was not sent came from the app's cache or from
+the look before. A new scene can share some prior keys.
 For both scenes' warm uncached samples, predeclare independent sequences with
 opposite warmup order. Do not mix warmup with subsequent trial statistics.
 
 One OCR/translation wrapper pair remains alive for the sequence and is disposed
 at its end; owner points provide actual process evidence. OCR reruns every trial
-without known-region reuse. Translation uses its existing worker cache; this is
-not the live session's caption restoration. Every Replay window is fresh, so
+without known-region reuse. Translation uses the app's cache in `LocalTranslator`,
+because the worker keeps no translations; this is not the live session's caption
+restoration. Every Replay window is fresh, so
 renderer cache lifetime is fresh per trial. Stage events carry trial order/class
 and known request-key history; the process inventory runs between the timed trials.
 Identity hashing precedes the first trial, warming OS caches. Diagnostics are

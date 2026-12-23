@@ -47,7 +47,7 @@ def check_ownership_reaches_patch():
         worker.attach_inpainting(image,regions,model,{},mask_cache=detector.cleaning_cache)
     with patch('ownership.ownership_mask',return_value=None), \
          patch.object(worker,'split_chart_regions',side_effect=lambda image,regions:regions), \
-         patch.object(worker,'visual_regions',side_effect=lambda image,regions:regions), \
+         patch.object(worker,'visual_regions',side_effect=lambda image,regions,**_:regions), \
          patch.object(worker,'recognition_images',return_value=[None]):
         reply=worker.process_image(page,'ja',None,detector,lambda:recognizer,
               progress=True,emit=lambda event:events.append(json.loads(json.dumps(event))),
@@ -387,7 +387,7 @@ def run(report_path=None,existing_checks=True):
         return used+100
     with patch.object(worker,'attach_ownership',side_effect=ownership),\
          patch.object(worker,'split_chart_regions',side_effect=lambda image,regions:regions),\
-         patch.object(worker,'visual_regions',side_effect=lambda image,regions:regions),\
+         patch.object(worker,'visual_regions',side_effect=lambda image,regions,**_:regions),\
          patch.object(worker,'recognition_images',return_value=[None]):
         reply=worker.process_image(np.full((100,100,3),90,np.uint8),'ja',None,detector,
               lambda:SimpleNamespace(recognize=lambda crops:['字']),True,events.append,cleaning_masks=True)
@@ -432,7 +432,7 @@ def run(report_path=None,existing_checks=True):
     assert len(good['cleaning']['maskSha256'])==64
     checks.append('real per-crop planning and exact x/y/png payload unchanged')
 
-    code="import sys;from types import SimpleNamespace;sys.modules['onnxruntime']=SimpleNamespace(disable_telemetry_events=lambda:None);import worker,numpy as np,threading;owner=worker.Inpainting('absent','cpu',threading.Event());owner.finish(np.zeros((8,8,3),np.uint8),[dict(needsPatch=True)],False);assert 'inpainter' not in sys.modules;assert 'torch' not in sys.modules"
+    code="import sys;from types import SimpleNamespace;sys.modules['onnxruntime']=SimpleNamespace(disable_telemetry_events=lambda:None);import worker,numpy as np;owner=worker.Inpainting('absent','cpu');owner.finish(np.zeros((8,8,3),np.uint8),[dict(needsPatch=True)],False);assert 'inpainter' not in sys.modules;assert 'torch' not in sys.modules"
     subprocess.run([sys.executable,'-c',code],cwd=Path(__file__).parent,check=True,capture_output=True)
     checks.append('off-mode fresh-process no inpainter or torch import')
     # Existing frozen transport/lifecycle assertions execute unchanged against the proposal.

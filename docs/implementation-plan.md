@@ -16,7 +16,7 @@ from the executable.
 - Run OCR and translation in persistent local processes. Installation downloads
   models; runtime uses local files without cloud fallback.
 - Reject results from obsolete frames. Manga overwrite leaves the live page visible
-  and adds captions in four-block batches as translations finish.
+  and adds each caption as its translation arrives.
 - Keep controls accessible; subtitles neither intercept input nor appear in OCR captures.
 - Stop/cancellation clears presentation, terminates active workers, and releases models.
 
@@ -205,8 +205,8 @@ The production export matches all 29 dense-spread transcripts twice, plus the
 eight fixture transcripts at four scroll offsets, with sockets blocked. Torch
 remains an asset-missing fallback. Setup generates the graphs from local weights.
 
-Cancellation now keeps loaded workers and drains an abandoned response before
-sending another request. Explicit Stop and disposal still release processes.
+Cancellation keeps loaded workers: the worker is told which requests to drop, and
+nothing waits for their replies. Explicit Stop and disposal still release processes.
 Manga captions arrive after each region; scroll rescans retain exact known source
 text matches and translate only newly recognized text. Focused regression checks
 cover worker reuse, stale-response isolation, first-caption delivery, and retaining

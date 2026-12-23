@@ -2,6 +2,7 @@ using System;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 
 namespace Tsuzuki.Local;
 
@@ -11,10 +12,15 @@ internal static class ChildProcessJob
 {
     private static readonly Lazy<nint> Job = new(Create);
 
-    public static void Add(Process process)
+    /// <summary>Ties the process to this app, and it and all it starts to the handle: disposing that ends them. Killing the process tree
+    /// does not: once the worker is gone, nobody finds what it started.</summary>
+    public static SafeHandle Add(Process process)
     {
-        if (Job.Value != 0 && !AssignProcessToJobObject(Job.Value, process.Handle))
-            throw new Win32Exception(Marshal.GetLastPInvokeError(), "Could not tie the local worker to this app.");
+        var tree = new SafeWaitHandle(Create(), ownsHandle: true);
+        if (AssignProcessToJobObject(Job.Value, process.Handle) && AssignProcessToJobObject(tree.DangerousGetHandle(), process.Handle)) return tree;
+        int error = Marshal.GetLastPInvokeError();
+        tree.Dispose();
+        throw new Win32Exception(error, "Could not tie the local worker to this app.");
     }
 
     /// <summary>Every process the app started that still runs, workers and their children alike.</summary>

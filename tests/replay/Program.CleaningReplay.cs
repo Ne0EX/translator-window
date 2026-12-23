@@ -51,7 +51,8 @@ internal static partial class Program
             ocr.WarmAsync(cancellation.Token).GetAwaiter().GetResult();
             // A real short translation establishes translator/native-server residency. It is
             // explicitly outside view timings and does not change any saved recognized text.
-            translator.TranslateAsync(new[] { "\u3053\u3093\u306b\u3061\u306f" }, "ja-comic", "th", cancellation.Token).GetAwaiter().GetResult();
+            translator.TranslateCanonicalAsync(new(System.Collections.Immutable.ImmutableArray.Create("\u3053\u3093\u306b\u3061\u306f"), "independent"),
+                "ja-comic", "th", cancellation.Token).GetAwaiter().GetResult();
             _processingMeasurement.End("full-stack-warmup", true);
             _processingMeasurement.Inventory("full-stack-warmup-ready");
             foreach (var view in manifest.Views)

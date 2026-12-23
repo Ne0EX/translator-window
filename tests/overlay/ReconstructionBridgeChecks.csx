@@ -13,13 +13,14 @@ File.WriteAllText(worker, $$"""
 import json, sys
 for line in sys.stdin:
     request = json.loads(line)
+    if request['op'] != 'read': continue
     with open({{JsonSerializer.Serialize(requests)}}, 'a', encoding='utf-8') as log:
         log.write(json.dumps(request) + '\n')
     assert request.get('inpaintOnly') and request.get('inpaint')
     rows = [dict(x=r['x'], y=r['y'], width=r['width'], height=r['height'], text=r['text'],
         vertical=False, needsPatch=True, letteringBounds=[r['x'],r['y'],r['width'],r['height']],
         patchMissing='not-produced') for r in request['known']]
-    print(json.dumps({'regions':rows, 'reused':0}), flush=True)
+    print(json.dumps({'id':request['id'], 'ev':'result', 'regions':rows, 'reused':0}), flush=True)
 """);
 using var bitmap = new Bitmap(200, 100);
 using var ocr = new SpatialOcr(Path.Combine(root, "models", "tessdata"), Path.Combine(root, ".venv", "Scripts", "python.exe"),

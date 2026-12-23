@@ -1,4 +1,4 @@
-"""QA-only canonical translation transport. No model imports; replay never starts a child."""
+"""QA-only canonical translation transport, protocol 2. No model imports; replay never starts a child."""
 
 import argparse
 import ast
@@ -9,6 +9,9 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import threading
+
+writing = threading.Lock()
 
 
 def encoded(value):
@@ -61,7 +64,20 @@ def identity(worker, model, device):
             'outputBudget': {'maxTokens': 512, 'contextTokens': constants['CANONICAL_CONTEXT_TOKENS']}}
 
 
+def stored(message):
+    """A translate request in the shape that the store keeps: protocol 1 with one passage. It leaves out id, gen and pass,
+    because a recording made in one pass must serve any other."""
+    require(not set(message) - {'v', 'op', 'id', 'gen', 'pass', 'text', 'blocks', 'scope', 'source', 'target', 'suppressSheet'},
+            'unknown request settings')
+    request = {'texts': [message.get('text')], 'blocks': [message.get('blocks')], 'scopes': [message.get('scope')],
+               'source': message.get('source'), 'target': message.get('target'),
+               'suppressSheet': [message.get('suppressSheet', False)], 'canonical': True, 'cache': False}
+    requests(request)
+    return request
+
+
 def requests(request):
+    """The passages of a stored request. The phase 1 app put several into one."""
     require(isinstance(request, dict), 'request must be an object')
     require(not set(request) - {'texts', 'source', 'target', 'canonical', 'cache', 'progress',
                                 'blocks', 'scopes', 'suppressSheet', 'contexts'}, 'unknown request settings')
@@ -168,83 +184,108 @@ class Store:
             stream.write(encoded({'schemaVersion': 1, 'kind': 'canonical-translation-recording',
                                  'identity': self.config, 'identitySha256': digest(self.config)}) + '\n')
 
-    def replay(self, request, reverse=False):
-        values = []
-        for source in requests(request):
-            key = digest({'identity': self.config, 'source': source})
-            require(key in self.entries, 'lookup miss ' + key + '; no model fallback')
-            values.append(self.entries[key])
-        active = {value['activeConfigurationIdentity'] for value in values}
-        require(len(active) == 1, 'batch has mismatched recorded runtime configurations')
-        replies = []
-        if request.get('progress'):
-            for index in (reversed(range(len(values))) if reverse else range(len(values))):
-                value = values[index]
-                replies.append({'index': index, 'translation': value['translation'], 'canonical': value['canonical']})
-        replies.append({'translations': [value['translation'] for value in values],
-                        'canonical': [value['canonical'] for value in values],
-                        'activeConfigurationIdentity': active.pop(), 'parallelism': 1,
-                        'runtime': 'recorded', 'performanceEligible': False})
-        return replies
+    def lookup(self, request):
+        source, = requests(request)
+        key = digest({'identity': self.config, 'source': source})
+        require(key in self.entries, 'lookup miss ' + key + '; no model fallback')
+        return self.entries[key]
 
 
 def emit(value):
-    print(encoded(value), flush=True)
+    with writing:
+        print(encoded(value), flush=True)
 
 
-def serve(store, mode, worker, model, device, reverse=False):
-    child = None
+def failed(number, problem):
+    emit({'id': number, 'ev': 'error', 'code': 'failed', 'message': str(problem)})
+
+
+def replay(store, reverse):
+    """Answer from the store. reverse holds what comes within a moment and answers the last request first."""
+    held, holding = {}, threading.Lock()
+
+    def answer(number, message):
+        try:
+            value = store.lookup(stored(message))
+        except ValueError as problem:
+            return failed(number, problem)
+        emit({'id': number, 'ev': 'result', 'translation': value['translation'], 'canonical': value['canonical'],
+              'parallelism': 1, 'runtime': 'recorded', 'performanceEligible': False})
+
+    def answer_held():
+        with holding:
+            messages = list(held.items())
+            held.clear()
+        for number, message in reversed(messages):
+            answer(number, message)
+
+    for line in sys.stdin:
+        message = json.loads(line)
+        require(message['v'] == 2 and message['op'] in ('start', 'translate', 'cancel'), 'unknown protocol version or operation')
+        if message['op'] == 'cancel':
+            with holding:
+                gone = [number for number in message['ids'] if held.pop(number, None)]
+            for number in gone:
+                emit({'id': number, 'ev': 'canceled'})
+        elif message['op'] == 'start':
+            emit({'id': message['id'], 'ev': 'result', 'parallelism': 1})
+        elif not reverse:
+            answer(message['id'], message)
+        else:
+            with holding:
+                held[message['id']] = message
+                first = len(held) == 1
+            if first:
+                threading.Timer(0.1, answer_held).start()
+
+
+def record(store, command):
+    """Pass every line on, both ways, and keep a result before the app has it."""
+    child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr, encoding='utf-8',
+                             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    asked, leaving = {}, threading.Event()
+
+    def forward():
+        try:
+            for line in child.stdout:
+                reply = json.loads(line)
+                request = asked.pop(reply['id'], None)
+                if request is not None and reply['ev'] == 'result':
+                    try:
+                        store.append(request, {
+                            'translations': [reply['translation']], 'canonical': [reply['canonical']], 'parallelism': reply['parallelism'],
+                            'activeConfigurationIdentity': reply['canonical']['configurationIdentity']})
+                    except ValueError as problem:
+                        failed(reply['id'], problem)
+                        continue
+                emit(reply)
+            require(leaving.is_set(), 'real worker stopped')
+        except Exception as error:
+            print(repr(error), file=sys.stderr, flush=True)
+            os._exit(2)  # The main thread waits for the app. The end of its stdin ends the real worker.
+
+    forwarding = threading.Thread(target=forward)
+    forwarding.start()
     try:
         for line in sys.stdin:
             message = json.loads(line)
-            # id, gen and pass name the page pass that asks. A recording made in one pass must serve any other.
-            request = ({name: value for name, value in message.items() if name not in ('id', 'gen', 'pass')}
-                       if isinstance(message, dict) else message)
-            # The progressive pipeline sends an empty noncanonical warmup before its passages.
-            if isinstance(request, dict) and request.get('texts') == [] and not request.get('canonical'):
-                require(not set(request) - {'texts', 'source', 'target', 'contexts', 'progress'}, 'unknown warmup settings')
-                emit({'translations': [], 'parallelism': 1})
-                continue
-            requests(request)
-            if mode == 'replay':
-                for reply in store.replay(request, reverse):
-                    emit(reply)
-                continue
-            if child is None:
-                child = subprocess.Popen([sys.executable, '-u', str(worker), '--model', str(model), '--device', device],
-                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr, encoding='utf-8',
-                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-            child.stdin.write(encoded(message) + '\n')
+            if message.get('op') == 'translate':
+                try:
+                    asked[message['id']] = stored(message)
+                except ValueError as problem:
+                    failed(message['id'], problem)
+                    continue
+            child.stdin.write(line)
             child.stdin.flush()
-            staged = {}
-            while True:
-                line = child.stdout.readline()
-                require(bool(line), 'real worker stopped before final response')
-                reply = json.loads(line)
-                if 'error' in reply:
-                    emit(reply)
-                    break
-                if 'translations' in reply:
-                    for index, progress in staged.items():
-                        require(progress['translation'] == reply['translations'][index]
-                                and progress['canonical'] == reply['canonical'][index], 'progress/final mismatch')
-                    store.append(request, reply)
-                    emit(reply)
-                    break
-                index = reply.get('index')
-                require(type(index) is int and 0 <= index < len(request['texts']) and index not in staged,
-                        'invalid/duplicate progress association')
-                validate_proof(requests(request)[index], reply.get('translation'), reply.get('canonical'), store.config)
-                staged[index] = reply
-                emit(reply)
     finally:
-        if child is not None:
-            child.stdin.close()
-            try:
-                child.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                child.kill()
-                child.wait()
+        leaving.set()
+        child.stdin.close()
+        try:
+            child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+        forwarding.join()
 
 
 def import_outputs(folders, destination):
@@ -292,14 +333,17 @@ def main():
     mode = os.environ.get('REPLAY_RECORDING_MODE')
     require(mode in ('record', 'replay'), 'set REPLAY_RECORDING_MODE=record or replay')
     require(args.model is not None, '--model is required')
+    require(mode == 'record' or not os.environ.get('TSUZUKI_FAULT'), 'TSUZUKI_FAULT needs the real worker')
     worker = Path(os.environ.get('REPLAY_REAL_WORKER', Path(__file__).resolve().parents[3] / 'local-model/worker.py')).resolve()
     require(mode != 'replay' or args.store.is_file(), 'store missing; no model fallback')
     config = identity(worker, args.model, args.device)
     store = Store(args.store, config)
     if not args.store.exists():
         store.create()
-    serve(store, mode, worker, args.model, args.device,
-          reverse=os.environ.get('REPLAY_RECORDING_REVERSE') == '1')
+    if mode == 'replay':
+        replay(store, reverse=os.environ.get('REPLAY_RECORDING_REVERSE') == '1')
+    else:
+        record(store, [sys.executable, '-u', str(worker), '--model', str(args.model), '--device', args.device])
 
 
 if __name__ == '__main__':
@@ -308,5 +352,5 @@ if __name__ == '__main__':
     try:
         main()
     except Exception as error:
-        emit({'error': str(error), 'errorCode': 'recorded_translation_failure'})
+        print(repr(error), file=sys.stderr, flush=True)  # The app shows the last lines of stderr when a worker ends.
         sys.exit(2)

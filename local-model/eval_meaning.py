@@ -45,6 +45,7 @@ def main():
     args = parser.parse_args()
     passages = json.loads(Path(args.input).read_text(encoding='utf-8'))
     translator = worker.Translator(args.model, 'auto')
+    engine = translator.load()
     with open(args.output, 'w', encoding='utf-8') as out:
         for name in args.candidates.split(','):
             worker.Translator._canonical_prompt = CANDIDATES[name]
@@ -52,9 +53,11 @@ def main():
                 blocks = passage['blocks']
                 text = '\n'.join(blocks)
                 started = time.perf_counter()
-                thai = translator.translate({'texts': [text], 'source': 'ja-comic', 'target': 'th', 'canonical': True,
-                                             'cache': False, 'blocks': [blocks],
-                                             'scopes': ['independent' if len(blocks) == 1 else f'joined:{len(blocks)}']})[0]
+                job = worker.Job({'text': text, 'blocks': blocks, 'source': 'ja-comic', 'target': 'th',
+                                  'scope': 'independent' if len(blocks) == 1 else f'joined:{len(blocks)}'}, started)
+                job.validate()
+                thai, _ = translator.translate(job, engine)
+                job.hang_up()
                 out.write(json.dumps({'candidate': name, 'id': passage['id'], 'source': text, 'thai': thai,
                                       'seconds': round(time.perf_counter() - started, 3)}, ensure_ascii=False) + '\n')
                 out.flush()

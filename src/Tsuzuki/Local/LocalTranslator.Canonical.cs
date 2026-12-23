@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
+using System.Diagnostics;
 using System.Linq;
 using System.IO;
 using System.Text;
@@ -13,16 +14,20 @@ namespace Tsuzuki.Local;
 public sealed partial class LocalTranslator
 {
     private const string CanonicalPromptRevision = "canonical-passage-v5";
+    private const int CanonicalPendingLimit = 64;
+    // Guards the fields below, those of each job, and what is known of the running worker. The channel starts a worker under its
+    // own lock and takes this one inside, so nothing here may call the channel while it holds this one.
     private readonly object _canonicalLock = new();
     private readonly Dictionary<string, CanonicalWork> _canonicalPending = new(StringComparer.Ordinal);
     private readonly Dictionary<string, CanonicalCached> _canonicalCache = new(StringComparer.Ordinal);
     private readonly LinkedList<string> _canonicalOrder = new();
+    // Every pending job holds one place until it leaves the map.
+    private readonly SemaphoreSlim _canonicalPlaces = new(CanonicalPendingLimit, CanonicalPendingLimit);
     private string? _canonicalConfiguration;
-    private int _canonicalBytes, _canonicalPendingBytes;
+    private int _canonicalBytes;
     private int _canonicalEntryLimit = 128, _canonicalByteLimit = 2 * 1024 * 1024;
-    private const int CanonicalPendingLimit = 64, CanonicalPendingByteLimit = 1024 * 1024;
-    internal (int Entries, int AccountedRetentionBytes, int Inflight, int AccountedInflightBytes) CanonicalCacheState
-    { get { lock (_canonicalLock) return (_canonicalCache.Count, _canonicalBytes, _canonicalPending.Count, _canonicalPendingBytes); } }
+    internal (int Entries, int AccountedRetentionBytes, int Inflight) CanonicalCacheState
+    { get { lock (_canonicalLock) return (_canonicalCache.Count, _canonicalBytes, _canonicalPending.Count); } }
     internal void ConfigureCanonicalCache(int entries, int bytes)
     {
         if (entries < 1 || bytes < 1) throw new ArgumentOutOfRangeException();
@@ -32,28 +37,18 @@ public sealed partial class LocalTranslator
             _canonicalEntryLimit = entries; _canonicalByteLimit = bytes; ClearCanonicalCache();
         }
     }
-    // Conservative UTF16/text + bounded entry allowance; not a measured managed heap.
-    private static int RetentionAllowance(string text, string key)
-        => checked(2 * (Encoding.UTF8.GetByteCount(text) + Encoding.UTF8.GetByteCount(key)) + 2048);
     private void ClearCanonicalCache()
     { _canonicalCache.Clear(); _canonicalOrder.Clear(); _canonicalBytes = 0; _canonicalConfiguration = null; }
-    private void InvalidateCanonicalCache() { lock (_canonicalLock) ClearCanonicalCache(); }
-    private sealed class CanonicalBatch
-    {
-        internal readonly CancellationTokenSource Cancellation = new();
-        internal readonly List<CanonicalWork> Work = new();
-        internal bool Complete;
-    }
+    // One passage on its way through the worker, for every caller that asks for it meanwhile.
     private sealed class CanonicalWork
     {
         internal required string Key;
-        internal required CanonicalSourcePassage Source;
-        internal required int SourceBytes;
+        internal required CanonicalSourcePassage Passage;
+        internal required string Source, Target;
+        internal required string? Series;
         internal readonly TaskCompletionSource<CanonicalTranslation> Completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        // Set when this passage's own validated progress arrives, before the rest of its request finishes.
-        internal readonly TaskCompletionSource<CanonicalTranslation> Staged = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        internal int Waiters;
-        internal CanonicalBatch? Batch;
+        internal WorkerChannel.Request? Request;
+        internal int Waiters = 1;
     }
     private sealed record CanonicalCached(CanonicalTranslation Value, int Bytes, LinkedListNode<string> Position);
     internal static CanonicalTranslation? ReuseExactTitle(CanonicalSourcePassage passage, IEnumerable<CanonicalTranslation> candidates,
@@ -90,15 +85,26 @@ public sealed partial class LocalTranslator
                 length = file.Exists ? file.Length : -1, modified = file.Exists ? file.LastWriteTimeUtc.Ticks : 0 }).ToArray() });
     }
 
+    // Files changed since the start mean a new worker and an empty cache. Only one caller ends the old worker: when the next one
+    // comes, the new worker may be running already.
     private void CheckCanonicalRuntime()
     {
-        lock (_processLock)
-            if (_process is null || _process.HasExited || _workerLaunchIdentity != RuntimeLaunchIdentity()) StopWorker();
+        string now = RuntimeLaunchIdentity();
+        lock (_canonicalLock)
+        {
+            if (_workerLaunchIdentity is null || _workerLaunchIdentity == now) return;
+            _workerLaunchIdentity = null;
+        }
+        _channel.Reset();
     }
 
     public async Task<CanonicalTranslation> TranslateCanonicalAsync(CanonicalSourcePassage passage,
         string source, string target, CancellationToken token)
-        => (await TranslateCanonicalBatchAsync(new[] { passage }, source, target, token, null).ConfigureAwait(false))[0];
+    {
+        token.ThrowIfCancellationRequested();
+        CheckCanonicalRuntime();
+        return await ResultAsync(await JoinAsync(null, passage, source, target, null, token).ConfigureAwait(false), token).ConfigureAwait(false);
+    }
 
     internal bool SeriesMatches(CanonicalSourcePassage passage, string? retainedSeries)
     {
@@ -112,166 +118,132 @@ public sealed partial class LocalTranslator
         var all = CanonicalPassages.Bind(regions, retained).ToImmutableArray();
         string? EffectiveSeries(CanonicalPassageBinding binding) => null;
         var result = ImmutableArray.CreateBuilder<CanonicalPassageResult>(all.Length);
-        var bindings = new List<CanonicalPassageBinding>();
+        var needed = new List<CanonicalPassageBinding>();
         foreach (var binding in all)
         {
             if (CanonicalPassages.Reuse(binding, retained, source, target, EffectiveSeries(binding)) is not { } reused)
             {
                 // Connected bubbles are one utterance and are translated whole like any passage; the overlay splits
                 // the Thai across the lobes in reading order (ความรักของซาราเมะ / ไม่หวานเลย).
-                bindings.Add(binding);
+                needed.Add(binding);
                 continue;
             }
             result.Add(reused);
             if (progress is not null) await progress(reused).ConfigureAwait(false);
         }
-        // One request per group lets the worker refill its slots as passages finish, and each passage is published as it
-        // arrives instead of waiting for the slowest of its group. Groups stay well under the shared inflight limit.
-        foreach (var group in bindings.GroupBy(EffectiveSeries))
-        foreach (var batch in group.Chunk(CanonicalPendingLimit / 4))
-            await TranslateCanonicalBatchAsync(batch.Select(binding => binding.Source).ToArray(), source, target, token, group.Key, async (index, translation) =>
+        if (needed.Count > 0)
+        {
+            token.ThrowIfCancellationRequested();
+            CheckCanonicalRuntime();
+            using var rest = CancellationTokenSource.CreateLinkedTokenSource(token);
+            async Task<CanonicalPassageResult> ArriveAsync(CanonicalPassageBinding binding, Task<CanonicalWork> sent)
+                => new(await ResultAsync(await sent.ConfigureAwait(false), rest.Token).ConfigureAwait(false),
+                    binding.RegionIndices, binding.SourceOrders, binding.AssociationId);
+            var open = new List<Task<CanonicalPassageResult>>(needed.Count);
+            Task<CanonicalWork>? last = null;
+            foreach (var binding in needed)
+                open.Add(ArriveAsync(binding, last = JoinAsync(last, binding.Source, source, target, EffectiveSeries(binding), rest.Token)));
+            try
             {
-                token.ThrowIfCancellationRequested();
-                var binding = batch[index];
-                var value = new CanonicalPassageResult(translation, binding.RegionIndices, binding.SourceOrders, binding.AssociationId);
-                result.Add(value);
-                if (progress is not null) await progress(value).ConfigureAwait(false);
-            }).ConfigureAwait(false);
+                await foreach (var arrived in Task.WhenEach(open).ConfigureAwait(false))
+                {
+                    token.ThrowIfCancellationRequested();
+                    var value = await arrived.ConfigureAwait(false);
+                    result.Add(value);
+                    if (progress is not null) await progress(value).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                // The first failure ends the call. None of the others waits for the worker once it is canceled.
+                rest.Cancel();
+                await Task.WhenAll((IEnumerable<Task>)open).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            }
+        }
         // Results follow the view's passage order regardless of which were reused or translated.
         var position = all.Select((binding, at) => (binding.RegionIndices[0], at)).ToDictionary(item => item.Item1, item => item.at);
         return result.OrderBy(item => position.GetValueOrDefault(item.RegionIndices[0], int.MaxValue)).ToImmutableArray();
     }
 
-    private async Task<ImmutableArray<CanonicalTranslation>> TranslateCanonicalBatchAsync(IReadOnlyList<CanonicalSourcePassage> passages,
-        string source, string target, CancellationToken token, string? series, Func<int, CanonicalTranslation, Task>? staged = null)
+    // The job of a passage: one that is known, one on its way, or a new one. It waits for the call before it, so that lines leave
+    // in reading order also when all places are taken.
+    private async Task<CanonicalWork> JoinAsync(Task? before, CanonicalSourcePassage passage, string source, string target, string? series,
+        CancellationToken token)
     {
-        ArgumentNullException.ThrowIfNull(passages);
         ArgumentException.ThrowIfNullOrWhiteSpace(source); ArgumentException.ThrowIfNullOrWhiteSpace(target);
-        token.ThrowIfCancellationRequested(); ObjectDisposedException.ThrowIf(_disposed, this);
-        CheckCanonicalRuntime();
-        if (passages.Count > 64) throw new ArgumentException("At most 64 complete passage jobs may be submitted together.");
-        foreach (var passage in passages) { ArgumentNullException.ThrowIfNull(passage); passage.Validate(); }
-        while (true)
-        {
-            Task[] retiring;
-            lock (_canonicalLock) retiring = passages.Select(passage => CanonicalKey(passage, source, target, series))
-                .Where(key => _canonicalPending.TryGetValue(key, out var item) && item.Batch!.Cancellation.IsCancellationRequested)
-                .Select(key => (Task)_canonicalPending[key].Completion.Task).Distinct().ToArray();
-            if (retiring.Length == 0) break;
-            try { await Task.WhenAll(retiring).WaitAsync(token).ConfigureAwait(false); }
-            catch when (!token.IsCancellationRequested) { }
-            token.ThrowIfCancellationRequested();
-        }
-        var batch = new CanonicalBatch();
-        var work = new List<CanonicalWork>(passages.Count);
+        ArgumentNullException.ThrowIfNull(passage); passage.Validate();
+        long queuedAt = Stopwatch.GetTimestamp();
+        var job = new CanonicalWork { Key = CanonicalKey(passage, source, target, series), Passage = passage, Source = source, Target = target, Series = series };
+        if (before is not null) await before.ConfigureAwait(false);
+        await _canonicalPlaces.WaitAsync(token).ConfigureAwait(false);
+        // A canceled page frees its places at once, and one of them can still reach its own waiting passage.
+        if (token.IsCancellationRequested) { _canonicalPlaces.Release(); throw new OperationCanceledException(token); }
         lock (_canonicalLock)
         {
-            // Admission precedes mutation, so over-budget requests leave no orphaned inflight jobs.
-            var needed = passages.Select(passage => (Source: passage, Key: CanonicalKey(passage, source, target, series)))
-                .DistinctBy(item => item.Key).Where(item => !_canonicalPending.ContainsKey(item.Key)
-                    && (_canonicalConfiguration is null || !_canonicalCache.ContainsKey(item.Key + _canonicalConfiguration))).ToArray();
-            int requiredBytes = needed.Sum(item => RetentionAllowance(item.Source.SourceText, item.Key));
-            if (_canonicalPending.Count + needed.Length > CanonicalPendingLimit || _canonicalPendingBytes + requiredBytes > CanonicalPendingByteLimit)
-                throw new InvalidOperationException("Complete passage requests exceed the bounded inflight source budget.");
-            foreach (var passage in passages)
+            CanonicalWork? found = null;
+            if (KnownCanonical(job) is { } known) { job.Completion.SetResult(known); found = job; }
+            else if (_canonicalPending.TryGetValue(job.Key, out var pending))
             {
-                string key = CanonicalKey(passage, source, target, series);
-                if (_canonicalConfiguration is not null && _canonicalCache.TryGetValue(key + _canonicalConfiguration, out var cached))
-                {
-                    _canonicalOrder.Remove(cached.Position); _canonicalOrder.AddLast(cached.Position);
-                    var hit = new CanonicalWork { Key = key, Source = passage, SourceBytes = 0, Waiters = 1 };
-                    hit.Completion.SetResult(cached.Value); hit.Staged.SetResult(cached.Value); work.Add(hit); continue;
-                }
-                if (_canonicalConfiguration is not null && ReuseExactTitle(passage, _canonicalCache.Values.Select(item => item.Value),
-                        source, target, _canonicalConfiguration, series) is { } title)
-                {
-                    var hit = new CanonicalWork { Key = key, Source = passage, SourceBytes = 0, Waiters = 1 };
-                    hit.Completion.SetResult(title); hit.Staged.SetResult(title); work.Add(hit); continue;
-                }
-                if (!_canonicalPending.TryGetValue(key, out var pending))
-                {
-                    pending = new CanonicalWork { Key = key, Source = passage,
-                        SourceBytes = RetentionAllowance(passage.SourceText, key), Batch = batch };
-                    _canonicalPending.Add(key, pending); _canonicalPendingBytes += pending.SourceBytes; batch.Work.Add(pending);
-                }
-                pending.Waiters++; work.Add(pending);
+                if (pending.Request is { Worker.Lost: true }) Forget(pending);   // it can only fail
+                else { pending.Waiters++; found = pending; }
             }
+            if (found is not null) { _canonicalPlaces.Release(); return found; }
+            _canonicalPending.Add(job.Key, job);
         }
-        if (batch.Work.Count != 0) _ = RunCanonicalBatchAsync(batch, source, target, series);
-        else batch.Cancellation.Dispose();
-        bool canceled = false;
-        try
-        {
-            if (staged is not null)
-            {
-                var waiting = work.Select((item, index) => (item.Staged.Task, index)).ToList();
-                while (waiting.Count != 0)
-                {
-                    var done = await Task.WhenAny(waiting.Select(entry => entry.Task)).WaitAsync(token).ConfigureAwait(false);
-                    int at = waiting.FindIndex(entry => entry.Task == done);
-                    int index = waiting[at].index; waiting.RemoveAt(at);
-                    await staged(index, await done.ConfigureAwait(false)).ConfigureAwait(false);
-                }
-            }
-            // The whole request must still finish and validate; a late failure ends the session as before.
-            var values = await Task.WhenAll(work.Select(item => item.Completion.Task)).WaitAsync(token).ConfigureAwait(false);
-            token.ThrowIfCancellationRequested(); return values.ToImmutableArray();
-        }
-        catch (OperationCanceledException) when (token.IsCancellationRequested) { canceled = true; throw; }
-        finally
-        {
-            lock (_canonicalLock)
-                foreach (var item in work)
-                {
-                    item.Waiters--;
-                    if (canceled && item.Waiters == 0)
-                    {
-                        foreach (var key in _canonicalCache.Keys.Where(key => key.StartsWith(item.Key, StringComparison.Ordinal)).ToArray()) RemoveCanonicalCache(key);
-                        if (item.Batch is { Complete: false } owner && owner.Work.All(entry => entry.Waiters == 0)) owner.Cancellation.Cancel();
-                    }
-                }
-        }
+        _ = RunAsync(job, queuedAt);
+        return job;
     }
 
-    private async Task RunCanonicalBatchAsync(CanonicalBatch batch, string source, string target, string? series)
+    private async Task RunAsync(CanonicalWork job, long queuedAt)
     {
         try
         {
-            var inputs = batch.Work.Select(item => item.Source).ToArray();
-            var reply = await TranslateRequestAsync(inputs.Select(input => input.SourceText).ToArray(), source, target,
-                null, batch.Cancellation.Token, null, inputs, (index, text, proof) =>
-                    batch.Work[index].Staged.TrySetResult(CanonicalValue(inputs[index], source, target, text, proof, series)), series).ConfigureAwait(false);
-            if (reply.CanonicalProofs is null || reply.CanonicalProofs.Length != inputs.Length || !Digest(reply.ActiveConfigurationIdentity)) throw InvalidResponse();
-            // Keep the instance already shown on arrival, so later reuse returns the very translation on screen.
-            var values = inputs.Select((input, index) => batch.Work[index].Staged.Task.IsCompletedSuccessfully ? batch.Work[index].Staged.Task.Result
-                : CanonicalValue(input, source, target, reply.Translations[index], reply.CanonicalProofs[index], series)).ToArray();
+            var value = (await RequestAsync(job, queuedAt, default).ConfigureAwait(false))!;
             lock (_canonicalLock)
-            {
-                _canonicalConfiguration = reply.ActiveConfigurationIdentity;
-                batch.Complete = true;
-                for (int index = 0; index < batch.Work.Count; index++)
+                if (Forget(job) && !job.Request!.Worker.Lost)
                 {
-                    var item = batch.Work[index];
-                    _canonicalPending.Remove(item.Key); _canonicalPendingBytes -= item.SourceBytes;
-                    if (item.Waiters > 0 && !batch.Cancellation.IsCancellationRequested) RememberCanonical(item.Key, values[index]);
-                    item.Completion.TrySetResult(values[index]); item.Staged.TrySetResult(values[index]);
+                    _canonicalConfiguration = value.ConfigurationIdentity;
+                    RememberCanonical(job.Key, value);
                 }
-            }
+            job.Completion.SetResult(value);
         }
         catch (Exception error)
         {
-            InvalidateCanonicalCache();
-            lock (_canonicalLock)
-            {
-                batch.Complete = true;
-                foreach (var item in batch.Work)
-                {
-                    _canonicalPending.Remove(item.Key); _canonicalPendingBytes -= item.SourceBytes;
-                    item.Completion.TrySetException(error); item.Staged.TrySetException(error);
-                }
-            }
+            lock (_canonicalLock) Forget(job);
+            job.Completion.SetException(error);
+            _ = job.Completion.Task.Exception;   // seen, also when every caller has left
         }
-        finally { batch.Cancellation.Dispose(); }
+    }
+
+    // One caller's wait. The last one to leave an open job cancels it, and the same passage asked again gets a new one.
+    private async Task<CanonicalTranslation> ResultAsync(CanonicalWork job, CancellationToken token)
+    {
+        try { return await job.Completion.Task.WaitAsync(token).ConfigureAwait(false); }
+        finally
+        {
+            bool abandoned;
+            lock (_canonicalLock) abandoned = --job.Waiters == 0 && Forget(job);
+            if (abandoned) job.Request!.Dispose();
+        }
+    }
+
+    // Under the lock. False when the job has left the map before.
+    private bool Forget(CanonicalWork job)
+    {
+        if (_canonicalPending.GetValueOrDefault(job.Key) != job) return false;
+        _canonicalPending.Remove(job.Key);
+        _canonicalPlaces.Release();
+        return true;
+    }
+
+    // Under the lock.
+    private CanonicalTranslation? KnownCanonical(CanonicalWork job)
+    {
+        if (_canonicalConfiguration is null) return null;
+        if (!_canonicalCache.TryGetValue(job.Key + _canonicalConfiguration, out var cached))
+            return ReuseExactTitle(job.Passage, _canonicalCache.Values.Select(item => item.Value), job.Source, job.Target, _canonicalConfiguration, job.Series);
+        _canonicalOrder.Remove(cached.Position); _canonicalOrder.AddLast(cached.Position);
+        return cached.Value;
     }
     private static bool Digest(string? value) => value is { Length: 64 } && value.All(Uri.IsHexDigit);
     private static CanonicalTranslation CanonicalValue(CanonicalSourcePassage passage, string source, string target, string text, JsonElement proof, string? series)

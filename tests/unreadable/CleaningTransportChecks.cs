@@ -34,14 +34,10 @@ def mask_png(width, height):
                            + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b'')).decode('ascii')
 texts = ['Kineingotame_Nokichoneが', '日本語', '文字']
 references = ['b' * 64, 'a' * 64, 'not-a-hash']
+def say(ev, **body): print(json.dumps({'id': request['id'], 'ev': ev, **body}), flush=True)
 for line in sys.stdin:
     request = json.loads(line)
-    if request == {'cancel': True}:
-        print(json.dumps({'canceled': True}), flush=True)
-        continue
-    if request == {'unload': True}:
-        print(json.dumps({'unloaded': {'modelReleased': False, 'reservedBytesBefore': None, 'reservedBytesAfter': None}}), flush=True)
-        continue
+    if request['op'] != 'read': continue
     with open(requests, 'a', encoding='utf-8') as log:
         log.write(json.dumps(request) + '\n')
     if request.get('inpaintOnly'):
@@ -61,16 +57,16 @@ for line in sys.stdin:
                      needsPatch=True, letteringBounds=[8+i*80, 8, 54, 34], patchMissing='disabled',
                      cleaningMaskRef=references[i]) for i, text in enumerate(texts)]
         if request.get('progress'):
-            print(json.dumps({'detected': [{key:value for key,value in row.items()
-                if key not in ('text', 'patchMissing', 'cleaningMaskRef')} for row in rows]}), flush=True)
+            say('progress', detected=[{key:value for key,value in row.items()
+                if key not in ('text', 'patchMissing', 'cleaningMaskRef')} for row in rows])
             recognized = []
             for i, row in enumerate(rows):
                 item = dict(index=i, text=row['text'], cleaningMaskRef=references[i])
                 if request.get('ownership'):
                     item.update(letteringBounds=row['letteringBounds'], ownership={'png': mask_png(54, 34), 'scale': 1})
                 recognized.append(item)
-            print(json.dumps({'recognized': recognized}), flush=True)
-    print(json.dumps({'regions': rows, 'reused': 0}), flush=True)
+            say('progress', recognized=recognized)
+    say('result', regions=rows, reused=0)
 """);
             var rawReplies = new List<string>();
             using var ocr = new SpatialOcr(Path.Combine(root, "models/tessdata"), Path.Combine(root, ".venv/Scripts/python.exe"),

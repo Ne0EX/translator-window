@@ -28,30 +28,29 @@ def note(value):
     private const string Reader = Shared + """
 for line in sys.stdin:
     request = json.loads(line)
-    if request.get('cancel'):
-        say({'canceled': True})
-        continue
+    if request['op'] != 'read': continue   # everything before a cancel has been answered by now
     kind = 'clean' if request.get('inpaintOnly') else 'recover' if 'lettering' in request else 'read'
     note({'kind': kind, 'gen': request.get('gen'), 'steps': request.get('progress', False), 'known': [region['text'] for region in request['known']]})
     with open(os.path.join(folder, 'page.json'), encoding='utf-8') as page: script = json.load(page)[kind]
-    for step in script: hold(step) if isinstance(step, str) else say(step)
+    for step in script:
+        if isinstance(step, str): hold(step)
+        elif 'error' in step: say({'id': request['id'], 'ev': 'error', 'code': 'failed', 'message': step['error']})
+        else: say({'id': request['id'], 'ev': 'result' if 'regions' in step else 'progress', **step})
 """;
     private const string Translator = Shared + """
 import hashlib
 for line in sys.stdin:
     request = json.loads(line)
-    note({'texts': request['texts'], 'scopes': request['scopes'], 'plain': request['suppressSheet'], 'gen': request.get('gen')})
+    if request['op'] == 'cancel': continue   # everything before it has been answered by now
+    note({'text': request['text'], 'scope': request['scope'], 'plain': request['suppressSheet'], 'gen': request.get('gen')})
     with open(os.path.join(folder, 'page.json'), encoding='utf-8') as page: thai = json.load(page)['thai']
     hold('translator')
-    proofs = [{'sourceRevision': hashlib.sha256(''.join(f'{len(text.encode())}:{text}' for text in [scope, *blocks]).encode()).hexdigest().upper(),
-               'configurationIdentity': 'A' * 64, 'promptRevision': 'canonical-passage-v5', 'glossaryIdentity': 'none', 'finishReason': 'stop',
-               'mangaMode': True, 'promptTokens': 40, 'outputTokenLimit': 128, 'contextTokenLimit': 2048}
-              for blocks, scope in zip(request['blocks'], request['scopes'])]
-    translations = [thai.get(text, thai['']) for text in request['texts']]
-    for index, text in enumerate(translations):
-        hold(request['texts'][index])
-        say({'index': index, 'translation': text, 'canonical': proofs[index]})
-    say({'translations': translations, 'canonical': proofs, 'activeConfigurationIdentity': 'A' * 64, 'parallelism': 4})
+    hold(request['text'])
+    source = ''.join(f'{len(text.encode())}:{text}' for text in [request['scope'], *request['blocks']])
+    proof = {'sourceRevision': hashlib.sha256(source.encode()).hexdigest().upper(),
+             'configurationIdentity': 'A' * 64, 'promptRevision': 'canonical-passage-v5', 'glossaryIdentity': 'none', 'finishReason': 'stop',
+             'mangaMode': True, 'promptTokens': 40, 'outputTokenLimit': 128, 'contextTokenLimit': 2048}
+    say({'id': request['id'], 'ev': 'result', 'translation': thai.get(request['text'], thai['']), 'canonical': proof, 'parallelism': 4})
 """;
 
     private readonly string folder = Path.Combine(Path.GetTempPath(), "tsuzuki-pipeline-" + Guid.NewGuid().ToString("N"));
@@ -91,8 +90,7 @@ for line in sys.stdin:
         using var file = new StreamReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite));
         return file.ReadToEnd().Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(line => JsonDocument.Parse(line).RootElement).ToArray();
     }
-    internal string[] Asked() => Requests("translator").SelectMany(request => request.GetProperty("texts").EnumerateArray())
-        .Select(text => text.GetString()!).ToArray();
+    internal string[] Asked() => Requests("translator").Select(request => request.GetProperty("text").GetString()!).ToArray();
 
     internal (string What, object? Detail)[] Events { get { lock (events) return events.ToArray(); } }
     internal IEnumerable<PageFrame> Frames(string what) => Events.Where(item => item.What == what).Select(item => (PageFrame)item.Detail!);

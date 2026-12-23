@@ -52,7 +52,7 @@ internal static class Program
             Path.Combine(root, "local-model/worker.py"), Path.Combine(root, "models/hy-mt2"));
         try
         {
-            await translator.TranslateAsync(new[] { "今日はいい天気ですね。", "一緒に学校へ行こう。" }, "ja", "th", CancellationToken.None);
+            await translator.StartAsync(CancellationToken.None);
             foreach (var mode in Enum.GetValues<CaptureMode>())
             foreach (var style in Enum.GetValues<SubtitleStyle>())
             {

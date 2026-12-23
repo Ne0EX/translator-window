@@ -5,12 +5,35 @@ Python environment and downloads the SHA256-verified detector into
 `models/comic-text-detector`. Run `local-model/setup.ps1` first.
 The worker has no downloader and uses only local model files.
 
-The persistent JSON-lines protocol accepts `{"image":"<base64 PNG>"}` for diagnostics.
-The Windows app sends a `mapping` object with a unique memory mapping `name`,
-`width`, `height`, packed `stride`, `length`, and `pixelFormat: "bgra32"` instead.
-Both paths return
-`{"regions":[{"x":0,"y":0,"width":100,"height":40,"vertical":false}]}` or an
-`error`. Coordinates are physical pixels in the input frame. A 1024-pixel inference
+The worker lives as long as the app and speaks worker protocol 2: one JSON object per line,
+requests on stdin, events on stdout.
+
+```
+{"v":2,"id":9,"gen":3,"pass":7,"op":"read","image":"<base64 PNG>"}
+{"v":2,"id":10,"op":"unload"}
+{"v":2,"op":"cancel","ids":[9]}
+
+{"id":9,"ev":"progress","detected":[...]}
+{"id":9,"ev":"result","regions":[{"x":0,"y":0,"width":100,"height":40,"vertical":false}],"reused":0}
+{"id":9,"ev":"error","code":"invalid","message":"..."}
+{"id":9,"ev":"canceled"}
+```
+
+`id` is a positive whole number that is never used twice. Every request ends with exactly one
+`result`, `error` or `canceled`. The error code is `protocol` for a line that is no request (with
+id 0 if it names none), `invalid` for a request that would fail again in the same way, and
+`failed` for anything else. The worker goes on after all of them.
+
+Requests run one at a time in the order they came, while a thread of its own reads the next lines.
+A cancel has no answer of its own: a waiting request ends at once and never runs, the one in hand
+ends at its next stop check, and an unknown or ended id is ignored. `unload` cancels all requests
+before it, then releases the inpainting model and returns `unloaded`. The end of stdin cancels
+everything and ends the worker. Reading begins once the detector has loaded, about 3 seconds
+after the start of the process.
+
+`image` is for diagnostics. The Windows app sends a `mapping` object with a unique memory
+mapping `name`, `width`, `height`, packed `stride`, `length`, and `pixelFormat: "bgra32"` instead.
+Coordinates are physical pixels in the input frame. A 1024-pixel inference
 canvas is resized with preserved aspect ratio and bottom/right padding, matching
 the official model. Bounding box confidence threshold is 0.4; nonmaximum suppression
 uses 0.35 IoU plus containment suppression to avoid covering touching bubbles twice.
@@ -19,24 +42,23 @@ replace the union. Only this paired recovery accepts confidence down to 0.3; iso
 weak proposals remain excluded. This preserves bubbles when scrolling changes their
 relative detector scores.
 
-Frame copying and request serialization run off the UI thread. The app keeps one
-mapping alive until its reply is drained, including when the caller cancels.
+Frame copying and request serialization run off the UI thread. The app keeps a
+mapping alive until its request has ended, including when the caller cancels.
 The worker copies BGRA into the same BGR pixels the PNG path supplies. A 3840 × 2088
 transport benchmark reduced preparation and transfer from 351 to 47 ms, with exact
 RGB output. This excludes detection and recognition; the complete app timings are
 recorded in [the implementation measurements](../docs/implementation-plan.md).
 
-An optional `"progress":true` request emits one `{"detected":[...]}` geometry
-header, followed by `{"recognized":[{"index":0,"text":"..."}]}` chunks after
+An optional `"progress":true` request emits one `progress` event with the `detected`
+geometry, followed by events with `"recognized":[{"index":0,"text":"..."}]` after
 each existing eight-crop Japanese recognition batch. The usual `regions`/`reused`
-final response retains geometry and text. The app validates indices, geometry, and final
-text agreement, and starts translating recognized blocks before the final reply.
-Cancellation drains the remaining reply before another request reuses the worker.
+result retains geometry and text. The app validates indices, geometry, and final
+text agreement, and starts translating recognized blocks before the result.
 Pages that may need the Windows vertical-column replacement wait for that final
 geometry so captions cannot appear over boxes that will be discarded.
 
-A request may carry the whole numbers `id`, `gen` and `pass`. They change no reply. With
-`TSUZUKI_EVENT_LOG=1` in its environment the worker names them in one JSON line per stage
+A request may carry the whole numbers `gen` and `pass`. They change no answer. With
+`TSUZUKI_EVENT_LOG=1` in its environment the worker names them and the `id` in one JSON line per stage
 on stderr, `{"id":17,"gen":42,"pass":7,"ev":"t","stage":"detect-model","ms":812.4}`,
 which the app writes to its event log. The lines hold numbers and fixed names, never
 page text. Set the variable only for a process that reads this stderr.
@@ -114,7 +136,9 @@ RapidOCR 3.9.2 defaults to the `PP-OCRv6_det_small.onnx` text-line detector. On 
 caption grouping. The RapidOCR trial lives only in ignored benchmark files.
 
 Run `python local-ocr/check.py --model models/comic-text-detector/comictextdetector.onnx --image <test-page.png>`
-to verify offline protocol recovery, region coordinates, and repeated-frame stability. The
+to verify offline protocol recovery, region coordinates, and repeated-frame stability. With
+`--check-cancel` added it cancels requests at every stop check instead, and compares the next
+reply with that of a fresh worker. The
 OCR smoke test also exercises all four languages with detection enabled.
 
 Japanese recognition model: [kha-white/manga-ocr-base](https://huggingface.co/kha-white/manga-ocr-base),

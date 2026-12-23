@@ -51,7 +51,7 @@ internal static partial class Program
         {
             var page = new PagePass.Page(image, new Drawing.Rectangle(0, 0, image.Width, image.Height), generation, input.SourceLanguage,
                 input.TargetLanguage, HideOriginals: true, Overwrite: true, Provisional: true,
-                translator.TranslateAsync(Array.Empty<string>(), input.SourceLanguage, input.TargetLanguage, passToken), CaptureMs: 0,
+                translator.StartAsync(passToken), CaptureMs: 0,
                 LiveTranslationSession.Fingerprint(image), Stopwatch.GetTimestamp(), chromeEvidence ?? new ScrollAlignment.ChromeEvidence(),
                 before is null ? null : new Drawing.Bitmap(before), shown);
             var trace = new PassTrace(generation, Trace);

@@ -5,7 +5,6 @@ model files, blocks socket connections, and never changes the desktop.
 """
 import argparse
 import base64
-import json
 from pathlib import Path
 import subprocess
 import sys
@@ -16,6 +15,7 @@ from types import SimpleNamespace
 import cv2
 import numpy as np
 
+from check import ask
 from worker import reconcile_known_regions, select_text_boxes
 from manga_recognizer import MangaRecognizer, TorchMangaRecognizer
 
@@ -130,7 +130,7 @@ def main():
         shifted[:height-dy] = image[dy:]
         ok, png = cv2.imencode('.png', shifted)
         assert ok
-        requests.append(json.dumps({'image': base64.b64encode(png).decode('ascii'), 'language': 'ja'}))
+        requests.append({'image': base64.b64encode(png).decode('ascii'), 'language': 'ja'})
     runner = """import socket, runpy, sys, pathlib
 
 def deny_network(*a, **kw):
@@ -145,11 +145,10 @@ runpy.run_path(sys.argv[0], run_name='__main__')
                '--model', str(args.model)]
     if args.recognizer_model:
         command.extend(['--recognizer-model', str(args.recognizer_model)])
-    result = subprocess.run(command, input='\n'.join(requests)+'\n',
-                            capture_output=True, text=True, encoding='utf-8', timeout=120)
-    assert result.returncode == 0, result.stderr
-    replies = [json.loads(line) for line in result.stdout.splitlines()]
-    assert len(replies) == len(offsets), result.stdout
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding='utf-8') as process:
+        replies = [ask(process, {'id': number, **request}) for number, request in enumerate(requests, 1)]
+        process.stdin.close()
+        assert process.wait(30) == 0
     expected = sorted(map(normalize, ['本日は君に当院の当直のアルバイトをお願いする', 'それでは斉藤くん',
                                      '斉藤英二郎25歳', 'エリートって奴だな', '永大卒か',
                                      'この病院の当直は初めてと', '永禄大学医学部卒', '誠同病院']))

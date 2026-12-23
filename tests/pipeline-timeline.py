@@ -19,6 +19,7 @@ pass.inpainting-gate, about 30 ms before the request itself. The first pass of a
 the median, and a comparison gives the cold passes their own table. What follows a page turn is told per moment of the turn.
 The slot numbers cover the first generation of each passage that passage.read or passage.offered lists. An accent span is
 translated after the page: it counts under "other generations".
+A translation request holds one passage, and up to 16 in a log from before worker protocol 2. Only "requests cancelled" shows it.
 Prints counts, times, ids, event and file names only.
 """
 import argparse
@@ -684,6 +685,26 @@ def self_check():
             'no app dispatch: llm request 2 of pass 1', 'no worker end: llm request 42 of pass 3'], run['notes']
         assert one['missing'] == [['llm', 2, ['app dispatch']]] and five['missing'] == []
         assert read_run(second)['passes'] == run['passes'], 'one part names the whole session'
+
+        # The same run from a build that sends every passage by itself and logs a cancel before its end.
+        lists = {event['id']: data(event)['passages'] for event in log if event['ev'] == 'llm.passages'}
+        single = []
+        for event in log:
+            translator = event['ev'].startswith('llm.') or event['src'] == 'llm' and event['ev'].startswith('worker.request')
+            if event['ev'] == 'llm.request-canceled':
+                single.append({**event, 'ev': 'llm.cancel'})
+            for at, passage in enumerate(lists.get(event.get('id'), [None]) if translator else [None]):
+                alone = {} if passage is None else {'id': 10 * event['id'] + at, 'data': (
+                    {'passages': [passage]} if event['ev'] == 'llm.passages' else data(event) | ({'count': 1} if 'count' in data(event) else {}))}
+                single.append({**event, **alone})
+        for number, event in enumerate(single):
+            event['seq'] = number + 1
+        (folder / 'single').mkdir()
+        (folder / 'single/report.json').write_bytes((folder / 'report.json').read_bytes())
+        store('single/' + name + '.jsonl', single)
+        assert sum(event['ev'] == 'llm.passages' for event in single) == 5 and all(
+            len(data(event)['passages']) == 1 for event in single if event['ev'] == 'llm.passages')
+        assert read_run(folder / 'single')['passes'] == run['passes'], 'one request per passage changes no number'
 
         with contextlib.redirect_stdout(io.StringIO()) as printed:
             main([temporary, '--json', str(folder / 'one.json')])
