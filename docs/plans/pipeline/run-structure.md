@@ -614,10 +614,10 @@ One row per finished phase. Evidence stays under `<qa>`; this table holds the nu
 **The gate for a commit.** Run it on a clean checkout of the commit, for example the spare worktree `<qa>\latte-tune-20261123\wt-v25-gate`.
 
 ```
-powershell -File <tools>\desktop-lane.ps1 powershell -File <checkout>\tests\pipeline-gate.ps1 -Tag <new tag> [-LayoutBaseline <dir>] [-Equivalence <dir>]
+powershell -File <tools>\desktop-lane.ps1 powershell -File <checkout>\tests\pipeline-gate.ps1 -Tag <new tag> [-LayoutBaseline <dir>] [-Equivalence <dir>] [-Resume]
 ```
 
-It builds with SDK 10, builds the two extra overlay check projects, runs `check-all` in the GPU lane, lays out 205 views and compares them with the baseline, and runs Doctor. Then it replays three sets in the app's order: the 13 dense views, 6 views with coloured words, and 9 views with a second look or a page held during a scroll. On those it runs the report and coverage gates, searches the event log for page text (E9), prints the timeline and compares every set with its recorded baseline (E3, E4, E6, E8). All steps run even when one fails. The script exits non-zero when a step failed, and it never overwrites an earlier output.
+It builds with SDK 10, builds the two extra overlay check projects, runs `check-all` in the GPU lane, lays out 205 views and compares them with the baseline, and runs Doctor. Then it replays three sets in the app's order: the 13 dense views, 6 views with coloured words, and 9 views with a second look or a page held during a scroll. On those it runs the report and coverage gates, searches the event log for page text (E9), prints the timeline and compares every set with its recorded baseline (E3, E4, E6, E8). All steps run even when one fails. The script exits non-zero when a step failed, and it never overwrites an earlier output. After a step that failed for want of memory or a quiet computer, `-Resume` with the same tag and commit keeps the build, `check-all` and layout that passed and runs the rest again.
 
 **Timing.**
 

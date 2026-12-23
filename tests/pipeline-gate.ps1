@@ -5,7 +5,9 @@
 # Exit 0 = every step passed, 1 = a step failed (all steps still run), 2 = not started.
 # Usage: pipeline-gate.ps1 -Tag <new tag> [-Root <clean checkout>] [-LayoutBaseline <layout_full.py output>]
 #        [-Equivalence <folder with dense.json, colour.json and states.json of pipeline-equivalence.py record>] [-KeepBuilds]
-param([Parameter(Mandatory)][string]$Tag, [string]$Root = (Split-Path $PSScriptRoot -Parent), [string]$LayoutBaseline, [string]$Equivalence, [switch]$KeepBuilds)
+#        [-Resume]   goes on with a gate of the same tag and commit that failed: builds, check-all and layout that passed are not run
+#                    again; Doctor, the replays and all that reads them are. What the attempt before left of those goes to try-<n>.
+param([Parameter(Mandatory)][string]$Tag, [string]$Root = (Split-Path $PSScriptRoot -Parent), [string]$LayoutBaseline, [string]$Equivalence, [switch]$KeepBuilds, [switch]$Resume)
 $ErrorActionPreference = 'Continue'
 $repo = Split-Path (@((Get-Item (Join-Path $Root '.tools')).Target)[0]) -Parent   # .tools is a junction into the main checkout
 $qa = "$repo\.cache\implement-spec\qa"; $design = "$qa\pipeline-design-20261214"; $set = "$qa\user-chapter-20261206"
@@ -19,14 +21,26 @@ $sets = [ordered]@{   # where each set is replayed to, its samples and its equiv
     dense = $out, 13, ('E3', 'E4', 'E6'); colour = "$gate\colour-out", 6, ('E3', 'E4', 'E6', 'E8'); states = "$gate\states-out", 9, ('E3', 'E4', 'E6') }
 $dirty = @(git -C $Root status --short)
 if ($dirty.Count) { "STOP the checkout is not clean: $($dirty.Count) path(s)"; exit 2 }
-foreach ($path in $gate, $out) { if (Test-Path $path) { "STOP $path exists"; exit 2 } }
+$head = git -C $Root rev-parse HEAD; $passed = @()
+if ($Resume) {
+    $before = Get-Content -Raw "$gate\gate.json" | ConvertFrom-Json
+    if ($before.commit -ne $head) { "STOP $gate is not a finished gate of $head"; exit 2 }
+    $passed = @('build', 'build-extra', 'check-all', 'layout' | Where-Object { $before.results.$_ -eq 0 })
+    $n = 1; while (Test-Path "$gate\try-$n") { $n++ }
+    New-Item -ItemType Directory "$gate\try-$n" | Out-Null
+    Copy-Item "$gate\gate.json" "$gate\try-$n"
+    Get-ChildItem "$gate\*.log" | Where-Object { $_.BaseName -notin $passed } | Move-Item -Destination "$gate\try-$n"
+    foreach ($name in $sets.Keys) { $old = $sets[$name][0]; if (Test-Path $old) { Move-Item -LiteralPath $old "$gate\try-$n\$name" } }
+}
+else { foreach ($path in $gate, $out) { if (Test-Path $path) { "STOP $path exists"; exit 2 } } }
 foreach ($need in $dotnet, $python, $LayoutBaseline, "$Root\models", "$Root\.tools\llama-server\llama-server.exe", $Equivalence | Where-Object { $_ }) { if (-not (Test-Path $need)) { "STOP missing $need"; exit 2 } }
-New-Item -ItemType Directory -Path $gate | Out-Null
-$head = git -C $Root rev-parse HEAD; $head | Set-Content -Encoding UTF8 "$gate\head.txt"
+New-Item -ItemType Directory -Force -Path $gate | Out-Null
+$head | Set-Content -Encoding UTF8 "$gate\head.txt"
 "candidate $head tag $Tag"
 
 $results = [ordered]@{}
 function Step([string]$name, [scriptblock]$body) {
+    if ($name -in $passed) { $script:results[$name] = 0; Write-Host ('{0,-14} passed before' -f $name); return }
     $watch = [Diagnostics.Stopwatch]::StartNew(); $global:LASTEXITCODE = -1
     try { & $body *> "$gate\$name.log" } catch { "$_" | Out-File -Append "$gate\$name.log"; $global:LASTEXITCODE = -1 }
     $script:results[$name] = $LASTEXITCODE
@@ -50,7 +64,7 @@ Step build-extra {
     $global:LASTEXITCODE = $failed
 }
 Step check-all { Lane powershell -NoProfile -ExecutionPolicy Bypass -File "$Root\tests\check-all.ps1" -Dotnet $dotnet -Python $python -OutRoot "$gate\check-build" }
-Copy-Item -LiteralPath (Join-Path $env:TEMP ('check-all-' + (Split-Path $Root -Leaf))) -Destination "$gate\check-logs" -Recurse -ErrorAction SilentlyContinue
+if ('check-all' -notin $passed) { Copy-Item -LiteralPath (Join-Path $env:TEMP ('check-all-' + (Split-Path $Root -Leaf))) -Destination "$gate\check-logs" -Recurse -ErrorAction SilentlyContinue }
 Select-String -Path "$gate\check-all.log" -Pattern 'FAIL' | ForEach-Object { '  ' + $_.Line }
 '  pass lines ' + @(Select-String -Path "$gate\check-all.log" -Pattern '\spass\s').Count
 Step layout {
@@ -72,10 +86,10 @@ if ($results.doctor) { Get-Content "$gate\doctor.log" -Tail 6 }
 else {
     Step replay { Lane powershell -NoProfile -ExecutionPolicy Bypass -File "$design\tools\userchapter-replay.ps1" -Tag $Tag -Dll "$build\replay-out\ReplayCheck.dll" -Root $Root -Dotnet $dotnet -Progressive }
     foreach ($name in 'colour', 'states') {
-        $to, $samples, $null = $sets[$name]
+        $to, $samples, $null = $sets[$name]; $sequence = "$design\$name-$samples.sequence.json"   # Step has a $name of its own
         Step "replay-$name" {
             New-Item -ItemType Directory -Path $to | Out-Null
-            Copy-Item "$design\$name-$samples.sequence.json" "$to\sequence.json"
+            Copy-Item $sequence "$to\sequence.json" -ErrorAction Stop
             Lane $dotnet "$build\replay-out\ReplayCheck.dll" --processing-sequence "$to\sequence.json" --processing-report "$to\report.json" --root $Root --diagnostics $to --reading best
         }
     }
