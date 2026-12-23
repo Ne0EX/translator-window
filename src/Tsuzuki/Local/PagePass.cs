@@ -197,9 +197,12 @@ internal sealed class PagePass(SpatialOcr ocr, LocalTranslator translator, IPage
         }
     }
 
-    /// <summary>Runs the pass, on record from start to end whatever its outcome. Null when nothing on the page could be read
-    /// or the page is gone.</summary>
-    internal async Task<PageFrame?> RunAsync(CancellationToken token)
+    /// <summary>Runs the pass on the thread pool; only what it asks of the window runs on the UI thread. Null when nothing on
+    /// the page could be read or the page is gone.</summary>
+    internal Task<PageFrame?> RunAsync(CancellationToken token) => Task.Run(() => RecordAsync(token));
+
+    // On record from start to end, whatever the outcome.
+    private async Task<PageFrame?> RecordAsync(CancellationToken token)
     {
         EventLog.BeginPass(page.Generation, (stage, detail) => trace.Repeat(stage, detail, DateTime.UtcNow));
         long started = Stopwatch.GetTimestamp();

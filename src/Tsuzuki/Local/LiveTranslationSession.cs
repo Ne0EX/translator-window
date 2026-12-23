@@ -1039,7 +1039,7 @@ public sealed partial class LiveTranslationSession
         using var view = new OverlayPageView(_overlay, _status, () => _version, page, style, padding, captionProfile, events) {
             Published = published, Holds = holds, Accepted = accepted,
             Drawn = drawToken => TryWriteLiveEvidence(page.Bounds, page.Generation, "progressive", drawToken) };
-        return await view.Path(() => new PagePass(_ocr, _translator, view, page, events).RunAsync(token));
+        return await new PagePass(_ocr, _translator, view, page, events).RunAsync(token);
     }
 
     internal static BitmapSource Snapshot(Bitmap bitmap)

@@ -14,9 +14,9 @@ using PageFrame = Tsuzuki.Local.LiveTranslationSession.TranslatedFrame;
 
 internal static partial class Program
 {
-    // The app's capture loop and its pass run on the dispatcher and resume there after every await. This thread has no
-    // synchronization context before PushFrame, and without one they would resume on the thread pool, where they may not
-    // touch the window.
+    // The app's capture loop runs on its dispatcher and resumes there after every await. Only the pass itself runs on the
+    // thread pool. This thread has no synchronization context before PushFrame, and without one the steps around a pass
+    // would resume on the thread pool too, where they may not touch the window.
     private static T RunOnDispatcher<T>(Dispatcher dispatcher, Func<Task<T>> pass)
     {
         var outer = SynchronizationContext.Current;
@@ -57,7 +57,7 @@ internal static partial class Program
             var trace = new PassTrace(generation, Trace);
             using var view = new OverlayPageView(overlay, _ => { }, () => generation, page, SubtitleStyle.Overwrite, 6, profile, trace) {
                 Published = image == bitmap ? reached : null, Holds = _ => trial?.Pass != "held" };
-            return await view.Path(() => new PagePass(ocr, translator, view, page, trace).RunAsync(passToken));
+            return await new PagePass(ocr, translator, view, page, trace).RunAsync(passToken);
         }
         void Draw(PageFrame page)
         {

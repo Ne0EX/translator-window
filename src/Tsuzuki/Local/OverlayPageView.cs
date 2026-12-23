@@ -30,8 +30,6 @@ internal sealed class OverlayPageView(SubtitleOverlay overlay, Action<string> st
     public int Generation => generation();
     public object UiTime() => ui.Totals();
     public void Dispose() => ui.Dispose();
-    /// <summary>Runs the pass on the calling thread with its own path timed.</summary>
-    internal Task<T> Path<T>(Func<Task<T>> pass) => ui.Path(pass);
 
     private bool Current(CancellationToken token) => generation() == page.Generation && !token.IsCancellationRequested;
     private Task<T> OnUi<T>(Func<T> work) => overlay.Dispatcher.InvokeAsync(() => ui.Block(work)).Task;
