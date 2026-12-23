@@ -26,7 +26,9 @@ def turned():
 def reader(request):
     if request.get('warm'):
         return say(request, regions=[], reused=0)
-    number = next(number for number, view in enumerate(views) if view['width'] == request['mapping']['width'])
+    number = next((number for number, view in enumerate(views) if view['width'] == request['mapping']['width']), None)
+    if number is None:   # the page the app rehearses with
+        return say(request, regions=[], reused=0)
     view, known = views[number], [row['text'] for row in request['known']]
     what = 'clean' if request.get('inpaintOnly') else 'look again' if known else 'read'
     note(what, number, known)

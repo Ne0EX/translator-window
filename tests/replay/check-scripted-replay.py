@@ -25,8 +25,9 @@ VIEWS[5]['again'] = None   # the second look fails
 VIEWS[6]['refused'] = VIEWS[6]['texts'][0]
 TRIALS = [(0, {}), (1, {'pass': 'rescan'}), (2, {'pass': 'held'}), (3, {'turnFrom': 'view-04.json', 'turnAfterMs': 300}), (6, {}), (5, {'pass': 'rescan'})]
 # Trial, generation, whether it is a second look, how it ends, whether it draws before its end. A text that has changed waits for the last draw.
+# The rehearsal comes first. Its page, which these workers find empty, belongs to no trial.
 PASSES = [
-    [1, 0, False, 'ready', True], [2, 0, False, 'ready', True], [2, 1, True, 'ready', False], [3, 0, False, 'ready', False],
+    [0, -1, False, 'dropped', False], [0, -1, False, 'dropped', False], [1, 0, False, 'ready', True], [2, 0, False, 'ready', True], [2, 1, True, 'ready', False], [3, 0, False, 'ready', False],
     [4, 0, False, 'canceled', False], [4, 1, False, 'ready', True], [5, 0, False, 'ready', True], [6, 0, False, 'ready', True], [6, 1, True, 'failed', False]]
 
 

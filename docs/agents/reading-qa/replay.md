@@ -96,6 +96,13 @@ reading modes, exclude warmups, and use `progressive-pipeline` and `render-final
 durations. This does not measure live capture, browser page turns or compositor
 visibility.
 
+Three things change what such a run measures. `--llm-jobs-while-ocr N` (0 to 4) limits the
+translations that may run while the page is still being read; without it the app's own value
+counts. `TSUZUKI_OCR_FAULT` and `TSUZUKI_LLM_FAULT` spoil one request of a worker, to see
+what is left on the page (`local-ocr/README.md`, `local-model/README.md`); never set them
+for a comparison. The harness rehearses the app's made-up page before the first trial, as
+the app does, so the first page is not the first work of the process.
+
 To replay a reading mode, append `--reading fast`, `--reading best`,
 `--reading custom:on:off` (inpainting only), or `--reading custom:off:on`
 (auto-styling only) to the direct DLL command above. The switch sets both the OCR
@@ -297,11 +304,17 @@ if ($checkExit -ne 0) { throw 'Automated suite failed; inspect preserved logs' }
 ```
 
 For a worktree, use its script and leaf name. `OutRoot` must be absolute. The script
-runs all 14 steps despite failures and returns 1 if any fail; the per-worktree logs
+runs every step despite failures and returns 1 if any fail; the per-worktree logs
 are overwritten on the next invocation, so retain them with the round. Read skip
-messages as well as the summary. `-SkipPython` omits three checks and is not the
+messages as well as the summary. `-SkipPython` omits every step after `bridge`, among
+them the page pipeline, the scripted replay and the checks of the log, and is not the
 full suite; display-dependent checks may skip on a smaller screen. Contract checks
 use fakes/self-checks and do not establish real-model reading quality.
+
+For a change of the pipeline, `tests/pipeline-gate.ps1 -Tag <new tag> -Root <clean checkout>`
+runs the suite, the 205 saved views and three replays on the real models, reads their logs,
+and writes `gate.json`; `-Equivalence <folder>` adds the comparison with recorded baselines.
+It needs the display and the graphics card to itself for about 25 minutes.
 
 ## Historical shortcuts to avoid reproducing
 

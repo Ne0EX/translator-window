@@ -1031,6 +1031,9 @@ expectations were added; source/visual expectations remain unchanged.
   --processing-report .cache\implement-spec\baseline\warm-sequence-run-01.timing.json
 ```
 
+Before the first trial the harness warms the reader and rehearses the app's made-up page,
+as the app does before Start: the first trial shows the first page of a session. The log
+has the rehearsal under page generation -1, and the timeline leaves it out.
 The first trial is explicit warmup, a first-use fixture is declared warm-uncached,
 and an earlier fixture is declared cached-revisit. These labels describe the
 recipe: unchanged source/settings and matching completed translation request keys

@@ -81,7 +81,7 @@ internal static partial class Program
         StartProcessingMeasurement(args, path, root, sequence: true);
         _processingMeasurement!.Record("sequence-inputs", new {
             fixtures = trials.SelectMany(trial => new[] { trial.TurnFrom, trial.FixturePath }).OfType<string>().Distinct().Select(ProcessingFileIdentity).ToArray(),
-            workerLifetime = "Same OCR/translation wrapper instances across trials; OCR receives the session-start warmup before trials; observed owner points, not assumed PID continuity.",
+            workerLifetime = "Same OCR/translation wrapper instances across trials; both see the app's made-up page before the trials; observed owner points, not assumed PID continuity.",
             ocrCache = "OCR reads each view anew; only the second look of a rescan is given the regions of the first. No OCR-result or live-caption cache reuse between trials.",
             translationCache = "The app's cache may serve previously completed matching keys; the event log says which passages were sent and when a worker started."
         });
@@ -91,9 +91,11 @@ internal static partial class Program
         try
         {
             RunProcessingTrials(trials, root, _processingMeasurement,
-                ocr => {
+                (ocr, translator) => {
+                    // What the app does before Start, so the first trial is the first page of a session.
                     using var warmDeadline = new System.Threading.CancellationTokenSource(TimeSpan.FromMinutes(5));
                     ocr.WarmAsync(warmDeadline.Token).GetAwaiter().GetResult();
+                    Rehearsal.RunAsync(ocr, translator, "ja-comic", "th", overwrite: true, new CaptionStyleOptions(CaptionRole.Auto), warmDeadline.Token).GetAwaiter().GetResult();
                 },
                 (trial, index, ocr, translator) => {
                 bool sameCapture = !string.IsNullOrWhiteSpace(trial.CaptureIdentity)
@@ -113,11 +115,11 @@ internal static partial class Program
 
     // Shared boundary also supports a bounded model-free control: constructors start no workers.
     private static void RunProcessingTrials(ProcessingTrial[] trials, string root, ProcessingMeasurement measurement,
-        Action<SpatialOcr> warm, Action<ProcessingTrial, int, SpatialOcr, LocalTranslator> run)
+        Action<SpatialOcr, LocalTranslator> warm, Action<ProcessingTrial, int, SpatialOcr, LocalTranslator> run)
     {
         using var ocr = CreateProcessingOcr(root);
         using var translator = CreateProcessingTranslator(root);
-        warm(ocr);
+        warm(ocr, translator);
         var failures = new List<Exception>();
         for (int index = 0; index < trials.Length; index++)
         {
@@ -197,7 +199,7 @@ internal static partial class Program
                 var control = new ProcessingMeasurement(new { mode = "recovery-control" }, folder) { IsSequence = true, SampleCount = 0 };
                 int attempted = 0;
                 try {
-                    RunProcessingTrials(trials.Take(3).ToArray(), folder, control, _ => { }, (_, index, _, _) => {
+                    RunProcessingTrials(trials.Take(3).ToArray(), folder, control, (_, _) => { }, (_, index, _, _) => {
                         attempted++;
                         if (index == 1) throw failure;
                         control.End("processing", true);
@@ -221,7 +223,7 @@ internal static partial class Program
             EventLog.Open(Path.Combine(folder, "log"));
             string log = EventLog.FilePath ?? throw new InvalidOperationException("This check needs the event log; unset " + EventLog.Switch + ".");
             try {
-                RunProcessingTrials(trials, folder, measurement, ocr => {
+                RunProcessingTrials(trials, folder, measurement, (ocr, _) => {
                     warmCalls++;
                     firstOcr = ocr;
                 }, (_, index, ocr, translator) => {

@@ -50,7 +50,7 @@ public sealed class LocalWindow : Window
     private LocalTranslator? translator;
     private SpatialOcr? preparedOcr;
     private Task preparation = Task.CompletedTask;
-    private CancellationTokenSource? preparationCancellation;
+    private CancellationTokenSource? preparationCancellation, rehearsal;
     private Exception? preparationError;
     private (string Python, string Model, string Source, string Target, bool Comics, ReadingSessionOptions Reading)? preparedConfiguration;
     private readonly bool restoreSettings;
@@ -204,6 +204,14 @@ public sealed class LocalWindow : Window
             await Task.WhenAll(translator.StartAsync(lifetime.Token),
                 saved.Comics ? preparedOcr.WarmAsync(lifetime.Token) : Task.CompletedTask);
             ready = true;
+            // Not on a processor alone, which would need minutes, and not when the reader is waiting already.
+            if (cancellation is null && saved is { Comics: true, Source: "ja" } && ResourceProbe.HasGpu
+                && preparedOcr.Slow.Length == 0 && translator.Slow.Length == 0)
+            {
+                using (rehearsal = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token))
+                    await Rehearsal.RunAsync(preparedOcr, translator, saved.Source + "-comic", saved.Target, saved.Overwrite, saved.SessionCaptionStyle(), rehearsal.Token);
+                rehearsal = null;
+            }
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
         catch (Exception error)
@@ -301,6 +309,7 @@ public sealed class LocalWindow : Window
             cancellation = new CancellationTokenSource(); uncaught = null;
             settings.IsEnabled = false; start.IsEnabled = false; stop.IsEnabled = true;
             status.Text = "Loading the local models…";
+            rehearsal?.Cancel();
             await preparation;
             cancellation.Token.ThrowIfCancellationRequested();
             if (preparationError is not null) throw new InvalidOperationException(preparationError.Message, preparationError);

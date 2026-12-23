@@ -1,7 +1,10 @@
 using System;
 using System.Drawing;
 using System.IO;
+using System.Linq;
 using System.Reflection;
+using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -21,6 +24,7 @@ internal static class ModelWarmupChecks
         Task Prepared() => Field<Task>("preparation");
         try
         {
+            await CheckRehearsal(root);
             window.Show();
             await window.Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
             await Prepared();
@@ -54,6 +58,25 @@ internal static class ModelWarmupChecks
             Require(Field<TextBlock>("status").Text.StartsWith("an uncaught error", StringComparison.Ordinal) && Field<Button>("start").IsEnabled,
                 "An uncaught error must end the translation, say why, and leave the program ready.");
 
+            if (ResourceProbe.HasGpu)
+            {
+                // The page that the rehearsal reads never ends.
+                (ScreenCapture.Marker, SpatialOcr.FirstProgressiveChunk, SpatialOcr.ProgressiveFinal) = (9, new(), new());
+                Field<ComboBox>("readingMode").SelectedIndex = 0;
+                var rehearsed = Field<SpatialOcr>("preparedOcr");
+                await SpatialOcr.FirstProgressiveChunk.Task.WaitAsync(TimeSpan.FromSeconds(30));
+                started = (Task)typeof(LocalWindow).GetMethod("StartAsync", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(window, null)!;
+                for (int wait = 0; Field<SpatialOcr?>("preparedOcr") is not null && wait < 200; wait++) await Task.Delay(50);
+                Require(Field<SpatialOcr?>("preparedOcr") is null && Field<object?>("rehearsal") is null && rehearsed.Shutdown is null && !started.IsCompleted,
+                    "Start must end the rehearsal and take over its workers.");
+                (ScreenCapture.Marker, SpatialOcr.FirstProgressiveChunk, SpatialOcr.ProgressiveFinal) = (0, null, null);
+                Field<Button>("stop").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                await started;
+                Field<ComboBox>("readingMode").SelectedIndex = 1;
+                await Prepared();
+            }
+            else Console.WriteLine("Without a graphics card the window rehearses nothing, so its Start during a rehearsal was not checked.");
+
             SpatialOcr.WarmupGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             Field<ComboBox>("readingMode").SelectedIndex = 0;
             var abandoned = Field<SpatialOcr>("preparedOcr");
@@ -73,6 +96,44 @@ internal static class ModelWarmupChecks
             await Prepared();
             Directory.Delete(root, recursive: true);
         }
+    }
+
+    /// <summary>The made-up page goes through a whole pass. Neither a failure of it nor a cancel reaches the caller.</summary>
+    private static async Task CheckRehearsal(string root)
+    {
+        EventLog.Open(Path.Combine(root, "log"));
+        string log = EventLog.FilePath ?? throw new Exception("This check needs the event log; unset " + EventLog.Switch + ".");
+        using var cancellation = new CancellationTokenSource();
+        Task Play() => Rehearsal.RunAsync(new SpatialOcr(), new LocalTranslator(), "ja-comic", "th", overwrite: true,
+            new CaptionStyleOptions(CaptionRole.Auto), cancellation.Token).WaitAsync(TimeSpan.FromSeconds(30));
+        ScreenCapture.Marker = 9;
+        try
+        {
+            await Play();
+            (LocalTranslator.Failure, LocalTranslator.FailureGate) = (new WorkerException("lost", "The worker is gone."), new());
+            LocalTranslator.FailureGate.SetResult();
+            await Play();
+            LocalTranslator.Failure = null;
+            (SpatialOcr.FirstProgressiveChunk, SpatialOcr.ProgressiveFinal) = (new(), new());
+            var held = Play();
+            await SpatialOcr.FirstProgressiveChunk.Task;
+            cancellation.Cancel();
+            await held;
+            await Play();   // nothing starts after a cancel
+        }
+        finally
+        {
+            (ScreenCapture.Marker, LocalTranslator.Failure, SpatialOcr.FirstProgressiveChunk, SpatialOcr.ProgressiveFinal) = (0, null, null, null);
+            EventLog.Close();
+        }
+        var events = File.ReadLines(log).Select(line => JsonSerializer.Deserialize<JsonElement>(line)).ToArray();
+        var ended = events.Where(item => item.GetProperty("ev").GetString() == "pass.end").ToArray();
+        Require(ended.Select(item => item.GetProperty("data").GetProperty("outcome").GetString()).SequenceEqual(new[] { "ready", "ready", "failed", "canceled" })
+            && ended.All(item => item.GetProperty("gen").GetInt32() == Rehearsal.Generation)
+            && events.Any(item => item.GetProperty("ev").GetString() == "pass.render" && item.GetProperty("pass").GetInt32() == ended[0].GetProperty("pass").GetInt32()),
+            "The rehearsal must read, translate and draw its page twice, and end quietly when it fails or is cancelled: "
+            + string.Join(", ", ended.Select(item => item.GetProperty("data").GetRawText())));
+        Console.WriteLine("PASS: the rehearsal takes its page through two whole passes; its failure and its cancel stay with it.");
     }
 
     private static void Require(bool valid, string message)

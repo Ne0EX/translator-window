@@ -228,6 +228,7 @@ def log_cost(events, passes):
 
 def read_run(path):
     name, folder, files, events, notes = load(path)
+    events = [event for event in events if event.get('gen', 0) >= 0]  # the made-up page before the first real one has gen -1
     starts = [event for event in events if event['ev'] == 'pass.start']
     if not starts:
         raise SystemExit('; '.join([f'{name}: {len(events)} events and no pass.start, nothing to show '
@@ -566,6 +567,8 @@ def self_check():
     outside, cold, full, stopped, short, again = (
         writer(0, 0), writer(1, 1000), writer(2, 10000), writer(3, 20000), writer(4, 30000), writer(5, 40000, session=2))
     outside(0, 'log.open')
+    outside(100, 'pass.start', gen=-1)  # the made-up page counts for nothing
+    outside(800, 'pass.end', gen=-1, ms=700, data={'outcome': 'ready'})
     outside(900, 'trial.start', data={'order': 1, 'trialClass': 'warmup'})
     cold(0, 'pass.start')
     cold(90, 'ocr.dispatched', id=1)

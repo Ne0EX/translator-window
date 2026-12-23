@@ -11,6 +11,9 @@ internal static class ResourceProbe
 {
     private static readonly Lazy<nint> gpu = new(FirstGpu);
 
+    /// <summary>Whether there is a card the workers can use. They know no other kind.</summary>
+    internal static bool HasGpu => gpu.Value != 0;
+
     internal static IDisposable Start() => new Timer(_ => EventLog.Write("app", "app.resources", (Func<object?>)Sample), null, 0, 1000);
 
     private static object Sample()
