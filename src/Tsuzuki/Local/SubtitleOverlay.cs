@@ -1872,7 +1872,7 @@ public sealed class SubtitleOverlay : Window
     internal static string[] CaptionTargets(IReadOnlyList<TextRegion> regions, IReadOnlyList<string> translations,
         IReadOnlyList<CanonicalPassageResult>? passages)
     {
-        var targets = translations.ToArray();
+        var targets = translations.Select(text => text ?? "").ToArray();   // a page that is read again has none yet
         foreach (var passage in passages ?? Array.Empty<CanonicalPassageResult>())
             foreach (int index in passage.RegionIndices)
                 targets[index] = ThaiPassageDistribution.LayoutText(!passage.BlockTexts.IsDefault

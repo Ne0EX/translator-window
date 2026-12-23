@@ -239,6 +239,9 @@ internal static partial class Program
             Require(reaction.Evidence[0] is { Role: null, Footprint: null }
                 && reaction.Hierarchies[0] == CaptionHierarchy.Body && reaction.Profiles[0].DisplayFit is null,
                 "Punctuation-only reactions cannot gain title placement from geometry or an optional context estimate.");
+            // The fit of a title of several columns takes the length of every target.
+            Require(SubtitleOverlay.CaptionTargets(regions, new string[regions.Length], null).All(target => target == ""),
+                "A page that is read again has nothing translated yet, and its caption targets are empty texts.");
             Console.WriteLine("PASS geometry role isolation: independent source geometry, style-invariant placement, rich-title fit abstention and body controls.");
         }
         finally { overlay.Close(); reference.Close(); }
