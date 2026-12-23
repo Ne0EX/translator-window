@@ -606,6 +606,7 @@ One row per finished phase. Evidence stays under `<qa>`; this table holds the nu
 | 3 | `43b0981`, `f0a1e3d` | 13 of 14 steps on `43b0981`, the suite passed on `f0a1e3d` (28 of 28); 205 views unchanged; regions, prompts and patches as in phase 0 on all 28 replayed views; eight injected faults on real models passed | 3080, 7887, 10341 | one run, the gate's own; first page 7847, 14041, 18767; reader 5513 ms |
 | 4 | `fd5ab4b` | pass, 14 of 14 steps; 205 views unchanged; regions, prompts and patches as in phase 0 on all 28 replayed views | 2989, 7262, 8897 | one run, the gate's own; first page 8043, 9803, 14809; reader 5640 ms; three targets missed, see below |
 | 5 | `83f8c05` | pass, 14 of 14 steps; 205 views unchanged; regions, prompts and patches as in phase 0 on all 28 replayed views | 3012, 7309, 8689 | one run, the gate's own; first page (T3, three runs) 4458, 6901, 9676, phase 0 9000, 15409, 18994; reader 5793 ms; T3's target missed, see below |
+| 6 | measured on `83f8c05` | no code changed; the sprint grader, `verify-tsuzuki` and the live read are open | 3042, 7280, 8779 | five runs alternating with phase 0 (3076, 8100, 10274 in the same hours); first page 4459, 6800, 10131, phase 0 9467, 16088, 19992; reader 5860 ms (phase 0 5384); four targets missed, see below |
 
 "End" is the final render. The runs are in `<qa>\pipeline-design-20261214\timing\p0` and `p1`, the recorded baselines for the gate in `equivalence-p0`.
 
@@ -686,6 +687,17 @@ One row per finished phase. Evidence stays under `<qa>`; this table holds the nu
 - The first page's first caption: 4458 ms, three runs (target 3630, phase 0 9000 in its five runs). The target is missed. The same page as the second of a session takes about 3800 ms, so what is left of the cold start is about 0.7 s.
 - Item 3, the largest remaining item, was code compiled for the first time. Three runs each in the same hour: one rehearsal 5623 ms, two 4458 ms. Turning `TieredPGO` off gave about the same (4501 ms) and was left out, because every later page then ended 3% later and its render took 10% longer (two runs each).
 - Memory: the median peak of the app and its workers was 3588 MB in the gate's run, 13 MB over Q10's limit (3425 + 150). One run does not settle it; phase 6 measures it with five.
+
+**Phase 6, the measurements.** Five runs a build for each of T1, T2 and T4, alternating, on a quiet computer, and one long run.
+
+- Met on T1: from the reader's reply to the cleaning step 1421 ms (target under 2000, phase 0 3432), the first caption not later (3042 against 3076 ms), the reader 8.8% slower (limit 10%), no faults.
+- Missed, and stay as they were: the last new caption is 10.1% earlier (target 12%), the final render 14.6% earlier (target 18%), a free slot with a ready passage 15.3% (target under 10%, phase 0 62.7%), and T3's first caption 4459 ms (target 3630, phase 0 9467).
+- Q10 on T1: peak GPU memory 5096 MB (phase 0 5128 in the same hours), the app and its workers 3570 MB, 5 MB under the limit of 3575 (phase 0 3514).
+- T2, 1 to 8 regions: first caption 1935 ms (phase 0 2010), last new caption 2868 (3373), final render 3547 (4372). The 1 s and 3 s proposed in `reading-quality-performance.md` are not reached for the first caption and the final render. Two of phase 0's five runs failed, both because one translation reached no caption, so its side has three runs; all five of the new build passed.
+- T4, compared with phase 1 because phase 0 cannot turn a page: after a turn half a second into a page the first caption comes at 3036 ms instead of 6735, after a turn at three seconds at 2951 instead of 4998. The reader gets the new page after about 50 ms instead of 3.7 and 2.0 s.
+- T4 uses more memory: the app's peak working set is 1642 MB (phase 1 1053), the app and its workers 4048 MB (3497). Q10 is judged on T1, so this is outside its limit and not inside it. It is no leak: over 24 turns in one process the app went up and down between about 1100 and 1650 MB with no upward trend, with and without a forced collection every five seconds. It first shows in phase 2, which starts the new page at once. The managed heap held about 200 to 400 MB of the 500 to 750 MB it had committed.
+- The long run: 260 pages in 44 minutes in one process, passed, nothing out of order. Private memory, first third against last third: app 1081 and 917 MB, reader 3860 and 3865, model server 2942 and 2945, GPU 4857 and 4851.
+- Runs: `timing\final`, `first`, `first-turn`, `soak` and `turn-memory` under `<qa>\pipeline-design-20261214`.
 
 ## 8. For the session that executes this
 
