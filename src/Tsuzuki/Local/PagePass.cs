@@ -34,8 +34,9 @@ internal interface IPageView
     Task<bool> PresentAsync(PageFrame page, bool publish, CancellationToken token);
     /// <summary>Marks the regions still to be translated, for the styles that do not hide the source.</summary>
     Task PresentPendingAsync(PageFrame page, CancellationToken token);
-    /// <summary>The regions whose rebuilt art the last draw would not use. Reads that draw, so it must be of this page.</summary>
-    Task<IReadOnlySet<int>> UnusedCleaningAsync(PageFrame page, CancellationToken token);
+    /// <summary>The regions whose rebuilt art the last draw would not use. Draws the page first if it is told to, in the same
+    /// item, because it reads what that draw left.</summary>
+    Task<IReadOnlySet<int>> UnusedCleaningAsync(PageFrame page, bool draw, CancellationToken token);
     Task ClearAsync(string reason, CancellationToken token);
     /// <summary>How busy the UI thread was since the pass began, for the log.</summary>
     object? UiTime();
@@ -76,31 +77,32 @@ internal sealed record PageState(IReadOnlyList<TextRegion> Regions, IReadOnlyLis
     internal PageState Finish(IReadOnlyList<TextRegion> regions)
         => Revision > 0 && Regions.Count == regions.Count ? List(regions) : Restart(regions);
 
-    /// <summary>Joins the parts of one title. A held passage stays only while its regions still belong together as they did.</summary>
-    internal PageState Group()
-    {
-        if (Captions is null) return this;
-        var grouped = TitleLettering.Group(Regions, Captions.Evidence);
-        return ReferenceEquals(grouped, Regions) ? this : List(grouped) with {
-            Passages = Passages.Where(passage => passage.RegionIndices.All(index => passage.AssociationId == grouped[index].PassageId)).ToArray(),
-            Translations = Translations.Select((text, index) => Regions[index].PassageId == grouped[index].PassageId ? text : "").ToArray() };
-    }
+    /// <summary>Joins the parts of one title.</summary>
+    internal PageState Group() => Captions is null ? this : Amend(TitleLettering.Group(Regions, Captions.Evidence));
 
-    /// <summary>Lettering read again. What was translated from the earlier reading goes.</summary>
-    internal PageState Recover(IReadOnlyList<TextRegion> regions, IReadOnlySet<int> changed) => List(regions) with {
-        Passages = Passages.Where(passage => !passage.RegionIndices.Any(changed.Contains)).ToArray(),
-        Translations = Translations.Select((text, index) => changed.Contains(index) ? "" : text).ToArray() };
+    /// <summary>The same regions, some of them joined or read again. A held passage stays only while this list would send it as it was
+    /// sent: the renderer refuses a page that holds any other.</summary>
+    internal PageState Amend(IReadOnlyList<TextRegion> regions)
+    {
+        var now = CanonicalPassages.Bind(regions, Passages);
+        var gone = Passages.Where(held => !now.Any(passage => passage.Source == held.Translation.Source && passage.AssociationId == held.AssociationId
+            && passage.RegionIndices.SequenceEqual(held.RegionIndices) && passage.SourceOrders.SequenceEqual(held.SourceOrders))).ToArray();
+        if (gone.Length == 0) return ReferenceEquals(regions, Regions) ? this : List(regions);
+        var cleared = gone.SelectMany(passage => passage.RegionIndices).ToHashSet();
+        return List(regions) with { Passages = Passages.Except(gone).ToArray(),
+            Translations = Translations.Select((text, index) => cleared.Contains(index) ? "" : text).ToArray() };
+    }
 
     /// <summary>The same regions with their rebuilt art, and the styles measured on it.</summary>
     internal PageState Clean(IReadOnlyList<TextRegion> regions, PreparedCaptionStyles captions) => List(regions) with { Captions = captions };
 
-    /// <summary>Takes the translations of passages sent from an earlier state, except those that no longer stand here.</summary>
-    internal PageState Deliver(IEnumerable<CanonicalPassageResult> arrived, PageState sent, out int taken)
+    /// <summary>Takes the translations of passages sent from earlier states, except those that no longer stand here.</summary>
+    internal PageState Deliver(IEnumerable<(CanonicalPassageResult Passage, PageState Sent)> arrived, out int taken)
     {
         var passages = Passages.ToList();
         var translations = Translations.ToArray();
         taken = 0;
-        foreach (var passage in arrived)
+        foreach (var (passage, sent) in arrived)
         {
             if (passages.Contains(passage) || !Stands(passage, sent)) continue;
             passages.RemoveAll(old => old.RegionIndices.Intersect(passage.RegionIndices).Any());
@@ -171,31 +173,47 @@ internal sealed class PagePass(SpatialOcr ocr, LocalTranslator translator, IPage
 
     private sealed record Proofs(IReadOnlyList<TextRegion> Regions, LiveTranslationSession.RegionFingerprint[] Lettering, OcrRegionProof[] Inputs);
 
-    private readonly Stopwatch reading = new();
-    private readonly object changing = new();
+    private readonly Stopwatch reading = new(), translating = new();
+    private readonly SemaphoreSlim changing = new(1, 1);
     private volatile PageState state = PageState.Unread;
+    private readonly Channel<(CanonicalPassageResult Passage, PageState Sent)> arrivals = Channel.CreateUnbounded<(CanonicalPassageResult, PageState)>(
+        new UnboundedChannelOptions { SingleReader = true, SingleWriter = false, AllowSynchronousContinuations = false });
+    // The newest request to the translator. It names every passage of its list, also those already on their way.
+    private Task asked = Task.CompletedTask;
+    private CancellationTokenSource? asking;
+    // Done when every translation of the page has been handed over.
+    private readonly TaskCompletionSource answered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    // Held while the reader is at work, when fewer translations than the translator could take may run beside it.
+    private IDisposable? places;
     private volatile Proofs? proofs;
     private BitmapSource frame = null!;
     // Styles proved on the page shown before, for the regions whose pixels are still the same.
     private TextRegion[] verifiedRegions = Array.Empty<TextRegion>();
     private PreparedCaptionStyles? verifiedStyles;
-    private bool published, translatorReady;
+    private bool published;
     private long drawnAt;
-    private int drawnRegions;
+    private IReadOnlyList<CanonicalPassageResult> drawn = Array.Empty<CanonicalPassageResult>();
 
     private bool Current(CancellationToken token) => view.Generation == page.Generation && !token.IsCancellationRequested;
 
-    // The only writer of the state: one change at a time, each made from the state the last one left.
-    private PageState Change(string reason, Func<PageState, PageState> change)
+    // The only writer of the state. One change at a time, each made from the state the last one left and finished with the
+    // styles for it: the loop that takes readings and the loop that takes translations run side by side.
+    private async Task<PageState> ChangeAsync(string reason, Func<PageState, Task<PageState>> change, CancellationToken token)
     {
-        lock (changing)
+        await changing.WaitAsync(token);
+        try
         {
-            var next = change(state);
+            var next = await change(state);
             if (next.Revision != state.Revision)
                 EventLog.Write("app", "pass.regions", new { reason, rev = next.Revision, regions = next.Regions.Count, held = next.Passages.Count });
             return state = next;
         }
+        finally { changing.Release(); }
     }
+
+    private Task<PreparedCaptionStyles> PrepareAsync(PageState now, CancellationToken token, IReadOnlyList<TextRegion>? retainedRegions = null,
+        PreparedCaptionStyles? retained = null)
+        => trace.Timed("preparation", () => view.PrepareAsync(frame, now.Regions, now.Targets(), now.Styles, token, retainedRegions, retained));
 
     /// <summary>Runs the pass on the thread pool; only what it asks of the window runs on the UI thread. Null when nothing on
     /// the page could be read or the page is gone.</summary>
@@ -224,6 +242,7 @@ internal sealed class PagePass(SpatialOcr ocr, LocalTranslator translator, IPage
         }
         finally
         {
+            places?.Dispose();
             EventLog.Write("ui", "ui.busy", view.UiTime());
             EventLog.Write("app", "pass.end", new { outcome }, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
             EventLog.WriteCost();
@@ -235,6 +254,7 @@ internal sealed class PagePass(SpatialOcr ocr, LocalTranslator translator, IPage
         using var priorScan = page.PriorScan;
         view.Status("Recognizing text on this computer\u2026");
         reading.Start();
+        if (ocr.Reading.LlmJobsWhileOcrActive is int jobs and > 0 and < 4) places = translator.Limit(jobs);
         // Read after this capture: a later scroll changes the frame and rescans with a fresh scope.
         var scope = page.Scope?.ScopeAsync(page.Bounds, token) ?? Task.FromResult<Rectangle[]?>(null);
         frame = LiveTranslationSession.Snapshot(page.Bitmap);
@@ -250,18 +270,30 @@ internal sealed class PagePass(SpatialOcr ocr, LocalTranslator translator, IPage
         // Only the newest snapshot matters: it holds everything the ones before it did.
         var snapshots = Channel.CreateBounded<TextRegion[]>(new BoundedChannelOptions(1) {
             FullMode = BoundedChannelFullMode.DropOldest, SingleReader = true, SingleWriter = true, AllowSynchronousContinuations = false });
-        var read = await PumpProgressAsync<TextRegion[], (IReadOnlyList<TextRegion> Regions, bool HasOcrInputProof)>(snapshots,
-            (publish, readToken) => trace.Timed("ocr", () => ocr.RecognizeTextFrameAsync(page.Bitmap, page.Source, readToken, known,
-                progressive ? current => { trace.Passages("read", current); return publish(current.ToArray()); } : null, reach, bands)),
-            async (reader, readToken) => {
-                while (await reader.WaitToReadAsync(readToken))
-                    if (reader.TryRead(out var current)) await TakeSnapshotAsync(ReadingScope.Keep(current, area, page.Bounds), readToken);
-            }, token);
-        var regions = ReadingScope.Keep(read.Regions, area, page.Bounds);
-        trace.Passages("read", regions);
-        reading.Stop();
+        bool readable = false, proved = false;
+        // On one side the page is read and its passages are asked for, on the other their translations are taken and drawn.
+        // Neither waits for the other, and a failure of one stops both.
+        var regions = await PumpProgressAsync<(CanonicalPassageResult, PageState), IReadOnlyList<TextRegion>>(arrivals, async (_, stop) =>
+        {
+            var read = await PumpProgressAsync<TextRegion[], (IReadOnlyList<TextRegion> Regions, bool HasOcrInputProof)>(snapshots,
+                (publish, readToken) => trace.Timed("ocr", () => ocr.RecognizeTextFrameAsync(page.Bitmap, page.Source, readToken, known,
+                    progressive ? current => { trace.Passages("read", current); return publish(current.ToArray()); } : null, reach, bands)),
+                async (reader, readToken) => {
+                    while (await reader.WaitToReadAsync(readToken))
+                        if (reader.TryRead(out var current)) await TakeSnapshotAsync(ReadingScope.Keep(current, area, page.Bounds), stop, readToken);
+                }, stop);
+            var whole = ReadingScope.Keep(read.Regions, area, page.Bounds);
+            trace.Passages("read", whole);
+            reading.Stop();
+            proved = read.HasOcrInputProof;
+            readable = whole.Count > 0 && !(page.HideOriginals && whole.All(region => string.IsNullOrWhiteSpace(region.Text)));
+            if (readable && Current(stop)) await TakeWholeAsync(whole, known, manga, proved, stop);
+            else asking?.Cancel();
+            answered.SetResult();
+            return whole;
+        }, TakeTranslationsAsync, token);
         if (!Current(token)) return null;
-        if (regions.Count == 0 || page.HideOriginals && regions.All(region => string.IsNullOrWhiteSpace(region.Text)))
+        if (!readable)
         {
             if (!page.HideOriginals)
             {
@@ -273,34 +305,39 @@ internal sealed class PagePass(SpatialOcr ocr, LocalTranslator translator, IPage
                 : "Detected text could not be read on the changed view; try zooming in.");
             return null;
         }
-        PageFrame Unproved(PageFrame shot) => read.HasOcrInputProof ? shot
-            : shot with { OcrProofs = shot.OcrProofs.Select(proof => proof with { Hash = Array.Empty<byte>() }).ToArray() };
-        var now = await LookAsync("final", regions, held => held.Finish(regions), token);
-        if (ocr.Reading.AutoStyling && TextRegion.IsJapanese(page.Source)) now = await RecoverAsync(now, token);
-        if (page.Shown?.Frame is { } before && known.Length > 0) await view.KeepCalibrationAsync(before, frame, known, token);
-        if (!published) await view.PublishAsync(Unproved(Shot(now)), token);
-        if (!manga && page.Provisional) await view.PresentPendingAsync(Shot(now), token);
-
-        var translating = Stopwatch.StartNew();
-        view.Status("Translating complete source passages on this computer\u2026");
-        await TranslateAsync(true, token);
         if (!Current(token)) return null;
         translating.Stop();
-        now = state;
-        if (ocr.Reading.Inpainting)
+        var now = state;
+        // Complete captions already use the fast cover while the art is rebuilt.
+        bool draw = page.Provisional && AddsToShown(now);
+        using var beside = CancellationTokenSource.CreateLinkedTokenSource(token);
+        Task early = Task.CompletedTask;
+        try
         {
-            // Complete captions already use the fast cover while the art is rebuilt.
-            now = await CleanAsync(now, token);
+            if (ocr.Reading.Inpainting)
+            {
+                var cleaned = CleanAsync(now, draw, token);
+                // A head start for the words in colour. Only the mapping below counts, because some of them are measured on the
+                // rebuilt art: it takes over what it needs of this one, and the rest ends with it.
+                early = EmphasisAsync(now, beside.Token);
+                now = await cleaned;
+            }
+            else if (draw) await view.PresentAsync(Shot(now), publish: false, token);
             if (!Current(token)) return null;
+            var captions = await EmphasisAsync(now, token);
+            now = await ChangeAsync("emphasis", held => Task.FromResult(held with { Captions = captions }), token);
         }
-        if (now.Captions is { } captions)
+        finally
         {
-            captions = await MapPreparedEmphasisAsync(captions, now.Regions, now.Passages, translator, page.Source, page.Target, token);
-            now = Change("emphasis", held => held with { Captions = captions });
+            beside.Cancel();
+            await early.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
         trace.Stage("frame-ready", new { regions = now.Regions.Count, translated = now.Translated });
-        return Unproved(Shot(now)) with { TranslationMs = translating.ElapsedMilliseconds };
+        return Unproved(Shot(now), proved) with { TranslationMs = translating.ElapsedMilliseconds };
     }
+
+    private static PageFrame Unproved(PageFrame shot, bool proved) => proved ? shot
+        : shot with { OcrProofs = shot.OcrProofs.Select(proof => proof with { Hash = Array.Empty<byte>() }).ToArray() };
 
     private void KeepVerifiedStyles(TextRegion[] known)
     {
@@ -316,7 +353,7 @@ internal sealed class PagePass(SpatialOcr ocr, LocalTranslator translator, IPage
                 LayoutProfiles = styles.LayoutProfiles is { } layout ? Of(layout) : null };
     }
 
-    private async Task TakeSnapshotAsync(IReadOnlyList<TextRegion> regions, CancellationToken token)
+    private async Task TakeSnapshotAsync(IReadOnlyList<TextRegion> regions, CancellationToken pass, CancellationToken token)
     {
         if (!Current(token)) return;
         var now = await LookAsync("progress", regions, held => held.Read(regions), token);
@@ -325,21 +362,52 @@ internal sealed class PagePass(SpatialOcr ocr, LocalTranslator translator, IPage
         int waiting = now.Regions.Count(region => !region.KeepOriginal && !string.IsNullOrWhiteSpace(region.Text))
             - now.Translations.Count(text => !string.IsNullOrWhiteSpace(text));
         view.Status($"Translating {Math.Max(0, waiting)} recognized text blocks while reading the page\u2026");
-        await TranslateAsync(false, token);
+        Ask(TitleLettering.TranslationCandidates(now.Regions, now.Captions!.Evidence), pass);
+    }
+
+    // The final list. When this returns, every passage of the page has been handed over.
+    private async Task TakeWholeAsync(IReadOnlyList<TextRegion> regions, TextRegion[] known, bool manga, bool proved, CancellationToken token)
+    {
+        var now = await LookAsync("final", regions, held => held.Finish(regions), token);
+        // All of this before the first request of this list: from then on a caption can be drawn at any time.
+        if (page.Shown?.Frame is { } before && known.Length > 0) await view.KeepCalibrationAsync(before, frame, known, token);
+        if (!published) await view.PublishAsync(Unproved(Shot(now), proved), token);
+        if (!manga && page.Provisional) await view.PresentPendingAsync(Shot(now), token);
+        translating.Start();
+        view.Status("Translating complete source passages on this computer\u2026");
+        if (ocr.Reading.AutoStyling && TextRegion.IsJapanese(page.Source)
+            && SpatialOcr.UnsureLettering(now.Regions, now.Captions!.Evidence) is { Length: > 0 } unsure)
+        {
+            // Titles wait: reading a part again can change what it is joined with. Nothing else depends on it. One that was asked
+            // for during the reading stays on its way until the list below, which names it or drops it.
+            if (ocr.Reading.LlmJobsWhileOcrActive != 0) Ask(TitleLettering.WithoutTitles(now.Regions, now.Captions.Evidence), token, beside: true);
+            now = await RecoverAsync(now, unsure, token);
+        }
+        places?.Dispose();
+        Ask(now.Regions, token);
+        await asked;
+        token.ThrowIfCancellationRequested();
     }
 
     // The styles of the whole page are measured before the parts of a title are joined, and joined before a title is translated.
     private async Task<PageState> LookAsync(string reason, IReadOnlyList<TextRegion> regions, Func<PageState, PageState> join, CancellationToken token)
     {
         var styles = await trace.Timed("style-evidence", () => view.EvidenceAsync(frame, regions, token));
-        var captions = await trace.Timed("preparation", () => view.PrepareAsync(frame, regions, join(state).Targets(), styles, token));
-        return Change(reason, held => (join(held) with { Styles = styles, Captions = captions }).Group());
+        return await StyleAsync(reason, held => join(held) with { Styles = styles }, token);
     }
 
-    private async Task<PageState> RecoverAsync(PageState now, CancellationToken token)
+    private Task<PageState> StyleAsync(string reason, Func<PageState, PageState> join, CancellationToken token) => ChangeAsync(reason, async held => {
+        var next = join(held);
+        next = next with { Captions = await PrepareAsync(next, token) };
+        var grouped = next.Group();
+        // The reader's list does not know the title that was joined before, so its captions were prepared part by part.
+        return grouped.Targets().SequenceEqual(next.Targets()) ? grouped : grouped with { Captions = await PrepareAsync(grouped, token) };
+    }, token);
+
+    private async Task<PageState> RecoverAsync(PageState now, int[] unsure, CancellationToken token)
     {
         IReadOnlyList<TextRegion> regions;
-        try { regions = await trace.Timed("lettering-recovery", () => ocr.RecoverLetteringAsync(page.Bitmap, now.Regions, now.Captions!.Evidence, token)); }
+        try { regions = await trace.Timed("lettering-recovery", () => ocr.RecoverLetteringAsync(page.Bitmap, now.Regions, now.Captions!.Evidence, unsure, token)); }
         catch (Exception error) when (error is not OperationCanceledException && WorkerException.Cost(error) != Fault.Fatal)
         {
             EventLog.WriteFault("item", error);   // the first reading stands
@@ -351,74 +419,71 @@ internal sealed class PagePass(SpatialOcr ocr, LocalTranslator translator, IPage
         var again = await trace.Timed("style-evidence", () => view.EvidenceAsync(frame, changed.Select(index => regions[index]).ToArray(), token, recovered: true));
         var styles = now.Styles.ToArray();
         for (int n = 0; n < changed.Length; n++) styles[changed[n]] = again[n];
-        PageState Join(PageState held) => held.Recover(regions, changed.ToHashSet());
-        var captions = await trace.Timed("preparation", () => view.PrepareAsync(frame, regions, Join(state).Targets(), styles, token));
-        return Change("recovery", held => (Join(held) with { Styles = styles, Captions = captions }).Group());
+        return await StyleAsync("recovery", held => held.Amend(regions) with { Styles = styles }, token);
     }
 
-    private async Task TranslateAsync(bool final, CancellationToken token)
+    // Asks for every passage of the newest list that has all its text. The request before it ends only afterwards: a passage
+    // both name goes on as one job, and one that no longer stands is cancelled. A request beside the last one ends with it.
+    private void Ask(IReadOnlyList<TextRegion> offered, CancellationToken token, bool beside = false)
     {
         if (!Current(token)) return;
-        var sent = state;
-        var offered = !final && sent.Captions is { } captions ? TitleLettering.TranslationCandidates(sent.Regions, captions.Evidence) : sent.Regions;
-        if (TextRegion.TranslationReady(offered).Any(ready => ready))
-        {
-            if (!translatorReady)
-            {
-                // Only the wait counts: a newer start may have succeeded, and what is wrong with the translator its passages say.
-                await page.TranslatorReady.WaitAsync(token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-                if (!Current(token)) return;
-                translatorReady = true;
-            }
-            trace.Passages("offered", offered);
-            var retained = sent.Passages.Concat(page.Shown?.CanonicalPassages ?? Array.Empty<CanonicalPassageResult>()).ToArray();
-            var arrivals = Channel.CreateUnbounded<CanonicalPassageResult>(new UnboundedChannelOptions {
-                SingleReader = true, SingleWriter = false, AllowSynchronousContinuations = false });
-            await PumpProgressAsync<CanonicalPassageResult, bool>(arrivals, async (publish, deliveryToken) => {
-                await translator.TranslatePassagesAsync(offered, page.Source, page.Target, deliveryToken, publish, retained);
-                return true;
-            }, (reader, deliveryToken) => TakeTranslationsAsync(reader, sent, deliveryToken), token);
-        }
-        if (final && Current(token)) await DrawAsync(state, publish: false, force: true, token);
+        var before = beside ? null : asking;
+        if (!beside || asking is null) asking = CancellationTokenSource.CreateLinkedTokenSource(token);
+        asked = AskAsync(offered, state, asking.Token);
+        before?.Cancel();
     }
 
-    private async Task TakeTranslationsAsync(ChannelReader<CanonicalPassageResult> reader, PageState sent, CancellationToken token)
+    private async Task AskAsync(IReadOnlyList<TextRegion> offered, PageState sent, CancellationToken token)
+    {
+        try
+        {
+            if (!TextRegion.TranslationReady(offered).Any(ready => ready)) return;
+            // Only the wait counts: a newer start may have succeeded, and what is wrong with the translator its passages say.
+            await page.TranslatorReady.WaitAsync(token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            token.ThrowIfCancellationRequested();
+            trace.Passages("offered", offered);
+            await translator.TranslatePassagesAsync(offered, page.Source, page.Target, token,
+                passage => { arrivals.Writer.TryWrite((passage, sent)); return Task.CompletedTask; },
+                sent.Passages.Concat(page.Shown?.CanonicalPassages ?? Array.Empty<CanonicalPassageResult>()).ToArray());
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }   // a newer list has asked, or the page is gone
+        catch (Exception error) { arrivals.Writer.TryComplete(error); }   // the loop that takes translations fails with it, and with that the pass
+    }
+
+    private async Task TakeTranslationsAsync(ChannelReader<(CanonicalPassageResult Passage, PageState Sent)> reader, CancellationToken token)
     {
         while (await reader.WaitToReadAsync(token))
         {
-            // Batch within the render cadence instead of dropping its last arrival until another reply comes.
+            // Batch within the render cadence instead of dropping its last arrival until another reply comes. When none can come any
+            // more there is nothing to batch, and the cleaner waits for this draw.
             if (drawnAt != 0 && TimeSpan.FromMilliseconds(100) - Stopwatch.GetElapsedTime(drawnAt) is { Ticks: > 0 } left)
-                await Task.Delay(left, token);
-            var arrived = new List<CanonicalPassageResult>();
-            while (reader.TryRead(out var whole)) arrived.Add(ThaiPassageDistribution.Lobes(whole, token));
+                await answered.Task.WaitAsync(left, token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            var arrived = new List<(CanonicalPassageResult, PageState)>();
+            while (reader.TryRead(out var next)) arrived.Add((ThaiPassageDistribution.Lobes(next.Passage, token), next.Sent));
             if (!Current(token)) continue;
-            int taken = 0;
-            var now = Change("delivery", held => held.Deliver(arrived, sent, out taken));
-            if (taken == 0) continue;
-            trace.Stage("passage-batch", new { passages = taken });
-            var targets = now.Targets();
-            var captions = await trace.Timed("preparation", () => view.PrepareAsync(frame, now.Regions, targets, now.Styles, token, verifiedRegions, verifiedStyles));
-            captions = await LiveTranslationSession.RefreshDisplayFitsAsync(captions, view.Fits,
-                held => trace.Timed("preparation", () => view.PrepareAsync(frame, now.Regions, targets, now.Styles, token, now.Regions, held)),
-                () => Current(token), token);
-            if (captions is null) continue;
-            now = Change("styles", held => held with { Captions = captions });
-            await DrawAsync(now, publish: true, force: false, token);
+            bool styled = false;
+            await ChangeAsync("delivery", async held => {
+                var next = held.Deliver(arrived, out int taken);
+                if (taken == 0) return held;
+                trace.Stage("passage-batch", new { passages = taken });
+                var captions = await LiveTranslationSession.RefreshDisplayFitsAsync(await PrepareAsync(next, token, verifiedRegions, verifiedStyles),
+                    view.Fits, measured => PrepareAsync(next, token, next.Regions, measured), () => Current(token), token);
+                styled = captions is not null;
+                return styled ? next with { Captions = captions } : held;
+            }, token);
+            if (!styled) continue;
+            var now = state;   // a reading may have come in between
+            if (!page.Provisional || !AddsToShown(now) || now.Passages.SequenceEqual(drawn))
+            {
+                if (view.Fits(now.Captions)) await view.PublishAsync(Shot(now), token);
+            }
+            else if (await view.PresentAsync(Shot(now), publish: true, token))
+            {
+                drawnAt = Stopwatch.GetTimestamp();
+                drawn = now.Passages;
+            }
             // Last: whoever sees this line sees the captions it counts.
             view.Status($"Translated {now.Translated} of {now.Regions.Count(region => !region.KeepOriginal)} source-associated blocks on this computer\u2026");
-        }
-    }
-
-    private async Task DrawAsync(PageState now, bool publish, bool force, CancellationToken token)
-    {
-        if (!page.Provisional || !AddsToShown(now) || !force && now.Translated == drawnRegions)
-        {
-            if (publish && view.Fits(now.Captions)) await view.PublishAsync(Shot(now), token);
-        }
-        else if (await view.PresentAsync(Shot(now), publish, token))
-        {
-            drawnAt = Stopwatch.GetTimestamp();
-            drawnRegions = now.Translated;
         }
     }
 
@@ -433,9 +498,13 @@ internal sealed class PagePass(SpatialOcr ocr, LocalTranslator translator, IPage
             && held.All(old => remapped.Any(current => current.Translation == old.Translation && current.AssociationId == old.AssociationId));
     }
 
-    private async Task<PageState> CleanAsync(PageState now, CancellationToken token)
+    private Task<PreparedCaptionStyles> EmphasisAsync(PageState now, CancellationToken token)
+        => MapPreparedEmphasisAsync(now.Captions!, now.Regions, now.Passages, translator, page.Source, page.Target, token);
+
+    private async Task<PageState> CleanAsync(PageState now, bool draw, CancellationToken token)
     {
-        var unused = await view.UnusedCleaningAsync(Shot(now), token);
+        var unused = await view.UnusedCleaningAsync(Shot(now), draw, token);
+        if (!Current(token)) return now;
         trace.Stage("inpainting-gate", new { regions = now.Regions.Count, unused = unused.Count });
         var regions = await trace.Timed("inpainting", () => ocr.InpaintFrameAsync(page.Bitmap, now.Regions, token, unused));
         if (!Current(token)) return now;
@@ -447,7 +516,7 @@ internal sealed class PagePass(SpatialOcr ocr, LocalTranslator translator, IPage
             var held = captions;
             captions = await trace.Timed("preparation", () => view.PrepareAsync(frame, regions, targets, now.Styles, token, regions, held));
         }
-        return Change("cleaning", held => held.Clean(regions, captions));
+        return await ChangeAsync("cleaning", held => Task.FromResult(held.Clean(regions, captions)), token);
     }
 
     private Size Extent => new(frame.PixelWidth, frame.PixelHeight);
@@ -517,16 +586,21 @@ internal sealed class PagePass(SpatialOcr ocr, LocalTranslator translator, IPage
             || !target.StartsWith("th", StringComparison.OrdinalIgnoreCase)) return prepared;
         var mapped = new IReadOnlyList<EmphasisSpan>?[regions.Count];
         var mappings = Enumerable.Range(0, regions.Count).Select(_ => Array.Empty<AccentMappingResult>()).ToArray();
-        var handled = new HashSet<int>();
-        foreach (var passage in passages)
+        var handled = new bool[regions.Count];
+        // The translator takes several at a time. Each writes only what belongs to its own regions.
+        await Task.WhenAll(passages.Select(MapPassageAsync));
+        await Task.WhenAll(Enumerable.Range(0, regions.Count).Where(i => !handled[i]).Select(MapRegionAsync));
+        return prepared with { Emphasis = mapped, AccentMappings = mappings };
+
+        async Task MapPassageAsync(CanonicalPassageResult passage)
         {
             var indices = passage.RegionIndices;
             if (indices.Any(i => prepared.Evidence[i]?.Role is not (null or LetteringRole.Body or LetteringRole.Aside)
                 || prepared.Hierarchies[i] == CaptionHierarchy.Title || string.IsNullOrWhiteSpace(prepared.Targets[i]))
-                || indices.Length == 1 && prepared.Targets[indices[0]] != passage.Translation.Text) continue;
+                || indices.Length == 1 && prepared.Targets[indices[0]] != passage.Translation.Text) return;
             var accents = indices.Where(i => !prepared.Profiles[i].ForegroundExplicit)
                 .SelectMany(i => prepared.Evidence[i]?.Accents ?? Array.Empty<SourceAccent>()).ToArray();
-            if (accents.Length == 0) continue;
+            if (accents.Length == 0) return;
             IReadOnlyList<EmphasisSpan>? spans = null; string reason = "marker-unavailable";
             try
             {
@@ -538,7 +612,7 @@ internal sealed class PagePass(SpatialOcr ocr, LocalTranslator translator, IPage
             catch (Exception error) when (!token.IsCancellationRequested && WorkerException.Cost(error) != Fault.Fatal) { if (error is not WorkerException) EventLog.WriteFault("item", error); }
             foreach (int i in indices)
             {
-                handled.Add(i);
+                handled[i] = true;
                 var local = new List<EmphasisSpan>();
                 foreach (var span in spans ?? Array.Empty<EmphasisSpan>())
                 {
@@ -556,17 +630,16 @@ internal sealed class PagePass(SpatialOcr ocr, LocalTranslator translator, IPage
                 }).ToArray();
             }
         }
-        for (int i = 0; i < regions.Count; i++)
+        async Task MapRegionAsync(int i)
         {
-            if (handled.Contains(i)) continue;
-            if (prepared.Evidence[i]?.Accents is not { Length: > 0 } accents || prepared.Profiles[i].ForegroundExplicit) continue;
+            if (prepared.Evidence[i]?.Accents is not { Length: > 0 } accents || prepared.Profiles[i].ForegroundExplicit) return;
             var passage = passages.FirstOrDefault(item => item.RegionIndices.Length == 1 && item.RegionIndices[0] == i
                 && item.Translation.Source.Blocks.Length == 1 && item.Translation.Text == prepared.Targets[i]);
             if (passage is null)
             {
                 mappings[i] = accents.Select(accent => new AccentMappingResult(accent.SourceText,null,null,
                     regions[i].PassageCount > 1 ? "grouped-passage" : "unavailable")).ToArray();
-                continue;
+                return;
             }
             var translations = new Dictionary<string, string>();
             try
@@ -583,6 +656,5 @@ internal sealed class PagePass(SpatialOcr ocr, LocalTranslator translator, IPage
                     span is not null ? "span-translation" : translations.ContainsKey(accent.SourceText) ? "unmapped" : "unavailable");
             }).ToArray();
         }
-        return prepared with { Emphasis = mapped, AccentMappings = mappings };
     }
 }

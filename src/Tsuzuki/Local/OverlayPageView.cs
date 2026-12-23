@@ -16,6 +16,8 @@ internal sealed class OverlayPageView(SubtitleOverlay overlay, Action<string> st
     SubtitleStyle style, int padding, CaptionStyleProfile profile, PassTrace trace) : IPageView, IDisposable
 {
     private readonly UiProbe ui = new(overlay.Dispatcher);
+    // The page state of this pass's last draw, and which draw that was.
+    private (PageFrame Page, long Render)? drawn;
     private readonly bool japaneseToThai = page.Source.Split('-', 2)[0] == "ja" && page.Target == "th";
 
     /// <summary>Takes a page state that is ready to be held, drawn or not.</summary>
@@ -58,11 +60,14 @@ internal sealed class OverlayPageView(SubtitleOverlay overlay, Action<string> st
         return true;
     });
 
-    public Task<bool> PresentAsync(PageFrame shot, bool publish, CancellationToken token) => OnUi(() =>
+    public Task<bool> PresentAsync(PageFrame shot, bool publish, CancellationToken token) => OnUi(() => Present(shot, publish, token));
+
+    private bool Present(PageFrame shot, bool publish, CancellationToken token)
     {
         if (!Current(token) || !overlay.DisplayFitsCurrent(shot.CaptionStyles)) return false;
         if (publish) Published?.Invoke(shot);
         if (Holds?.Invoke(shot.Frame) == false) return false;
+        if (drawn is { } last && last.Render == overlay.RenderGeneration && Same(last.Page, shot)) return true;
         try
         {
             long started = Stopwatch.GetTimestamp();
@@ -70,6 +75,7 @@ internal sealed class OverlayPageView(SubtitleOverlay overlay, Action<string> st
                 allowMissingTranslations: true, captionStyle: profile, cancellationToken: token, canonicalPassages: shot.CanonicalPassages,
                 reveal: true, preparedCaptions: shot.CaptionStyles);
             overlay.ConfirmRender();
+            drawn = (shot, overlay.RenderGeneration);
             double milliseconds = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
             trace.Stage("render", new { milliseconds, ready = shot.CanonicalPassages!.SelectMany(passage => passage.RegionIndices).Distinct().Count(),
                 regions = shot.Regions.Count }, milliseconds);
@@ -83,7 +89,12 @@ internal sealed class OverlayPageView(SubtitleOverlay overlay, Action<string> st
             trace.Shown("rollback-progressive-layout-failed", new { limit = error.Limit });
         }
         return true;
-    });
+    }
+
+    // One state gives every shot of it the same lists, so nothing has to be compared inside them.
+    internal static bool Same(PageFrame first, PageFrame second) => ReferenceEquals(first.Regions, second.Regions) && ReferenceEquals(first.Frame, second.Frame)
+        && ReferenceEquals(first.Translations, second.Translations) && ReferenceEquals(first.CanonicalPassages, second.CanonicalPassages)
+        && ReferenceEquals(first.CaptionStyles, second.CaptionStyles);
 
     public Task PresentPendingAsync(PageFrame shot, CancellationToken token) => OnUi(() =>
     {
@@ -100,8 +111,11 @@ internal sealed class OverlayPageView(SubtitleOverlay overlay, Action<string> st
         return true;
     });
 
-    public Task<IReadOnlySet<int>> UnusedCleaningAsync(PageFrame shot, CancellationToken token)
-        => OnUi(() => overlay.UnusedInpainting(shot.Frame!, shot.Regions, shot.CaptionStyles, token));
+    public Task<IReadOnlySet<int>> UnusedCleaningAsync(PageFrame shot, bool draw, CancellationToken token) => OnUi(() =>
+    {
+        if (draw) Present(shot, publish: false, token);
+        return overlay.UnusedInpainting(shot.Frame!, shot.Regions, shot.CaptionStyles, token);
+    });
 
     public Task ClearAsync(string reason, CancellationToken token) => OnUi(() =>
     {

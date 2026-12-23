@@ -556,7 +556,7 @@ Done when: the fault matrix passes. No row of the table other than `fatal` ends 
 Goal: the scheduling rules S1, S2 and S6 inside a pass.
 
 1. A passage is sent the moment it is complete and Q2 and Q3 allow it. No wave, no chunk, no wait for an earlier request or redraw. Q11 guards every delivery. A passage outside the recovery candidates may go before recovery only after a check shows that `ClassifySourceText` cannot change it; otherwise it waits (Q3).
-2. Present is coalesced, with one in flight and the newest state next. The 100 ms hold of today's delivery loop becomes part of this rule and no longer delays sending.
+2. Present is coalesced, with one in flight and the newest state next. The 100 ms hold of today's delivery loop becomes part of this rule and no longer delays sending. The last draw of a list does not wait for it: the cleaner would wait with it.
 3. The tail, as section 4.6 lists it.
 4. Cover plans are computed once per region on the `cpu` lane after detection and shared by preparation and render, if the inputs can be made identical. M4 notes the render may widen the search with passage sources (`SubtitleOverlay.cs:5821-5846`). If they cannot be identical, drop this item.
 5. Sweep `llmJobsWhileOcrActive` from 0 to 4 on T1 and T2, five runs each, and ship the value section 4.5 selects.

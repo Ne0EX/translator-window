@@ -4,6 +4,6 @@ namespace Tsuzuki.Local;
 public sealed record ReadingSessionOptions(bool Inpainting, bool AutoStyling)
 {
     public static ReadingSessionOptions Fast { get; } = new(false, false);
-    /// <summary>How many translations may be in flight while the page is being read: 4, every slot, or 0, none.</summary>
+    /// <summary>How many translations may be in flight while the page is being read: from 4, every slot, to 0, none.</summary>
     public int LlmJobsWhileOcrActive { get; init; } = 4;
 }

@@ -23,6 +23,11 @@ def hold(name):
 def say(value): print(json.dumps(value), flush=True)
 def note(value):
     with open(__file__ + '.requests', 'a', encoding='utf-8') as log: log.write(json.dumps(value) + '\n')
+def page(part):
+    while True:
+        try:
+            with open(os.path.join(folder, 'page.json'), encoding='utf-8') as file: return json.load(file).get(part)
+        except ValueError: time.sleep(.002)   # it is just being written, for the page after the one this request belongs to
 
 """;
     private const string Reader = Shared + """
@@ -31,8 +36,7 @@ for line in sys.stdin:
     if request['op'] != 'read': continue   # everything before a cancel has been answered by now
     kind = 'clean' if request.get('inpaintOnly') else 'recover' if 'lettering' in request else 'read'
     note({'kind': kind, 'gen': request.get('gen'), 'steps': request.get('progress', False), 'known': [region['text'] for region in request['known']]})
-    with open(os.path.join(folder, 'page.json'), encoding='utf-8') as page: script = json.load(page)[kind]
-    for step in script:
+    for step in page(kind):
         if isinstance(step, str): hold(step)
         elif 'once' in step:
             if os.path.exists(os.path.join(folder, step['once'])): continue
@@ -49,18 +53,17 @@ for line in sys.stdin:
     request = json.loads(line)
     if request['op'] == 'cancel': continue   # everything before it has been answered by now
     note({'text': request['text'], 'scope': request['scope'], 'plain': request['suppressSheet'], 'gen': request.get('gen')})
-    with open(os.path.join(folder, 'page.json'), encoding='utf-8') as page: page = json.load(page)
-    thai = page['thai']
+    thai = page('thai')
     hold('translator')
     hold(request['text'])
-    if request['text'] == page.get('exit') and not os.path.exists(__file__ + '.exit'):
+    if request['text'] == page('exit') and not os.path.exists(__file__ + '.exit'):
         open(__file__ + '.exit', 'w').close()
         os._exit(3)
     source = ''.join(f'{len(text.encode())}:{text}' for text in [request['scope'], *request['blocks']])
     proof = {'sourceRevision': hashlib.sha256(source.encode()).hexdigest().upper(),
              'configurationIdentity': 'A' * 64, 'promptRevision': 'canonical-passage-v5', 'glossaryIdentity': 'none', 'finishReason': 'stop',
              'mangaMode': True, 'promptTokens': 40, 'outputTokenLimit': 128, 'contextTokenLimit': 2048}
-    if request['text'] == page.get('unproved'): proof['sourceRevision'] = 'B' * 64
+    if request['text'] == page('unproved'): proof['sourceRevision'] = 'B' * 64
     say({'id': request['id'], 'ev': 'result', 'translation': thai.get(request['text'], thai['']), 'canonical': proof, 'parallelism': 4})
 """;
 
@@ -77,14 +80,17 @@ for line in sys.stdin:
     internal int Unproved;
     /// <summary>The regions whose rebuilt art the window says it would not use.</summary>
     internal IReadOnlySet<int> Unused = new HashSet<int>();
+    /// <summary>What the rebuilt art shows of a region's lettering that the source did not.</summary>
+    internal Func<SourceStyleEvidence?, SourceStyleEvidence?> OnArt = evidence => evidence;
     private bool cleaned;
+    private PageFrame? drawn;
     private Task running = Task.CompletedTask;
 
-    internal Stage(string python, int llmJobsWhileOcrActive = 4)
+    internal Stage(string python, int llmJobsWhileOcrActive = 4, bool inpainting = true)
     {
         Directory.CreateDirectory(folder);
         foreach (var (name, code) in new[] { ("reader", Reader), ("translator", Translator) }) File.WriteAllText(Worker(name), code);
-        Ocr = new SpatialOcr(folder, python, Worker("reader"), Worker("reader"), new ReadingSessionOptions(Inpainting: true, AutoStyling: true) {
+        Ocr = new SpatialOcr(folder, python, Worker("reader"), Worker("reader"), new ReadingSessionOptions(inpainting, AutoStyling: true) {
             LlmJobsWhileOcrActive = llmJobsWhileOcrActive });
         Llm = new LocalTranslator(python, Worker("translator"), folder);
     }
@@ -128,7 +134,7 @@ for line in sys.stdin:
         Func<PagePass.Page, PagePass.Page>? change = null)
     {
         lock (events) events.Clear();
-        cleaned = false;
+        (cleaned, drawn) = (false, null);
         int generation = OnScreen;
         var page = new PagePass.Page(bitmap, new Rectangle(0, 0, bitmap.Width, bitmap.Height), generation, "ja-comic", "th", HideOriginals: hide,
             Overwrite: hide, Provisional: true, Task.CompletedTask, 1, new byte[32], 0, new ScrollAlignment.ChromeEvidence(), Shown: shown);
@@ -149,17 +155,35 @@ for line in sys.stdin:
     {
         Note("prepare", regions);
         if (retained is not null) Note("retained", (retainedRegions, retained));
-        return Task.FromResult(new PreparedCaptionStyles(evidence.ToArray(), Enumerable.Repeat(profile, regions.Count).ToArray(),
+        return Task.FromResult(new PreparedCaptionStyles(evidence.Select(item => cleaned ? OnArt(item) : item).ToArray(), Enumerable.Repeat(profile, regions.Count).ToArray(),
             Enumerable.Repeat("", regions.Count).ToArray(), new CaptionHierarchy[regions.Count], targets.ToArray()) { PendingInpaint = cleaned && Unproved-- > 0 });
     }
     bool IPageView.Fits(PreparedCaptionStyles? prepared) => true;
     Task IPageView.KeepCalibrationAsync(BitmapSource previous, BitmapSource frame, IReadOnlyList<TextRegion> regions, CancellationToken token)
         => Done("keep-calibration", regions);
-    Task IPageView.PublishAsync(PageFrame page, CancellationToken token) => Done("publish", page);
-    Task<bool> IPageView.PresentAsync(PageFrame page, bool publish, CancellationToken token) { Note("present", page); return Task.FromResult(true); }
-    Task IPageView.PresentPendingAsync(PageFrame page, CancellationToken token) => Done("pending", page);
-    Task<IReadOnlySet<int>> IPageView.UnusedCleaningAsync(PageFrame page, CancellationToken token)
+    // As the window does it: a passage that its regions do not carry is refused, and a state that is on screen is not drawn again.
+    private Task<bool> Take(PageFrame page, bool publish, bool draw)
     {
+        foreach (var passage in page.CanonicalPassages!)
+            for (int n = 0; n < passage.RegionIndices.Length; n++)
+            {
+                var region = page.Regions[passage.RegionIndices[n]];
+                if (region.Text != passage.Translation.Source.Blocks[passage.SourceOrders[n]] || region.PassageCount != passage.Translation.Source.Blocks.Length
+                    || region.PassageOrder != passage.SourceOrders[n] || region.PassageId != passage.AssociationId)
+                    throw new ArgumentException("Canonical passage source associations do not match this view.");
+            }
+        if (publish) Note("publish", page);
+        if (!draw || drawn is { } last && OverlayPageView.Same(last, page)) return Task.FromResult(draw);
+        drawn = page;
+        Note("present", page);
+        return Task.FromResult(true);
+    }
+    Task IPageView.PublishAsync(PageFrame page, CancellationToken token) => Take(page, publish: true, draw: false);
+    Task<bool> IPageView.PresentAsync(PageFrame page, bool publish, CancellationToken token) => Take(page, publish, draw: true);
+    Task IPageView.PresentPendingAsync(PageFrame page, CancellationToken token) => Done("pending", page);
+    Task<IReadOnlySet<int>> IPageView.UnusedCleaningAsync(PageFrame page, bool draw, CancellationToken token)
+    {
+        Take(page, publish: false, draw);
         Note("unused", page);
         cleaned = true;
         return Task.FromResult(Unused);

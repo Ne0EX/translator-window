@@ -814,7 +814,7 @@ internal static class Program
         LocalTranslator.ProgressiveGate = new();   // after its first caption the page waits, so that the cancel finds it unfinished
         var staleRun = new LiveTranslationSession(new LocalTranslator(), staleOverlay, status =>
         {
-            if (!cancellationQueued && status.StartsWith("Translated 1 of", StringComparison.Ordinal))
+            if (!cancellationQueued && status.StartsWith("Translated ", StringComparison.Ordinal))
             {
                 cancellationQueued = true;
                 staleOverlay.Dispatcher.BeginInvoke(staleCancellation.Cancel, DispatcherPriority.Normal);
@@ -1241,6 +1241,7 @@ internal static class Program
             int calls = SpatialOcr.RecognizeCalls;
             navigation.SignalForTest();
             navigation.ReleaseForTest();
+            Require(LocalTranslator.LastToken.IsCancellationRequested, "The scan of a page that is being left must end at once, not only when the next page is seen.");
             // ty2: input 07:12:43.846, changed source at 44.780, obsolete scan ended only at 07:13:03.361.
             await Task.Delay(934);
             Require(!overlay.IsVisible && SpatialOcr.RecognizeCalls == calls,
@@ -1865,7 +1866,7 @@ internal static class Program
             var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             bool boundsAvailable = true, mustStayEmpty = false, stopRequested = false;
-            int passageDeliveries = 0, states = 0;
+            int states = 0;
             CanonicalPassageResult? deferred = null;
             static string Norm(string value) => string.Concat(value.Where(character => !char.IsWhiteSpace(character)));
             LocalTranslator.DeliverPassage = async (value, progress) =>
@@ -1873,7 +1874,7 @@ internal static class Program
                 bool joined = value.Translation.Source.Blocks.Length > 1;
                 if (joined && scenario == "layout failure")
                     value = value with { Translation = value.Translation with { Text = new string('W', 2000) } };
-                if (joined && Interlocked.Increment(ref passageDeliveries) == 1)
+                if (joined && !release.Task.IsCompleted)
                 {
                     if (scenario == "out-of-order slow passage") { deferred = value; held.TrySetResult(); return; }
                     if (scenario is "source change at same coordinates" or "cancellation") { held.TrySetResult(); await release.Task; }
@@ -2413,6 +2414,7 @@ namespace Tsuzuki.Local
         internal string[] Slow = [];
         internal int Starts, Restarts;
         internal void Restart() => Restarts++;
+        internal IDisposable? Limit(int jobs) => null;
         public LocalTranslator() { }
         public LocalTranslator(string pythonPath, string workerPath, string modelPath) { }
         internal bool Disposed;
@@ -2491,6 +2493,7 @@ namespace Tsuzuki.Local
             }
         }
         public static List<string[]> PassageBatches { get; } = new();
+        public static CancellationToken LastToken;
         internal bool SeriesMatches(CanonicalSourcePassage passage, string? series) => series is null;
         public static Func<CanonicalPassageResult, Func<CanonicalPassageResult, Task>, Task>? DeliverPassage;
         private static Task Deliver(CanonicalPassageResult value, Func<CanonicalPassageResult, Task> progress)
@@ -2499,6 +2502,7 @@ namespace Tsuzuki.Local
             string source, string target, CancellationToken token,
             Func<CanonicalPassageResult, Task>? progress = null, IReadOnlyList<CanonicalPassageResult>? retained = null)
         {
+            LastToken = token;
             var reusedResults = new List<CanonicalPassageResult>();
             var bindings = new List<CanonicalPassageBinding>();
             var bound = CanonicalPassages.Bind(regions, retained);
@@ -2513,7 +2517,7 @@ namespace Tsuzuki.Local
             for (int offset = 0; offset < bindings.Count;)
             {
                 int count = Math.Min(Math.Clamp(Parallelism, 1, 4), bindings.Count - offset), start = offset;
-                await DeliverTextsAsync(bindings.Skip(start).Take(count).Select(binding => binding.Source.SourceText).ToArray(),
+                await JoinAsync(bindings.Skip(start).Take(count).Select(binding => binding.Source).ToArray(),
                 async (index, text) => {
                     if (string.IsNullOrWhiteSpace(text)) return;
                     var binding = bindings[start + index];
@@ -2527,6 +2531,71 @@ namespace Tsuzuki.Local
             }
             return reusedResults.Concat(results.OfType<CanonicalPassageResult>()).ToImmutableArray();
         }
+
+        // The real client's rule: a passage two calls name is one job, a finished one is remembered, and jobs end when no call waits for them.
+        private sealed class Job
+        {
+            internal readonly List<Func<string, Task>> Listeners = new();
+            internal string? Text;
+            internal Task Run = Task.CompletedTask;
+            internal CancellationTokenSource Stop = null!;
+        }
+        private readonly Dictionary<string, Job> jobs = new();
+        private async Task JoinAsync(CanonicalSourcePassage[] passages, Func<int, string, Task> progress, CancellationToken token)
+        {
+            var named = new List<(Job Job, Func<string, Task> Listener)>();
+            var known = new List<Func<Task>>();
+            lock (jobs)
+            {
+                var stop = new CancellationTokenSource();
+                var started = new List<(Job Job, string Text)>();
+                for (int index = 0; index < passages.Length; index++)
+                {
+                    int at = index;
+                    Func<string, Task> listener = text => progress(at, text);
+                    if (!jobs.TryGetValue(passages[at].SourceRevision, out var job))
+                    {
+                        jobs.Add(passages[at].SourceRevision, job = new Job { Stop = stop });
+                        started.Add((job, passages[at].SourceText));
+                    }
+                    else if (job.Text is { } text) known.Add(() => listener(text));
+                    job.Listeners.Add(listener);
+                    named.Add((job, listener));
+                }
+                if (started.Count > 0)
+                {
+                    var run = RunAsync(started.ToArray(), stop.Token);
+                    foreach (var (job, _) in started) job.Run = run;
+                }
+            }
+            try
+            {
+                foreach (var deliver in known) await deliver();
+                await Task.WhenAll(named.Select(item => item.Job.Run).Distinct()).WaitAsync(token);
+            }
+            finally
+            {
+                lock (jobs)
+                {
+                    foreach (var (job, listener) in named) job.Listeners.Remove(listener);
+                    foreach (var batch in jobs.Where(item => !item.Value.Run.IsCompletedSuccessfully).GroupBy(item => item.Value.Stop).ToArray())
+                        if (batch.All(item => item.Value.Listeners.Count == 0))
+                        {
+                            foreach (var item in batch) jobs.Remove(item.Key);
+                            batch.Key.Cancel();
+                        }
+                }
+            }
+        }
+        private async Task RunAsync((Job Job, string Text)[] started, CancellationToken stop)
+        {
+            await Task.Yield();
+            await DeliverTextsAsync(started.Select(item => item.Text).ToArray(), async (index, text) => {
+                Func<string, Task>[] listeners;
+                lock (jobs) { started[index].Job.Text = text; listeners = started[index].Job.Listeners.ToArray(); }
+                foreach (var listener in listeners) await listener(text);
+            }, stop);
+        }
     }
     public sealed record WorkerShutdown(string Outcome, bool ModelReleased = false,
         long? ReservedBytesBefore = null, long? ReservedBytesAfter = null, string? Failure = null, TimeSpan Elapsed = default);
@@ -2535,8 +2604,9 @@ namespace Tsuzuki.Local
         public SpatialOcr(string? dataPath = null, string? pythonPath = null, string? workerPath = null,
             string? modelPath = null, ReadingSessionOptions? reading = null) => Reading = reading ?? ReadingSessionOptions.Fast;
         internal Func<IReadOnlyList<string>>? TitleCandidates { get; set; }
+        internal static int[] UnsureLettering(IReadOnlyList<TextRegion> regions, IReadOnlyList<SourceStyleEvidence?> evidence) => Array.Empty<int>();
         internal Task<IReadOnlyList<TextRegion>> RecoverLetteringAsync(Bitmap bitmap, IReadOnlyList<TextRegion> regions,
-            IReadOnlyList<SourceStyleEvidence?> evidence, CancellationToken token) => Task.FromResult(regions);
+            IReadOnlyList<SourceStyleEvidence?> evidence, int[] ordered, CancellationToken token) => Task.FromResult(regions);
         internal Action<bool>? Lost { get; set; }
         internal string[] Slow = [];
         internal int Restarts;
@@ -2650,7 +2720,7 @@ namespace Tsuzuki.Local
             for (int index = 0; index < 4; index++) regions[index] = regions[index] with { Text = $"9-{(char)('A' + index)}" };
             await progress(regions);
             FirstProgressiveChunk?.TrySetResult();
-            if (NextProgressiveChunk is { } next) await next.Task.WaitAsync(token);
+            if (NextProgressiveChunk is { } next) await next.Task;   // a request in flight still reads its frame after a cancel
             regions[4] = regions[4] with { Text = "9-E" };
             await progress(regions);
             SecondProgressiveChunk?.TrySetResult();

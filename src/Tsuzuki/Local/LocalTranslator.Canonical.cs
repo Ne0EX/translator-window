@@ -144,7 +144,12 @@ public sealed partial class LocalTranslator
             var open = new List<Task<CanonicalPassageResult>>(needed.Count);
             Task<CanonicalWork>? last = null;
             foreach (var binding in needed)
-                open.Add(ArriveAsync(binding, last = JoinAsync(last, binding.Source, source, target, EffectiveSeries(binding), rest.Token)));
+            {
+                var sent = JoinAsync(last, binding.Source, source, target, EffectiveSeries(binding), rest.Token);
+                // One that is there at once has waited for nobody, so the next one still waits for the one before it.
+                if (!sent.IsCompletedSuccessfully) last = sent;
+                open.Add(ArriveAsync(binding, sent));
+            }
             try
             {
                 await foreach (var arrived in Task.WhenEach(open).ConfigureAwait(false))
@@ -169,8 +174,22 @@ public sealed partial class LocalTranslator
         return result.OrderBy(item => position.GetValueOrDefault(item.RegionIndices[0], int.MaxValue)).ToImmutableArray();
     }
 
-    // The job of a passage: one that is known, one on its way, or a new one. It waits for the call before it, so that lines leave
-    // in reading order also when all places are taken.
+    /// <summary>Lets no more than this many jobs be on their way until the result is disposed.</summary>
+    internal IDisposable Limit(int jobs)
+    {
+        int taken = 0;
+        while (taken < CanonicalPendingLimit - jobs && _canonicalPlaces.Wait(0)) taken++;
+        return new TakenPlaces(_canonicalPlaces, taken);
+    }
+
+    private sealed class TakenPlaces(SemaphoreSlim places, int count) : IDisposable
+    {
+        public void Dispose() { if (Interlocked.Exchange(ref count, 0) is int given and > 0) places.Release(given); }
+    }
+
+    // The job of a passage. One that is known or on its way is there at once: a list is cancelled as soon as a newer one has asked,
+    // and what the newer one has not joined by then is called back. A new one waits for the call before it, so that lines leave in
+    // reading order also when all places are taken.
     private async Task<CanonicalWork> JoinAsync(Task? before, CanonicalSourcePassage passage, string source, string target, string? series,
         CancellationToken token)
     {
@@ -178,21 +197,28 @@ public sealed partial class LocalTranslator
         ArgumentNullException.ThrowIfNull(passage); passage.Validate();
         long queuedAt = Stopwatch.GetTimestamp();
         var job = new CanonicalWork { Key = CanonicalKey(passage, source, target, series), Passage = passage, Source = source, Target = target, Series = series };
+        lock (_canonicalLock) if (Found() is { } early) return early;
         if (before is not null) await before.ConfigureAwait(false);
         await _canonicalPlaces.WaitAsync(token).ConfigureAwait(false);
         // A canceled page frees its places at once, and one of them can still reach its own waiting passage.
         if (token.IsCancellationRequested) { _canonicalPlaces.Release(); throw new OperationCanceledException(token); }
         lock (_canonicalLock)
         {
-            CanonicalWork? found = null;
-            if (KnownCanonical(job) is { } known) { job.Completion.SetResult(known); found = job; }
-            else if (_canonicalFailed.TryGetValue(job.Key, out var failed)) { job.Completion.SetException(failed); found = job; }
-            else if (_canonicalPending.TryGetValue(job.Key, out var pending)) { pending.Waiters++; found = pending; }
-            if (found is not null) { _canonicalPlaces.Release(); return found; }
+            if (Found() is { } found) { _canonicalPlaces.Release(); return found; }
             _canonicalPending.Add(job.Key, job);
         }
         _ = RunAsync(job, queuedAt);
         return job;
+
+        // Under the lock. Null when the passage has to be sent.
+        CanonicalWork? Found()
+        {
+            if (KnownCanonical(job) is { } known) { job.Completion.SetResult(known); return job; }
+            if (_canonicalFailed.TryGetValue(job.Key, out var failed)) { job.Completion.SetException(failed); return job; }
+            if (!_canonicalPending.TryGetValue(job.Key, out var pending)) return null;
+            pending.Waiters++;
+            return pending;
+        }
     }
 
     private async Task RunAsync(CanonicalWork job, long queuedAt)

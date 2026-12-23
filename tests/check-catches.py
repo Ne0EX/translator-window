@@ -83,6 +83,10 @@ QUIET = {
         'catch (Exception error) when (error is FormatException or ArgumentException or ExternalException or OutOfMemoryException) { return null; }':
             (1, 'a mask that cannot be read counts as none, like one with wrong fields'),
     },
+    'src/Tsuzuki/Local/PagePass.cs': {
+        'catch (Exception error) { arrivals.Writer.TryComplete(error); }':
+            (1, 'the loop that takes the translations fails with it, and with that the pass'),
+    },
     'src/Tsuzuki/Local/ReadingScope.cs': {
         'catch (Exception error) when (error is not OperationCanceledException || !token.IsCancellationRequested) { return null; // Slow or failed accessibility never hi':
             (1, 'a slow or closing window is normal: the page is read whole'),

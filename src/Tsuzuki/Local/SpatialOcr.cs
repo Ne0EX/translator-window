@@ -125,8 +125,8 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
         (int Top, int Bottom)? chromeBands = null)
         => RecognizeFrameCoreAsync(bitmap, language, token, knownRegions, progress, deferInpainting: true, readingScope: readingScope, chromeBands: chromeBands);
 
-    internal async Task<IReadOnlyList<TextRegion>> RecoverLetteringAsync(Bitmap bitmap, IReadOnlyList<TextRegion> regions,
-        IReadOnlyList<SourceStyleEvidence?> evidence, CancellationToken token)
+    /// <summary>The lettering whose first reading or outline is not proved, always whole titles; empty when it is more than one request can take.</summary>
+    internal static int[] UnsureLettering(IReadOnlyList<TextRegion> regions, IReadOnlyList<SourceStyleEvidence?> evidence)
     {
         bool Eligible(int i) => !regions[i].KeepOriginal && regions[i].Text.Length is >= 2 and <= 24
             && regions[i].TitleSubstitution is null
@@ -144,8 +144,12 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                 if (group.All(item => Eligible(item.index))) indices.UnionWith(group.Select(item => item.index));
                 else indices.ExceptWith(group.Select(item => item.index));
             }
-        if (indices.Count is 0 or > 16) return regions;
-        int[] ordered = indices.Order().ToArray();
+        return indices.Count > 16 ? Array.Empty<int>() : indices.Order().ToArray();
+    }
+
+    internal async Task<IReadOnlyList<TextRegion>> RecoverLetteringAsync(Bitmap bitmap, IReadOnlyList<TextRegion> regions,
+        IReadOnlyList<SourceStyleEvidence?> evidence, int[] ordered, CancellationToken token)
+    {
         var hints = ordered.Select(i => {
             var item = evidence[i]!; var footprint = item.Footprint!.Value; var color = (item.GroupingColor ?? item.Foreground)!.Value;
             var extent = Rectangle.Intersect(new Rectangle(0, 0, bitmap.Width, bitmap.Height), Rectangle.FromLTRB(

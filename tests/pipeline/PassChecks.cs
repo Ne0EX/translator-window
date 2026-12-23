@@ -64,7 +64,7 @@ internal static partial class Program
         double[] taken = stage.Events.Where(item => item.What == "pipeline-passage-batch")
             .Select(item => JsonSerializer.SerializeToElement(item.Detail).GetProperty("elapsedMs").GetDouble()).ToArray();
         // A timer may be some milliseconds early.
-        Require(taken.Length == 2 && taken[1] - taken[0] >= 80, $"The window should draw at most once in 100 ms; the captions came at {string.Join(" and ", taken)} ms.");
+        Require(taken.Length == 2 && taken[1] - taken[0] >= 80, $"The window should draw at most once in 100 ms until the last translation is there; the captions came at {string.Join(" and ", taken)} ms.");
         stage.Release("reader");
         await stage.Until(() => stage.Asked().Contains(ShoutReadAgain), "the passage that was read again");
         var watch = Stopwatch.StartNew();

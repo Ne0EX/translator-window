@@ -46,7 +46,7 @@ internal static partial class Program
             if (args.Contains("--llm-jobs-while-ocr"))
             {
                 string? jobs = Value(args, "--llm-jobs-while-ocr");
-                Require(_reading is not null && jobs is "0" or "4", "--llm-jobs-while-ocr takes 0 or 4 and needs --reading.");
+                Require(_reading is not null && jobs is "0" or "1" or "2" or "3" or "4", "--llm-jobs-while-ocr takes 0 to 4 and needs --reading.");
                 _reading = _reading! with { LlmJobsWhileOcrActive = int.Parse(jobs!) };
             }
             if (args.Contains("--recorded-translation-check")) { VerifyRecordedTranslation(args); return 0; }

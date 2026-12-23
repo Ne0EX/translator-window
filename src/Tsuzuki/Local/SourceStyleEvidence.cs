@@ -42,6 +42,11 @@ internal static class TitleLettering
         return pending ?? regions;
     }
 
+    /// <summary>The list with everything that can be part of a title held back.</summary>
+    internal static IReadOnlyList<TextRegion> WithoutTitles(IReadOnlyList<TextRegion> regions, IReadOnlyList<SourceStyleEvidence?> evidence)
+        => regions.Select((region, i) => evidence[i]?.Role is LetteringRole.Title or LetteringRole.Heading or LetteringRole.Display or LetteringRole.Banner
+            ? region with { TextCompleteness = SourceCompleteness.Unknown } : region).ToArray();
+
     internal static bool NeedsColourRecovery(SourceStyleEvidence? source)
         => source is { GlyphOwnership: false, Fill: null, Foreground: { } colour, Outline: not null,
                 Role: LetteringRole.Title or LetteringRole.Heading or LetteringRole.Display or LetteringRole.Banner }

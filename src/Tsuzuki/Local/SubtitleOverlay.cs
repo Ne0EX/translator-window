@@ -444,6 +444,8 @@ public sealed class SubtitleOverlay : Window
     }
 
     private long renderGeneration;
+    /// <summary>Rises with every render, rollback and clear.</summary>
+    internal long RenderGeneration => renderGeneration;
 
     public void Clear()
     {

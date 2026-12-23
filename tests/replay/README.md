@@ -442,9 +442,9 @@ compare a page with title lettering to them. A view whose pass fails leaves its 
 with the reason in `fallbackReason`, `failureStage: "unknown"`, `page-failed` for every
 intended passage, and the last page state that the failed look handed out, if there was one.
 
-`--llm-jobs-while-ocr 0` sends no translation while the page is being read. It is the
-control that shows how much the translator slows the reader; the default is 4. It needs
-`--reading`.
+`--llm-jobs-while-ocr N`, from 0 to 4, lets no more than N translations run while the page
+is being read. 0 sends none before the last reading: it is the control that shows how much
+the translator slows the reader. The default is 4, every slot. It needs `--reading`.
 
 A trial of a sequence can ask for more than the first look at a page:
 

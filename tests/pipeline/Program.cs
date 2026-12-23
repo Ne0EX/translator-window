@@ -45,6 +45,8 @@ internal static partial class Program
             using (var stage = new Stage(args[0]))
             {
                 await Order(stage);
+                await Ahead(stage);
+                await Titled(stage);
                 await Rescan(stage);
                 await Merged(stage);
                 await Stale(stage);
@@ -55,6 +57,7 @@ internal static partial class Program
             EventLog.Close();
             Record(session);
             await Results(args[0], log);
+            await Lists(args[0]);
         }
         finally { EventLog.Close(); if (Directory.Exists(log)) Directory.Delete(log, true); }
         return 0;
@@ -87,14 +90,15 @@ internal static partial class Program
     }
 
     // A reader that finds every box, reads them in two batches with a pause between, and repeats them all at the end.
-    private static object[] Reads(Box[] page, params Box[] first) => new object[] {
-        new { detected = page.Select(box => Json(box, false)) }, Batch(page, first), "reader", Batch(page, page.Except(first).ToArray()), Whole(page)[0] };
+    private static object[] Reads(Box[] page, params Box[] first) => new object?[] {
+        new { detected = page.Select(box => Json(box, false)) }, Batch(page, first), "reader",
+        first.Length < page.Length ? Batch(page, page.Except(first).ToArray()) : null, Whole(page)[0] }.OfType<object>().ToArray();
     // A second look asks for no progress.
     private static object[] Whole(Box[] page) => new object[] { new { regions = page.Select(box => Json(box, true, true)), reused = 0 } };
     private static object Batch(Box[] page, Box[] read) => new { recognized = read.Select(box => new { index = Array.IndexOf(page, box), text = box.Text }) };
 
     private static void Script(Stage stage, object[] read, Dictionary<string, string>? thai = null, object? cleaner = null, Box? art = null) => stage.Script(new { read, thai = thai ?? Thai,
-        recover = new object[] { new { regions = new[] { Json(Shout with { Text = ShoutReadAgain }, true) } } },
+        recover = new object[] { "recover", new { regions = new[] { Json(Shout with { Text = ShoutReadAgain }, true) } } },
         clean = new object[] { cleaner ?? "cleaner", new { regions = new[] { new Dictionary<string, object>(Json(art ?? Speech, true)) { ["patchMissing"] = "not-produced" } } } } });
 
     private static SourceStyleEvidence? Evidence(TextRegion region)
@@ -129,8 +133,10 @@ internal static partial class Program
     {
         stage.Evidence = Evidence;
         Script(stage, Reads(Page, LobeOne, Speech, TitleOne, Shout));
-        stage.Hold("reader"); stage.Hold("cleaner");
+        foreach (string name in new[] { "reader", "recover", "cleaner" }) stage.Hold(name);
         stage.Unproved = 2;
+        // The rebuilt art shows that another word is the one in colour.
+        stage.OnArt = evidence => evidence?.Accents is null ? evidence : evidence with { Accents = new[] { new SourceAccent("花", Colors.Red) } };
         using var bitmap = Picture();
         var running = stage.Run(bitmap);
         await stage.Until(() => stage.Frames("present").Any(frame => frame.TranslatedBlockCount == 2), "the first batch on screen");
@@ -139,10 +145,16 @@ internal static partial class Program
         Require(stage.At("evidence") < stage.At("prepare") && stage.At("prepare") < stage.At("pipeline-translation-request-dispatched"),
             "Q2: a request left before the styles of the whole page were known.");
         stage.Release("reader");
-        await stage.Until(() => stage.Requests("reader").Any(request => request.GetProperty("kind").GetString() == "clean"), "the cleaning request");
         string[] texts = { Speech.Text, Shout.Text, LobeOne.Text + "\n" + LobeTwo.Text, TitleOne.Text + "\n" + TitleTwo.Text, ShoutReadAgain };
-        Require(stage.Asked().SequenceEqual(texts), "Q9: each passage is sent once, whole and in page order; sent: " + string.Join(" | ", stage.Asked()));
-        Require(stage.Requests("translator").Select(request => request.GetProperty("scope").GetString())
+        await stage.Until(() => stage.Asked().Length == 4 && stage.Requests("reader").Any(request => request.GetProperty("kind").GetString() == "recover"),
+            "everything that is read, beside the second look at the lettering");
+        await Task.Delay(50);
+        Require(stage.Asked().SequenceEqual(texts[..4]), "Q3: lettering was sent again before it was read again: " + string.Join(" | ", stage.Asked()));
+        stage.Release("recover");
+        await stage.Until(() => stage.Asked().Length == texts.Length + 1 && stage.Requests("reader").Any(request => request.GetProperty("kind").GetString() == "clean"),
+            "the word in colour beside the cleaning request");
+        Require(stage.Asked()[..^1].SequenceEqual(texts), "Q9: each passage is sent once, whole and in page order; sent: " + string.Join(" | ", stage.Asked()));
+        Require(stage.Requests("translator")[..^1].Select(request => request.GetProperty("scope").GetString())
             .SequenceEqual(new[] { "independent", "independent", "joined:2", "joined:2", "independent" }), "A connected balloon or title was not sent as one passage.");
         int recovered = stage.At("pipeline-lettering-recovery-end");
         Require(recovered < stage.At("evidence-recovered") && recovered < stage.At("pipeline-translation-request-dispatched", last: true),
@@ -154,8 +166,10 @@ internal static partial class Program
 
         Require(stage.At("pipeline-inpainting-end") < stage.At("prepare", last: true)
             && stage.At("prepare", last: true) < stage.At("pipeline-translation-request-dispatched", last: true)
-            && stage.Asked().Length == texts.Length + 1 && stage.Asked()[^1].Contains("<em>赤い</em>")
-            && stage.Requests("translator")[^1].GetProperty("plain").GetBoolean(), "Q12: accents were not mapped once, after the last preparation.");
+            && stage.Asked().Length == texts.Length + 2 && stage.Asked()[^2].Contains("<em>赤い</em>花が") && stage.Asked()[^1].Contains("<em>花</em>")
+            && stage.Requests("translator")[^2..].All(request => request.GetProperty("plain").GetBoolean()) && final.CaptionStyles!.AccentMappings![2].Single().SourceText == "花",
+            "Q12: the words in colour are not those of the last preparation: " + string.Join(" | ", stage.Asked()[texts.Length..]));
+        stage.OnArt = evidence => evidence;
         Require(stage.Events[stage.At("pipeline-inpainting-end")..].Count(item => item.What == "prepare") == 3 && !final.CaptionStyles!.PendingInpaint,
             "The pass ended while some rebuilt art was still unproved.");
         foreach (var frame in stage.Frames("publish").Concat(stage.Frames("present")).Append(final))
@@ -182,6 +196,55 @@ internal static partial class Program
         Console.WriteLine("PASS: a page is read, joined, read again, translated, cleaned and given its accents in the order of Q1 to Q5, Q9 and Q12.");
     }
 
+    private static int Sent(Stage stage) => stage.Events.Count(item => item.What == "pipeline-translation-request-dispatched");
+    // Whether the pass has the reader's final list. Without lettering to be read again it then waits for the translator only.
+    private static bool IsRead(Stage stage) => stage.Events.Any(item => item.Detail is string status && status.StartsWith("Translating complete"));
+
+    /// <summary>S1: what can be sent does not wait for an answer or a draw. A passage that two lists name is one request, and a title on
+    /// its way is not called back for a second look at other lettering.</summary>
+    private static async Task Ahead(Stage stage)
+    {
+        // New texts, or the cache would answer. It does for the lettering that is read again.
+        var page = Page.Select(box => box == Shout ? box : box with { Text = box.Text + "な" }).ToArray();
+        Script(stage, Reads(page, page[2], page[5]));
+        stage.Hold("reader"); stage.Hold("translator");
+        int asked = stage.Asked().Length;
+        using var bitmap = Picture();
+        var running = stage.Run(bitmap);
+        await stage.Until(() => Sent(stage) == 1, "the passage of the first reading");
+        stage.Release("reader");
+        await stage.Until(() => Sent(stage) == 3, "the balloon and the title, while the translator is still at the first passage");
+        await stage.Until(() => stage.Events.Any(item => item.What == "evidence-recovered"), "the second look at the lettering");
+        await Task.Delay(200);
+        stage.Release("translator");
+        var final = await running ?? throw new Exception("A readable page gave no result.");
+        string[] sent = stage.Asked()[asked..].Where(text => !text.Contains("<em>")).ToArray();
+        Require(final.TranslatedBlockCount == page.Length && sent.Length == 3 && sent.Distinct().Count() == 3,
+            "Q9: a passage that the next list names too was not taken from its first request: " + string.Join(" | ", sent));
+        Console.WriteLine("PASS: passages are sent as soon as they are read, whatever the translator is still busy with, and only once.");
+    }
+
+    /// <summary>A title that was joined and translated during the reading. The final list, which adds nothing, does not know that it is one. No
+    /// translation brings that list to the screen, so the pass draws it at the end.</summary>
+    private static async Task Titled(Stage stage)
+    {
+        Box[] page = { TitleOne with { Text = "終わりの" }, TitleTwo with { Text = "始まり" }, Speech with { Text = "また来年の春に会おう" } };
+        Script(stage, Reads(page, page));
+        stage.Hold("reader");
+        using var bitmap = Picture();
+        var running = stage.Run(bitmap);
+        await stage.Until(() => stage.Frames("present").Any(frame => frame.TranslatedBlockCount == 3), "the whole page on screen");
+        stage.Release("reader");
+        var final = await running ?? throw new Exception("A readable page gave no result.");
+        foreach (var frame in stage.Frames("present").Append(final))
+            Require(frame.CaptionStyles!.Targets.SequenceEqual(SubtitleOverlay.CaptionTargets(frame.Regions, frame.Translations, frame.CanonicalPassages)),
+                "The captions of a joined title were prepared part by part.");
+        bool cleaner = stage.Ocr.Reading.Inpainting;
+        Require(ReferenceEquals(stage.Frames("present").Last().Regions, (cleaner ? stage.Frames("unused").Last() : final).Regions),
+            "The final list was not on screen when every translation was there.");
+        Console.WriteLine($"PASS: a title that is translated already keeps its captions when the final list adds nothing, and that list is drawn {(cleaner ? "before the cleaner begins" : "also without a cleaner")}.");
+    }
+
     private static PageFrame? shown;
 
     /// <summary>A second look at a page whose captions are up: what still stands is neither read, sent nor drawn again.</summary>
@@ -198,15 +261,25 @@ internal static partial class Program
             Require(stage.At("keep-calibration") > 0 && result.TranslatedBlockCount == Page.Length, "The rescan lost captions or the measured sizes.");
         }
         Require(stage.Asked().Length <= asked + 1, "A rescan translated a held passage again."); // Accents are asked for once more: the cache answers.
+        // A balloon, half of the title and the lettering that needs a second look have changed.
         using var changed = Picture();
-        using (var graphics = Graphics.FromImage(changed)) graphics.FillRectangle(System.Drawing.Brushes.Black, Speech.Bounds.X + 5, Speech.Bounds.Y + 100, 40, 40);
-        var other = Speech with { Text = "もう帰る時間だ" };
-        var page = shown!.Regions.Select((region, index) => index == 2 ? other : Page[index] with { Text = region.Text }).ToArray();
-        Script(stage, Whole(page));
-        var second = await stage.Run(changed, shown) ?? throw new Exception("The changed page gave no result.");
-        Require(stage.Requests("reader").Last(request => request.GetProperty("kind").GetString() == "read").GetProperty("known").GetArrayLength() == Page.Length - 1
-            && stage.Asked()[^1] == other.Text && second.Translations[2] == Thai[""], "Only the changed text should have been read and sent.");
-        Console.WriteLine("PASS: a rescan reuses what still stands and sends only what changed.");
+        using (var graphics = Graphics.FromImage(changed))
+            foreach (var box in new[] { Speech, TitleOne, Shout }) graphics.FillRectangle(System.Drawing.Brushes.Black, box.Bounds.X + 5, box.Bounds.Y + 100, 40, 40);
+        Box other = Speech with { Text = "もう帰る時間だ" }, title = TitleOne with { Text = "最後の" };
+        Script(stage, Whole(new[] { LobeOne, LobeTwo, other, title, TitleTwo, Shout }));
+        stage.Hold("recover");
+        var running = stage.Run(changed, shown);
+        await stage.Until(() => stage.Asked()[^1] == other.Text && stage.Requests("reader")[^1].GetProperty("kind").GetString() == "recover",
+            "the changed balloon beside the second look at the lettering");
+        await Task.Delay(50);
+        Require(stage.Asked()[^1] == other.Text, "Q3: a title was sent while a part of the lettering was read again: " + stage.Asked()[^1]);
+        stage.Release("recover");
+        var second = await running ?? throw new Exception("The changed page gave no result.");
+        Require(stage.Requests("reader").Last(request => request.GetProperty("kind").GetString() == "read").GetProperty("known").GetArrayLength() == Page.Length - 3
+            && stage.Asked().Count(text => text == other.Text) == 1 && stage.Asked().Count(text => text == title.Text + "\n" + TitleTwo.Text) == 1
+            && stage.Asked().Count(text => text == LobeOne.Text + "\n" + LobeTwo.Text) == 1
+            && second.TranslatedBlockCount == Page.Length && second.Translations[2] == Thai[""], "Only the changed text should have been read and sent.");
+        Console.WriteLine("PASS: a rescan reuses what still stands and sends only what changed, a title after the second look at the lettering.");
     }
 
     /// <summary>Q4: a final list that is shorter than the progressive one drops every earlier delivery.</summary>
@@ -245,7 +318,7 @@ internal static partial class Program
             asked = stage.Asked().Length;
             var replaced = stage.Run(bitmap);
             if (busy == "reader") await stage.Until(() => stage.Events.Any(item => item.What == "present"), "the first caption");
-            else await stage.Until(() => stage.Asked().Length > asked, "the first request to the translator");
+            else await stage.Until(() => stage.Asked().Length > asked && IsRead(stage), "a request to the translator, and the final list");
             stage.OnScreen++;
             before = stage.Events.Length;
             stage.Release(busy);
@@ -262,7 +335,7 @@ internal static partial class Program
         using (var turn = new CancellationTokenSource())
         {
             var canceled = stage.Run(bitmap, token: turn.Token);
-            await stage.Until(() => stage.Asked().Length > asked, "a request to the translator");
+            await stage.Until(() => stage.Asked().Length > asked && IsRead(stage), "a request to the translator, and the final list");
             before = stage.Events.Length;
             stage.OnScreen++; turn.Cancel();
             try { await canceled.WaitAsync(TimeSpan.FromSeconds(2)); throw new Exception("A cancelled pass returned a page."); }
@@ -331,13 +404,15 @@ internal static partial class Program
             PassageMembershipConfidence.Confirmed);
         CanonicalPassageResult[] Translated(PageState state) => CanonicalPassages.Bind(state.Regions).Select(passage => new CanonicalPassageResult(
             new CanonicalTranslation(passage.Source, "ja-comic", "th", "c", "p", "g", "stop", "แปล " + passage.Source.Blocks[0]), passage.RegionIndices, passage.SourceOrders, passage.AssociationId)).ToArray();
-        int Taken(PageState now, PageState sent, IEnumerable<CanonicalPassageResult> arrived) { now.Deliver(arrived, sent, out int taken); return taken; }
+        PageState Deliver(PageState now, PageState sent, IEnumerable<CanonicalPassageResult> arrived, out int taken)
+            => now.Deliver(arrived.Select(passage => (passage, sent)), out taken);
+        int Taken(PageState now, PageState sent, IEnumerable<CanonicalPassageResult> arrived) { Deliver(now, sent, arrived, out int taken); return taken; }
 
         TextRegion a = Region("ひとつ", 0), b = Region("ふたつ", 100), c = Region("みっつ", 200);
         var sent = PageState.Unread.Read(new[] { a, b, c });
         var arrived = Translated(sent);
-        var taken = sent.Deliver(arrived, sent, out int all);
-        Require(all == 3 && taken.Translated == 3 && ReferenceEquals(taken, taken.Deliver(arrived, sent, out int again)) && again == 0, "A delivery is taken once.");
+        var taken = Deliver(sent, sent, arrived, out int all);
+        Require(all == 3 && taken.Translated == 3 && ReferenceEquals(taken, Deliver(taken, sent, arrived, out int again)) && again == 0, "A delivery is taken once.");
         Require(sent.Passages.Count == 0 && sent.Translations.All(string.IsNullOrEmpty), "A delivery changed a state that was already handed out.");
 
         Require(Taken(sent.Finish(new[] { a, c }), sent, arrived) == 0 && taken.Finish(new[] { a, c }) is { Translated: 0, Passages.Count: 0 },
@@ -349,6 +424,10 @@ internal static partial class Program
         var corrected = taken.Finish(new[] { a, b with { Text = "ふたり" }, c });
         Require(corrected.Translated == 3 && Taken(sent.Finish(new[] { a, b with { Text = "ふたり" }, c }), sent, arrived) == 2,
             "Q4/Q11: held passages stay on an equal count, and a late one for a corrected text is refused.");
+        PageState Styled(PageState state, params SourceStyleEvidence?[] evidence) => state with { Captions = new PreparedCaptionStyles(evidence,
+            Array.Empty<CaptionStyleProfile>(), Array.Empty<string>(), Array.Empty<CaptionHierarchy>(), Array.Empty<string>()) };
+        Require(Styled(corrected, null, null, null).Group() is { Translated: 2 } left && left.Translations[1] == "" && left.Translations[0] == taken.Translations[0],
+            "Q11: a held translation outlived the text it was made from.");
 
         var joined = new[] { a, b with { PassageId = "lettering:x", PassageCount = 2 }, c with { PassageId = "lettering:x", PassageOrder = 1, PassageCount = 2 } };
         Require(Taken(sent.Read(joined), sent, arrived) == 1, "Q11: a translation of one part of a title was taken after the parts were joined.");
@@ -361,15 +440,21 @@ internal static partial class Program
 
         TextRegion one = Region(TitleOne.Text, 700) with { Bounds = TitleOne.Bounds }, two = Region(TitleTwo.Text, 630) with { Bounds = TitleTwo.Bounds };
         var apart = PageState.Unread.Read(new[] { one, two });
-        var styled = apart.Deliver(Translated(apart), apart, out _) with { Captions = new PreparedCaptionStyles(new[] { Evidence(one), Evidence(two) },
-            Array.Empty<CaptionStyleProfile>(), Array.Empty<string>(), Array.Empty<CaptionHierarchy>(), Array.Empty<string>()) };
+        var styled = Styled(Deliver(apart, apart, Translated(apart), out _), Evidence(one), Evidence(two));
         var title = styled.Group();
         Require(styled.Translated == 2 && title.Regions.All(region => region.PassageCount == 2) && title.Passages.Count == 0 && title.Translations.All(string.IsNullOrEmpty)
             && Taken(title, apart, Translated(apart)) == 0, "Q11: a joined title kept the translations of its parts.");
+        // The reader's next list never knows the title. It keeps its translation as long as it is one.
+        var next = Deliver(title, title, Translated(title), out _).Read(new[] { one, two });
+        Require(Styled(next, Evidence(one), Evidence(two)).Group() is { Translated: 2 } && Styled(next, null, null).Group() is { Passages.Count: 0 } parts
+            && parts.Translations.All(string.IsNullOrEmpty), "Q11: a title lost its translation, or its parts kept it after they were taken apart.");
 
-        var reread = sent.Recover(new[] { a, b with { Text = "ふたつめ" }, c }, new HashSet<int> { 1 });
-        Require(Taken(reread, sent, arrived) == 2 && taken.Recover(new[] { a, b with { Text = "ふたつめ" }, c }, new HashSet<int> { 1 }) is { Translated: 2 } kept
+        var reread = sent.Amend(new[] { a, b with { Text = "ふたつめ" }, c });
+        Require(Taken(reread, sent, arrived) == 2 && taken.Amend(new[] { a, b with { Text = "ふたつめ" }, c }) is { Translated: 2 } kept
             && kept.Translations[1] == "" && kept.Translations[0] == taken.Translations[0], "Q3/Q11: a translation of the earlier reading was taken or kept.");
+        // The same text, now proved to be a title, is sent in another way.
+        Require(taken.Amend(new[] { a, b with { TitleSubstitution = new(b.Text, b.Text, 0, 0, "glyph-components") }, c }) is { Translated: 2 },
+            "Q3/Q11: a translation from before the lettering was proved was kept.");
         Require(Taken(sent.Read(new[] { a, b, c with { Cover = RegionCover.Single(new CoverPart(new Rectangle(0, 0, 50, 100), new Rectangle(0, 0, 50, 100), new PatchState.Pending())) } }), sent, arrived) == 3,
             "A change of the art under the lettering must not refuse its translation.");
         Console.WriteLine("PASS: a translation in flight is refused after a change of count, a regroup, a second reading or a corrected text, and taken otherwise.");
@@ -385,7 +470,7 @@ internal static partial class Program
             Require(pass.Count(line => Event(line) == "pass.start") == 1 && pass.Count(line => Event(line) == "pass.end") == 1, "A pass must have one start and one end on record.");
             return pass.Single(line => Event(line) == "pass.end").GetProperty("data").GetProperty("outcome").GetString()!;
         }).ToArray();
-        Require(outcomes.SequenceEqual(new[] { "ready", "ready", "ready", "ready", "dropped", "dropped", "canceled", "ready", "ready", "ready", "dropped", "ready", "failed", "ready" }),
+        Require(outcomes.SequenceEqual(new[] { "ready", "ready", "ready", "ready", "ready", "ready", "dropped", "dropped", "canceled", "ready", "ready", "ready", "dropped", "ready", "failed", "ready" }),
             "The outcomes on record are not those of the passes that ran: " + string.Join(", ", outcomes));
         Require(lines.Where(line => Event(line)!.StartsWith("llm.request", StringComparison.Ordinal) || Event(line)!.StartsWith("ocr.", StringComparison.Ordinal) && Event(line) != "ocr.worker-start")
             .All(line => line.TryGetProperty("pass", out var pass) && pass.GetInt32() > 0), "A worker request on record does not name its pass.");

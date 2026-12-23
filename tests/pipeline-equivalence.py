@@ -7,7 +7,8 @@ RUN is a replay output folder: trial-NN/<view>.json with its *.cleaning-worker.j
 
 The checks are those of docs/plans/pipeline/run-structure.md, section 5.1:
   E4  OCR output: the box, text, passage fields, keep-original and title flags of every region
-  E3  prompts: how often each pass sent each (revision, noSheet); pass 0 is what was sent outside a pass
+  E3  prompts: how often each pass sent each (revision, noSheet); pass 0 is what was sent outside a pass. What the baseline
+      waited for may be cancelled here when it was read anew after it was sent, so that no region has it at the end
   E6  cleaning: the state, missing reason and delivered patch of every region
   E8  emphasis: the coloured words of every region and their place in the Thai text
 A view passes when it equals at least one baseline run. E3, E6 and E8 follow from what was read, so they use only the
@@ -105,7 +106,7 @@ def emphasis(prepared, groups):
 
 
 def prompts(run):
-    """Per trial and pass, how often each 'revision noSheet' was sent. A trial without an end is left out.
+    """Per trial and pass, how often each 'revision noSheet' was answered and how often cancelled. A trial without an end is left out.
     shortcut: a passage that the app's translation cache answers is not sent, so a view also depends on the views before
     it, log the cached passages too when E3 fails for that reason alone."""
     events = []
@@ -115,10 +116,11 @@ def prompts(run):
                 event = json.loads(line)
             except ValueError:
                 continue  # a killed program leaves half a line, and its trial has no end
-            if event['ev'] in ('trial.start', 'trial.end', 'pass.start', 'llm.passages'):
+            if event['ev'] in ('trial.start', 'trial.end', 'pass.start', 'llm.passages', 'llm.request-canceled'):
                 events.append((path.name.split('.')[0], event['t'], event))
+    canceled = {(session, event['id']) for session, _, event in events if event['ev'] == 'llm.request-canceled'}
     trials, trial, passes = {}, None, {}
-    for _, _, event in sorted(events, key=lambda item: item[:2]):
+    for session, _, event in sorted(events, key=lambda item: item[:2]):
         data = event.get('data') or {}
         if event['ev'] == 'trial.start':
             trial, passes = data['order'], {}
@@ -126,9 +128,10 @@ def prompts(run):
         elif event['ev'] == 'trial.end':
             trials[trial] = passes
         else:
-            passes.setdefault(event.get('pass', 0), collections.Counter()).update(
+            counts = passes.setdefault(event.get('pass', 0), (collections.Counter(), collections.Counter()))
+            counts[(session, event.get('id')) in canceled].update(
                 f"{passage['revision']} {int(passage['noSheet'])}" for passage in data.get('passages', ()))
-    return {trial: [passes.get(number, {}) for number in sorted({0, *passes})] for trial, passes in trials.items()}
+    return {trial: [passes.get(number, ({}, {})) for number in sorted({0, *passes})] for trial, passes in trials.items()}
 
 
 def load(run):
@@ -146,11 +149,13 @@ def load(run):
             replies |= {(item['x'], item['y'], item['width'], item['height']): item
                         for item in json.loads(reply.read_text('utf-8-sig'))['regions'] if item.get('inpaint')}
         groups, covers = passages(regions), [cleaning(region, replies) for region in regions]
+        counts = sent.get(int(path.parent.name.removeprefix('trial-')))
         for group in groups:
             revisions[source_revision([regions[index]['recognizedText'] for index in group])] += group
         views[f'{path.parent.name}/{path.stem}'] = {
             'ocr': [ocr(region) for region in regions],
-            'prompts': sent.get(int(path.parent.name.removeprefix('trial-'))),
+            'prompts': counts and [answered for answered, _ in counts],
+            'canceled': counts and [left for _, left in counts],
             'cleaning': None if None in covers else covers,
             'emphasis': emphasis(saved['preparedStyling']['Prepared'], groups),
             'revisions': revisions}
@@ -213,12 +218,14 @@ def regions_of(view, revision):
 
 def prompt_differences(view, old):
     found = []
-    for number, (sent, before) in enumerate(itertools.zip_longest(view['prompts'], old, fillvalue={})):
+    for number, (sent, before, left) in enumerate(itertools.zip_longest(view['prompts'], old, view['canceled'], fillvalue={})):
         for revision in sorted({key.split()[0] for key in sent.keys() | before.keys()}):
-            times = [counts.get(f'{revision} {no_sheet}', 0) for counts in (sent, before) for no_sheet in (0, 1)]
-            if times[:2] != times[2:]:
-                found.append((regions_of(view, revision), 'pass {} sent {} {} times with the sheet and {} without, '
-                              'baseline {} and {}'.format(number, revision[:12], *times)))
+            times = [counts.get(f'{revision} {no_sheet}', 0) for counts in (sent, before, left) for no_sheet in (0, 1)]
+            if times[:2] == times[2:4] or revision not in view['revisions'] and all(
+                    now <= then <= now + gone for now, then, gone in zip(times[:2], times[2:4], times[4:])):
+                continue
+            found.append((regions_of(view, revision), 'pass {} sent {} {} times with the sheet and {} without, '
+                          'baseline {} and {}, cancelled here {} and {}'.format(number, revision[:12], *times)))
     return found
 
 
@@ -238,7 +245,7 @@ def record(out, runs):
         if not views:
             raise ValueError(f'run {number} has no finished view')
         for name, view in views.items():
-            del view['revisions']
+            del view['revisions'], view['canceled']
             if view not in results[name]:
                 results[name].append(view)
         print(f"run {number}: {len(views)} views, {sum(view['prompts'] is not None for view in views.values())} with a log")
@@ -308,7 +315,7 @@ def self_check():
     """Made-up replays in a temporary folder: every check equal, different and not comparable."""
     def replay(folder, *, text='red door', thai='pratu si daeng', colour='#FFFF0000', start=9, result='sentence-markers',
                missing=None, mask='m1', png='p1', reply=True, sent=(0, 1), no_sheet=False, log=True, first_pass=1, trial=1,
-               coloured=True, **failure):
+               coloured=True, extra=None, canceled=False, **failure):
         texts, placed = ['old lamp', text], result == 'sentence-markers'
         flags = dict.fromkeys(OCR_FIELDS) | {'passageOrder': 0, 'passageCount': 1, 'titleSubstitution': None}
         cover = {'patchState': 'Missing' if missing else 'Delivered', 'failure': missing, 'core': [1, 2, 30, 40],
@@ -335,6 +342,10 @@ def self_check():
             events = [{'ev': 'trial.start', 'data': {'order': trial}}, {'ev': 'pass.start', 'pass': first_pass},
                       {'ev': 'llm.passages', 'pass': first_pass, 'data': {'passages': page}},
                       {'ev': 'llm.passages', 'data': {'passages': marked}}, {'ev': 'trial.end', 'data': {'succeeded': True}}]
+            if extra is not None:   # a text that no region has at the end, or the text of a region
+                asked = {'revision': source_revision([texts[extra - 1]]) if extra else 'D' * 64, 'noSheet': False}
+                events[2:2] = [{'ev': 'llm.passages', 'pass': first_pass, 'id': 5, 'data': {'passages': [asked]}},
+                               {'ev': 'llm.request-canceled' if canceled else 'llm.request-complete', 'id': 5}]
             if log == 'cut':
                 del events[-1]
             written = [json.dumps({'t': t} | event) for t, event in enumerate(events)][::-1]  # 't' gives the order
@@ -382,6 +393,12 @@ def self_check():
         case(1, 'E3 prompts: ' + other, 'region 1: pass 1 sent', 'more than once, which no baseline run did', sent=(0, 1, 1))
         case(1, 'E3 prompts: ' + none, 'more than once, which no baseline run did', sent=(0, 1, 1), text='blue door')
         case(0, 'E3 prompts: ' + same, 'more than once, as a baseline run did', base=({}, {'sent': (0, 1, 1)}), sent=(0, 1, 1))
+        for change in {}, {'extra': 0}, {'extra': 0, 'canceled': True}:
+            for before in {}, {'extra': 0}, {'extra': 0, 'canceled': True}:
+                answered = [options.get('extra') == 0 and not options.get('canceled') for options in (change, before)]
+                fine = answered[0] == answered[1] or answered[1] and bool(change)
+                case(0 if fine else 1, 'E3 prompts: ' + (same if fine else other), base=(before,), **change)
+        case(1, 'E3 prompts: ' + other, 'region 1: pass 1 sent', 'baseline 1 and 0, cancelled here 1 and 0', sent=(0,), extra=2, canceled=True)
         for log in False, 'cut':
             case(2, 'E3 prompts: ' + none, 'this run has no finished trial', 'E6 cleaning: ' + same, log=log)
         case(2, 'E3 prompts: ' + none, 'the baseline has no finished trial', base=({'log': False},))

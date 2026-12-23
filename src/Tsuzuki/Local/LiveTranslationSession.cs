@@ -239,6 +239,8 @@ public sealed partial class LiveTranslationSession
             resultMismatchRetries = 0;
             retryLimitFrame = null;
             _version++;
+            // Nobody takes the running pass up any more, and the next page waits until it has ended.
+            pendingCancellation?.Cancel();
             changedAt = Environment.TickCount64;
             quietCapturedFrames = 0;
             if (stableTranslation?.Frame is not null) motionTranslation ??= stableTranslation;
@@ -840,7 +842,9 @@ public sealed partial class LiveTranslationSession
                         if (!bitmapTransferred) bitmap.Dispose();
                     }
                 }
-                await Task.Delay(100, token);
+                // A finished pass is taken up at once, against a fresh capture.
+                var pause = Task.Delay(100, token);
+                if (pending is not { IsCompleted: false } || await Task.WhenAny(pending, pause) == pause) await pause;
             }
         }
         finally

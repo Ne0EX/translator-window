@@ -36,7 +36,7 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-SLOTS = 4  # shortcut: right for llmJobsWhileOcrActive 4 and 0, count only as many slots as it allows beside the reader once it can be 1 to 3
+SLOTS = 4
 COLUMNS = 14  # shortcut: later passes do not fit one table line, read them from --json
 READER_STAGES = ('detect-load', 'detect-model', 'detect-post', 'read-crop', 'read-model', 'read-ownership')
 # Higher is better, or neither is. A difference in these is printed without a verdict.
@@ -101,14 +101,15 @@ def replay_renders(folder, notes):
         return []
 
 
-def slots(calls, ready, every_call):
-    """The span from the first generation to the last, and the time in it when a slot was free while a passage waited."""
+def slots(calls, ready, every_call, beside=SLOTS, reading=0):
+    """The span from the first generation to the last, and the time in it when a slot was free while a passage waited.
+    While the page is still being read, until `reading`, only `beside` slots may be used."""
     begin, end = min(call[0] for call in calls.values()), max(call[1] for call in calls.values())
     waits = [(ready[passage], started) for passage, (started, _) in calls.items()]
     running = [call for call in every_call if call[0] < end and call[1] > begin]
-    edges = sorted({min(max(moment, begin), end) for span in running + waits for moment in span})
+    edges = sorted({min(max(moment, begin), end) for span in running + waits + [(reading, reading)] for moment in span})
     free = sum(b - a for a, b in itertools.pairwise(edges)
-               if sum(started <= a and b <= ended for started, ended in running) < SLOTS
+               if sum(started <= a and b <= ended for started, ended in running) < (beside if a < reading else SLOTS)
                and any(since <= a and b <= started for since, started in waits))
     return end - begin, free
 
@@ -140,7 +141,8 @@ def fold(start, events, every_call, final, turn):
     for event in by['worker.generate']:
         if event.get('passage') in ready:
             calls.setdefault(event['passage'], (event['t'] - event['ms'], event['t']))
-    window, free = slots(calls, ready, every_call) if calls else (None, None)
+    beside = data(start).get('llmJobsWhileOcrActive', SLOTS)
+    window, free = slots(calls, ready, every_call, beside, max((event['t'] for event in by['passage.offered']), default=0)) if calls else (None, None)
 
     # Both workers count their requests from 1, so an id is unique only together with src.
     reader = by['ocr.dispatched'][0]['id'] if by['ocr.dispatched'] else None
@@ -533,6 +535,11 @@ def main(arguments=None):
 
 def self_check():
     """Five passes with answers worked out by hand: 1 is cold, 2 is complete, 3 is cancelled, 4 is short, 5 follows a new Start."""
+    # b waits from 2100 to 2600, and a runs from 2000 to 2400. One slot may be used until 2500.
+    spans = {'a': (2000, 2400), 'b': (2600, 3000)}
+    assert slots(spans, {'a': 1900, 'b': 2100}, list(spans.values())) == (1000, 500)
+    assert slots(spans, {'a': 1900, 'b': 2100}, list(spans.values()), 1, 2500) == (1000, 200)
+
     log = []
     clock = lambda t: datetime.fromtimestamp(t / 1000, timezone.utc).isoformat()
 

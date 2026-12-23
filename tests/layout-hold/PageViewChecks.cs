@@ -142,10 +142,16 @@ internal static class PageViewChecks
             Require(await view.PresentAsync(shot, publish: true, default) && ReferenceEquals(stand.Told[1].Page, shot)
                 && new[] { "published", "accepted", "drawn" }.All(what => stand.Since(1).Contains(what)),
                 "The caller was not told of a draw: " + string.Join(", ", stand.Since(1)));
+            var drawing = stand.Since(1).Where(what => what != "published").ToArray();
             Require(stand.Captions.Length == 3 && !stand.Captions[2].Text.Contains('漢') && stand.Captions[2].Text.Contains("สาม"),
                 "A stray source character was drawn: " + string.Join(" | ", stand.Captions.Select(caption => caption.Text)));
             Require(stand.Overlay.LastRevealDurationMs == SubtitleOverlay.RevealDurationMs, "New captions must appear one after the other.");
-            var unused = await view.UnusedCleaningAsync(shot, default);
+            int told = stand.Told.Count;
+            Require(await view.PresentAsync(shot, publish: false, default) && stand.Told.Count == told, "S6: a page state that is on screen was drawn again.");
+            stand.Overlay.Clear();
+            var unused = await view.UnusedCleaningAsync(shot, draw: true, default);
+            Require(stand.Since(told).SequenceEqual(drawing), "The last draw was left out after something else had been on screen: "
+                + string.Join(", ", stand.Since(told)));
             Require(unused.Count > 0 && unused.SetEquals(stand.Overlay.UnusedInpainting(shot.Frame!, shot.Regions, shot.CaptionStyles, default)),
                 "Q7: the regions that need no cleaning are not those of the last draw.");
         }
@@ -238,15 +244,16 @@ internal static class PageViewChecks
         ScreenCapture.Marker = 19;
         try
         {
+            // Only the first caption comes before the turn. Several requests are on their way at once, and each delivers what it named.
+            var turned = new Lazy<Task>(async () => {
+                await shown.Task.WaitAsync(stop.Token);
+                await overlay.Dispatcher.InvokeAsync(() => {
+                    typeof(LiveTranslationSession).GetField("_version", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(session, 1);
+                    (before, layer) = (told.Count, Layer());
+                }, DispatcherPriority.ApplicationIdle);
+            });
             LocalTranslator.DeliverPassage = async (passage, progress) => {
-                if (Interlocked.Increment(ref deliveries) == 2)
-                {
-                    await shown.Task.WaitAsync(stop.Token);
-                    await overlay.Dispatcher.InvokeAsync(() => {
-                        typeof(LiveTranslationSession).GetField("_version", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(session, 1);
-                        (before, layer) = (told.Count, Layer());
-                    }, DispatcherPriority.ApplicationIdle);
-                }
+                if (Interlocked.Increment(ref deliveries) > 1) await turned.Value;
                 await progress(passage);
             };
             var result = await session.RunPassAsync(new(bitmap, new Rectangle(0, 0, 600, 300), 0, "ja-comic", "th", HideOriginals: true, Overwrite: true, Provisional: true,
