@@ -604,6 +604,7 @@ One row per finished phase. Evidence stays under `<qa>`; this table holds the nu
 | 1 | `49c14c6`, `99d8c21` | pass, 14 of 14 steps; 205 views unchanged; regions, prompts and patches as in phase 0 on all 28 replayed views | 2881, 7693, 9949 | five runs alternating with phase 0; first page 9199, 15434, 19065; the window's thread is busy 2992 ms a page instead of 3493 |
 | 2 | `8001fa4` | pass, 14 of 14 steps; 205 views unchanged; regions, prompts and patches as in phase 0 on all 28 replayed views | 3134, 8218, 10622 | two runs alternating with phase 0 (3151, 8508, 10916 in the same hour); first page 8141, 14795, 19217; reader 5725 ms (phase 0 5502); a page turn costs 0.1 s instead of 2.3 to 4.3 s (T4) |
 | 3 | `43b0981`, `f0a1e3d` | 13 of 14 steps on `43b0981`, the suite passed on `f0a1e3d` (28 of 28); 205 views unchanged; regions, prompts and patches as in phase 0 on all 28 replayed views; eight injected faults on real models passed | 3080, 7887, 10341 | one run, the gate's own; first page 7847, 14041, 18767; reader 5513 ms |
+| 4 | `fd5ab4b` | pass, 14 of 14 steps; 205 views unchanged; regions, prompts and patches as in phase 0 on all 28 replayed views | 2989, 7262, 8897 | one run, the gate's own; first page 8043, 9803, 14809; reader 5640 ms; three targets missed, see below |
 
 "End" is the final render. The runs are in `<qa>\pipeline-design-20261214\timing\p0` and `p1`, the recorded baselines for the gate in `equivalence-p0`.
 
@@ -663,6 +664,19 @@ One row per finished phase. Evidence stays under `<qa>`; this table holds the nu
 | translator reaches the output limit | the caption of that passage |
 | translator ends | a new process after 0.5 s, translating again 4 s after the end; the page is complete. What earlier pages had taught its cache is asked for again (7 passages) |
 | translator says nothing | the same as an end, after 180 s; that page took 196 s |
+
+**Phase 4.**
+
+- A passage is asked for the moment it is read, joined and allowed by Q2 and Q3, whatever else is on its way. A newer list takes over what the one before it had asked for; what it no longer names is called back.
+- The words in colour are asked for beside the cleaner. That is a head start only: the mapping after the cleaning decides, because some of them are measured on the rebuilt art.
+- `llmJobsWhileOcrActive` stays at 4, the plan's default. Shortened: one run per value on T1, not five, on the draft of phase 5, and none on T2. The last new caption came at 7465, 7930, 7686, 7620 and 7366 ms for 0 to 4, phase 0 in the same hour 8446; the first caption at 5682 ms for 0 and at 3014 to 3166 ms for the others, phase 0 3065. The reader was 6.4% slower than phase 0 with 4, and 11 to 17% with 1 to 3. One run each does not rank 1 to 4; it does show that 0 costs the first caption.
+- A free slot with a ready passage: 15% of the translation window (target under 10%, phase 0 66%). What is left is the preparation of the whole page before each hand-over, which Q2 asks for. Asking for what cannot be part of a title while its page is still being laid out was built, measured and left out (two runs each, alternating): the free slot fell from 15.2% to 9.6%, but the last new caption came no earlier (7737 against 7674 ms) and the reader was 11% slower than phase 0 in the same hour, over the limit of 10%; without it 8.8%.
+- The last caption of a list is drawn at once and does not wait out the 100 ms between two draws, because the cleaner would wait with it. With scripted workers the cleaning begins 0 ms after the last translation instead of about 100 ms.
+- A review of the draft before its gate found six defects. Most were lists that change at the wrong moment and lost, kept or repeated a passage: a title that is none any more, a text that reads differently after the reader failed, a passage the final list drops. Each has a check now, five in `tests/pipeline/ListChecks.cs` and one in `tests/layout-hold`; 25 of 26 mistakes planted in the code were noticed.
+- What the overlap costs: a title that is taken apart has no caption until its parts are translated; after an input that moved nothing the cancelled pass no longer fills the translator's cache during the wait of up to 4 s; a translator that is lost for good while it is at the words in colour ends the pass only when one of them is shown.
+- Item 4 is dropped. The render widens its search with passage sources, so its cover plans are not those of the preparation.
+- A passage that is on its way while the lettering is read again can be asked for once more under its new text; the first request is called back (2 of 179 requests on T1).
+- Three targets of 5.3 are missed, and stay as they were. Two runs each of the draft of phase 5 and of phase 0, alternating: the last new caption is 9.8% earlier (target 12%), the final render 14.4% earlier (target 18%), and the free slot is 15.2% (target under 10%). Met: from the reader's reply to the cleaning step 1540 ms (target under 2000), the first caption not later (3099 against 3151 ms), the reader 8.8% slower (limit 10%). Phase 6 measures all of it again with five runs.
 
 ## 8. For the session that executes this
 
