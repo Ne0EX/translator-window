@@ -602,6 +602,8 @@ One row per finished phase. Evidence stays under `<qa>`; this table holds the nu
 | Branch base | `ab62aed` | section 9 | 2798, 7380, 9684 | two runs, 24 view samples; not a five-run baseline |
 | 0 | `00c3df6`, `50d2444`, `08fe885` | pass, 12 of 12 steps; 205 views unchanged | 2901, 7831, 10088 | five runs, 60 warm views; first page 9000, 15409, 18994 |
 | 1 | `49c14c6`, `99d8c21` | pass, 14 of 14 steps; 205 views unchanged; regions, prompts and patches as in phase 0 on all 28 replayed views | 2881, 7693, 9949 | five runs alternating with phase 0; first page 9199, 15434, 19065; the window's thread is busy 2992 ms a page instead of 3493 |
+| 2 | `8001fa4` | pass, 14 of 14 steps; 205 views unchanged; regions, prompts and patches as in phase 0 on all 28 replayed views | 3134, 8218, 10622 | two runs alternating with phase 0 (3151, 8508, 10916 in the same hour); first page 8141, 14795, 19217; reader 5725 ms (phase 0 5502); a page turn costs 0.1 s instead of 2.3 to 4.3 s (T4) |
+| 3 | `43b0981`, `f0a1e3d` | 13 of 14 steps on `43b0981`, the suite passed on `f0a1e3d` (28 of 28); 205 views unchanged; regions, prompts and patches as in phase 0 on all 28 replayed views; eight injected faults on real models passed | 3080, 7887, 10341 | one run, the gate's own; first page 7847, 14041, 18767; reader 5513 ms |
 
 "End" is the final render. The runs are in `<qa>\pipeline-design-20261214\timing\p0` and `p1`, the recorded baselines for the gate in `equivalence-p0`.
 
@@ -622,6 +624,45 @@ One row per finished phase. Evidence stays under `<qa>`; this table holds the nu
 - The replay of phase 0 cannot turn a page, so T4 is compared with this build.
 - Known cost: the budgets for measuring styles hold for a whole page, so on a dense page the order of the reader's steps decides which regions get a measured style. One title of the test chapter lost its white fill that way, in 2 of 10 runs before this phase and in 10 of 11 since. The repair belongs to the reading line: limits per region instead of per page.
 - Known limits of the replay: a trial that turns a page gets the image of the trial before as its earlier scan, and a second look starts without the captions that the app would keep in place.
+
+**Phase 2.**
+
+- One passage is one job, and a slot is refilled the moment it frees. Completions are streamed: a cancelled one gives its slot back within 1 to 55 ms, a non-streamed one kept it to the end.
+- Left out on purpose: priorities in the queues and `cancel before <generation>`. The app sends in the order it wants and names what it cancels.
+- Where a cancel does not reach: inside one call of the recogniser, and while a model loads. The reader takes its first request only after the detector is loaded (3.0 to 3.4 s).
+- After a restart the reader does not know a `cleaningMaskRef` of the process before; it then makes the ordinary cleaning plan.
+- A page turn, T4, six turns twice, phase 1 against phase 2 (medians). Half a second into a page the reader let go of the old page after 74 ms instead of 3.9 s, three seconds into it after 130 ms instead of 2.2 s. The first caption of the next page came 4.3 s and 2.3 s later than without a turn; now 0.1 s in both cases. Nothing of an old page is translated any more; before, up to six passages were.
+- The first page of a session shows its first caption at 8141 ms instead of 9889 ms, two runs each in the same hour, because the translator checks its model file while it loads and no longer with the first request.
+- The reader's time, two runs each alternating with phase 0: 5725 against 5502 ms, 4.1% slower, and the limit is 10%. Both builds were slower in that hour than phase 0 in its five runs (5025 ms), so the fixed limit of 5530 ms was not used.
+- A server that answers `/health` and fails every completion no longer makes the worker fall back to the Python runtime. Phase 3 restarts the worker instead.
+- Every worker has a job object of its own, so what a worker started ends with it.
+- A second copy of a verified title after the sixteenth passage of a request may be asked for once more instead of being reused.
+- E5 for phase 1, run after its row was written: phase 0's translations were recorded and played to both builds, on the 13 dense views and the 6 with coloured words. Text, places, sizes, patches and accents are equal on all 19. Six views differ in styles measured under the page's budget; on two of them (10 and 11) that changes the colour of one caption. Phase 0 against itself differs in the same way on two views, none of it drawn.
+
+**Phase 3.**
+
+- `TSUZUKI_OCR_FAULT=<failed|exit|hang>@<n>` and `TSUZUKI_LLM_FAULT=<output-limit|failed|exit|hang>@<n>` make the n-th request of a real worker go wrong.
+- Limits: a cancel has 30 s, silence 60 s (translator 180 s), the first word of a worker 150 s. A worker is started again after 0.5, 2 and 8 s; the fourth end within five minutes is `lost` and ends the pass, not the session.
+- After an end, what was at work goes one request at a time, so that one bad request cannot take the others with it twice.
+- An unobserved task exception is written to the log and nothing else.
+- The reader takes nothing from its input before its detector is loaded, so a cancel sent before that is answered late. Closing its input cancels everything it has open.
+- Lines the translator worker writes while the Python runtime reads a model file are lost.
+- A reader that is lost during cleaning costs only the patches: the pass waits its 8 s for them and goes on.
+- On a cold start slower than 10 s the log has one `ocr.stall`. It is a note, not a fault.
+- The phase found a second defect older than the plan: for comics a known translation was never recognised, because its language is stored as `ja` and was compared with `ja-comic`. The translator's cache hid it. After a restart the cache is empty, and the passages on the page were translated again.
+- The gate of `43b0981` passed 13 of 14 steps. The suite fell on one check, layout-hold, which waits for "Translated 2 of 5" and then reads what was drawn: since phase 1 the line and the draw were two items in the window's queue, and the check looked in between. `f0a1e3d` says the line after the draw; with the gap made 80 ms wide the check fell as in the gate before the repair and passed after it. The suite then passed on `f0a1e3d`, 28 of 28. Nothing else in the app differs between the two commits, so the other steps were not run again.
+- One fault at a time on real models, three dense pages a run, the fault on the second or third (`a8fbbba`, one run each). Every page came to its end, no log held page text, and nothing already on a page was translated again:
+
+| Fault | What it cost |
+|---|---|
+| reader, one failed reading | nothing: read again at once |
+| reader ends while reading | a new process after 0.5 s, reading again 7 s after the end; the page is complete, 14 s late |
+| reader ends while cleaning | the six patches of that page, on record as missing; the page waits its 8 s for them |
+| reader says nothing | the same as an end, after 60 s |
+| translator, one failed passage | nothing: asked again at once |
+| translator reaches the output limit | the caption of that passage |
+| translator ends | a new process after 0.5 s, translating again 4 s after the end; the page is complete. What earlier pages had taught its cache is asked for again (7 passages) |
+| translator says nothing | the same as an end, after 180 s; that page took 196 s |
 
 ## 8. For the session that executes this
 
