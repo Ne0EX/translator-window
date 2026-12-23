@@ -120,7 +120,9 @@ internal static class CanonicalChecks
             Require(Calls() == calls + 1, "Changed model asset reused stale worker/cache");
             File.AppendAllText(worker.FilePath, "\n# changed worker revision\n"); calls = Calls(); await Translate(Source("runtime-change"));
             Require(Calls() == calls + 1, "Changed prompt/worker revision reused stale cache");
-            await Translate(Source("exit")); await Task.Delay(100); calls = Calls(); await Translate(Source("exit"));
+            int ending = int.Parse((await Translate(Source("exit"))).Text.Split('|')[1]);   // it answers with its process id and ends
+            try { using var process = System.Diagnostics.Process.GetProcessById(ending); await process.WaitForExitAsync(); } catch (ArgumentException) { }
+            calls = Calls(); await Translate(Source("exit"));
             Require(Calls() == calls + 1, "Exited worker retained stale configuration cache");
             Console.WriteLine("PASS: canonical ordered 2/3-block jobs, neighbor isolation, immutable geometry/subset reuse, semantic/runtime invalidation, byte/count eviction, malformed output rejection, process liveness.");
         }

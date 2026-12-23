@@ -85,7 +85,8 @@ for line in sys.stdin:
             Require(echo.Kind == "result" && echo.Body.GetProperty("v").GetInt32() == 2 && !frame.Gone, "A request got no result of its own, or an open one lost its frame.");
             await All(Send($$"""{"free":{{first.Id}},"echo":true}"""));
             var kinds = (await All(first)).Select(reply => reply.Kind).ToArray();
-            Require(kinds.SequenceEqual(new[] { "progress", "progress", "result" }) && frame.Gone, "Replies were lost or mixed up: " + string.Join(", ", kinds));
+            Require(kinds.SequenceEqual(new[] { "progress", "progress", "result" }), "Replies were lost or mixed up: " + string.Join(", ", kinds));
+            await Until(() => frame.Gone, "the frame of a finished request");
 
             // An error is its request's own.
             var failed = await Fails<WorkerException>(Send("""{"say":[{"ev":"progress"},{"ev":"error","code":"output_limit","message":"too long"}]}"""));
@@ -116,11 +117,15 @@ for line in sys.stdin:
             // A worker that never lets a cancelled request go is ended. A new one gets what else it had open, and only that.
             var stuck = Send("""{"wait":true}""", owned: frame = new Frame());
             var beside = Send("""{"wait":true,"say":[{"ev":"progress"}]}""", owned: second = new Frame());
-            stuck.Dispose();
-            await Until(() => lost == 1, "the end of a hung worker");
-            await All(Send($$"""{"free":{{beside.Id}},"echo":true}"""));
-            Require((await All(beside)).Select(reply => reply.Kind + reply.Run).SequenceEqual(new[] { "progress1", "progress2", "result2" }) && frame.Gone && second.Gone,
-                "A lost worker's open request was not sent again, did not say so, or kept its frame.");
+            var heard = new List<string>();
+            await foreach (var reply in beside.Replies)
+            {
+                heard.Add(reply.Kind + reply.Run);
+                if (heard[^1] == "progress1") stuck.Dispose();
+                if (heard[^1] == "progress2") await All(Send($$"""{"free":{{beside.Id}},"echo":true}"""));   // not before the new process has it
+            }
+            Require(heard.SequenceEqual(new[] { "progress1", "progress2", "result2" }), "A lost worker's open request was not sent again, or did not say so: " + string.Join(", ", heard));
+            await Until(() => frame.Gone && second.Gone, "the frames of a lost worker's requests");
             int next = await Pid();
             Require(next != pid && lost == 1, "No new process was started.");
 

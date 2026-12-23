@@ -403,8 +403,9 @@ internal sealed class PagePass(SpatialOcr ocr, LocalTranslator translator, IPage
                 () => Current(token), token);
             if (captions is null) continue;
             now = Change("styles", held => held with { Captions = captions });
-            view.Status($"Translated {now.Translated} of {now.Regions.Count(region => !region.KeepOriginal)} source-associated blocks on this computer\u2026");
             await DrawAsync(now, publish: true, force: false, token);
+            // Last: whoever sees this line sees the captions it counts.
+            view.Status($"Translated {now.Translated} of {now.Regions.Count(region => !region.KeepOriginal)} source-associated blocks on this computer\u2026");
         }
     }
 
