@@ -32,7 +32,7 @@ internal static class AccentMappingChecks
             requested.Add(text.SourceText);
             return text.SourceText == "君" ? "คุณ" : "ด้านบน";
         }};
-        var result = await LiveTranslationSession.MapPreparedEmphasisAsync(prepared, regions, new[] { passage },
+        var result = await PagePass.MapPreparedEmphasisAsync(prepared, regions, new[] { passage },
             translator, "ja", "th", CancellationToken.None);
         var span = result.Emphasis?[0]?.SingleOrDefault();
         Require(span is { SourceText: "君", TargetText: "คุณ" } && span.Foreground == Colors.DeepPink
@@ -42,9 +42,9 @@ internal static class AccentMappingChecks
 
         requested.Clear();
         var explicitProfile = profile with { Choices = new CaptionStyleOptions(CaptionRole.Auto, Foreground: "#000000") };
-        var explicitResult = await LiveTranslationSession.MapPreparedEmphasisAsync(prepared with { Profiles = new[] { explicitProfile } },
+        var explicitResult = await PagePass.MapPreparedEmphasisAsync(prepared with { Profiles = new[] { explicitProfile } },
             regions, new[] { passage }, translator, "ja", "th", CancellationToken.None);
-        var mismatch = await LiveTranslationSession.MapPreparedEmphasisAsync(prepared with { Targets = new[] { target + "!" } },
+        var mismatch = await PagePass.MapPreparedEmphasisAsync(prepared with { Targets = new[] { target + "!" } },
             regions, new[] { passage }, translator, "ja", "th", CancellationToken.None);
         Require(explicitResult.Emphasis?[0] is null && mismatch.Emphasis?[0] is null && requested.Count == 0,
             "Explicit colour and a changed target must both abstain without translating spans.");

@@ -28,11 +28,11 @@ def main():
         reports = [p for p in target.glob('*.json')]
         page = {'scene': scene.name, 'exit': run.returncode,
                 'failure': next((line for line in (run.stdout + run.stderr).splitlines() if 'Exception' in line), None)}
-        if reports:
-            data = json.loads(reports[0].read_text(encoding='utf-8'))
+        data = json.loads(reports[0].read_text(encoding='utf-8')) if reports else None
+        if data and 'failureStage' not in data:
             page['stages'] = {s['id']: s['observedStage'] for s in data.get('stageOutcomes', [])}
             page['regions'] = [{'text': r['recognizedText'], 'thai': r['translation']} for r in data.get('regions', [])]
-        else:   # a page that failed leaves no JSON, and its passages still count
+        else:   # a page that failed says nothing of its passages, and they still count
             page['stages'] = {p['id']: 'page-failed' for p in json.loads(scene.read_text(encoding='utf-8-sig')).get('intendedPassages') or ()}
         totals.update(page['stages'].values())
         pages.append(page)

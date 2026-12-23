@@ -53,7 +53,6 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
     public ReadingSessionOptions Reading { get; }
     // QA-only sink: absent in the product settings, no diagnostic arrays retained in regions.
     internal Action<string>? CleaningDiagnostics { get; set; }
-    internal Action<string, object?>? StageTrace { get; set; }
     internal Func<IReadOnlyList<string>>? TitleCandidates { get; set; }
     internal TimeSpan ShutdownDeadline { get; init; } = TimeSpan.FromSeconds(10);
     internal TimeSpan InpaintDeadline { get; init; } = TimeSpan.FromSeconds(8);
@@ -75,7 +74,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
 
     private RequestTrace BeginStageTrace(string kind)
     {
-        var trace = new RequestTrace(Interlocked.Increment(ref stageRequestId), kind, StageTrace);
+        var trace = new RequestTrace(Interlocked.Increment(ref stageRequestId), kind, EventLog.Context?.Requests);
         trace.Invoke("enqueued", null);
         return trace;
     }

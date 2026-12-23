@@ -5,12 +5,6 @@ This check replays redistribution-safe synthetic captured views through the real
 translations, renders every case twice, and compares geometry, line breaks,
 font sizes, colors, and output pixels.
 
-The step-by-step order (`--processing-step-by-step`, the control) prepares and
-renders its first covers before consulting `UnusedInpainting`, then reconstructs
-rejected covers and rerenders the result. Its `inpaint-outcomes` event includes
-`reconstructionRegions` (distinct owners sent through the second-pass gate,
-including terminal failures).
-
 `--layout-bench` loads a view's sibling `.cleaning-worker.json` when present and
 validates delivered patches against the saved core, text, lettering and mask
 reference through `InpaintedArt.Accept`. Without that file, delivered parts remain
@@ -439,23 +433,32 @@ under ignored local paths.
   --processing .cache\replay\ex12.json --root . --diagnostics .cache\replay\result
 ```
 
-`--processing` and `--processing-sequence` run the app's own page order: one call of
-the app's `TranslateFrameAsync` per view, in which reading, translation and cleaning
-overlap. `--processing-progressive` is still accepted and means this default.
-`--processing-step-by-step` selects the control, which ends each stage before the next
-begins and has no title grouping or lettering recovery. Both switches together are an
-error.
+`--processing` and `--processing-sequence` run the app's own code for a page: one
+`PagePass` per view on the app's `OverlayPageView`, and then the last draw as the capture
+loop makes it. There is no other order. `--processing-progressive` is accepted and changes
+nothing. Results made before 23 December 2026 without that switch come from a step-by-step
+order that no longer exists; it had no title grouping and no lettering recovery, so do not
+compare a page with title lettering to them. A view whose pass fails leaves its `<id>.json`
+with the reason in `fallbackReason`, `failureStage: "unknown"`, `page-failed` for every
+intended passage, and the last page state that the failed look handed out, if there was one.
 
-The control was the default until 23 December 2026, so earlier results in this file
-come from it. Add the switch to repeat one, and do not compare a page with title
-lettering across the two orders. In the app's order a view whose pass fails leaves no
-`<id>.json`; the error is on the console and in the timing report. The control also
-writes that file, with the stage that failed.
+`--llm-jobs-while-ocr 0` sends no translation while the page is being read. It is the
+control that shows how much the translator slows the reader; the default is 4. It needs
+`--reading`.
 
-A trial of a sequence can ask for more than the first look at a page. `"pass": "rescan"`
-looks at the page a second time with its captions up, as after a change in the background,
-and exports the second result. `"pass": "held"` draws nothing until the end, as while the
-page is moving.
+A trial of a sequence can ask for more than the first look at a page:
+
+- `"pass": "rescan"` looks at the page a second time with its captions up, as after a change
+  in the background. The exported result is that of the second look.
+- `"pass": "held"` draws nothing until the end, as while the page is moving.
+- `"turnFrom": "<fixture>", "turnAfterMs": 500` starts with another page and turns to this one
+  500 ms later. The log marks the turn as `trial.turn`. The other page may not be read by any
+  trial or left by a second one, or the translator's cache would answer for it. In the report,
+  the spans `processing` and `progressive-pipeline` and the `pipeline-*` events of such a trial
+  also cover the page that was left; the event log keeps the two passes apart.
+
+A sequence file with an unknown key is refused. `tests/replay/check-scripted-replay.py` runs a
+sequence of all these trials, and a page that fails, on scripted workers without a model.
 
 Example local manifest:
 
@@ -843,20 +846,17 @@ Add `--processing-report` to the existing saved-view processing command:
 
 Use a fresh report/diagnostics path for every declared run; root owns the single
 heavy lane. Normal processing without the option retains its original requests.
-The opt-in report retains raw Stopwatch ticks. In the app's order it holds the pass's
-own `pipeline-*` stages and the `progressive-pipeline` and `render-final` times. In
-the step-by-step order it holds OCR call/progress, per-region translation arrival,
-combined translation/replay call times and WPF render/layout completion.
-Recognition progress arrives after recognized text; detection-only
-cost is unmeasured. Translation callbacks add progress messages to the same jobs;
-arrival times are not isolated inference durations. One point inventory per view,
-`owner-point/progressive-complete` or `owner-point/step-by-step-complete`, identifies
-observed worker descendants/PIDs and prints them for the existing resource sampler.
+The opt-in report retains raw Stopwatch ticks. It holds the pass's own `pipeline-*`
+stages and the `progressive-pipeline` and `render-final` times. Translation arrival times
+are not isolated inference durations. One point inventory per view,
+`owner-point/progressive-complete`, identifies observed worker descendants/PIDs and prints
+them for the existing resource sampler.
 It runs after `processing-end`, outside every timed span. No transient peak is inferred.
 
 The app's event log is written beside the report as `session-<utc>-<pid>.jsonl`, with
 `trial.start` and `trial.end` around each trial of a sequence. It names no fixture.
-`tests/pipeline-timeline.py <that file>` shows how long each part of a page took.
+`tests/pipeline-timeline.py <that file>` shows how long each part of a page took, and with
+`--order` whether anything came out of order.
 
 Binary/module/runtime, configured model/worker/native assets, source/settings hashes
 and actual rendered fonts are retained. Asset hashing occurs before processing
@@ -909,9 +909,9 @@ excluded from inference and end-to-end performance comparisons. Replay reports
 `nativeModeObserved=false`. Historical native timing stays in the store but is
 removed from replay protocol proofs. Record mode is labeled `recording-live` and
 retains the real worker's parallelism, with recording overhead disqualifying timing
-claims. These markers apply to both processing orders. Record and replay a store in
-the same order: only the app's order groups titles and recovers lettering, so a store
-from the other order can miss passages, and a miss fails the run.
+claims. A store recorded before 23 December 2026 without `--processing-progressive` comes
+from the step-by-step order that no longer exists. It grouped no titles and recovered no
+lettering, so such a store can miss passages, and a miss fails the run.
 
 PowerShell, from a fully provisioned candidate worktree (use fresh private output
 folders; the record command below runs real models and needs the normal GPU lane):

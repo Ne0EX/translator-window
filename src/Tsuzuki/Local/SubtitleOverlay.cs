@@ -1830,14 +1830,17 @@ public sealed class SubtitleOverlay : Window
         {
             var heldRegions = regions.ToArray(); var heldTranslations = translations.ToArray();
             var heldEvidence = sourceEvidence.ToArray(); var heldPassages = canonicalPassages?.ToArray();
+            var held = preparedCaptions!;
             _ = PrepareCaptionStylesAsync(frame, heldRegions, targets, heldEvidence, profile, cancellationToken)
                 .ContinueWith(task => {
                     if (task.IsFaulted) { System.Diagnostics.Trace.TraceError("Caption preparation failed: {0}", task.Exception); return; }
                     if (task.IsCanceled || cancellationToken.IsCancellationRequested) return;
                     Dispatcher.BeginInvoke(new Action(() => {
                         if (generation != renderGeneration || cancellationToken.IsCancellationRequested) return;
+                        // Accents belong to these same targets, and a preparation never maps them itself.
                         FinishDeferredRender(() => RenderPrepared(captureBounds, heldRegions, heldTranslations, style, heldEvidence, padding, frame,
-                            japaneseToThai, allowMissingTranslations, profile, cancellationToken, heldPassages, reveal, task.Result));
+                            japaneseToThai, allowMissingTranslations, profile, cancellationToken, heldPassages, reveal,
+                            task.Result with { Emphasis = held.Emphasis, AccentMappings = held.AccentMappings }));
                     }));
                 }, TaskScheduler.Default);
         }

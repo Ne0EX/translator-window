@@ -1,7 +1,6 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
-using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
@@ -9,12 +8,10 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
-using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Threading.Channels;
 using System.Windows.Controls;
 using System.Windows.Media.Imaging;
 using Media = System.Windows.Media;
@@ -27,127 +24,13 @@ public sealed partial class LiveTranslationSession
     private readonly SpatialOcr _ocr;
     private readonly LocalTranslator _translator;
 
-    internal static async Task<TResult> PumpProgressAsync<TProgress, TResult>(Channel<TProgress> queue,
-        Func<Func<TProgress, Task>, CancellationToken, Task<TResult>> produce,
-        Func<ChannelReader<TProgress>, CancellationToken, Task> consume, CancellationToken token)
-    {
-        using var stopped = CancellationTokenSource.CreateLinkedTokenSource(token);
-        ExceptionDispatchInfo? failure = null;
-        void Failed(Exception error)
-        {
-            if (error is not OperationCanceledException || !stopped.IsCancellationRequested)
-                Interlocked.CompareExchange(ref failure, ExceptionDispatchInfo.Capture(error), null);
-            stopped.Cancel();
-        }
-        async Task<TResult> ProduceAsync()
-        {
-            try
-            {
-                return await produce(update => {
-                    stopped.Token.ThrowIfCancellationRequested();
-                    if (!queue.Writer.TryWrite(update)) throw new InvalidOperationException("The page progress queue is closed.");
-                    return Task.CompletedTask;
-                }, stopped.Token);
-            }
-            catch (Exception error) { Failed(error); throw; }
-            finally { queue.Writer.TryComplete(); }
-        }
-        async Task ConsumeAsync()
-        {
-            try { await consume(queue.Reader, stopped.Token); }
-            catch (Exception error) { Failed(error); throw; }
-        }
-        var consumer = Task.Run(ConsumeAsync);
-        var producer = ProduceAsync();
-        try { await Task.WhenAll(producer, consumer); }
-        catch { failure?.Throw(); throw; }
-        return await producer;
-    }
-
-    internal static async Task<PreparedCaptionStyles> MapPreparedEmphasisAsync(PreparedCaptionStyles prepared,
-        IReadOnlyList<TextRegion> regions, IReadOnlyList<CanonicalPassageResult> passages,
-        LocalTranslator translator, string source, string target, CancellationToken token)
-    {
-        if (!source.StartsWith("ja", StringComparison.OrdinalIgnoreCase)
-            || !target.StartsWith("th", StringComparison.OrdinalIgnoreCase)) return prepared;
-        var mapped = new IReadOnlyList<EmphasisSpan>?[regions.Count];
-        var mappings = Enumerable.Range(0, regions.Count).Select(_ => Array.Empty<AccentMappingResult>()).ToArray();
-        var handled = new HashSet<int>();
-        foreach (var passage in passages)
-        {
-            var indices = passage.RegionIndices;
-            if (indices.Any(i => prepared.Evidence[i]?.Role is not (null or LetteringRole.Body or LetteringRole.Aside)
-                || prepared.Hierarchies[i] == CaptionHierarchy.Title || string.IsNullOrWhiteSpace(prepared.Targets[i]))
-                || indices.Length == 1 && prepared.Targets[indices[0]] != passage.Translation.Text) continue;
-            var accents = indices.Where(i => !prepared.Profiles[i].ForegroundExplicit)
-                .SelectMany(i => prepared.Evidence[i]?.Accents ?? Array.Empty<SourceAccent>()).ToArray();
-            if (accents.Length == 0) continue;
-            IReadOnlyList<EmphasisSpan>? spans = null; string reason = "marker-unavailable";
-            try
-            {
-                (spans, reason) = await InlineEmphasis.MapTaggedAsync(passage.Translation.Source.SourceText,
-                    passage.Translation.Text, accents, async (sentence, cancellation) => (await translator.TranslateCanonicalAsync(
-                        new CanonicalSourcePassage(ImmutableArray.Create(sentence), "independent") { NoSheet = true },
-                        source, target, cancellation).ConfigureAwait(false)).Text, token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
-            catch (Exception error) { Trace.TraceWarning("Accent translation unavailable: {0}", error.Message); }
-            foreach (int i in indices)
-            {
-                handled.Add(i);
-                var local = new List<EmphasisSpan>();
-                foreach (var span in spans ?? Array.Empty<EmphasisSpan>())
-                {
-                    int at = prepared.Targets[i].IndexOf(span.TargetText, StringComparison.Ordinal);
-                    if (at < 0 || prepared.Targets[i].IndexOf(span.TargetText, at + 1, StringComparison.Ordinal) >= 0
-                        || indices.Count(other => prepared.Targets[other].Contains(span.TargetText, StringComparison.Ordinal)) != 1) continue;
-                    var projected = span with { TargetStart = at };
-                    if (InlineEmphasis.Verify(regions[i].Text, prepared.Targets[i], new[] { projected }) is not null) local.Add(projected);
-                }
-                mapped[i] = InlineEmphasis.Verify(regions[i].Text, prepared.Targets[i], local.OrderBy(span => span.TargetStart).ToArray());
-                mappings[i] = (prepared.Evidence[i]?.Accents ?? Array.Empty<SourceAccent>()).Select(accent => {
-                    var span = mapped[i]?.FirstOrDefault(value => value.SourceText == accent.SourceText);
-                    return new AccentMappingResult(accent.SourceText, span?.TargetText, span,
-                        span is not null ? "sentence-markers" : spans is not null ? "marker-passage-projection" : reason);
-                }).ToArray();
-            }
-        }
-        for (int i = 0; i < regions.Count; i++)
-        {
-            if (handled.Contains(i)) continue;
-            if (prepared.Evidence[i]?.Accents is not { Length: > 0 } accents || prepared.Profiles[i].ForegroundExplicit) continue;
-            var passage = passages.FirstOrDefault(item => item.RegionIndices.Length == 1 && item.RegionIndices[0] == i
-                && item.Translation.Source.Blocks.Length == 1 && item.Translation.Text == prepared.Targets[i]);
-            if (passage is null)
-            {
-                mappings[i] = accents.Select(accent => new AccentMappingResult(accent.SourceText,null,null,
-                    regions[i].PassageCount > 1 ? "grouped-passage" : "unavailable")).ToArray();
-                continue;
-            }
-            var translations = new Dictionary<string, string>();
-            try
-            {
-                mapped[i] = await InlineEmphasis.MapAsync(passage.Translation.Source.SourceText, passage.Translation.Text, accents,
-                    async (span, cancellation) => translations[span] = (await translator.TranslateCanonicalAsync(
-                        new CanonicalSourcePassage(System.Collections.Immutable.ImmutableArray.Create(span), "independent") { NoSheet = true },
-                        source, target, cancellation).ConfigureAwait(false)).Text, token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
-            catch (Exception error) { System.Diagnostics.Trace.TraceWarning("Accent translation unavailable: {0}", error.Message); }
-            mappings[i] = accents.Select(accent => {
-                var span = mapped[i]?.FirstOrDefault(item => item.SourceText == accent.SourceText);
-                return new AccentMappingResult(accent.SourceText, translations.GetValueOrDefault(accent.SourceText), span,
-                    span is not null ? "span-translation" : translations.ContainsKey(accent.SourceText) ? "unmapped" : "unavailable");
-            }).ToArray();
-        }
-        return prepared with { Emphasis = mapped, AccentMappings = mappings };
-    }
     private readonly SubtitleOverlay _overlay;
     private readonly Action<string> _status;
     private readonly NavigationInputObserver? _navigation;
     private readonly string? _diagnosticsDirectory;
     private Task _progressWrites = Task.CompletedTask;
-    private int _version;
+    // Only the UI thread writes it; a pass reads it from any thread.
+    private volatile int _version;
     // Saves what the reader sees, pixels and text included. Only a QA build has a body for it (LiveTranslationSession.Evidence.cs);
     // in every other build the calls compile to nothing.
     partial void TryWriteLiveEvidence(Rectangle capture, int generation, string phase, CancellationToken token,
@@ -875,16 +758,16 @@ public sealed partial class LiveTranslationSession
                             pendingFrame = lastScanFrame;
                             int scanScrollRevision = scrollRevision;
                             TraceFlicker("inference-start");
-                            pending = TranslateFrameAsync(pendingFrame, bounds.Value, _version,
-                                source, target, style, padding, pendingCancellation.Token, hideOriginals,
-                                stableTranslation, progressiveManga || stableTranslation is null,
-                                capture.ElapsedMs, hash, lastScanStarted, frame => {
+                            pending = RunPassAsync(new(pendingFrame, bounds.Value, _version, source, target, hideOriginals,
+                                style == SubtitleStyle.Overwrite, progressiveManga || stableTranslation is null,
+                                warmup, capture.ElapsedMs, hash, lastScanStarted, chromeEvidence, priorScan, stableTranslation, Scope),
+                                style, padding, captionProfile, QaTrace, frame => {
                                     if (scanScrollRevision == scrollRevision) recognizedFrame = frame;
                                 },
                                 frame => recognizedFrame is { } current && current.Version == _version
                                     && scanScrollRevision == scrollRevision
                                     && ReferenceEquals(current.Frame, frame) && !captionsSuppressedForMotion,
-                                warmup, captionProfile, QaTrace, priorScan, chromeEvidence, frame => acceptedLayer = frame);
+                                frame => acceptedLayer = frame, pendingCancellation.Token);
                         }
                         if (frameChanged)
                         {
@@ -947,12 +830,6 @@ public sealed partial class LiveTranslationSession
         { Outcome: "failed" } => $"The OCR worker did not confirm releasing its models ({shutdown.Failure}); it was stopped.",
         _ => null
     };
-
-    private object[] RevealEvidence() => _overlay.NewCaptions.Select(caption => (object)new {
-        index = caption.Index,
-        bounds = new[] { caption.Bounds.X, caption.Bounds.Y, caption.Bounds.Width, caption.Bounds.Height },
-        center = new[] { caption.Bounds.X + caption.Bounds.Width / 2.0, caption.Bounds.Y + caption.Bounds.Height / 2.0 }
-    }).ToArray();
 
     private static Task<(Bitmap Bitmap, byte[] Hash, long ElapsedMs, bool? ChangedFromPrevious, bool? ChangedFromScan)> CaptureFrameAsync(
         ScreenCapture.Session session, Rectangle bounds, Bitmap? previous, byte[]? previousHash,
@@ -1129,7 +1006,7 @@ public sealed partial class LiveTranslationSession
                     AbstainedDisplayFits = abstainedFits, PendingInpaint = prepared.PendingInpaint,
                     LayoutProfiles = prepared.LayoutProfiles is { } layout ? analysis.Indices.Select((index, i) =>
                         layout[index] with { DisplayFit = profiles![i].DisplayFit }).ToArray() : null } : null,
-            CanonicalPassages = RemapCanonical(source.CanonicalPassages, regions),
+            CanonicalPassages = RemapCanonical(_translator, source.CanonicalPassages, regions),
             UnreadableCount = regions.Count(region => string.IsNullOrWhiteSpace(region.Text)),
             RegionFingerprints = analysis.Fingerprints, OcrProofs = analysis.OcrProofs,
             FrameHash = analysis.FrameHash };
@@ -1138,7 +1015,8 @@ public sealed partial class LiveTranslationSession
         return true;
     }
 
-    private IReadOnlyList<CanonicalPassageResult> RemapCanonical(IReadOnlyList<CanonicalPassageResult>? prior, IReadOnlyList<TextRegion> regions)
+    internal static IReadOnlyList<CanonicalPassageResult> RemapCanonical(LocalTranslator translator,
+        IReadOnlyList<CanonicalPassageResult>? prior, IReadOnlyList<TextRegion> regions)
     {
         if (prior is null) return Array.Empty<CanonicalPassageResult>();
         var result = new List<CanonicalPassageResult>();
@@ -1146,483 +1024,25 @@ public sealed partial class LiveTranslationSession
         {
             var old = prior.FirstOrDefault(passage => passage.AssociationId == binding.AssociationId
                 && passage.Translation.Source == binding.Source
-                && _translator.SeriesMatches(binding.Source, passage.Translation.Series));
+                && translator.SeriesMatches(binding.Source, passage.Translation.Series));
             if (old is not null) result.Add(old with { RegionIndices = binding.RegionIndices, SourceOrders = binding.SourceOrders });
         }
         return result.ToArray();
     }
 
-    /// <summary>One pass over one captured frame, on record from start to end whatever its outcome.</summary>
-    internal async Task<TranslatedFrame?> TranslateFrameAsync(Bitmap bitmap, Rectangle bounds, int version,
-        string source, string target, SubtitleStyle style, int padding, CancellationToken token,
-        bool hideOriginals, TranslatedFrame? reusableTranslation, bool renderProvisionalMasks,
-        long captureMs, byte[] frameHash, long scanStarted,
-        Action<TranslatedFrame> recognized, Func<BitmapSource?, bool> provisionalCurrent, Task translatorReady,
-        CaptionStyleProfile captionProfile, Action<string, object?> traceFlicker, Bitmap? priorScan,
-        ScrollAlignment.ChromeEvidence chromeEvidence, Action<TranslatedFrame?>? accepted = null)
+    /// <summary>Runs one pass against the caption window. The replay harness starts its passes here too.</summary>
+    internal async Task<TranslatedFrame?> RunPassAsync(PagePass.Page page, SubtitleStyle style, int padding, CaptionStyleProfile captionProfile,
+        Action<string, object?> trace, Action<TranslatedFrame> published, Func<BitmapSource?, bool> holds, Action<TranslatedFrame?>? accepted,
+        CancellationToken token)
     {
-        EventLog.BeginPass(version);
-        long started = Stopwatch.GetTimestamp();
-        EventLog.Write("app", "pass.start", new { bounds.Width, bounds.Height, captureMs, rescan = reusableTranslation is not null });
-        using var resources = ResourceProbe.Start();
-        using var ui = new UiProbe(_overlay.Dispatcher);
-        string outcome = "failed";
-        try
-        {
-            var result = await ui.Path(() => RunPassAsync(bitmap, bounds, version, source, target, style, padding, token, hideOriginals,
-                reusableTranslation, renderProvisionalMasks, captureMs, frameHash, scanStarted, recognized, provisionalCurrent,
-                translatorReady, captionProfile, traceFlicker, priorScan, chromeEvidence, accepted, ui)).ConfigureAwait(false);
-            outcome = result is null ? "dropped" : "ready";
-            return result;
-        }
-        catch (OperationCanceledException) { outcome = "canceled"; throw; }
-        catch (Exception error) { EventLog.WriteFault("pass", error); throw; }
-        finally
-        {
-            EventLog.Write("ui", "ui.busy", ui.Totals());
-            EventLog.Write("app", "pass.end", new { outcome }, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
-            EventLog.WriteCost();
-        }
+        var events = new PassTrace(page.Generation, trace);
+        using var view = new OverlayPageView(_overlay, _status, () => _version, page, style, padding, captionProfile, events) {
+            Published = published, Holds = holds, Accepted = accepted,
+            Drawn = drawToken => TryWriteLiveEvidence(page.Bounds, page.Generation, "progressive", drawToken) };
+        return await view.Path(() => new PagePass(_ocr, _translator, view, page, events).RunAsync(token));
     }
 
-    private async Task<TranslatedFrame?> RunPassAsync(Bitmap bitmap, Rectangle bounds, int version,
-        string source, string target, SubtitleStyle style, int padding, CancellationToken token,
-        bool hideOriginals, TranslatedFrame? reusableTranslation, bool renderProvisionalMasks,
-        long captureMs, byte[] frameHash, long scanStarted,
-        Action<TranslatedFrame> recognized, Func<BitmapSource?, bool> provisionalCurrent, Task translatorReady,
-        CaptionStyleProfile captionProfile, Action<string, object?> traceFlicker, Bitmap? priorScan,
-        ScrollAlignment.ChromeEvidence chromeEvidence, Action<TranslatedFrame?>? accepted, UiProbe ui)
-    {
-        using var previousScan = priorScan;
-        long frameStarted = Stopwatch.GetTimestamp();
-        // The QA trace and the replay report repeat the log's own stamp and values in the shape their readers expect.
-        void Repeat(string stage, object? detail, DateTime utc) => traceFlicker("pipeline-" + stage,
-            new { version, utc, elapsedMs = Stopwatch.GetElapsedTime(frameStarted).TotalMilliseconds, detail });
-        void Stage(string stage, object? detail, double? ms = null)
-            => Repeat(stage, detail, EventLog.Write("app", "pass." + stage, detail, ms));
-        void Shown(string reason, object? detail)
-        {
-            EventLog.Write("ui", "session." + reason, detail);
-            traceFlicker(reason, detail);
-        }
-        // Which passages have all their text, by source revision. Beside the translator's own events this tells how long a
-        // passage waited while a slot was free.
-        void Passages(string stage, IReadOnlyList<TextRegion> current) => EventLog.Write("app", "passage." + stage, (Func<object?>)(() =>
-            new { passages = CanonicalPassages.Bind(current).Select(passage => passage.Source.SourceRevision).ToArray() }));
-        async Task<T> Timed<T>(string stage, Func<Task<T>> work)
-        {
-            long start = Stopwatch.GetTimestamp();
-            Stage(stage + "-start", null);
-            try { return await work(); }
-            finally
-            {
-                double milliseconds = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
-                Stage(stage + "-end", new { milliseconds }, milliseconds);
-            }
-        }
-        Task<T> OnUi<T>(Func<T> work) => _overlay.Dispatcher.InvokeAsync(() => ui.Block(work)).Task;
-        Task OnUiDo(Action work) => OnUi<object?>(() => { work(); return null; });
-        // Both clients write their own events to the log; these sinks only repeat them.
-        _ocr.StageTrace = _translator.StageTrace = (stage, detail) => Repeat(stage, detail, DateTime.UtcNow);
-        _status("Recognizing text on this computer\u2026");
-        var ocrTimer = Stopwatch.StartNew();
-        // Read after this capture: a later scroll changes the frame and rescans with a fresh scope.
-        var scope = Scope?.ScopeAsync(bounds, token) ?? Task.FromResult<Rectangle[]?>(null);
-        bool progressiveManga = hideOriginals && style == SubtitleStyle.Overwrite;
-        var knownRegions = progressiveManga && reusableTranslation is not null
-            ? ScrollAlignment.ValidateOcrProofs(bitmap, reusableTranslation.Regions, reusableTranslation.OcrProofs)
-            : Array.Empty<TextRegion>();
-        var verifiedStyleIndices = reusableTranslation?.Regions.Select((region, index) => (region, index))
-            .Where(item => knownRegions.Any(known => known.Bounds == item.region.Bounds && known.ContentRevision == item.region.ContentRevision))
-            .Select(item => item.index).ToArray() ?? Array.Empty<int>();
-        var verifiedStyleRegions = verifiedStyleIndices.Select(index => reusableTranslation!.Regions[index]).ToArray();
-        var verifiedStyles = reusableTranslation?.CaptionStyles is { } retainedStyles
-            ? new PreparedCaptionStyles(verifiedStyleIndices.Select(index => retainedStyles.Evidence[index]).ToArray(),
-                verifiedStyleIndices.Select(index => retainedStyles.Profiles[index]).ToArray(),
-                verifiedStyleIndices.Select(index => retainedStyles.Notes[index]).ToArray(),
-                verifiedStyleIndices.Select(index => retainedStyles.Hierarchies[index]).ToArray(),
-                verifiedStyleIndices.Select(index => retainedStyles.Targets[index]).ToArray()) {
-                    AbstainedDisplayFits = retainedStyles.AbstainedDisplayFits is { } abstentions
-                        ? verifiedStyleIndices.Select(index => abstentions[index]).ToArray() : null,
-                    PendingInpaint = retainedStyles.PendingInpaint,
-                    LayoutProfiles = retainedStyles.LayoutProfiles is { } layout
-                        ? verifiedStyleIndices.Select(index => layout[index]).ToArray() : null } : null;
-        bool progressiveOcr = progressiveManga && renderProvisionalMasks && reusableTranslation is null
-            && source.Equals("ja-comic", StringComparison.OrdinalIgnoreCase);
-        BitmapSource? frame = null;
-        IReadOnlyList<SourceStyleEvidence?> styles = Array.Empty<SourceStyleEvidence?>();
-        PreparedCaptionStyles? preparedCaptions = null;
-        using var captionPreparationGate = new SemaphoreSlim(1, 1);
-        TextRegion[]? progressiveRegions = null;
-        string[]? progressiveTranslations = null;
-        var canonicalPassages = new List<CanonicalPassageResult>();
-        bool progressFramePublished = false;
-        bool translatorReadyObserved = false;
-        long lastProvisionalRender = 0;
-        int lastRenderedCount = 0;
-
-        IReadOnlyList<TextRegion> GroupTitles(IReadOnlyList<TextRegion> current)
-        {
-            if (preparedCaptions is null) return current;
-            var grouped = TitleLettering.Group(current, preparedCaptions.Evidence);
-            if (ReferenceEquals(grouped, current)) return current;
-            canonicalPassages.RemoveAll(passage => passage.RegionIndices.Any(index =>
-                passage.AssociationId != grouped[index].PassageId));
-            for (int i = 0; progressiveTranslations is not null && i < grouped.Count; i++)
-                if (current[i].PassageId != grouped[i].PassageId) progressiveTranslations[i] = "";
-            return grouped;
-        }
-
-        void RenderProgress(IReadOnlyList<TextRegion> currentRegions, string[] currentTranslations, bool force, CancellationToken workToken)
-        {
-            if (!renderProvisionalMasks || frame is null || version != _version || workToken.IsCancellationRequested
-                || !provisionalCurrent(frame) || !_overlay.DisplayFitsCurrent(preparedCaptions)) return;
-            // A rescan repaints provisionally only for passages the displayed result does not already hold.
-            if (reusableTranslation?.CanonicalPassages is { } displayed && canonicalPassages.All(displayed.Contains)) return;
-            // Keep the restored layer until all held passages are ready; changed recognition waits for the final render.
-            if (reusableTranslation?.CanonicalPassages is { } held)
-            {
-                var remapped = RemapCanonical(held, currentRegions);
-                if (remapped.Count != held.Count || held.Any(old => !remapped.Any(current =>
-                        current.Translation == old.Translation && current.AssociationId == old.AssociationId))
-                    || remapped.Any(passage => !canonicalPassages.Contains(passage))) return;
-            }
-            int ready = canonicalPassages.SelectMany(passage => passage.RegionIndices).Distinct().Count();
-            if (!force && ready == lastRenderedCount) return;
-            try
-            {
-                long renderStarted = Stopwatch.GetTimestamp();
-                _overlay.RenderPrepared(bounds, currentRegions, currentTranslations, style, styles, padding, frame,
-                    source.Split('-', 2)[0] == "ja" && target == "th", allowMissingTranslations: true,
-                    captionStyle: captionProfile, cancellationToken: workToken, canonicalPassages: canonicalPassages.ToArray(),
-                    reveal: true, preparedCaptions: preparedCaptions);
-                _overlay.ConfirmRender();
-                double milliseconds = Stopwatch.GetElapsedTime(renderStarted).TotalMilliseconds;
-                Stage("render", new { milliseconds, ready, regions = currentRegions.Count }, milliseconds);
-                accepted?.Invoke(RetainPlacedCaptions(new(version, bounds, currentRegions.ToArray(), currentTranslations.ToArray(),
-                    captureMs, ocrTimer.ElapsedMilliseconds, 0, frame,
-                    currentRegions.Count(region => string.IsNullOrWhiteSpace(region.Text)),
-                    FingerprintRegions(bitmap, currentRegions), ScrollAlignment.FingerprintOcrInputs(bitmap, currentRegions),
-                    frameHash, scanStarted, canonicalPassages.ToArray(), styles, preparedCaptions), _overlay.Outcomes));
-                Shown("render-progressive", new { newCaptions = RevealEvidence() });
-                TryWriteLiveEvidence(bounds, version, "progressive", workToken);
-            }
-            catch (SubtitleLayoutException error)
-            {
-                if (version == _version && !workToken.IsCancellationRequested && provisionalCurrent(frame))
-                {
-                    _overlay.RestorePrevious();
-                    Shown("rollback-progressive-layout-failed", new { limit = error.Limit });
-                }
-            }
-            lastProvisionalRender = Stopwatch.GetTimestamp();
-            lastRenderedCount = ready;
-        }
-
-        async Task TranslateAvailableAsync(IReadOnlyList<TextRegion> currentRegions,
-            string[] currentTranslations, bool finalPass, CancellationToken workToken)
-        {
-            if (version != _version || workToken.IsCancellationRequested) return;
-            var candidates = !finalPass && preparedCaptions is not null
-                ? TitleLettering.TranslationCandidates(currentRegions, preparedCaptions.Evidence) : currentRegions;
-            if (!TextRegion.TranslationReady(candidates).Any(ready => ready))
-            {
-                if (finalPass) await OnUiDo(() => RenderProgress(currentRegions, currentTranslations, true, workToken));
-                return;
-            }
-            if (!translatorReadyObserved)
-            {
-                await translatorReady.WaitAsync(workToken);
-                if (version != _version || workToken.IsCancellationRequested) return;
-                translatorReadyObserved = true;
-            }
-            Passages("offered", candidates);
-            var retained = canonicalPassages.Concat(reusableTranslation?.CanonicalPassages ?? Array.Empty<CanonicalPassageResult>()).ToArray();
-            var arrivals = Channel.CreateUnbounded<CanonicalPassageResult>(new UnboundedChannelOptions {
-                SingleReader = true, SingleWriter = false, AllowSynchronousContinuations = false });
-            await PumpProgressAsync<CanonicalPassageResult, bool>(arrivals, async (publish, deliveryToken) =>
-            {
-                await _translator.TranslatePassagesAsync(candidates, source, target, deliveryToken, publish, retained);
-                return true;
-            }, async (reader, deliveryToken) =>
-            {
-                while (await reader.WaitToReadAsync(deliveryToken))
-                {
-                // Batch within the render cadence instead of dropping its last arrival until another reply comes.
-                if (lastProvisionalRender != 0)
-                {
-                    var delay = TimeSpan.FromMilliseconds(100) - Stopwatch.GetElapsedTime(lastProvisionalRender);
-                    if (delay > TimeSpan.Zero) await Task.Delay(delay, deliveryToken);
-                }
-                await captionPreparationGate.WaitAsync(deliveryToken);
-                try
-                {
-                var batch = new List<CanonicalPassageResult>();
-                while (reader.TryRead(out var whole))
-                {
-                    var passage = ThaiPassageDistribution.Lobes(whole, deliveryToken);
-                    if (canonicalPassages.Contains(passage) || batch.Contains(passage)) continue;
-                    batch.Add(passage);
-                }
-                if (batch.Count == 0) continue;
-                await OnUiDo(() =>
-                {
-                    if (version != _version || deliveryToken.IsCancellationRequested) return;
-                    foreach (var passage in batch)
-                    {
-                    canonicalPassages.RemoveAll(old => old.RegionIndices.Intersect(passage.RegionIndices).Any());
-                    canonicalPassages.Add(passage);
-                    foreach (int index in passage.RegionIndices)
-                        currentTranslations[index] = passage.Translation.Source.Blocks.Length == 1 ? passage.Translation.Text : "";
-                    }
-                });
-                if (version != _version || deliveryToken.IsCancellationRequested) continue;
-                Stage("passage-batch", new { passages = batch.Count });
-                var targets = SubtitleOverlay.CaptionTargets(currentRegions, currentTranslations, canonicalPassages);
-                preparedCaptions = await Timed("preparation", () => _overlay.PrepareCaptionStylesAsync(frame, currentRegions, targets,
-                    styles, captionProfile, deliveryToken, verifiedStyleRegions, verifiedStyles));
-                preparedCaptions = await RefreshDisplayFitsAsync(preparedCaptions, _overlay.DisplayFitsCurrent,
-                    held => Timed("preparation", () => _overlay.PrepareCaptionStylesAsync(frame, currentRegions, targets,
-                        styles, captionProfile, deliveryToken, currentRegions, held)),
-                    () => version == _version && !deliveryToken.IsCancellationRequested, deliveryToken);
-                if (preparedCaptions is null) continue;
-                await OnUiDo(() =>
-                {
-                    if (version != _version || deliveryToken.IsCancellationRequested || !_overlay.DisplayFitsCurrent(preparedCaptions)) return;
-                    int completed = canonicalPassages.SelectMany(value => value.RegionIndices).Distinct().Count();
-                    _status($"Translated {completed} of {currentRegions.Count(region => !region.KeepOriginal)} source-associated blocks on this computer…");
-                    recognized(new(version, bounds, currentRegions.ToArray(), currentTranslations.ToArray(), captureMs,
-                        ocrTimer.ElapsedMilliseconds, 0, frame,
-                        currentRegions.Count(region => string.IsNullOrWhiteSpace(region.Text)),
-                        FingerprintRegions(bitmap, currentRegions), ScrollAlignment.FingerprintOcrInputs(bitmap, currentRegions),
-                        frameHash, scanStarted, canonicalPassages.ToArray(), styles, preparedCaptions));
-                    RenderProgress(currentRegions, currentTranslations, false, deliveryToken);
-                });
-                }
-                finally { captionPreparationGate.Release(); }
-                }
-            }, workToken);
-            if (finalPass && version == _version && !workToken.IsCancellationRequested)
-                await OnUiDo(() => RenderProgress(currentRegions, currentTranslations, true, workToken));
-        }
-
-        async Task RecognizedProgressAsync(IReadOnlyList<TextRegion> currentRegions, CancellationToken workToken)
-        {
-            currentRegions = ReadingScope.Keep(currentRegions, await scope, bounds);
-            if (version != _version || workToken.IsCancellationRequested) return;
-            frame ??= await Task.Run(() => Snapshot(bitmap), workToken);
-            string[]? translations = null;
-            TextRegion[]? stableRegions = null;
-            await captionPreparationGate.WaitAsync(workToken);
-            try
-            {
-                styles = await Timed("style-evidence", () => _overlay.PrepareStyleEvidenceAsync(frame, currentRegions, captionProfile.AutoStyling, workToken));
-                preparedCaptions = await Timed("preparation", () => _overlay.PrepareCaptionStylesAsync(frame, currentRegions,
-                    SubtitleOverlay.CaptionTargets(currentRegions, progressiveTranslations ?? new string[currentRegions.Count], canonicalPassages),
-                    styles, captionProfile, workToken));
-                currentRegions = GroupTitles(currentRegions);
-                await OnUiDo(() =>
-                {
-                    if (version != _version || workToken.IsCancellationRequested) return;
-                    if (progressiveRegions is null)
-                    {
-                        progressiveRegions = currentRegions.ToArray();
-                        progressiveTranslations = new string[currentRegions.Count];
-                    }
-                    else
-                    {
-                        if (progressiveRegions.Length != currentRegions.Count)
-                            throw new InvalidOperationException("Progressive OCR changed the detected region count.");
-                        for (int index = 0; index < currentRegions.Count; index++)
-                        {
-                            if (progressiveRegions[index].Bounds != currentRegions[index].Bounds)
-                                throw new InvalidOperationException("Progressive OCR changed detected region geometry.");
-                            progressiveRegions[index] = currentRegions[index];
-                        }
-                    }
-                    stableRegions = progressiveRegions;
-                    translations = progressiveTranslations;
-                    if (!progressFramePublished)
-                    {
-                        var fingerprints = FingerprintRegions(bitmap, stableRegions);
-                        var proofs = ScrollAlignment.FingerprintOcrInputs(bitmap, stableRegions);
-                        progressFramePublished = true;
-                        recognized(new(version, bounds, stableRegions, translations!, captureMs,
-                            ocrTimer.ElapsedMilliseconds, 0, frame,
-                            stableRegions.Count(region => string.IsNullOrWhiteSpace(region.Text)),
-                            fingerprints, proofs, frameHash, scanStarted, Styles: styles, CaptionStyles: preparedCaptions));
-                    }
-                    int pending = stableRegions.Count(region => !region.KeepOriginal && !string.IsNullOrWhiteSpace(region.Text))
-                        - translations!.Count(value => !string.IsNullOrWhiteSpace(value));
-                    _status($"Translating {Math.Max(0, pending)} recognized text blocks while reading the page…");
-                });
-            }
-            finally { captionPreparationGate.Release(); }
-            if (stableRegions is not null && translations is not null)
-                await TranslateAvailableAsync(stableRegions, translations, false, workToken);
-        }
-
-        var desktopScope = await scope;
-        var localScope = desktopScope?.Select(area => Rectangle.Intersect(bounds, area))
-            .Where(area => area.Width > 0 && area.Height > 0)
-            .Select(area => new Rectangle(area.X - bounds.X, area.Y - bounds.Y, area.Width, area.Height)).ToArray();
-        var chromeBands = localScope is null
-            ? await Task.Run(() => chromeEvidence.Resolve(bitmap, previousScan), token) : null;
-        var snapshots = Channel.CreateBounded<TextRegion[]>(new BoundedChannelOptions(1) {
-            FullMode = BoundedChannelFullMode.DropOldest, SingleReader = true, SingleWriter = true,
-            AllowSynchronousContinuations = false });
-        var ocrResult = await PumpProgressAsync<TextRegion[], (IReadOnlyList<TextRegion> Regions, bool HasOcrInputProof)>(snapshots,
-            (publish, readToken) => Timed("ocr", () => _ocr.RecognizeTextFrameAsync(bitmap, source, readToken, knownRegions,
-                progressiveOcr ? current => { Passages("read", current); return publish(current.ToArray()); } : null, localScope, chromeBands)),
-            async (reader, readToken) => {
-                while (await reader.WaitToReadAsync(readToken))
-                    if (reader.TryRead(out var current)) await RecognizedProgressAsync(current, readToken);
-            }, token);
-        ocrResult = (ReadingScope.Keep(ocrResult.Regions, await scope, bounds), ocrResult.HasOcrInputProof);
-        Passages("read", ocrResult.Regions);
-        // Reads of one column merged after progress (duplicates) shorten the final list: its indices no longer match the
-        // progressive ones, so the final regions are translated afresh (the translator's cache makes repeats cheap).
-        if (progressiveRegions is not null && progressiveRegions.Length != ocrResult.Regions.Count)
-        {
-            await OnUiDo(() => canonicalPassages.Clear());
-            progressiveRegions = null;
-            progressiveTranslations = null;
-        }
-        IReadOnlyList<TextRegion> regions = progressiveRegions ?? ocrResult.Regions;
-        if (progressiveRegions is not null)
-            for (int index = 0; index < progressiveRegions.Length; index++)
-                progressiveRegions[index] = ocrResult.Regions[index];
-        var ocrProofs = ScrollAlignment.FingerprintOcrInputs(bitmap, regions);
-        if (!ocrResult.HasOcrInputProof)
-            ocrProofs = ocrProofs.Select(proof => proof with { Hash = Array.Empty<byte>() }).ToArray();
-        ocrTimer.Stop();
-        if (version != _version || token.IsCancellationRequested) return null;
-        int unreadable = regions.Count(region => string.IsNullOrWhiteSpace(region.Text));
-        if (regions.Count == 0 || (hideOriginals && unreadable == regions.Count))
-        {
-            if (hideOriginals)
-            {
-                await OnUiDo(() => {
-                    _overlay.Clear(); accepted?.Invoke(null);
-                    Shown("clear-ocr-no-readable-text", null);
-                });
-                _status(regions.Count == 0
-                    ? "No text detected on the changed view; watching for text."
-                    : "Detected text could not be read on the changed view; try zooming in.");
-                return null;
-            }
-            _status("Watching for text\u2026");
-            return new(version, bounds, regions, Array.Empty<string>(), captureMs, ocrTimer.ElapsedMilliseconds,
-                0, null, 0, FingerprintRegions(bitmap, regions), ocrProofs, frameHash, scanStarted);
-        }
-        frame ??= await Task.Run(() => Snapshot(bitmap));
-        await captionPreparationGate.WaitAsync(token);
-        try
-        {
-            styles = await Timed("style-evidence", () => _overlay.PrepareStyleEvidenceAsync(frame, regions, captionProfile.AutoStyling, token));
-            preparedCaptions = await Timed("preparation", () => _overlay.PrepareCaptionStylesAsync(frame, regions,
-                SubtitleOverlay.CaptionTargets(regions, progressiveTranslations ?? new string[regions.Count], canonicalPassages),
-                styles, captionProfile, token));
-        }
-        finally { captionPreparationGate.Release(); }
-        var groupedTitles = GroupTitles(regions);
-        if (!ReferenceEquals(groupedTitles, regions))
-        {
-            regions = groupedTitles;
-            if (ocrResult.HasOcrInputProof) ocrProofs = ScrollAlignment.FingerprintOcrInputs(bitmap, regions);
-        }
-        if (captionProfile.AutoStyling && TextRegion.IsJapanese(source) && preparedCaptions is not null)
-        {
-            var recovered = await Timed("lettering-recovery", () => _ocr.RecoverLetteringAsync(bitmap, regions, preparedCaptions.Evidence, token));
-            if (!ReferenceEquals(recovered, regions))
-            {
-                var changed = Enumerable.Range(0, regions.Count).Where(i => regions[i].ContentRevision != recovered[i].ContentRevision
-                    || regions[i].Bounds != recovered[i].Bounds).ToHashSet();
-                canonicalPassages.RemoveAll(passage => passage.RegionIndices.Any(changed.Contains));
-                foreach (int i in changed) if (progressiveTranslations is not null) progressiveTranslations[i] = "";
-                regions = recovered;
-                int[] refreshedIndices = changed.Order().ToArray();
-                var refreshedEvidence = await Timed("style-evidence", () => _overlay.PrepareRecoveredStyleEvidenceAsync(frame,
-                    refreshedIndices.Select(i => regions[i]).ToArray(), token));
-                var refreshedStyles = styles.ToArray();
-                for (int n = 0; n < refreshedIndices.Length; n++) refreshedStyles[refreshedIndices[n]] = refreshedEvidence[n];
-                styles = refreshedStyles;
-                preparedCaptions = await Timed("preparation", () => _overlay.PrepareCaptionStylesAsync(frame, regions,
-                    SubtitleOverlay.CaptionTargets(regions, progressiveTranslations ?? new string[regions.Count], canonicalPassages),
-                    styles, captionProfile, token));
-                regions = GroupTitles(regions);
-                if (ocrResult.HasOcrInputProof) ocrProofs = ScrollAlignment.FingerprintOcrInputs(bitmap, regions);
-            }
-        }
-        if (reusableTranslation?.Frame is { } previousFrame && knownRegions.Length > 0)
-            await OnUiDo(() => {
-                if (version == _version && !token.IsCancellationRequested)
-                    _overlay.RetainSizeCalibration(previousFrame, frame, knownRegions, knownRegions);
-            });
-        if (!progressiveManga && renderProvisionalMasks)
-        {
-            await OnUiDo(() =>
-            {
-                if (version != _version || token.IsCancellationRequested || _navigation?.IsActive == true
-                    || !_overlay.DisplayFitsCurrent(preparedCaptions)) return;
-                try
-                {
-                    bool overwrite = style == SubtitleStyle.Overwrite;
-                    _overlay.RenderPrepared(bounds, regions, regions.Select(_ => overwrite ? "" : "…").ToArray(),
-                        style, styles, padding, frame, allowMissingTranslations: overwrite, captionStyle: captionProfile, cancellationToken: token,
-                        preparedCaptions: preparedCaptions);
-                    Shown("render-provisional", null);
-                }
-                catch (SubtitleLayoutException) { /* Continue translating; the final caption may fit differently. */ }
-            });
-        }
-        if (!progressFramePublished)
-        {
-            await OnUiDo(() =>
-            {
-                if (version == _version && !token.IsCancellationRequested && !progressFramePublished)
-                {
-                    progressFramePublished = true;
-                    recognized(new(version, bounds, regions, regions.Select(_ => "").ToArray(), captureMs,
-                        ocrTimer.ElapsedMilliseconds, 0, frame, unreadable, FingerprintRegions(bitmap, regions),
-                        ocrProofs, frameHash, scanStarted, Styles: styles, CaptionStyles: preparedCaptions));
-                }
-            });
-        }
-        var translationTimer = Stopwatch.StartNew();
-        var translations = progressiveTranslations ?? new string[regions.Count];
-        _status($"Translating complete source passages on this computer…");
-        await TranslateAvailableAsync(regions, translations, true, token);
-        if (version != _version || token.IsCancellationRequested) return null;
-        translationTimer.Stop();
-        if (_ocr.Reading.Inpainting)
-        {
-            // Complete captions already use the Fast cover while optional reconstruction runs.
-            var unused = await OnUi(() => _overlay.UnusedInpainting(frame, regions, preparedCaptions, token));
-            Stage("inpainting-gate", new { regions = regions.Count, unused = unused.Count });
-            regions = await Timed("inpainting", () => _ocr.InpaintFrameAsync(bitmap, regions, token, unused));
-            if (version != _version || token.IsCancellationRequested) return null;
-            await captionPreparationGate.WaitAsync(token);
-            try
-            {
-                preparedCaptions = await Timed("preparation", () => _overlay.PrepareCaptionStylesAsync(frame, regions,
-                    SubtitleOverlay.CaptionTargets(regions, translations, canonicalPassages),
-                    styles, captionProfile, token, verifiedStyleRegions, verifiedStyles));
-            }
-            finally { captionPreparationGate.Release(); }
-            if (version != _version || token.IsCancellationRequested) return null;
-        }
-        if (preparedCaptions is not null)
-            preparedCaptions = await MapPreparedEmphasisAsync(preparedCaptions, regions, canonicalPassages,
-                _translator, source, target, token);
-        Stage("frame-ready", new { regions = regions.Count, translated = canonicalPassages.SelectMany(passage => passage.RegionIndices).Distinct().Count() });
-        return new(version, bounds, regions, translations, captureMs, ocrTimer.ElapsedMilliseconds,
-            translationTimer.ElapsedMilliseconds,
-            frame, unreadable, FingerprintRegions(bitmap, regions), ocrProofs,
-            frameHash, scanStarted, canonicalPassages.ToArray(), styles, preparedCaptions);
-    }
-
-    private static BitmapSource Snapshot(Bitmap bitmap)
+    internal static BitmapSource Snapshot(Bitmap bitmap)
     {
         var data = bitmap.LockBits(new Rectangle(0, 0, bitmap.Width, bitmap.Height),
             ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
@@ -1796,7 +1216,7 @@ public sealed partial class LiveTranslationSession
             || MeaningfullyDifferent(before, current, excluded: evidence);
     }
 
-    private static TranslatedFrame RetainPlacedCaptions(TranslatedFrame frame, IReadOnlyList<CaptionOutcome> outcomes)
+    internal static TranslatedFrame RetainPlacedCaptions(TranslatedFrame frame, IReadOnlyList<CaptionOutcome> outcomes)
     {
         var withheld = Enumerable.Range(0, Math.Min(frame.Regions.Count, outcomes.Count))
             .Where(index => outcomes[index].Placement is "unresolved" or "layout-failed").ToHashSet();

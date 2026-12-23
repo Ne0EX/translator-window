@@ -36,7 +36,6 @@ public sealed partial class LocalTranslator : IDisposable
     }
 
     internal int Parallelism => Volatile.Read(ref _parallelism);
-    internal Action<string, object?>? StageTrace { get; set; }
     public Task<string[]> TranslateAsync(IReadOnlyList<string> texts, string source, string target, CancellationToken token,
         IReadOnlyList<string>? contexts = null)
         => TranslateAsync(texts, source, target, null, token, contexts);
@@ -64,7 +63,7 @@ public sealed partial class LocalTranslator : IDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(source);
         ArgumentException.ThrowIfNullOrWhiteSpace(target);
         if (canonical is null && texts.Any(text => !string.IsNullOrWhiteSpace(text))) InvalidateCanonicalCache();
-        var stageTrace = StageTrace;
+        var stageTrace = EventLog.Context?.Requests;
         long requestId = Interlocked.Increment(ref _requestSequence), queuedAt = Stopwatch.GetTimestamp();
         TraceStage(stageTrace, "translation-request-enqueued", requestId, new { requestId, count = texts.Count, canonical = canonical is not null });
         await _gate.WaitAsync(token).ConfigureAwait(false);

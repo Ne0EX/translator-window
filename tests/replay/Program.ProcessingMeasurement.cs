@@ -66,7 +66,7 @@ internal static partial class Program
         {
             var entry = new { stage, trial = Trial, elapsedTicks = clock.ElapsedTicks, elapsedMilliseconds = clock.Elapsed.TotalMilliseconds, observedUtc = DateTimeOffset.UtcNow, data };
             events.Enqueue(entry);
-            if (_progressiveProcessing) Console.WriteLine("TIMING " + JsonSerializer.Serialize(entry));
+            Console.WriteLine("TIMING " + JsonSerializer.Serialize(entry));
         }
         public void Begin(string stage) { active[stage] = clock.ElapsedTicks; Record(stage + "-start"); }
         public void End(string stage, bool succeeded)
@@ -133,9 +133,10 @@ internal static partial class Program
                 unmeasured = new { detectionOnlyMilliseconds = (double?)null, quieting = (double?)null, liveCapture = (double?)null, comparison = (double?)null, scrollVerification = (double?)null, navigationEndToFirstCaption = (double?)null, livePublication = (double?)null, compositorPresentation = (double?)null },
                 limitations = new[] {
                     IsSequence ? "Ordered offline sequence with shared worker wrappers; PID continuity/cache hits are only evidenced where exposed. Renderer window is fresh each trial; no live caption restoration or live-navigation budget evidence." : "Fresh replay process/worker instances; OCR remains resident during translation. No warm/cache/live-navigation evidence.",
-                    "OCR call includes worker/model initialization, transport, detection and recognition. Optional inpainting is timed separately after translation; older reports included it in OCR. Recognition progress does not expose detection-only completion.",
-                    "Translation callback times are region arrivals after shared/concurrent jobs, not isolated per-region inference duration. The process inventory runs after processing-end, outside every span.",
-                    "WPF render/layout completion is measured; replay-call also includes renderer setup, snapshot generation and assertions. Neither is live publication or compositor visibility.",
+                    "The pipeline-* events are the app's own stages, stamped as its pass reports them; the event log beside this report has the workers' own timings. pipeline-ocr covers worker start, transport, detection and recognition. pipeline-translation-passage-received is an arrival after shared, concurrent jobs, not one passage's inference time. --cleaning-replay times its own calls instead.",
+                    "The process inventory runs after processing-end, outside every span.",
+                    "In a trial with turnFrom the spans processing and progressive-pipeline and the pipeline-* events also cover the page that was left. The event log tells its pass from the one of this page.",
+                    "render-final is the WPF layout and render of the last page state, as the capture loop draws it. It is not live publication or compositor visibility.",
                     "Configured asset hashing warms OS file caches and precedes processing-start. Processing duration excludes the process inventory, diagnostic file exports and final quality Verify; it includes setup and replay-internal assertions. Event/report clock continues through diagnostics.",
                     "One sample has no independently sampled median/p95 distribution. Pair/count/noise declaration and sustained resource sampling remain separate.",
                     "Configured assets/source settings are hashed; actual loaded provider/precision/effective expanded prompt and worker runtime versions remain unobserved where worker APIs do not expose them."

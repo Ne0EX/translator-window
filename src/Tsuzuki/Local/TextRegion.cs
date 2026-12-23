@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -530,6 +531,8 @@ internal static class ScrollAlignment
         private byte[]? _pixels;
         private Size _size;
 
+        // A cancelled pass may still be here when the next one starts.
+        [MethodImpl(MethodImplOptions.Synchronized)]
         internal (int Top, int Bottom)? Resolve(Bitmap current, Bitmap? previous)
         {
             if (_bands is { } held && current.Size == _size
@@ -626,7 +629,10 @@ internal static class ScrollAlignment
     }
 
     internal static OcrRegionProof[] FingerprintOcrInputs(Bitmap bitmap, IReadOnlyList<TextRegion> regions)
-        => regions.Select(region => FingerprintOcrInput(bitmap, region)).ToArray();
+        => FingerprintOcrInputs(bitmap.Size, area => RegionHash(bitmap, area), regions);
+
+    internal static OcrRegionProof[] FingerprintOcrInputs(Size image, Func<Rectangle, byte[]> hash, IReadOnlyList<TextRegion> regions)
+        => regions.Select(region => FingerprintOcrInput(image, hash, region)).ToArray();
 
     internal static OcrRegionProof[] ShiftOcrProofs(Bitmap previous, Bitmap current,
         IReadOnlyList<TextRegion> previousRegions, IReadOnlyList<OcrRegionProof> previousProofs,
@@ -660,13 +666,17 @@ internal static class ScrollAlignment
 
     internal static TextRegion[] ValidateOcrProofs(Bitmap bitmap, IReadOnlyList<TextRegion> regions,
         IReadOnlyList<OcrRegionProof> proofs)
+        => ValidateOcrProofs(bitmap.Size, area => RegionHash(bitmap, area), regions, proofs);
+
+    internal static TextRegion[] ValidateOcrProofs(Size image, Func<Rectangle, byte[]> hash, IReadOnlyList<TextRegion> regions,
+        IReadOnlyList<OcrRegionProof> proofs)
     {
         if (regions.Count != proofs.Count) return Array.Empty<TextRegion>();
         var valid = new List<TextRegion>();
         for (int i = 0; i < regions.Count; i++)
         {
             if (string.IsNullOrWhiteSpace(regions[i].Text) || proofs[i].Hash.Length == 0) continue;
-            var current = FingerprintOcrInput(bitmap, regions[i]);
+            var current = FingerprintOcrInput(image, hash, regions[i]);
             if (proofs[i].CropBounds == current.CropBounds
                 && proofs[i].Hash.AsSpan().SequenceEqual(current.Hash)) valid.Add(regions[i]);
         }
@@ -674,11 +684,13 @@ internal static class ScrollAlignment
     }
 
     private static OcrRegionProof FingerprintOcrInput(Bitmap bitmap, TextRegion region)
+        => FingerprintOcrInput(bitmap.Size, area => RegionHash(bitmap, area), region);
+
+    private static OcrRegionProof FingerprintOcrInput(Size image, Func<Rectangle, byte[]> hash, TextRegion region)
     {
-        var image = new Rectangle(0, 0, bitmap.Width, bitmap.Height);
-        var crop = Rectangle.Intersect(image, Rectangle.Inflate(region.SourceEvidenceBounds ?? region.Bounds, ComicCropPadding, ComicCropPadding));
+        var crop = Rectangle.Intersect(new Rectangle(Point.Empty, image), Rectangle.Inflate(region.SourceEvidenceBounds ?? region.Bounds, ComicCropPadding, ComicCropPadding));
         return crop.Width > 0 && crop.Height > 0
-            ? new(crop, RegionHash(bitmap, crop))
+            ? new(crop, hash(crop))
             : new(crop, Array.Empty<byte>());
     }
 

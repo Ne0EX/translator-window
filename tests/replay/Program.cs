@@ -43,6 +43,12 @@ internal static partial class Program
         try
         {
             _reading = args.Contains("--reading") ? ParseReading(Value(args, "--reading") ?? "") : null;
+            if (args.Contains("--llm-jobs-while-ocr"))
+            {
+                string? jobs = Value(args, "--llm-jobs-while-ocr");
+                Require(_reading is not null && jobs is "0" or "4", "--llm-jobs-while-ocr takes 0 or 4 and needs --reading.");
+                _reading = _reading! with { LlmJobsWhileOcrActive = int.Parse(jobs!) };
+            }
             if (args.Contains("--recorded-translation-check")) { VerifyRecordedTranslation(args); return 0; }
             if (args.Contains("--reconstruction-check") || args.Contains("--reconstruction-memory-check")) { CheckReconstruction(args); return 0; }
             if (args.Contains("--title-verify-self-check")) { VerifyKeptTitle(); return 0; }
@@ -119,7 +125,7 @@ internal static partial class Program
                 VerifyPerformanceReporting();
                 return 0;
             }
-            _progressiveProcessing = AppOrder(args);
+            Require(!args.Contains("--processing-step-by-step"), "There is one page order, the app's own. The step-by-step control is gone.");
             processingReport = Value(args, "--processing-report");
             string? processingSequence = Value(args, "--processing-sequence");
             Require(processingSequence is null || (processingReport is not null && Value(args, "--processing") is null),
@@ -1981,15 +1987,12 @@ internal static partial class Program
 
     private static void RunProcessing(string manifestPath, string root, string? diagnostics,
         SpatialOcr? sharedOcr = null, LocalTranslator? sharedTranslator = null, Drawing.Bitmap? previous = null,
-        ScrollAlignment.ChromeEvidence? chromeEvidence = null, string? pass = null)
+        ScrollAlignment.ChromeEvidence? chromeEvidence = null, ProcessingTrial? trial = null)
     {
-        Require(pass is null || _progressiveProcessing, "Only the app's page order can look twice at a page or hold its captions.");
         var input = ReadProcessingInput(manifestPath);
         string viewPath = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(manifestPath))!, input.CapturedView));
         _processingMeasurement?.Record("source-input", new { input.Id, input.Dpi, input.Zoom, input.AutoStyle, reading = _reading, input.SourceLanguage, input.TargetLanguage, image = ProcessingFileIdentity(viewPath), settingsSha256 = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(input, _jsonOptions))) });
         using var bitmap = new Drawing.Bitmap(viewPath);
-        var chromeBands = chromeEvidence?.Resolve(bitmap, previous);
-        var frame = ToBitmapSource(bitmap);
         using var cancellation = new CancellationTokenSource(TimeSpan.FromMinutes(5));
         using var ownedOcr = sharedOcr is null ? CreateProcessingOcr(root) : null;
         var ocr = sharedOcr ?? ownedOcr!;
@@ -2003,110 +2006,42 @@ internal static partial class Program
             File.WriteAllText(path, response);
             replies++;
         } : null;
-        Box[]? detected = null;
-        IReadOnlyList<TextRegion> regions;
         using var ownedTranslator = sharedTranslator is null ? CreateProcessingTranslator(root) : null;
         var translator = sharedTranslator ?? ownedTranslator!;
-        string[] translations;
-        System.Collections.Immutable.ImmutableArray<CanonicalPassageResult> canonical;
-        ReplayResult? progressiveRender = null;
         var placementTrace = diagnostics is null ? null : new List<string>();
         string? coverOnlyPath = diagnostics is not null && ocr.Reading.Inpainting
             ? Path.Combine(diagnostics, input.Id + ".cover-only.png") : null;
-        if (_progressiveProcessing)
-        {
-            try
-            {
-                var (progressive, rendered) = ProcessProgressively(bitmap, input, ocr, translator, cancellation.Token, previous, chromeEvidence, pass,
-                    placementTrace is null ? null : placementTrace.Add, coverOnlyPath);
-                progressiveRender = rendered;
-                regions = progressive.Regions;
-                frame = progressive.Frame ?? frame;
-                translations = progressive.Translations.ToArray();
-                canonical = System.Collections.Immutable.ImmutableArray.CreateRange(progressive.CanonicalPassages
-                    ?? Array.Empty<CanonicalPassageResult>());
-                detected = regions.Select(region => Box.From(region.Bounds)).ToArray();
-                var bindings = CanonicalPassages.Bind(regions);
-                _processingMeasurement?.TranslationRequest(bindings.Select(binding => binding.Source.SourceText).ToArray(),
-                    bindings.Select(binding => binding.Source.Scope).ToArray(), input.SourceLanguage, input.TargetLanguage);
-                _processingMeasurement?.TranslationCompleted();
-            }
-            finally
-            {
-                ocr.CleaningDiagnostics = null;
-                if (placementTrace is not null)
-                    WritePlacementTrace(diagnostics!, input.Id + ".placement-trace.txt", placementTrace);
-            }
-        }
-        else
-        {
-        _processingMeasurement?.Begin("ocr-call");
+        LiveTranslationSession.TranslatedFrame? page = null;
+        ReplayResult result;
         try
         {
-            regions = ocr.RecognizeTextFrameAsync(bitmap, input.SourceLanguage, cancellation.Token, Array.Empty<TextRegion>(), progress => {
-                detected ??= progress.Select(region => Box.From(region.Bounds)).ToArray();
-                _processingMeasurement?.Record("recognition-progress", new { detectedCount = progress.Count, recognizedIndices = progress.Select((region, index) => (region, index)).Where(item => !string.IsNullOrWhiteSpace(item.region.Text)).Select(item => item.index).ToArray() });
-                return System.Threading.Tasks.Task.CompletedTask;
-            }, chromeBands: chromeBands).GetAwaiter().GetResult().Regions;
+            (page, result) = ProcessPage(bitmap, input, ocr, translator, cancellation.Token, previous, chromeEvidence, trial,
+                state => page = state, placementTrace is null ? null : placementTrace.Add, coverOnlyPath);
         }
         catch (Exception error)
         {
-            _processingMeasurement?.End("ocr-call", false);
             _processingMeasurement?.End("processing", false);
-            WriteFailureDiagnostics(diagnostics, input, frame, detected, null, null, "text-recognition", error);
+            WriteFailureDiagnostics(diagnostics, input, ToBitmapSource(bitmap), page, error);
             throw;
         }
-        _processingMeasurement?.End("ocr-call", true);
-        _processingMeasurement?.Begin("translation-call");
-        try
+        finally
         {
-            var bindings = CanonicalPassages.Bind(regions);
-            _processingMeasurement?.TranslationRequest(bindings.Select(binding => binding.Source.SourceText).ToArray(),
-                bindings.Select(binding => binding.Source.Scope).ToArray(), input.SourceLanguage, input.TargetLanguage);
-            canonical = translator.TranslatePassagesAsync(regions, input.SourceLanguage, input.TargetLanguage, cancellation.Token, passage => {
-                _processingMeasurement?.Record("translation-region-ready", new { index = passage.RegionIndices[0], characterCount = passage.Translation.Text.Length });
-                return System.Threading.Tasks.Task.CompletedTask;
-            }).GetAwaiter().GetResult();
-            canonical = System.Collections.Immutable.ImmutableArray.CreateRange(canonical.Select(passage => ThaiPassageDistribution.Lobes(passage)));
-            translations = new string[regions.Count];
-            Array.Fill(translations, "");
-            foreach (var passage in canonical.Where(passage => passage.Translation.Source.Blocks.Length == 1))
-                translations[passage.RegionIndices[0]] = passage.Translation.Text;
+            ocr.CleaningDiagnostics = null;
+            if (placementTrace is not null)
+                WritePlacementTrace(diagnostics!, input.Id + ".placement-trace.txt", placementTrace);
         }
-        catch (Exception error)
-        {
-            _processingMeasurement?.End("translation-call", false);
-            _processingMeasurement?.End("processing", false);
-            WriteFailureDiagnostics(diagnostics, input, frame, detected, regions, null, "translation", error);
-            throw;
-        }
-        _processingMeasurement?.End("translation-call", true);
+        _processingMeasurement?.End("processing", true);
+        // The workers are still alive here, and no span is open.
+        _processingMeasurement?.Inventory("progressive-complete");
+        RecordTranslationRuntime(translator);
+        var frame = page.Frame!;
+        var regions = page.Regions;
+        var translations = page.Translations;
+        var canonical = page.CanonicalPassages ?? Array.Empty<CanonicalPassageResult>();
+        var bindings = CanonicalPassages.Bind(regions);
+        _processingMeasurement?.TranslationRequest(bindings.Select(binding => binding.Source.SourceText).ToArray(),
+            bindings.Select(binding => binding.Source.Scope).ToArray(), input.SourceLanguage, input.TargetLanguage);
         _processingMeasurement?.TranslationCompleted();
-        if (ocr.Reading.Inpainting)
-        {
-            _processingMeasurement?.Begin("inpaint-call");
-            try
-            {
-                int reconstructionRegions;
-                (regions, reconstructionRegions) = ReconstructAfterRender(bitmap, frame, regions, translations,
-                    canonical, input, ocr, cancellation.Token);
-                _processingMeasurement?.End("inpaint-call", true);
-                _processingMeasurement?.Record("inpaint-outcomes", new {
-                    reconstructionRegions,
-                    delivered = regions.SelectMany(region => region.Cover.Parts).Count(part => part.Patch is PatchState.Delivered),
-                    missing = regions.SelectMany(region => region.Cover.Parts).Select(part => part.Patch).OfType<PatchState.Missing>()
-                        .GroupBy(patch => patch.Reason).Select(group => new { reason = group.Key.ToString(), count = group.Count() }).ToArray()
-                });
-            }
-            catch (Exception error)
-            {
-                _processingMeasurement?.End("inpaint-call", false);
-                _processingMeasurement?.End("processing", false);
-                WriteFailureDiagnostics(diagnostics, input, frame, detected, regions, translations, "inpainting", error);
-                throw;
-            }
-        }
-        }
         if (diagnostics is not null)
         {
             Directory.CreateDirectory(diagnostics);
@@ -2132,34 +2067,7 @@ internal static partial class Program
             processingRegions, Array.Empty<ContainerFixture>(), input.ProtectedArtwork,
             input.IntendedPassages.Select(passage => passage.RegionId is not null ? passage : passage with {
                 RegionId = processingRegions.FirstOrDefault(region => SameSourceText(region.RecognizedText, passage.SourceText))?.Id
-            }).ToArray(), false, false, detected ?? Array.Empty<Box>(), AutoStyle: input.AutoStyle);
-        ReplayResult result;
-        _processingMeasurement?.Begin("replay-call");
-        var layoutClock = System.Diagnostics.Stopwatch.StartNew();
-        _coverOnlyPath = coverOnlyPath;
-        try { result = progressiveRender ?? Replay(fixture, frame, canonical: canonical, observedRegions: regions,
-            placementTrace: placementTrace is null ? null : placementTrace.Add, emphasisTranslator: translator,
-            cancellationToken: cancellation.Token); _processingMeasurement?.End("replay-call", true); }
-        catch (SubtitleLayoutException error)
-        {
-            _processingMeasurement?.End("replay-call", false);
-            _processingMeasurement?.End("processing", false);
-            WriteFailureDiagnostics(diagnostics, input, frame, detected, regions, translations,
-                "caption-placement", error);
-            throw;
-        }
-        finally
-        {
-            _coverOnlyPath = null;
-            ocr.CleaningDiagnostics = null;
-            if (placementTrace is not null && !_progressiveProcessing)
-                WritePlacementTrace(diagnostics!, input.Id + ".placement-trace.txt", placementTrace);
-        }
-        layoutClock.Stop();
-        _processingMeasurement?.End("processing", true);
-        // The workers are still alive here, and no span is open.
-        _processingMeasurement?.Inventory(_progressiveProcessing ? "progressive-complete" : "step-by-step-complete");
-        RecordTranslationRuntime(translator);
+            }).ToArray(), false, false, regions.Select(region => Box.From(region.Bounds)).ToArray(), AutoStyle: input.AutoStyle);
         _processingMeasurement?.Record("source-coverage", SourceCoverage(fixture));
         _processingMeasurement?.Record("renderer-result", new { captionCount = result.Items.Count(item => item.Kind == "caption"), fonts = result.Items.Where(item => item.Kind == "caption").Select(item => new { item.Typeface, item.FontWeight, item.FontSize }).Distinct().ToArray() });
         if (diagnostics is not null) WriteDiagnostics(diagnostics, fixture, frame, result, "complete-processing");
@@ -2196,8 +2104,7 @@ internal static partial class Program
             members.Add(index.ToString());
         }
         Verify(fixture with { Regions = fixture.Regions.Where(region => !members.Contains(region.Id)).ToArray() }, result);
-        string layout = _progressiveProcessing ? "." : $" in {layoutClock.ElapsedMilliseconds} ms of layout.";
-        Console.WriteLine($"PASS complete processing: {regions.Count} recognized regions reached {result.Items.Count(item => item.Kind == "caption")} captions{layout}");
+        Console.WriteLine($"PASS complete processing: {regions.Count} recognized regions reached {result.Items.Count(item => item.Kind == "caption")} captions.");
     }
 
     private static void WritePlacementTrace(string directory, string name, IEnumerable<string> trace)
@@ -2207,7 +2114,7 @@ internal static partial class Program
     }
 
     private static void WriteFailureDiagnostics(string? directory, ProcessingInput input, BitmapSource frame,
-        Box[]? detected, IReadOnlyList<TextRegion>? regions, string[]? translations, string stage, Exception error)
+        LiveTranslationSession.TranslatedFrame? reached, Exception error)
     {
         if (directory is null) return;
         Directory.CreateDirectory(directory);
@@ -2224,16 +2131,14 @@ internal static partial class Program
             input.Zoom,
             input.SourceLanguage,
             input.TargetLanguage,
-            detectedRegions = detected,
-            regions,
-            translations,
+            detectedRegions = reached?.Regions.Select(region => Box.From(region.Bounds)),
+            regions = reached?.Regions,
+            translations = reached?.Translations,
             intendedPassages = input.IntendedPassages,
-            stageOutcomes = input.IntendedPassages.Select(passage => new {
-                passage.Id,
-                observedStage = FailureStage(passage, detected, regions, stage)
-            }),
+            stageOutcomes = input.IntendedPassages.Select(passage => new { passage.Id, observedStage = "page-failed" }),
             protectedArtwork = input.ProtectedArtwork,
-            failureStage = stage,
+            // The state above is as old as its last publication, and what failed can also be the page that was left.
+            failureStage = "unknown",
             fallbackReason = error.Message
         }, _jsonOptions));
     }
@@ -2242,8 +2147,7 @@ internal static partial class Program
         bool allowMissing = false, bool allowLayoutRejection = false, int? pendingRegionIndex = null,
         CaptionStyleProfile? overrideStyle = null, IReadOnlyList<CanonicalPassageResult>? canonical = null,
         IReadOnlyList<TextRegion>? observedRegions = null, ReadingSessionOptions? reading = null, bool pendingPatches = false,
-        Action<string>? placementTrace = null, Action<double>? layoutMeasured = null,
-        LocalTranslator? emphasisTranslator = null, CancellationToken cancellationToken = default)
+        Action<string>? placementTrace = null, Action<double>? layoutMeasured = null)
     {
         var screen = Forms.Screen.PrimaryScreen?.Bounds ?? throw new InvalidOperationException("No primary display is available.");
         Require(fixture.Width <= screen.Width && fixture.Height <= screen.Height,
@@ -2321,8 +2225,7 @@ internal static partial class Program
             {
                 exportedStyles = RenderComplete(overlay, capture, regions, fixture.Regions.Select(region => region.Translation).ToArray(),
                     SubtitleStyle.Overwrite, 6, frame, japaneseToThai, allowMissingTranslations: allowMissing,
-                    captionStyle: captionStyle, canonicalPassages: canonical, emphasisTranslator: emphasisTranslator,
-                    source: fixture.SourceLanguage, target: fixture.TargetLanguage, cancellationToken: cancellationToken);
+                    captionStyle: captionStyle, canonicalPassages: canonical);
             }
             catch (SubtitleLayoutException) when (allowLayoutRejection)
             {
@@ -2936,25 +2839,6 @@ internal static partial class Program
             && region.Drawing.IntersectsWith(bounds.Drawing)) > 1);
         if (grouped) return "region-grouping-error";
         return fixture.Regions.Any(region => region.Bounds.Drawing.IntersectsWith(intended.Drawing))
-            ? "recognition-error" : "unreadable-region";
-    }
-
-    private static string FailureStage(PassageFixture passage, Box[]? detected,
-        IReadOnlyList<TextRegion>? regions, string failedStage)
-    {
-        if (regions is not null)
-        {
-            int index = regions.Select((region, position) => (region, position)).Where(item => SameSourceText(item.region.Text, passage.SourceText))
-                .Select(item => item.position).DefaultIfEmpty(-1).First();
-            if (index >= 0 && !TextRegion.TranslationReady(regions)[index]) return "unresolved-passage";
-        }
-        if (regions?.Any(region => SameSourceText(region.Text, passage.SourceText)) == true)
-            return failedStage == "translation" ? "translation-failure" : "caption-placement-failure";
-        if (passage.Bounds is not { } intended || detected is null)
-            return "unresolved-before-recognized-text";
-        var detectedMatches = detected.Where(bounds => bounds.Drawing.IntersectsWith(intended.Drawing)).ToArray();
-        if (detectedMatches.Length == 0) return "detection-miss";
-        return regions?.Any(region => region.Bounds.IntersectsWith(intended.Drawing)) == true
             ? "recognition-error" : "unreadable-region";
     }
 

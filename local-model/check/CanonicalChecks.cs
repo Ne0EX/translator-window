@@ -22,7 +22,7 @@ internal static class CanonicalChecks
         {
             using var translator = new LocalTranslator(python, worker, model);
             var stageTrace = new ConcurrentQueue<(string Stage, JsonElement Detail)>();
-            translator.StageTrace = (stage, detail) => stageTrace.Enqueue((stage, JsonSerializer.SerializeToElement(detail)));
+            EventLog.BeginPass(0, (stage, detail) => stageTrace.Enqueue((stage, JsonSerializer.SerializeToElement(detail))));
             CanonicalSourcePassage Source(params string[] blocks) => new(blocks.ToImmutableArray(), blocks.Length == 1 ? "independent" : "joined:" + blocks.Length);
             Task<CanonicalTranslation> Translate(CanonicalSourcePassage passage, CancellationToken token = default)
                 => translator.TranslateCanonicalAsync(passage, "ja-comic", "th", token);

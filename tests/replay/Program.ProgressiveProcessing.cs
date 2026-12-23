@@ -9,23 +9,14 @@ using System.Windows.Controls;
 using System.Windows.Threading;
 using Tsuzuki.Local;
 using Drawing = System.Drawing;
+using EventLog = Tsuzuki.Local.EventLog;
+using PageFrame = Tsuzuki.Local.LiveTranslationSession.TranslatedFrame;
 
 internal static partial class Program
 {
-    private static bool _progressiveProcessing;
-
-    // The app's own page order is the default. The step-by-step order is the control: it never runs the app's pass, so it
-    // has no title grouping and no lettering recovery.
-    private static bool AppOrder(string[] args)
-    {
-        bool stepByStep = args.Contains("--processing-step-by-step");
-        Require(!stepByStep || !args.Contains("--processing-progressive"),
-            "--processing-step-by-step (the control order) excludes --processing-progressive (the app's order, the default).");
-        return !stepByStep;
-    }
-
-    // The app starts a pass on its dispatcher, so the pass resumes there after every await. This thread has no
-    // synchronization context before PushFrame, and a pass started without one resumes on the thread pool.
+    // The app's capture loop and its pass run on the dispatcher and resume there after every await. This thread has no
+    // synchronization context before PushFrame, and without one they would resume on the thread pool, where they may not
+    // touch the window.
     private static T RunOnDispatcher<T>(Dispatcher dispatcher, Func<Task<T>> pass)
     {
         var outer = SynchronizationContext.Current;
@@ -41,72 +32,80 @@ internal static partial class Program
         return task.GetAwaiter().GetResult();
     }
 
-    // Run the production progressive pipeline: sequential OCR-then-translation hides its queueing costs.
-    private static (LiveTranslationSession.TranslatedFrame Frame, ReplayResult Rendered) ProcessProgressively(Drawing.Bitmap bitmap,
-        ProcessingInput input, SpatialOcr ocr, LocalTranslator translator, CancellationToken token,
-        Drawing.Bitmap? previous, ScrollAlignment.ChromeEvidence? chromeEvidence, string? pass = null,
-        Action<string>? placementTrace = null, string? coverOnlyPath = null)
+    // The app's own pass on the app's own view of the window. The page is drawn a last time from what the pass returns, as
+    // the capture loop does.
+    private static (PageFrame Frame, ReplayResult Rendered) ProcessPage(Drawing.Bitmap bitmap, ProcessingInput input, SpatialOcr ocr,
+        LocalTranslator translator, CancellationToken token, Drawing.Bitmap? previous, ScrollAlignment.ChromeEvidence? chromeEvidence,
+        ProcessingTrial? trial = null, Action<PageFrame?>? reached = null, Action<string>? placementTrace = null, string? coverOnlyPath = null)
     {
         var overlay = new SubtitleOverlay { Opacity = 0, ShowInTaskbar = false, PlacementTrace = placementTrace };
         new WindowInteropHelper(overlay).EnsureHandle();
-        var session = new LiveTranslationSession(translator, overlay, _ => { }, ocr);
         var profile = CaptionStyles.ResolveInstalled(new CaptionStyleOptions(
             _reading is not null || input.AutoStyle ? CaptionRole.Auto : CaptionRole.Dialogue))
             with { AutoStyling = ocr.Reading.AutoStyling };
         var bounds = new Drawing.Rectangle(0, 0, bitmap.Width, bitmap.Height);
+        bool japaneseToThai = input.SourceLanguage.StartsWith("ja", StringComparison.OrdinalIgnoreCase) && input.TargetLanguage == "th";
+        int generation = 0;
         void Trace(string stage, object? data) => _processingMeasurement?.Record(stage, data);
+        async Task<PageFrame?> PassAsync(Drawing.Bitmap image, Drawing.Bitmap? before, PageFrame? shown, CancellationToken passToken)
+        {
+            var page = new PagePass.Page(image, new Drawing.Rectangle(0, 0, image.Width, image.Height), generation, input.SourceLanguage,
+                input.TargetLanguage, HideOriginals: true, Overwrite: true, Provisional: true,
+                translator.TranslateAsync(Array.Empty<string>(), input.SourceLanguage, input.TargetLanguage, passToken), CaptureMs: 0,
+                LiveTranslationSession.Fingerprint(image), Stopwatch.GetTimestamp(), chromeEvidence ?? new ScrollAlignment.ChromeEvidence(),
+                before is null ? null : new Drawing.Bitmap(before), shown);
+            var trace = new PassTrace(generation, Trace);
+            using var view = new OverlayPageView(overlay, _ => { }, () => generation, page, SubtitleStyle.Overwrite, 6, profile, trace) {
+                Published = image == bitmap ? reached : null, Holds = _ => trial?.Pass != "held" };
+            return await view.Path(() => new PagePass(ocr, translator, view, page, trace).RunAsync(passToken));
+        }
+        void Draw(PageFrame page)
+        {
+            Require(page.CaptionStyles is { PendingInpaint: false } styles
+                && styles.Targets.SequenceEqual(SubtitleOverlay.CaptionTargets(page.Regions, page.Translations, page.CanonicalPassages)),
+                "The last draw requires completed art preparation for its exact caption targets.");
+            long started = Stopwatch.GetTimestamp();
+            overlay.RenderPrepared(bounds, page.Regions, page.Translations, SubtitleStyle.Overwrite, page.PreparedStyles, 6, page.Frame, japaneseToThai,
+                captionStyle: profile, cancellationToken: token, canonicalPassages: page.CanonicalPassages, preparedCaptions: page.CaptionStyles);
+            overlay.ConfirmRender();
+            Trace("render-final", new { milliseconds = Stopwatch.GetElapsedTime(started).TotalMilliseconds,
+                regions = page.Regions.Count, translated = page.TranslatedBlockCount });
+        }
+        // It stays in memory until the trial ends: a cancelled reader leaves its last callback behind, and that may still copy pixels.
+        using var left = trial?.TurnFrom is { } leaving ? new Drawing.Bitmap(ViewPath(leaving)) : null;
+        // The capture loop's page turn: the work on the page before is cancelled, and the next pass starts when it has stopped.
+        async Task LeaveAsync(Drawing.Bitmap page, int afterMs)
+        {
+            using var turn = CancellationTokenSource.CreateLinkedTokenSource(token);
+            var old = PassAsync(page, null, null, turn.Token);
+            if (await Task.WhenAny(old, Task.Delay(afterMs, token)) == old)
+            {
+                await old;   // its own failure, if it has one
+                throw new InvalidOperationException("The page to leave was finished before the turn: take a denser one or a shorter time.");
+            }
+            generation++; turn.Cancel();
+            overlay.Clear();
+            EventLog.Write("app", "trial.turn", new { afterMs });
+            Trace("page-turn", new { afterMs });
+            try { await old; } catch (OperationCanceledException) when (!token.IsCancellationRequested) { }
+        }
+        async Task<PageFrame?> CompleteAsync()
+        {
+            if (left is not null) await LeaveAsync(left, trial!.TurnAfterMs);
+            var first = await PassAsync(bitmap, previous, null, token);
+            if (trial?.Pass != "rescan" || first is null) return first;
+            Draw(first);
+            reached?.Invoke(null);   // if the second look fails, the first one's state does not say how far it got
+            generation++;
+            return await PassAsync(bitmap, bitmap, first, token);
+        }
         Trace("pipeline-profile", new { role = profile.Role.ToString(), autoStyling = profile.AutoStyling });
         _processingMeasurement?.Begin("progressive-pipeline");
         try
         {
-            int artPreparationPasses = 0;
-            async Task<LiveTranslationSession.TranslatedFrame?> CompleteAsync(Drawing.Bitmap? before, LiveTranslationSession.TranslatedFrame? shown)
-            {
-                var completed = await session.TranslateFrameAsync(bitmap, bounds, 0, input.SourceLanguage, input.TargetLanguage,
-                    SubtitleStyle.Overwrite, 6, token, true, shown, true, 0, LiveTranslationSession.Fingerprint(bitmap),
-                    Stopwatch.GetTimestamp(), _ => { }, _ => pass != "held",
-                    translator.TranslateAsync(Array.Empty<string>(), input.SourceLanguage, input.TargetLanguage, token),
-                    profile, Trace, before is null ? null : new Drawing.Bitmap(before),
-                    chromeEvidence ?? new ScrollAlignment.ChromeEvidence());
-                if (completed is null) return null;
-                var prepared = completed.CaptionStyles;
-                while (prepared is { PendingInpaint: true })
-                {
-                    token.ThrowIfCancellationRequested();
-                    long preparationStarted = Stopwatch.GetTimestamp();
-                    prepared = await overlay.PrepareCaptionStylesAsync(completed.Frame, completed.Regions,
-                        SubtitleOverlay.CaptionTargets(completed.Regions, completed.Translations, completed.CanonicalPassages),
-                        completed.PreparedStyles, profile, token, completed.Regions, prepared);
-                    artPreparationPasses++;
-                    Trace("final-art-preparation", new { milliseconds = Stopwatch.GetElapsedTime(preparationStarted).TotalMilliseconds,
-                        pass = artPreparationPasses, pendingInpaint = prepared.PendingInpaint });
-                }
-                if (artPreparationPasses > 0 && prepared is not null)
-                    prepared = await LiveTranslationSession.MapPreparedEmphasisAsync(prepared, completed.Regions,
-                        completed.CanonicalPassages ?? Array.Empty<CanonicalPassageResult>(), translator,
-                        input.SourceLanguage, input.TargetLanguage, token);
-                return completed with { CaptionStyles = prepared };
-            }
-            LiveTranslationSession.TranslatedFrame Show(Drawing.Bitmap? before, LiveTranslationSession.TranslatedFrame? shown)
-            {
-                var page = RunOnDispatcher(overlay.Dispatcher, () => CompleteAsync(before, shown))
-                    ?? throw new InvalidOperationException("Progressive replay produced no readable frame.");
-                Require(page.CaptionStyles is { PendingInpaint: false } finalStyles
-                    && finalStyles.Targets.SequenceEqual(SubtitleOverlay.CaptionTargets(page.Regions, page.Translations, page.CanonicalPassages)),
-                    "The final progressive export requires completed art preparation for its exact caption targets.");
-                long renderStart = Stopwatch.GetTimestamp();
-                overlay.RenderPrepared(bounds, page.Regions, page.Translations, SubtitleStyle.Overwrite,
-                    page.PreparedStyles, 6, page.Frame, input.SourceLanguage.StartsWith("ja", StringComparison.OrdinalIgnoreCase)
-                        && input.TargetLanguage == "th", captionStyle: profile, cancellationToken: token,
-                    canonicalPassages: page.CanonicalPassages, preparedCaptions: page.CaptionStyles, schedulePreparation: false);
-                overlay.ConfirmRender();
-                Trace("render-final", new { milliseconds = Stopwatch.GetElapsedTime(renderStart).TotalMilliseconds,
-                    regions = page.Regions.Count, translated = page.TranslatedBlockCount,
-                    pendingInpaint = page.CaptionStyles!.PendingInpaint, artPreparationPasses });
-                return page;
-            }
-            var result = Show(previous, null);
-            if (pass == "rescan") result = Show(bitmap, result);
+            var result = RunOnDispatcher(overlay.Dispatcher, CompleteAsync)
+                ?? throw new InvalidOperationException("The pass found nothing readable on the page.");
+            Draw(result);
             _processingMeasurement?.End("progressive-pipeline", true);
             var fixture = new ReplayCase(input.Id, "complete-processing", bitmap.Width, bitmap.Height, input.Dpi,
                 input.Zoom, input.SourceLanguage, input.TargetLanguage, "local-capture",
@@ -139,7 +138,7 @@ internal static partial class Program
         var outer = SynchronizationContext.Current;
         int thread = Environment.CurrentManagedThreadId;
         void RequireDispatcher() => Require(Environment.CurrentManagedThreadId == thread
-            && SynchronizationContext.Current is DispatcherSynchronizationContext, "The pass must run on the dispatcher, also after an await.");
+            && SynchronizationContext.Current is DispatcherSynchronizationContext, "The steps around a pass must run on the dispatcher, also after an await.");
         async Task<int> Pass(bool fails)
         {
             RequireDispatcher();
@@ -159,6 +158,6 @@ internal static partial class Program
             Require(caught == Failure, "A failed pass must end the pump and keep its own error.");
         }
         Require(ReferenceEquals(SynchronizationContext.Current, outer), "The context from before the pass must come back.");
-        Console.WriteLine("PASS dispatcher run: the pass resumes on the dispatcher; synchronous results and early or late failures end the pump; no models.");
+        Console.WriteLine("PASS dispatcher run: the steps around a pass resume on the dispatcher; synchronous results and early or late failures end the pump; no models.");
     }
 }

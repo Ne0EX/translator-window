@@ -46,6 +46,7 @@ internal static class Program
                 else if (args.Contains("--progress-queue-only")) await ProgressQueueChecks.Run();
                 else if (args.Contains("--final-layout-rollback-only")) await CheckFinalLayoutRollback();
                 else if (args.Contains("--cleared-layout-rollback-only")) await CheckClearedLayoutRollback();
+                else if (args.Contains("--page-view-only")) await PageViewChecks.Run();
                 else await Check();
             }
             catch (Exception error) { Console.Error.WriteLine(error); Environment.ExitCode = 1; }
@@ -102,6 +103,7 @@ internal static class Program
         await AccentMappingChecks.Run();
         await CheckPreparationTargets();
         await CheckRepeatedPassagePreparation();
+        await PageViewChecks.Run();
         await CheckFrameValidation();
         await CheckDeferredInpainting();
         await ProgressQueueChecks.Run();
@@ -743,6 +745,7 @@ internal static class Program
                 visibleAfterCancellation = true;
         };
         ScreenCapture.Marker = 7;
+        LocalTranslator.ProgressiveGate = new();   // after its first caption the page waits, so that the cancel finds it unfinished
         var staleRun = new LiveTranslationSession(new LocalTranslator(), staleOverlay, status =>
         {
             if (!cancellationQueued && status.StartsWith("Translated 1 of", StringComparison.Ordinal))
@@ -764,6 +767,7 @@ internal static class Program
         {
             staleCancellation.Cancel();
             try { await staleRun; } catch (OperationCanceledException) { }
+            LocalTranslator.ProgressiveGate = null;
             staleOverlay.Close();
         }
 
@@ -1700,12 +1704,11 @@ internal static class Program
                         SourceOrders = ImmutableArray.CreateRange(passage.SourceOrders.ToArray()) });
                 };
                 var session = new LiveTranslationSession(new LocalTranslator(), overlay, _ => { });
-                var final = await session.TranslateFrameAsync(bitmap, new Rectangle(0, 0, 600, 300), 0,
-                    "ja-comic", "th", SubtitleStyle.Overwrite, 6, cancellation.Token, true, null, true,
-                    0, new byte[32], 0, published.Add, _ => true, Task.CompletedTask,
-                    CaptionStyles.ResolveInstalled(new CaptionStyleOptions()), (stage, _) => {
+                var final = await session.RunPassAsync(new(bitmap, new Rectangle(0, 0, 600, 300), 0, "ja-comic", "th",
+                        HideOriginals: true, Overwrite: true, Provisional: true, Task.CompletedTask, 0, new byte[32], 0, new ScrollAlignment.ChromeEvidence()),
+                    SubtitleStyle.Overwrite, 6, CaptionStyles.ResolveInstalled(new CaptionStyleOptions()), (stage, _) => {
                         if (stage == "pipeline-preparation-start") Interlocked.Increment(ref preparations);
-                    }, null, new ScrollAlignment.ChromeEvidence());
+                    }, published.Add, _ => true, null, cancellation.Token);
                 string[] expected = rebuild ? new[] { "Read B", "Read A" }
                     : new[] { "Alpha", "Beta", "Recovered caption" };
                 Require(duplicateDeliveries > 0 && final?.CaptionStyles is { } styles
@@ -1756,32 +1759,17 @@ internal static class Program
             var binding = CanonicalPassages.Bind(new[] { title }).Single();
             var translation = new CanonicalTranslation(binding.Source, "ja", "th", "config", "prompt", "glossary", "stop", "translated");
             var retained = new[] { new CanonicalPassageResult(translation, binding.RegionIndices, binding.SourceOrders, binding.AssociationId) };
-            var remap = typeof(LiveTranslationSession).GetMethod("RemapCanonical", BindingFlags.Instance | BindingFlags.NonPublic)!;
-            int Remapped(TextRegion region, CanonicalPassageResult[] prior) => ((IReadOnlyList<CanonicalPassageResult>)remap.Invoke(session, new object[] { prior, new[] { region } })!).Count;
+            var translator = new LocalTranslator();
+            int Remapped(TextRegion region, CanonicalPassageResult[] prior) => LiveTranslationSession.RemapCanonical(translator, prior, new[] { region }).Count;
             Require(Remapped(title, retained) == 1 && Remapped(title with { TitleSubstitution = null }, retained) == 0
                 && Remapped(title, new[] { retained[0] with { Translation = translation with { Series = "different" } } }) == 0,
                 "Remapping must retain title proof and series identity.");
-            var frameType = typeof(LiveTranslationSession).GetNestedType("TranslatedFrame", BindingFlags.NonPublic)!;
-            void Record(object frame)
-            {
-                var passages = (IReadOnlyList<CanonicalPassageResult>?)frameType.GetProperty("CanonicalPassages")!.GetValue(frame);
-                if (passages?.Any(item => item.Translation.Source.Blocks.Length == 2) != true) return;
-                var prepared = (PreparedCaptionStyles)frameType.GetProperty("CaptionStyles")!.GetValue(frame)!;
-                published.Add(prepared.Targets.ToArray());
-            }
-            var argument = System.Linq.Expressions.Expression.Parameter(frameType);
-            var callback = System.Linq.Expressions.Expression.Lambda(typeof(Action<>).MakeGenericType(frameType),
-                System.Linq.Expressions.Expression.Invoke(System.Linq.Expressions.Expression.Constant((Action<object>)Record),
-                    System.Linq.Expressions.Expression.Convert(argument, typeof(object))), argument).Compile();
-            var method = typeof(LiveTranslationSession).GetMethod("TranslateFrameAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
-            var profile = CaptionStyles.ResolveInstalled(new CaptionStyleOptions());
-            var task = (Task)method.Invoke(session, new object?[] { bitmap, new Rectangle(0, 0, 600, 300), 0,
-                "ja-comic", "th", SubtitleStyle.Overwrite, 6, CancellationToken.None, true, null, true,
-                0L, new byte[32], 0L, callback, (Func<BitmapSource?, bool>)(_ => true), Task.CompletedTask,
-                profile, (Action<string, object?>)((_, _) => { }), null, new ScrollAlignment.ChromeEvidence(), null })!;
-            await task;
-            var final = task.GetType().GetProperty("Result")!.GetValue(task)!;
-            var finalStyles = (PreparedCaptionStyles)frameType.GetProperty("CaptionStyles")!.GetValue(final)!;
+            var final = await session.RunPassAsync(new(bitmap, new Rectangle(0, 0, 600, 300), 0, "ja-comic", "th",
+                    HideOriginals: true, Overwrite: true, Provisional: true, Task.CompletedTask, 0, new byte[32], 0, new ScrollAlignment.ChromeEvidence()),
+                SubtitleStyle.Overwrite, 6, CaptionStyles.ResolveInstalled(new CaptionStyleOptions()), (_, _) => { }, frame => {
+                    if (frame.CanonicalPassages!.Any(item => item.Translation.Source.Blocks.Length == 2)) published.Add(frame.CaptionStyles!.Targets.ToArray());
+                }, _ => true, null, CancellationToken.None);
+            var finalStyles = final!.CaptionStyles!;
             Require(published.Count > 0 && published.All(targets => targets[0] == "Alpha" && targets[1] == "Beta")
                 && finalStyles.Targets.SequenceEqual(new[] { "Alpha", "Beta", "Recovered caption" }),
                 "Progress and final preparation must retain the two literal canonical targets and the independent translation.");
@@ -2356,7 +2344,6 @@ namespace Tsuzuki.Local
     {
         public sealed class OutputLimitException(string message) : InvalidOperationException(message);
         public static bool OutputLimit;
-        internal Action<string, object?>? StageTrace { get; set; }
         public LocalTranslator() { }
         public LocalTranslator(string pythonPath, string workerPath, string modelPath) { }
         internal bool Disposed;
@@ -2500,7 +2487,6 @@ namespace Tsuzuki.Local
         long? ReservedBytesBefore = null, long? ReservedBytesAfter = null, string? Failure = null, TimeSpan Elapsed = default);
     public sealed class SpatialOcr : IDisposable, IAsyncDisposable
     {
-        internal Action<string, object?>? StageTrace { get; set; }
         public SpatialOcr(string? dataPath = null, string? pythonPath = null, string? workerPath = null,
             string? modelPath = null, ReadingSessionOptions? reading = null) => Reading = reading ?? ReadingSessionOptions.Fast;
         internal Func<IReadOnlyList<string>>? TitleCandidates { get; set; }
@@ -2525,6 +2511,7 @@ namespace Tsuzuki.Local
         public static bool DeferredPatchScenario;
         public static int InpaintCalls;
         public static bool FreshOwnership;
+        public static bool InputProof = true;
         public static int OwnershipMasksCreated;
         public static TaskCompletionSource? InpaintStarted, InpaintGate;
         public async Task WarmAsync(CancellationToken token)
@@ -2584,7 +2571,7 @@ namespace Tsuzuki.Local
                 Interlocked.Increment(ref OwnershipMasksCreated);
                 return region with { Ownership = new OwnershipMask(region.Bounds, new byte[region.Bounds.Width * region.Bounds.Height]) };
             }).ToArray();
-            return Task.FromResult(((IReadOnlyList<TextRegion>)TextRegion.RetainVerifiedAssociations(regions, knownRegions), true));
+            return Task.FromResult(((IReadOnlyList<TextRegion>)TextRegion.RetainVerifiedAssociations(regions, knownRegions), InputProof));
         }
         internal async Task<(IReadOnlyList<TextRegion> Regions, bool HasOcrInputProof)> RecognizeFrameProgressiveAsync(
             Bitmap bitmap, string language, CancellationToken token, IReadOnlyList<TextRegion> knownRegions,

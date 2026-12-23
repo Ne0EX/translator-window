@@ -19,8 +19,8 @@ internal sealed class EventLog
 {
     internal enum Level { Debug, Info, Warn, Error, Fatal }
     /// <summary>The page generation and the pass an event belongs to. It follows the async flow, so a late reply keeps the
-    /// pass that asked for it.</summary>
-    internal sealed record Scope(int Gen, int Pass);
+    /// pass that asked for it. <paramref name="Requests"/> also gets every stage of the worker requests made meanwhile.</summary>
+    internal sealed record Scope(int Gen, int Pass, Action<string, object?>? Requests = null);
     private readonly record struct Entry(double T, DateTime Utc, long Seq, Level Level, string Src, string Ev, int Session,
         Scope? Scope, long? Id, string? Passage, double? Ms, object? Data, Exception? Error);
 
@@ -87,7 +87,8 @@ internal sealed class EventLog
     internal static void BeginSession() => Interlocked.Increment(ref session);
 
     /// <summary>Makes a new pass the owner of everything the calling async flow writes from here on.</summary>
-    internal static void BeginPass(int gen) => context.Value = new(gen, Interlocked.Increment(ref passes));
+    internal static void BeginPass(int gen, Action<string, object?>? requests = null)
+        => context.Value = new(gen, Interlocked.Increment(ref passes), requests);
 
     /// <summary>Hands one event to the writer and returns its stamp. Never throws. <paramref name="data"/> must not change
     /// afterwards; a <see cref="Func{T}"/> of object is called only while the log is on, and its time counts as the log's cost.</summary>

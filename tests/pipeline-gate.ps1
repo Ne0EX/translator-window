@@ -1,7 +1,8 @@
 # One candidate of the pipeline work, from a clean checkout to a verdict (docs/plans/pipeline/run-structure.md, section 8).
 # Steps: build, check-all, 205-view layout against a baseline, Doctor, a replay of three sets (the 13 dense views; 6 views with
 # coloured words; 9 views with a second look or a page held during a scroll), report and coverage gates, the event log searched
-# for page text (E9), its timeline, and every set compared with its recorded baseline (E3, E4, E6; E8 needs coloured words).
+# for page text (E9) and for steps out of order (Q1 to Q5), its timeline, and every set compared with its recorded baseline
+# (E3, E4, E6; E8 needs coloured words).
 # Exit 0 = every step passed, 1 = a step failed (all steps still run), 2 = not started.
 # Usage: pipeline-gate.ps1 -Tag <new tag> [-Root <clean checkout>] [-LayoutBaseline <layout_full.py output>]
 #        [-Equivalence <folder with dense.json, colour.json and states.json of pipeline-equivalence.py record>] [-KeepBuilds]
@@ -96,6 +97,7 @@ else {
     Step report { EachSet { param($name, $folder, $samples) & $python -I -B -X utf8 "$verify\gates.py" report $folder --expect $samples } }
     Step coverage { & $python -I -B -X utf8 "$verify\gates.py" coverage $out }
     Step log-content { EachSet { param($name, $folder) & $python -I -B -X utf8 "$Root\tests\check-content-free.py" log @(Get-ChildItem "$folder\session-*.jsonl").FullName --views $folder } }
+    Step order { EachSet { param($name, $folder) & $python -I -B -X utf8 "$Root\tests\pipeline-timeline.py" --order $folder } }
     Step timeline { & $python -I -B -X utf8 "$Root\tests\pipeline-timeline.py" $out --json "$gate\timeline.json" }
     if ($Equivalence) {
         Step equivalence { EachSet { param($name, $folder, $samples, $checks) & $python -I -B -X utf8 "$Root\tests\pipeline-equivalence.py" compare --baseline "$Equivalence\$name.json" $folder --checks @checks } }

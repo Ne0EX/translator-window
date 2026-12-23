@@ -21,7 +21,7 @@ internal static class ProgressQueueChecks
                     SingleReader = true, SingleWriter = true, AllowSynchronousContinuations = false })
                 : Channel.CreateUnbounded<int>(new UnboundedChannelOptions { SingleReader = true,
                     SingleWriter = false, AllowSynchronousContinuations = false });
-            var running = LiveTranslationSession.PumpProgressAsync<int, int>(queue, async (publish, token) => {
+            var running = PagePass.PumpProgressAsync<int, int>(queue, async (publish, token) => {
                 await publish(1);
                 await entered.Task.WaitAsync(token);
                 await publish(2);
@@ -58,7 +58,7 @@ internal static class ProgressQueueChecks
             var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var expected = new InvalidOperationException(producerFails ? "producer failed" : "consumer failed");
             bool producerDrained = false, consumerDrained = false;
-            var running = LiveTranslationSession.PumpProgressAsync<int, int>(Channel.CreateUnbounded<int>(),
+            var running = PagePass.PumpProgressAsync<int, int>(Channel.CreateUnbounded<int>(),
                 async (publish, token) => {
                     try
                     {
@@ -87,7 +87,7 @@ internal static class ProgressQueueChecks
         {
             var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             bool producerDrained = false, consumerDrained = false;
-            var running = LiveTranslationSession.PumpProgressAsync<int, int>(Channel.CreateUnbounded<int>(),
+            var running = PagePass.PumpProgressAsync<int, int>(Channel.CreateUnbounded<int>(),
                 async (publish, token) => {
                     try { entered.SetResult(); await Task.Delay(Timeout.Infinite, token); return 0; }
                     finally { producerDrained = true; }

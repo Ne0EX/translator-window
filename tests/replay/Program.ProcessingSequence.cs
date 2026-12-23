@@ -4,14 +4,19 @@ using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Tsuzuki.Local;
 
 internal static partial class Program
 {
+    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     private sealed record ProcessingSequence(int SchemaVersion, ProcessingTrial[] Trials);
     /// <param name="Pass">"rescan" looks at the page a second time with its captions up, "held" draws nothing until the end, as
     /// while the page moves.</param>
-    private sealed record ProcessingTrial(string FixturePath, string TrialClass, string? CaptureIdentity = null, string? Pass = null);
+    /// <param name="TurnFrom">The fixture of a page that is left for this one <paramref name="TurnAfterMs"/> after its pass began.</param>
+    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+    private sealed record ProcessingTrial(string FixturePath, string TrialClass, string? CaptureIdentity = null, string? Pass = null,
+        string? TurnFrom = null, int TurnAfterMs = 0);
 
     private static SpatialOcr CreateProcessingOcr(string root) => new(Path.Combine(root, "models", "tessdata"),
         Path.Combine(root, ".venv", "Scripts", "python.exe"), Path.Combine(root, "local-ocr", "worker.py"),
@@ -38,24 +43,36 @@ internal static partial class Program
         return input;
     }
 
+    private static string ViewPath(string manifest)
+        => Path.GetFullPath(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(manifest))!, ReadProcessingInput(manifest).CapturedView));
+
     private static ProcessingTrial[] ReadProcessingSequence(string path)
     {
         var sequence = Read<ProcessingSequence>(path);
         Require(sequence.SchemaVersion == 1 && sequence.Trials is { Length: >= 2 },
             "Processing sequence requires schemaVersion 1, a warmup and subsequent trials.");
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        return sequence.Trials.Select((trial, index) => {
+        string Fixture(string name)
+        {
+            string fixture = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(path))!, name));
+            Require(File.Exists(fixture), "Each processing trial must reference an existing frozen development fixture.");
+            return fixture;
+        }
+        var trials = sequence.Trials.Select((trial, index) => {
             ArgumentNullException.ThrowIfNull(trial);
             Require(!string.IsNullOrWhiteSpace(trial.FixturePath), "Each trial needs a fixturePath.");
             Require(trial.Pass is null or "rescan" or "held", "A trial's pass is rescan, held or left out.");
-            string fixture = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(path))!, trial.FixturePath));
-            Require(File.Exists(fixture), "Each processing trial must reference an existing frozen development fixture.");
+            Require(trial.TurnFrom is null == (trial.TurnAfterMs <= 0), "A page turn needs both turnFrom and a positive turnAfterMs.");
+            string fixture = Fixture(trial.FixturePath);
             bool revisit = !seen.Add(fixture);
             Require(index == 0 ? trial.TrialClass == "warmup"
                 : trial.TrialClass == (revisit ? "cached-revisit" : "warm-uncached"),
                 "Declare first trial warmup, new fixtures warm-uncached, and repeated fixtures cached-revisit.");
-            return trial with { FixturePath = fixture };
+            return trial with { FixturePath = fixture, TurnFrom = trial.TurnFrom is null ? null : Fixture(trial.TurnFrom) };
         }).ToArray();
+        Require(trials.All(trial => trial.TurnFrom is null || seen.Add(trial.TurnFrom)),
+            "A page to leave must be read by no trial and left only once, or the translator already knows its text.");
+        return trials;
     }
 
     private static void RunProcessingSequence(string[] args, string path, string root, string? diagnostics)
@@ -63,9 +80,9 @@ internal static partial class Program
         var trials = ReadProcessingSequence(path);
         StartProcessingMeasurement(args, path, root, sequence: true);
         _processingMeasurement!.Record("sequence-inputs", new {
-            fixtures = trials.Select(trial => trial.FixturePath).Distinct().Select(ProcessingFileIdentity).ToArray(),
+            fixtures = trials.SelectMany(trial => new[] { trial.TurnFrom, trial.FixturePath }).OfType<string>().Distinct().Select(ProcessingFileIdentity).ToArray(),
             workerLifetime = "Same OCR/translation wrapper instances across trials; OCR receives the session-start warmup before trials; observed owner points, not assumed PID continuity.",
-            ocrCache = "OCR reruns each view with no known regions; no OCR-result or live-caption cache reuse.",
+            ocrCache = "OCR reads each view anew; only the second look of a rescan is given the regions of the first. No OCR-result or live-caption cache reuse between trials.",
             translationCache = "Existing worker cache may serve previously completed matching keys; hits/eviction/restarts are not exposed."
         });
         System.Drawing.Bitmap? previous = null;
@@ -79,14 +96,13 @@ internal static partial class Program
                     ocr.WarmAsync(warmDeadline.Token).GetAwaiter().GetResult();
                 },
                 (trial, index, ocr, translator) => {
-                var input = ReadProcessingInput(trial.FixturePath);
                 bool sameCapture = !string.IsNullOrWhiteSpace(trial.CaptureIdentity)
                     && trial.CaptureIdentity == previousCapture;
                 if (!sameCapture) chromeEvidence = new ScrollAlignment.ChromeEvidence();
                 RunProcessing(trial.FixturePath, root, diagnostics is null ? null : Path.Combine(diagnostics, $"trial-{index + 1:D2}"),
-                    ocr, translator, sameCapture ? previous : null, chromeEvidence, trial.Pass);
+                    ocr, translator, sameCapture ? previous : null, chromeEvidence, trial);
                 previous?.Dispose();
-                previous = new System.Drawing.Bitmap(Path.GetFullPath(Path.Combine(Path.GetDirectoryName(trial.FixturePath)!, input.CapturedView)));
+                previous = new System.Drawing.Bitmap(ViewPath(trial.FixturePath));
                 previousCapture = trial.CaptureIdentity;
             });
         }
@@ -104,6 +120,7 @@ internal static partial class Program
         for (int index = 0; index < trials.Length; index++)
         {
             measurement.Trial = new { order = index + 1, trials[index].TrialClass, trials[index].FixturePath, trials[index].Pass,
+                trials[index].TurnFrom, trials[index].TurnAfterMs,
                 rendererLifetime = "fresh Replay window per trial", workerLifetime = "shared wrapper instances" };
             measurement.SampleCount++;
             measurement.ProcessingCompleted = false;
@@ -248,14 +265,24 @@ internal static partial class Program
             bool rejected = false;
             try { ReadProcessingSequence(manifest); } catch (InvalidOperationException) { rejected = true; }
             Require(rejected, "A revisit must not be relabeled as warm-uncached.");
-            foreach (string pass in new[] { "rescan", "held", "again" })
+            foreach (string name in new[] { "third.json", "left.json" }) File.WriteAllText(Path.Combine(folder, name), "{}");
+            string Sequence(params ProcessingTrial[] added)
+                => JsonSerializer.Serialize(new ProcessingSequence(1, added.Prepend(new("first.json", "warmup")).ToArray()), _jsonOptions);
+            bool Accepts(string json)
             {
-                File.WriteAllText(manifest, JsonSerializer.Serialize(new ProcessingSequence(1, new[] {
-                    new ProcessingTrial("first.json", "warmup"), new ProcessingTrial("second.json", "warm-uncached", Pass: pass) }), _jsonOptions));
-                rejected = false;
-                try { Require(ReadProcessingSequence(manifest)[1].Pass == pass, "A trial keeps its pass."); } catch (InvalidOperationException) { rejected = true; }
-                Require(rejected == (pass == "again"), $"The pass {pass} must be {(rejected ? "accepted" : "rejected")}.");
+                File.WriteAllText(manifest, json);
+                try { return ReadProcessingSequence(manifest)[1].TurnFrom is not { } from || Path.IsPathRooted(from); }
+                catch (Exception error) when (error is InvalidOperationException or JsonException) { return false; }
             }
+            ProcessingTrial rescan = new("second.json", "warm-uncached", Pass: "rescan"), turn = new("second.json", "warm-uncached", TurnFrom: "left.json", TurnAfterMs: 500),
+                third = new("third.json", "warm-uncached");
+            foreach (var (valid, json) in new[] { (true, Sequence(rescan)), (true, Sequence(turn)), (false, Sequence(rescan with { Pass = "again" })),
+                (false, Sequence(turn with { TurnAfterMs = 0 })), (false, Sequence(turn with { TurnFrom = "missing.json" })),
+                // The page to leave is read before the turn, by it, after it, or it is left twice.
+                (false, Sequence(turn with { TurnFrom = "first.json" })), (false, Sequence(turn with { TurnFrom = "second.json" })),
+                (false, Sequence(turn with { TurnFrom = "third.json" }, third)), (false, Sequence(turn, turn with { FixturePath = "third.json" })),
+                (false, Sequence(rescan).Replace("\"pass\"", "\"pas\": null, \"pass\"")), (false, Sequence(rescan).Replace("\"trials\"", "\"trial\": null, \"trials\"")) })
+                Require(Accepts(json) == valid, $"This sequence must be {(valid ? "accepted" : "rejected")}: {json}");
             File.WriteAllText(first, "{\"intendedPassages\":[{\"id\":\"oracle\",\"sourceText\":\"independent\"}]}");
             rejected = false;
             try { ReadProcessingInput(first); } catch (InvalidOperationException) { rejected = true; }

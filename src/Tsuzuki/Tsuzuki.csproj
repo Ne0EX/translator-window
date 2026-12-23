@@ -32,7 +32,7 @@
     <IntermediateOutputPath>obj\qa\$(Configuration)\</IntermediateOutputPath>
     <OutputPath>bin\qa\$(Configuration)\</OutputPath>
   </PropertyGroup>
-  <ItemGroup><InternalsVisibleTo Include="ReplayCheck" /><InternalsVisibleTo Include="UnreadableCheck" /></ItemGroup>
+  <ItemGroup><InternalsVisibleTo Include="ReplayCheck" /><InternalsVisibleTo Include="UnreadableCheck" /><InternalsVisibleTo Include="PipelineCheck" /></ItemGroup>
   <ItemGroup><PackageReference Include="Tesseract" Version="5.2.0" /><Content Include="../../models/tessdata/*" Link="tessdata/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <ApplicationDefinition Include="App.xaml" />
     <Compile Include="App.xaml.cs;Local\**\*.cs;SelectionAreaWindow.xaml.cs" />

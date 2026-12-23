@@ -79,13 +79,13 @@ A sequence has `schemaVersion: 1` and at least two `trials`, each with `fixtureP
 For one scene use `--processing <scene.json>` instead of `--processing-sequence`.
 Retain the same report gate and artifact checks for direct invocations.
 
-A replay runs the app's own page order: the production OCR/progress/translation
-queues, with their final overlay exported, including placement traces and the
-cleaned-only image. `--processing-progressive` is still accepted and means this
-default. `--processing-step-by-step` selects the control, which ends each stage before
-the next begins and has no title grouping or lettering recovery. Folders made before
-23 December 2026 without `--processing-progressive` are step by step: do not compare
-their pages with title lettering to a new run.
+A replay runs the app's own code for a page (`PagePass` on `OverlayPageView`) and exports
+the final overlay, including placement traces and the cleaned-only image. There is no other
+order; `--processing-progressive` is accepted and changes nothing. Folders made before
+23 December 2026 without that switch come from a step-by-step order that no longer exists:
+do not compare their pages with title lettering to a new run. A trial can also ask for a
+second look at the page, for a page that is moving, or for a page turn: see
+`tests/replay/README.md`.
 
 Each run with `--processing-report` also writes the app's event log beside the report,
 as `session-<utc>-<pid>.jsonl`. For pipeline timing, fold it with

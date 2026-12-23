@@ -64,7 +64,7 @@ public sealed partial class LiveTranslationSession
                 progressLine = JsonSerializer.Serialize(new {
                     id, phase, utc, tickMs, generation, revealMs = _overlay.LastRevealDurationMs,
                     staggerMs = _overlay.LastRevealDurationMs == 0 ? 0 : SubtitleOverlay.RevealStaggerMs,
-                    newCaptions = RevealEvidence(),
+                    newCaptions = OverlayPageView.Reveals(_overlay),
                     captureBounds = new[] { capture.X, capture.Y, capture.Width, capture.Height },
                     virtualScreen = new[] { desktop.X, desktop.Y, desktop.Width, desktop.Height },
                     layerBounds = new[] { layerBounds.X, layerBounds.Y, layerBounds.Width, layerBounds.Height }

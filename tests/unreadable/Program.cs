@@ -6,7 +6,6 @@ using System.Drawing.Imaging;
 using System.IO;
 using System.IO.MemoryMappedFiles;
 using System.Linq;
-using System.Linq.Expressions;
 using System.Reflection;
 using System.Text.Json;
 using System.Threading;
@@ -15,6 +14,7 @@ using System.Windows.Controls;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Tsuzuki.Local;
+using EventLog = Tsuzuki.Local.EventLog;
 
 internal static class Program
 {
@@ -455,12 +455,8 @@ for line in sys.stdin:
         using var ocr = new SpatialOcr(Path.Combine(root, "models/tessdata"),
             Path.Combine(root, ".venv/Scripts/python.exe"), worker, worker);
         var session = new LiveTranslationSession(translator, overlay, statuses.Add, ocr);
-        var completeFrame = typeof(LiveTranslationSession).GetMethod("TranslateFrameAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        var recognizedParameter = Expression.Parameter(completeFrame.GetParameters()[14].ParameterType.GenericTypeArguments[0]);
-        var recognizedCallback = Expression.Lambda(completeFrame.GetParameters()[14].ParameterType,
-            Expression.Empty(), recognizedParameter).Compile();
 
-        async Task<object?> Process(bool readable)
+        async Task<LiveTranslationSession.TranslatedFrame?> Process(bool readable)
         {
             var bitmap = new Bitmap(800, 200);
             using (var graphics = Graphics.FromImage(bitmap))
@@ -469,26 +465,19 @@ for line in sys.stdin:
                 graphics.Clear(Color.White);
                 if (readable) graphics.DrawString("Hello world.", font, Brushes.Black, 40, 40);
             }
-            var task = (Task)completeFrame.Invoke(session, new object[] { bitmap, new Rectangle(0, 0, 800, 200), 0,
-                "en-comic", "th", SubtitleStyle.Overwrite, 6, CancellationToken.None, true, null!, false,
-                0L, Array.Empty<byte>(), 0L, recognizedCallback,
-                (Func<System.Windows.Media.Imaging.BitmapSource?, bool>)(_ => true), Task.CompletedTask,
-                CaptionStyles.ResolveInstalled(new CaptionStyleOptions()), (Action<string, object?>)((_, _) => { }),
-                null!, new ScrollAlignment.ChromeEvidence(), null! })!;
-            await task;
-            return task.GetType().GetProperty("Result")!.GetValue(task);
+            return await session.RunPassAsync(new(bitmap, new Rectangle(0, 0, 800, 200), 0, "en-comic", "th", HideOriginals: true,
+                    Overwrite: true, Provisional: false, Task.CompletedTask, 0, Array.Empty<byte>(), 0, new ScrollAlignment.ChromeEvidence()),
+                SubtitleStyle.Overwrite, 6, CaptionStyles.ResolveInstalled(new CaptionStyleOptions()), (_, _) => { }, _ => { }, _ => true, null,
+                CancellationToken.None);
         }
 
         var mixed = await Process(true) ?? throw new Exception("A readable neighbor must still translate.");
-        var type = mixed.GetType();
-        var regions = (IReadOnlyList<TextRegion>)type.GetProperty("Regions")!.GetValue(mixed)!;
-        var captions = (IReadOnlyList<string>)type.GetProperty("Translations")!.GetValue(mixed)!;
+        var (regions, captions, heldFrame) = (mixed.Regions, mixed.Translations, mixed.Frame);
         Require(regions.Count == 2 && regions[1].Text == "", "Detected unreadable region was discarded.");
         Require(regions[1].Bounds == new Rectangle(400, 25, 250, 75), "Unreadable source mask lost its detected bounds.");
         Require(captions.Count == 2 && captions[0] == "translated text" && string.IsNullOrWhiteSpace(captions[1]),
             "Unreadable crop must stay uncovered beside its translated neighbor.");
-        Require((int)type.GetProperty("UnreadableCount")!.GetValue(mixed)! == 1, "Status must retain the unreadable count.");
-        var heldFrame = (BitmapSource?)type.GetProperty("Frame")!.GetValue(mixed);
+        Require(mixed.UnreadableCount == 1, "Status must retain the unreadable count.");
         Require(heldFrame is not null, "A successful mixed frame must retain its captured page.");
         if (visual)
         {
@@ -688,7 +677,8 @@ while (line := lines.get()) is not None:
         using var ocr = new SpatialOcr(tessdata, python, worker, worker, new ReadingSessionOptions(true, true))
         { InpaintDeadline = TimeSpan.FromSeconds(1) };
         var stages = new List<(string Stage, JsonElement Data)>();
-        ocr.StageTrace = (stage, data) => { lock (stages) stages.Add((stage, JsonSerializer.SerializeToElement(data))); };
+        Action<string, object?> firstPage = (stage, data) => { lock (stages) stages.Add((stage, JsonSerializer.SerializeToElement(data))); };
+        EventLog.BeginPass(0, firstPage);
         async Task<int> TextWorker()
         {
             var text = await ocr.RecognizeTextFrameAsync(bitmap, "en-comic", CancellationToken.None,
@@ -821,9 +811,8 @@ while (line := lines.get()) is not None:
                 "Navigation must return before a slow patch stops, retaining its warm worker and owned mapping.");
             long canceledRequest;
             lock (stages) canceledRequest = stages.Last(item => item.Stage == "inpaint-start").Data.GetProperty("requestId").GetInt64();
-            var oldTrace = ocr.StageTrace;
             var nextStages = new List<(string Stage, JsonElement Data)>();
-            ocr.StageTrace = (stage, data) => { lock (nextStages) nextStages.Add((stage, JsonSerializer.SerializeToElement(data))); };
+            EventLog.BeginPass(0, (stage, data) => { lock (nextStages) nextStages.Add((stage, JsonSerializer.SerializeToElement(data))); });
             using (var nextPage = new CancellationTokenSource(TimeSpan.FromMilliseconds(100)))
             {
                 try { await ocr.InpaintFrameAsync(bitmap, regions, nextPage.Token); throw new Exception("Canceled drain returned a result."); }
@@ -835,7 +824,7 @@ while (line := lines.get()) is not None:
                 Require(stages.Any(item => item.Stage == "inpaint-end" && item.Data.GetProperty("requestId").GetInt64() == canceledRequest)
                     && nextStages.All(item => item.Data.GetProperty("requestId").GetInt64() != canceledRequest),
                     "An abandoned reply must retain its captured trace sink instead of reporting against the next page.");
-            ocr.StageTrace = oldTrace;
+            EventLog.BeginPass(0, firstPage);
         }
         File.WriteAllText(modeFile, "hang");
         File.Delete(marker);

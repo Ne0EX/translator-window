@@ -569,17 +569,28 @@ internal static partial class Program
             var overlay = new SubtitleOverlay { Opacity = 0, ShowActivated = false };
             try
             {
-                var targets = Enumerable.Repeat("test", regions.Length).ToArray();
+                // The last region holds a caption with one coloured word, away from the art.
+                regions = regions.Append(new TextRegion("日本語", new Rectangle(600, 600, 400, 300), TextCompleteness: SourceCompleteness.Complete,
+                    MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed)).ToArray();
+                var targets = Enumerable.Repeat("test", regions.Length - 1).Append("สวัสดีทุกคน").ToArray();
                 var evidence = new SourceStyleEvidence?[regions.Length];
                 var profile = CaptionStyles.ResolveInstalled(new CaptionStyleOptions());
                 var styles = overlay.PrepareCaptionStylesAsync(liveFrame, regions, targets, evidence, profile, default).GetAwaiter().GetResult();
                 Require(styles.PendingInpaint && InpaintedArt.PreparedRevision(liveFrame) == 4,
                     "The first production preparation leaves the fifth context pending.");
+                var accents = new System.Collections.Generic.IReadOnlyList<EmphasisSpan>?[regions.Length];
+                accents[^1] = new[] { new EmphasisSpan("日本", "สวัสดี", 0, System.Windows.Media.Colors.DeepPink) };
+                styles = styles with { Emphasis = accents };
+                bool Coloured() => ((System.Windows.Controls.Canvas)overlay.Content).Children.OfType<System.Windows.Controls.Border>()
+                    .Any(border => Equals(border.Tag, regions.Length - 1) && border.Child is System.Windows.Controls.TextBlock text
+                        && text.TextEffects?.Any(effect => effect.Foreground is System.Windows.Media.SolidColorBrush { Color: var colour }
+                            && colour == System.Windows.Media.Colors.DeepPink) == true);
                 overlay.RenderPrepared(new Rectangle(0, 0, 2004, 2000), regions, targets, SubtitleStyle.Overlay,
                     evidence, frame: liveFrame, captionStyle: profile, preparedCaptions: styles);
                 var generation = typeof(SubtitleOverlay).GetField("renderGeneration",
                     System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
                 long initialRender = (long)generation.GetValue(overlay)!;
+                Require(Coloured(), "The first render draws the coloured word.");
                 var deadline = Stopwatch.StartNew();
                 while ((InpaintedArt.PreparedRevision(liveFrame) < 5 || (long)generation.GetValue(overlay)! == initialRender)
                     && deadline.ElapsedMilliseconds < 5000)
@@ -591,6 +602,7 @@ internal static partial class Program
                 }
                 Require(InpaintedArt.PreparedRevision(liveFrame) == 5 && (long)generation.GetValue(overlay)! > initialRender,
                     "Rendering a pending production preparation proves the remaining context and rerenders automatically.");
+                Require(Coloured(), "The automatic rerender keeps the coloured word.");
             }
             finally { overlay.Clear(); overlay.Close(); }
             Console.WriteLine($"cleaning-prepare-budget: pixels={first.Pixels} unproved={first.Unproved} coldMs={cold.Elapsed.TotalMilliseconds:F1} resumedPixels={second.Pixels} reusedMs={reused.Elapsed.TotalMilliseconds:F1}");
