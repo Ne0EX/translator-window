@@ -605,6 +605,7 @@ One row per finished phase. Evidence stays under `<qa>`; this table holds the nu
 | 2 | `8001fa4` | pass, 14 of 14 steps; 205 views unchanged; regions, prompts and patches as in phase 0 on all 28 replayed views | 3134, 8218, 10622 | two runs alternating with phase 0 (3151, 8508, 10916 in the same hour); first page 8141, 14795, 19217; reader 5725 ms (phase 0 5502); a page turn costs 0.1 s instead of 2.3 to 4.3 s (T4) |
 | 3 | `43b0981`, `f0a1e3d` | 13 of 14 steps on `43b0981`, the suite passed on `f0a1e3d` (28 of 28); 205 views unchanged; regions, prompts and patches as in phase 0 on all 28 replayed views; eight injected faults on real models passed | 3080, 7887, 10341 | one run, the gate's own; first page 7847, 14041, 18767; reader 5513 ms |
 | 4 | `fd5ab4b` | pass, 14 of 14 steps; 205 views unchanged; regions, prompts and patches as in phase 0 on all 28 replayed views | 2989, 7262, 8897 | one run, the gate's own; first page 8043, 9803, 14809; reader 5640 ms; three targets missed, see below |
+| 5 | `83f8c05` | pass, 14 of 14 steps; 205 views unchanged; regions, prompts and patches as in phase 0 on all 28 replayed views | 3012, 7309, 8689 | one run, the gate's own; first page (T3, three runs) 4458, 6901, 9676, phase 0 9000, 15409, 18994; reader 5793 ms; T3's target missed, see below |
 
 "End" is the final render. The runs are in `<qa>\pipeline-design-20261214\timing\p0` and `p1`, the recorded baselines for the gate in `equivalence-p0`.
 
@@ -677,6 +678,14 @@ One row per finished phase. Evidence stays under `<qa>`; this table holds the nu
 - Item 4 is dropped. The render widens its search with passage sources, so its cover plans are not those of the preparation.
 - A passage that is on its way while the lettering is read again can be asked for once more under its new text; the first request is called back (2 of 179 requests on T1).
 - Three targets of 5.3 are missed, and stay as they were. Two runs each of the draft of phase 5 and of phase 0, alternating: the last new caption is 9.8% earlier (target 12%), the final render 14.4% earlier (target 18%), and the free slot is 15.2% (target under 10%). Met: from the reader's reply to the cleaning step 1540 ms (target under 2000), the first caption not later (3099 against 3151 ms), the reader 8.8% slower (limit 10%). Phase 6 measures all of it again with five runs.
+
+**Phase 5.**
+
+- While the models load, a made-up page of 1600 by 1200 runs through reading, preparation, layout, render and cleaning off screen, twice. The first time takes about 8 s and the second about 4.5 s. Pressing Start ends it, so an early Start gains only what was done by then. T3 describes a Start after it.
+- It runs only for Japanese comics on a computer with an NVIDIA card and without a slow mode.
+- The first page's first caption: 4458 ms, three runs (target 3630, phase 0 9000 in its five runs). The target is missed. The same page as the second of a session takes about 3800 ms, so what is left of the cold start is about 0.7 s.
+- Item 3, the largest remaining item, was code compiled for the first time. Three runs each in the same hour: one rehearsal 5623 ms, two 4458 ms. Turning `TieredPGO` off gave about the same (4501 ms) and was left out, because every later page then ended 3% later and its render took 10% longer (two runs each).
+- Memory: the median peak of the app and its workers was 3588 MB in the gate's run, 13 MB over Q10's limit (3425 + 150). One run does not settle it; phase 6 measures it with five.
 
 ## 8. For the session that executes this
 
