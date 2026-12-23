@@ -72,10 +72,35 @@ public sealed partial class LiveTranslationSession
         var captionProfile = CaptionStyles.ResolveInstalled(captionStyle ?? new CaptionStyleOptions())
             with { AutoStyling = _ocr.Reading.AutoStyling };
         bool progressiveManga = hideOriginals && style == SubtitleStyle.Overwrite;
-        var warmup = _translator.StartAsync(token);
+        Task<TranslatedFrame?>? pending = null;
+        Task warmup, reading = Task.CompletedTask;
+        // Nobody looks at a start that failed when a later one has taken its place.
+        static Task Observed(Task start)
+        {
+            _ = start.ContinueWith(ended => _ = ended.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            return start;
+        }
+        Task WarmTranslator() => warmup = Observed(_translator.StartAsync(token));
+        Task WarmReader() => reading = source.EndsWith("-comic", StringComparison.OrdinalIgnoreCase) || source.EndsWith("-vert", StringComparison.OrdinalIgnoreCase)
+            ? Observed(_ocr.WarmAsync(token)) : Task.CompletedTask;
+        void Restarting(string worker, bool again, Func<Task> warm)
+        {
+            if (!again || token.IsCancellationRequested) return;
+            var ready = warm();
+            _overlay.Dispatcher.BeginInvoke(async () =>
+            {
+                if (token.IsCancellationRequested) return;
+                _status($"The {worker} stopped and is being started again\u2026");
+                if (pending is not null) return;   // a page in work says itself how it goes on
+                await ready.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
+                if (pending is null && ready.IsCompletedSuccessfully && !token.IsCancellationRequested) _status($"The {worker} is running again.");
+            });
+        }
+        _translator.Lost = again => Restarting("translator", again, WarmTranslator);
+        _ocr.Lost = again => Restarting("text recognizer", again, WarmReader);
+        _ = WarmTranslator();
         // The manga worker loads alongside the translator; the first page then only waits for real work.
-        if (source.EndsWith("-comic", StringComparison.OrdinalIgnoreCase) || source.EndsWith("-vert", StringComparison.OrdinalIgnoreCase))
-            _ = _ocr.WarmAsync(token).ContinueWith(task => _ = task.Exception, TaskContinuationOptions.OnlyOnFaulted);
+        _ = WarmReader();
         Task layoutWarmup = Task.CompletedTask;
         byte[]? previousHash = null;
         byte[]? lastScanHash = null;
@@ -100,11 +125,30 @@ public sealed partial class LiveTranslationSession
         int quietCapturedFrames = 0;
         int processedVersion = -1;
         int resultMismatchRetries = 0;
+        string[] slow = [];
+        int fasterTries = 0;
+        long fasterTried = 0;
+        // Right after a page nothing is open, so a worker that lost its better way in a failure can start anew to have it again: three times
+        // in a session, ten minutes apart. Returns what the reader of the status must know.
+        string SlowWay()
+        {
+            string[] now = [.. _ocr.Slow, .. _translator.Slow];
+            if (!now.SequenceEqual(slow)) EventLog.Write("app", "session.slow", new { slow = now }, level: EventLog.Level.Warn, scope: new(_version, 0));
+            slow = now;
+            if (slow.Length == 0) return "";
+            if (fasterTries < 3 && (fasterTries == 0 || Environment.TickCount64 - fasterTried >= 600_000))
+            {
+                fasterTries++;
+                fasterTried = Environment.TickCount64;
+                TraceFlicker("restart-for-fast-way");
+                if (_ocr.Slow.Length > 0) { _ocr.Restart(); WarmReader(); }
+                if (_translator.Slow.Length > 0) { _translator.Restart(); WarmTranslator(); }
+            }
+            return $" \u00b7 limited after an error: {string.Join(", ", slow)}";
+        }
         BitmapSource? retryLimitFrame = null;
-        bool outputLimitFrame = false;
         Rectangle[] retryLimitRegions = Array.Empty<Rectangle>();
         Rectangle[] retryLimitTextRegions = Array.Empty<Rectangle>();
-        Task<TranslatedFrame?>? pending = null;
         CancellationTokenSource? pendingCancellation = null;
         async Task<TranslatedFrame?> RefreshFrameFitsAsync(TranslatedFrame frame, int expectedVersion)
         {
@@ -193,7 +237,7 @@ public sealed partial class LiveTranslationSession
             if (navigationEpisodeActive) return;
             navigationEpisodeActive = true;
             resultMismatchRetries = 0;
-            if (!outputLimitFrame) retryLimitFrame = null;
+            retryLimitFrame = null;
             _version++;
             changedAt = Environment.TickCount64;
             quietCapturedFrames = 0;
@@ -211,6 +255,7 @@ public sealed partial class LiveTranslationSession
             while (!token.IsCancellationRequested)
             {
                 if (warmup.IsFaulted) await warmup;
+                if (reading.IsFaulted && WorkerException.Cost(reading.Exception!.InnerException!) == Fault.Fatal) await reading;
                 if (layoutWarmup.IsFaulted) await layoutWarmup;
                 if (_navigation is { IsActive: true } activeNavigation)
                 {
@@ -249,7 +294,8 @@ public sealed partial class LiveTranslationSession
                     {
                         try { await pending; }
                         catch (OperationCanceledException) when (!token.IsCancellationRequested) { }
-                        catch (LocalTranslator.OutputLimitException) when (!token.IsCancellationRequested) { }
+                        catch (Exception error) when (!token.IsCancellationRequested && WorkerException.Cost(error) != Fault.Fatal)
+                        { TraceFlicker("pass-failed-out-of-sight"); }
                         finally { EndPending(); }
                     }
                 }
@@ -336,14 +382,18 @@ public sealed partial class LiveTranslationSession
                             {
                                 _overlay.RenderPrepared(refreshed.Bounds, refreshed.Regions, refreshed.Translations, style,
                                     refreshed.PreparedStyles, padding, refreshed.Frame,
-                                    source.Split('-', 2)[0] == "ja" && target == "th", captionStyle: captionProfile,
-                                    cancellationToken: token, canonicalPassages: refreshed.CanonicalPassages,
+                                    source.Split('-', 2)[0] == "ja" && target == "th", allowMissingTranslations: refreshed.UntranslatedBlocks.Length > 0,
+                                    captionStyle: captionProfile, cancellationToken: token, canonicalPassages: refreshed.CanonicalPassages,
                                     preparedCaptions: refreshed.CaptionStyles);
                                 _overlay.ConfirmRender();
                                 stableTranslation = refreshed;
                                 acceptedLayer = refreshed;
                             }
-                            catch (SubtitleLayoutException) { _overlay.RestorePrevious(); }
+                            catch (SubtitleLayoutException error)
+                            {
+                                _overlay.RestorePrevious();
+                                TraceFlicker("rollback-refreshed-layout-failed", new { limit = error.Limit });
+                            }
                         }
                         traceFrameChanged = frameChanged;
                         traceTextChanged = textChanged;
@@ -560,21 +610,22 @@ public sealed partial class LiveTranslationSession
                             TranslatedFrame? result = null;
                             try { result = await pending; }
                             catch (OperationCanceledException) when (!token.IsCancellationRequested) { }
-                            catch (LocalTranslator.OutputLimitException error) when (!token.IsCancellationRequested)
+                            catch (Exception error) when (!token.IsCancellationRequested && WorkerException.Cost(error) != Fault.Fatal)
                             {
-                                if (processedVersion == _version)
+                                // The page keeps what it shows and is read again, twice at most. A worker has tried again by itself.
+                                if (processedVersion == _version && error is not WorkerException && resultMismatchRetries++ < 2)
                                 {
-                                    // Block this source until it changes; never retain partial request publication.
-                                    retryLimitFrame = pendingFrame is null ? Snapshot(bitmap) : Snapshot(pendingFrame);
-                                    outputLimitFrame = true;
-                                    retryLimitRegions = new[] { new Rectangle(0, 0, retryLimitFrame.PixelWidth, retryLimitFrame.PixelHeight) };
-                                    retryLimitTextRegions = retryLimitRegions;
-                                    stableTranslation = motionTranslation = recognizedFrame = acceptedLayer = null;
-                                    stableRegions = null;
-                                    captionFrameHashes.Clear();
-                                    _overlay.Clear();
-                                    TraceFlicker("translation-output-limit");
-                                    _status(error.Message + " Watching for source changes.");
+                                    _version++;
+                                    changedAt = now;
+                                    quietCapturedFrames = 0;
+                                    TraceFlicker("retry-pass-failed");
+                                }
+                                else if (processedVersion == _version)
+                                {
+                                    retryLimitFrame = Snapshot(pendingFrame ?? bitmap);
+                                    retryLimitRegions = retryLimitTextRegions = new[] { new Rectangle(0, 0, retryLimitFrame.PixelWidth, retryLimitFrame.PixelHeight) };
+                                    TraceFlicker("pass-retry-limit");
+                                    _status("This page could not be processed. Watching for changes. " + error.Message);
                                 }
                             }
                             finally { EndPending(); }
@@ -641,9 +692,10 @@ public sealed partial class LiveTranslationSession
                                 {
                                     motionTranslation = null;
                                     var layoutTimer = Stopwatch.StartNew();
+                                    int untranslated = result.UntranslatedBlocks.Length;   // before those without a place count as such
                                     if (!captionsUnchanged)
                                         _overlay.RenderPrepared(result.Bounds, result.Regions, result.Translations, style, result.PreparedStyles, padding,
-                                            result.Frame, source.Split('-', 2)[0] == "ja" && target == "th",
+                                            result.Frame, source.Split('-', 2)[0] == "ja" && target == "th", allowMissingTranslations: untranslated > 0,
                                             captionStyle: captionProfile, cancellationToken: token, canonicalPassages: result.CanonicalPassages,
                                             reveal: true, preparedCaptions: result.CaptionStyles);
                                     layoutTimer.Stop();
@@ -671,12 +723,13 @@ public sealed partial class LiveTranslationSession
                                     int incomplete = _overlay.Outcomes.Count(outcome => outcome.Cover is "unresolved" or "incomplete-footprint");
                                     string layoutStatus = unresolved > 0 || incomplete > 0
                                         ? $" · {unresolved} unplaced, {incomplete} incomplete source covers" : "";
-                                    int pendingCaptions = _overlay.Outcomes.Count(outcome => outcome.Placement == "pending");
+                                    int pendingCaptions = _overlay.Outcomes.Count(outcome => outcome.Placement == "pending") - untranslated;
                                     if (pendingCaptions > 0) layoutStatus += $" · {pendingCaptions} pending captions";
+                                    if (untranslated > 0) layoutStatus += $" · {untranslated} could not be translated";
                                     int partlyVisible = _overlay.Outcomes.Count(outcome => outcome.Placement == "incomplete-source");
                                     if (partlyVisible > 0) layoutStatus += $" · {partlyVisible} partly visible; scroll to read";
                                     int translatedCount = result.TranslatedBlockCount;
-                                    _status($"{translatedCount} translated blocks{headingStatus} · local model · capture {result.CaptureMs:N0} ms · {processing} · layout {layoutTimer.ElapsedMilliseconds:N0} ms{unreadable}{layoutStatus}");
+                                    _status($"{translatedCount} translated blocks{headingStatus} · local model · capture {result.CaptureMs:N0} ms · {processing} · layout {layoutTimer.ElapsedMilliseconds:N0} ms{unreadable}{layoutStatus}{SlowWay()}");
                                 }
                                 catch (SubtitleLayoutException error)
                                 {
@@ -708,6 +761,7 @@ public sealed partial class LiveTranslationSession
                                         {
                                             _overlay.RenderPrepared(result.Bounds, result.Regions, result.Translations, style, result.PreparedStyles, padding,
                                                 result.Frame, source.Split('-', 2)[0] == "ja" && target == "th",
+                                                allowMissingTranslations: result.UntranslatedBlocks.Length > 0,
                                                 captionStyle: captionProfile, cancellationToken: token, canonicalPassages: result.CanonicalPassages,
                                                 preparedCaptions: result.CaptionStyles);
                                             _overlay.ConfirmRender();
@@ -716,7 +770,11 @@ public sealed partial class LiveTranslationSession
                                         stableTranslation = result;
                                         stableRegions = FingerprintRegions(bitmap, result.Regions);
                                     }
-                                    catch (SubtitleLayoutException) { _overlay.RestorePrevious(); }
+                                    catch (SubtitleLayoutException error)
+                                    {
+                                        _overlay.RestorePrevious();
+                                        TraceFlicker("rollback-unmatched-layout-failed", new { limit = error.Limit });
+                                    }
                                 }
                                 if (!captionsSuppressedForMotion) motionTranslation = null;
                                 recognizedFrame = null;
@@ -746,7 +804,6 @@ public sealed partial class LiveTranslationSession
                             && Environment.TickCount64 - changedAt >= 160)
                         {
                             processedVersion = _version;
-                            outputLimitFrame = false;
                             pendingCancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
                             lastScanStarted = Environment.TickCount64;
                             lastScanHash = hash;
@@ -801,7 +858,7 @@ public sealed partial class LiveTranslationSession
                 {
                     try { await pending; }
                     catch (OperationCanceledException) when (token.IsCancellationRequested || pendingCancellation?.IsCancellationRequested == true) { }
-                    catch (LocalTranslator.OutputLimitException) { }
+                    catch (Exception error) when (WorkerException.Cost(error) != Fault.Fatal) { TraceFlicker("pass-failed-at-end"); }
                 }
             }
             finally
@@ -1238,8 +1295,10 @@ public sealed partial class LiveTranslationSession
         IReadOnlyList<SourceStyleEvidence?>? Styles = null, PreparedCaptionStyles? CaptionStyles = null)
     {
         internal IReadOnlyList<SourceStyleEvidence?> PreparedStyles => Styles ?? new SourceStyleEvidence?[Regions.Count];
-        internal int TranslatedBlockCount => Enumerable.Range(0, Translations.Count)
-            .Where(index => !string.IsNullOrWhiteSpace(Translations[index]))
-            .Union(CanonicalPassages?.SelectMany(passage => passage.RegionIndices) ?? Enumerable.Empty<int>()).Count();
+        private IEnumerable<int> Translated => Enumerable.Range(0, Translations.Count).Where(index => !string.IsNullOrWhiteSpace(Translations[index]))
+            .Union(CanonicalPassages?.SelectMany(passage => passage.RegionIndices) ?? Enumerable.Empty<int>());
+        internal int TranslatedBlockCount => Translated.Count();
+        /// <summary>The blocks of complete passages without a translation. On a finished page the translator has given these up.</summary>
+        internal int[] UntranslatedBlocks => Local.CanonicalPassages.Bind(Regions).SelectMany(passage => passage.RegionIndices).Except(Translated).ToArray();
     }
 }

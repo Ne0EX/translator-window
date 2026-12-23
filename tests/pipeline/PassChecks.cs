@@ -27,6 +27,7 @@ internal static partial class Program
             stage.Unused = new HashSet<int> { Array.IndexOf(Street, Sign) };
             await Again(stage, await First(stage));
             await Replaced(stage);
+            await Lost(stage);
             await Failed(stage);
         }
         EventLog.Close();
@@ -149,6 +150,31 @@ internal static partial class Program
             "Q8: a passage of a page that is gone was sent.");
         stage.Evidence = evidence;
         Console.WriteLine("PASS results: a page that is replaced during its translation, its cleaning or a look at a snapshot costs the workers nothing more.");
+    }
+
+    /// <summary>A translator that is lost in the middle of a page is asked only for what it still owes: a second translation of a caption that is up
+    /// could read otherwise. A reply that proves nothing costs its own passage, and no process.</summary>
+    private static async Task Lost(Stage stage)
+    {
+        stage.Evidence = _ => null;
+        stage.Llm.Channel.Pauses = Enumerable.Repeat(TimeSpan.FromMilliseconds(20), 9).ToArray();
+        int lost = 0, asked = stage.Asked().Length;
+        stage.Llm.Lost = _ => System.Threading.Interlocked.Increment(ref lost);
+        var page = Page.Select(box => box with { Text = box.Text + "か", Art = false }).ToArray();   // new texts, or the cache would answer
+        stage.Script(new { read = Reads(page, page[2], page[5]), thai = Thai, exit = page[3].Text, unproved = page[4].Text });
+        stage.Hold("reader");
+        using var bitmap = Picture();
+        var running = stage.Run(bitmap);
+        await stage.Until(() => stage.Frames("present").Any(frame => frame.TranslatedBlockCount == 2), "the first captions on screen");
+        stage.Release("reader");
+        var final = await running ?? throw new Exception("A page whose translator was lost gave no result.");
+        string[] sent = stage.Asked()[asked..];
+        Require(sent.Distinct().Count() == page.Length - 1 && sent.GroupBy(text => text).All(group => group.Count() == (group.Key == page[3].Text ? 2 : 1)),
+            "After the loss more was sent again than the passage it fell on: " + string.Join(" | ", sent));
+        int[] up = stage.Frames("present").Select(frame => frame.TranslatedBlockCount).ToArray();
+        Require(lost == 1 && final.TranslatedBlockCount == page.Length - 1 && string.IsNullOrEmpty(final.Translations[4]) && up.SequenceEqual(up.Order()),
+            $"The page lost more than the passage without proof, or the translator went {lost} times; captions: {string.Join(", ", up)}, at last {final.TranslatedBlockCount}.");
+        Console.WriteLine("PASS results: a lost translator is asked only for what it still owes, and a reply without proof costs one passage.");
     }
 
     /// <summary>A pass that fails says why, on record and to whoever waits for one of its steps.</summary>

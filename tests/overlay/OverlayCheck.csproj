@@ -33,6 +33,8 @@
     <Compile Include="../../src/Tsuzuki/Local/PointedTerminalMeasurements.cs" />
     <Compile Include="../../src/Tsuzuki/Local/BrushDescriptor.cs" />
     <Compile Include="../../src/Tsuzuki/Local/ThaiPassageDistribution.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/EventLog.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/Fault.cs" />
   </ItemGroup>
   <ItemGroup><Content Include="latte-fixture.json" CopyToOutputDirectory="PreserveNewest" /></ItemGroup>
   <Import Project="../../src/Tsuzuki/Local/ThaiWordSegmenter.props" />

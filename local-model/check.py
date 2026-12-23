@@ -23,7 +23,7 @@ import types
 from unittest import mock
 
 import native_server
-from native_server import Caller, NativeServer, NativeServerError, OutputLimitError
+from native_server import Caller, EmptyTranslationError, NativeServer, NativeServerError, OutputLimitError
 import vocabulary
 import worker
 from worker import THAI_MANGA_GRAMMAR, InvalidRequest, Job, PythonRuntime, Service, Translator, normalize_emphasis
@@ -286,7 +286,7 @@ def stand_in(complete=None, errors=''):
 
 
 @contextlib.contextmanager
-def service(complete=None, device='auto', fault=0):
+def service(complete=None, device='auto', fault=(None, 0)):
     """A worker in this process, between the app's end and a stand-in for llama-server."""
     with stand_in(complete) as server:
         app = App()
@@ -378,7 +378,7 @@ def check_native_client():
         def lost(call, text):
             raise ConnectionAbortedError
         cut = b''.join(b'data: %s\n\n' % json.dumps(event).encode('utf-8') for event in said('ครบ'))
-        for reply, kind in ((said('ครบ', None), ValueError), (said('ครบ', 'tool_calls'), ValueError), (said(' \n'), ValueError),
+        for reply, kind in ((said('ครบ', None), ValueError), (said('ครบ', 'tool_calls'), ValueError), (said(' \n'), EmptyTranslationError),
                             ([], NativeServerError), ([{'error': {'code': 500}}], NativeServerError), ([{'choices': [None]}], NativeServerError),
                             ([{'choices': [{'delta': {'content': 5}, 'finish_reason': 'stop'}]}], NativeServerError), ([5], NativeServerError),
                             (b'data: {"choices"\n\ndata: [DONE]\n\n', NativeServerError), (cut, NativeServerError), (b'', NativeServerError),
@@ -751,6 +751,7 @@ def check_failures():
             assert [source for source, _ in llama.completions] == ['1', '2', '3', '4', '5', '6']
             for number, reply in enumerate(replies, 1):
                 assert reply['translation'] == f'ครบ {number}' and reply['parallelism'] == 1 and 'timing' not in reply['canonical'], reply
+                assert reply['slow'] == ['translation'], 'A new process may have a server again.'
 
     # So is a server that still runs and says nothing any more, not even whether it is well.
     def lost(call, text):
@@ -765,7 +766,7 @@ def check_failures():
         assert app.ended(2)[0]['parallelism'] == 1 and time.monotonic() - began < 8 and server.returncode is not None
 
     # A server that does not start: the Python runtime with auto, an error with cuda.
-    for device, expected in (('auto', {'ev': 'result', 'parallelism': 1}), ('cuda', {'ev': 'error', 'code': 'failed'})):
+    for device, expected in (('auto', {'ev': 'result', 'parallelism': 1, 'slow': ['translation']}), ('cuda', {'ev': 'error', 'code': 'failed'})):
         with service(device=device) as (app, server), mock.patch('sys.stderr', io.StringIO()):
             server.props['total_slots'] = 1
             app.translator._load_legacy = lambda model: PythonRuntime(Llama(), False)
@@ -794,13 +795,14 @@ def check_failures():
             native.assert_not_called()
         assert made[-1]['n_gpu_layers'] == 0, made
         model.rename(folder / 'small.gguf')
-        assert not Translator(folder, 'auto', folder / 'missing.exe').load().cuda and made[-1]['n_gpu_layers'] == 0
+        small = Translator(folder, 'auto', folder / 'missing.exe')
+        assert not small.load().cuda and small.slow and made[-1]['n_gpu_layers'] == 0
         refused(RuntimeError, Translator(folder, 'cuda', folder / 'missing.exe').load)
     print('PASS: a failed job costs itself only; a dead server is swapped once for all its jobs; load failures and CUDA to CPU.')
 
 
 def check_fault_switch():
-    with service(fault=2) as (app, server):
+    with service(fault=('output-limit', 2)) as (app, server):
         app.send(START, passage(2, 'one'), passage(3, 'refused', target='en'), passage(4, 'two'), passage(5, 'three'))
         replies = app.ended(2, 4, 5)
         assert [reply['ev'] for reply in replies] == ['result', 'error', 'result'], replies
@@ -810,15 +812,35 @@ def check_fault_switch():
     with service(lambda call, text: said('วนไป', 'length')) as (app, server):
         app.send(passage(1, 'one'))
         assert app.ended(1) == [{**replies[1], 'id': 1}] and len(server.asked()) == 2, 'A real second limit says the same.'
-    for typed in ('output-limit', 'output-limit@', 'output-limit@0', 'output-limit@2x', 'Output-limit@2', 'oom@1', ' '):
-        with mock.patch.dict(os.environ, {'TSUZUKI_FAULT': typed}), mock.patch('sys.argv', ['worker.py', '--model', 'unused']), \
+    with service(fault=('failed', 1)) as (app, server):
+        app.send(passage(1, 'one'))
+        assert app.ended(1)[0]['code'] == 'failed' and not server.asked()
+        app.events.clear()
+        app.send(passage(1, 'one'))
+        assert app.ended(1)[0]['ev'] == 'result', 'The same request again, under its own id'
+        app.sent.pop()
+    code = 'import sys; sys.path.insert(0, sys.argv.pop(1)); import check, worker; check.launch_stand_ins(True); worker.main()'
+    with tempfile.TemporaryDirectory() as folder:
+        (Path(folder) / 'model.gguf').write_bytes(b'fake model: never loaded')
+        for kind in ('exit', 'hang'):
+            app = Process([sys.executable, '-c', code, str(Path(__file__).parent), '--model', folder], TSUZUKI_LLM_FAULT=kind + '@1')
+            app.send(START, passage(2, 'one'))
+            if kind == 'exit':
+                assert app.process.wait(30) == 3 and [event['id'] for event in app.events] == [1]
+                continue
+            app.ended(1)
+            app.cancel(2)
+            time.sleep(0.2)
+            assert [event['id'] for event in app.events] == [1] and app.leave()[0] == 0, 'A job that hangs hears no cancel.'
+    for typed in ('output-limit', 'output-limit@', 'exit@0', 'output-limit@2x', 'Output-limit@2', 'oom@1', '@1', ' '):
+        with mock.patch.dict(os.environ, {'TSUZUKI_LLM_FAULT': typed}), mock.patch('sys.argv', ['worker.py', '--model', 'unused']), \
              mock.patch('worker.Translator', side_effect=AssertionError(f'{typed!r} passed for a clean run')), \
              contextlib.redirect_stderr(io.StringIO()) as errors:
             try:
                 worker.main()
             except SystemExit as stop:
-                assert stop.code == 2 and 'TSUZUKI_FAULT' in errors.getvalue()
-    print('PASS: the fault switch ends one translation as a second output limit would, and a typing error stops the worker.')
+                assert stop.code == 2 and 'TSUZUKI_LLM_FAULT' in errors.getvalue()
+    print('PASS: the fault switch ends one translation, or the worker with it, and a typing error stops the worker.')
 
 
 def check_protocol():
@@ -827,14 +849,17 @@ def check_protocol():
              (b'{"v":2,"id":true,"op":"start"}', 0), (b'{"v":2,"id":"5","op":"start"}', 0), (b'{"v":2,"op":"cancel"}', 0),
              (b'{"v":2,"op":"cancel","ids":7}', 0), (b'{"id":21,"op":"start"}', 21), (b'{"v":1,"id":22,"op":"start"}', 22),
              (b'{"v":2,"id":23}', 23), (b'{"v":2,"id":24,"op":"unload"}', 24), (b'{"v":2,"id":25,"op":["start"]}', 25), (b'{"v":2,"id":2,"op":"start"}', 2)]
-    with service() as (app, _):
+    gate = threading.Event()
+    with service(lambda call, text: call.hold(gate) or said('ครบ ' + text)) as (app, server):
         app.send(START, passage(2, 'two'))
-        app.ended(1, 2)
+        until(lambda: server.asked())
         for line, number in lines:
             app.read(line)
             problem = app.events.pop()
             assert problem.pop('message') and problem == {'id': number, 'ev': 'error', 'code': 'protocol'}, (line[:40], problem)
+        gate.set()
         app.read(b'{"v":2,"op":"cancel","ids":[1,"2",null,[3],99]}')
+        assert app.ended(2)[0]['ev'] == 'result', 'Asking for an open id costs the open request nothing.'
         app.send(passage(26, 'three'))
         assert app.ended(26)[0]['ev'] == 'result' and len(app.events) == 3, 'The worker goes on.'
 
@@ -857,7 +882,7 @@ def check_protocol():
         app.ended(5, 6)
         app.send(passage(7, 'hello'))
         for reply in app.ended(5, 7):
-            assert reply['code'] == 'failed' and 'Local model is missing' in reply['message'], reply
+            assert reply['code'] == 'missing' and 'Local model is missing' in reply['message'], reply
         assert app.ended(0, 6)[0]['code'] == 'protocol' and app.ended(6)[0]['code'] == 'invalid'
         assert app.leave()[0] == 0 and app.errors == [], app.errors
     # The DLLs of the Python runtime load while the app is silent, and Thai leaves as UTF-8 whatever the code page is.

@@ -19,8 +19,12 @@ public partial class App : Application
             return;
         }
         EventLog.Open(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TsuzukiLocal", "logs"));
-        // Record only: what happens to the program after such an error is unchanged.
-        DispatcherUnhandledException += (_, fault) => EventLog.WriteFault("dispatcher", fault.Exception, EventLog.Level.Fatal);
+        // Errors nobody caught. One on the windows' thread ends the translation that runs, and only without one the program.
+        DispatcherUnhandledException += (_, fault) =>
+        {
+            EventLog.WriteFault("dispatcher", fault.Exception, EventLog.Level.Fatal);
+            fault.Handled = (MainWindow as LocalWindow)?.Fail(fault.Exception) == true;
+        };
         AppDomain.CurrentDomain.UnhandledException += (_, fault) =>
         {
             EventLog.WriteFault("process", fault.ExceptionObject as Exception ?? new InvalidOperationException("Unknown fault."), EventLog.Level.Fatal);

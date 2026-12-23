@@ -11,7 +11,8 @@ import sys
 import threading
 import time
 
-from native_server import Caller, NativeServer, NativeServerError, OutputLimitError, complete_text, notice, telemetry
+from native_server import (Caller, EmptyTranslationError, NativeServer, NativeServerError, OutputLimitError, complete_text, notice,
+                           telemetry)
 import names
 import vocabulary
 
@@ -42,6 +43,11 @@ class InvalidRequest(ValueError):
     """The request itself cannot be served. Asking again gives the same answer."""
 
 
+# What the app must know of an error. "failed" may pass, so it asks again; the others would only repeat themselves.
+CODES = {OutputLimitError: 'output_limit', InvalidRequest: 'invalid', EmptyTranslationError: 'invalid',
+         FileNotFoundError: 'missing', ModuleNotFoundError: 'missing'}
+
+
 class Job(Caller):
     """One request: a complete passage to translate, or the start of the engine."""
 
@@ -49,7 +55,7 @@ class Job(Caller):
         super().__init__()
         self.request, self.arrived = request, arrived
         self.owner = {name: request[name] for name in ('id', 'gen', 'pass') if type(request.get(name)) is int}
-        self.fault = False
+        self.fault = None
 
     def validate(self):
         text, blocks, scope = (self.request.get(name) for name in ('text', 'blocks', 'scope'))
@@ -136,6 +142,7 @@ class Translator:
                             Path(__file__).resolve().parent.parent / '.tools/llama-server/llama-server.exe')
         self.native = None
         self.closed = False
+        self.slow = False  # Something faster failed, so a new process may be faster again.
         self.asset_hashes = {}
         self.hashing = threading.Lock()
         self.dll_directories = []
@@ -143,7 +150,7 @@ class Translator:
     def _model_file(self):
         models = list(self.model_path.glob('*.gguf'))
         if len(models) != 1:
-            raise ValueError('Local model is missing or ambiguous. Run local-model/setup.ps1; the model folder must contain exactly one GGUF file.')
+            raise FileNotFoundError('Local model is missing or ambiguous. Run local-model/setup.ps1; the model folder must contain exactly one GGUF file.')
         return models[0]
 
     def load(self):
@@ -161,6 +168,7 @@ class Translator:
                     raise
         if self.native is not None:
             self.native.close()
+            self.slow = True
             notice('Native CUDA translation unavailable; using the local Python runtime.')
         return self._load_legacy(model)
 
@@ -184,6 +192,7 @@ class Translator:
         except (RuntimeError, ValueError, OSError):
             if self.device != 'auto' or not use_cuda:
                 raise
+            self.slow = True
             notice('CUDA unavailable; using local CPU translation.')
             self.device = 'cpu'
             return self._load_legacy(model)
@@ -284,9 +293,9 @@ class Translator:
 class Service:
     """Protocol 2. The thread that reads the app's lines hands jobs to four others, one per slot of llama-server."""
 
-    def __init__(self, translator, output, fault=0):
+    def __init__(self, translator, output, fault=(None, 0)):
         self.translator, self.output, self.fault = translator, output, fault
-        self.seen, self.translations = set(), 0
+        self.open, self.translations = set(), 0
         self.writing = threading.Lock()
         self.changed = threading.Condition()  # Guards everything below. Nobody writes a line while holding it.
         self.waiting, self.running = [], []
@@ -309,20 +318,20 @@ class Service:
             return self._cancel(request['ids'])
         if type(number) is not int or number < 1:
             number, problem = 0, 'A line must be a JSON object with a positive id.'
-        elif number in self.seen:
-            problem = 'This id was used before.'
+        elif number in self.open:
+            problem = 'This id is still open.'
         elif not current or op not in ('start', 'translate'):
             problem = 'This protocol version or operation is unknown.'
-        self.seen.add(number)
         if problem:
             return self._write({'id': number, 'ev': 'error', 'code': 'protocol', 'message': problem})
+        self.open.add(number)
         job = Job(request, arrived)
         telemetry('request-start', owner=job.owner, count=int(op == 'translate'))
         try:
             if op == 'translate':
                 job.validate()
                 self.translations += 1
-                job.fault = self.translations == self.fault
+                job.fault = self.fault[0] if self.translations == self.fault[1] else None
         except InvalidRequest as error:
             return self._end(job, error)
         with self.changed:
@@ -359,13 +368,13 @@ class Service:
         if job.canceled:
             event, fields, logged = 'canceled', {}, {'ok': False, 'canceled': True}
         elif isinstance(outcome, Exception):
-            code = {OutputLimitError: 'output_limit', InvalidRequest: 'invalid'}.get(type(outcome), 'failed')
-            event, fields = 'error', {'code': code, 'message': str(outcome)}
+            event, fields = 'error', {'code': CODES.get(type(outcome), 'failed'), 'message': str(outcome)}
             logged = {'ok': False, 'error': type(outcome).__name__}
         else:
             event, fields, logged = 'result', outcome, {'ok': True}
         # Before the reply, because the app may stop the worker as soon as it reads it.
         telemetry('request-end', job.arrived, job.owner, **logged)
+        self.open.discard(job.owner['id'])  # The app may send the same request again.
         self._write({'id': job.owner['id'], 'ev': event, **fields})
 
     def _ready(self):
@@ -421,15 +430,22 @@ class Service:
         """The fields of the result, what stopped the job, or None if its server died and the next engine shall run it."""
         try:
             job.check()
+            state = {'parallelism': engine.parallelism, **({'slow': ['translation']} if self.translator.slow else {})}
             if job.request['op'] == 'start':
-                return {'parallelism': engine.parallelism}
+                return state
+            if job.fault == 'exit':
+                os._exit(3)
+            if job.fault == 'hang':
+                threading.Event().wait()
+            if job.fault == 'failed':
+                raise RuntimeError('This failure was asked for.')
             try:
                 translation, proof = self.translator.translate(job, engine)
             except NativeServerError:
                 if self.translator.device == 'cuda' or engine.alive(job):
                     raise
                 return None
-            return {'translation': translation, 'parallelism': engine.parallelism, 'canonical': proof}
+            return {'translation': translation, **state, 'canonical': proof}
         except Exception as error:
             return error
 
@@ -440,10 +456,10 @@ def main():
     parser.add_argument('--device', choices=('auto', 'cpu', 'cuda'),
                         default=os.environ.get('LOCAL_TRANSLATOR_DEVICE', 'auto'))
     args = parser.parse_args()
-    fault = os.environ.get('TSUZUKI_FAULT', '')
-    numbered = re.fullmatch('output-limit@([1-9][0-9]*)', fault)
-    if fault and not numbered:
-        parser.error('TSUZUKI_FAULT must be output-limit@<n>.')
+    fault = os.environ.get('TSUZUKI_LLM_FAULT', '')
+    kind, _, count = fault.partition('@')
+    if fault and not (kind in ('output-limit', 'failed', 'exit', 'hang') and re.fullmatch('[1-9][0-9]*', count)):
+        parser.error('TSUZUKI_LLM_FAULT must be output-limit, failed, exit or hang, and @<n> for the translation that ends so.')
     # The Python runtime points the standard output of the process at nothing while it reads a model file, so the replies
     # go through a copy.
     replies = os.fdopen(os.dup(1), 'w', encoding='utf-8', errors='replace')
@@ -455,7 +471,7 @@ def main():
     telemetry('start', pid=os.getpid())
     translator = Translator(args.model, args.device)
     threading.Thread(target=translator.hash_assets, daemon=True).start()
-    service = Service(translator, replies, int(numbered[1]) if numbered else 0)
+    service = Service(translator, replies, (kind, int(count or 0)))
     try:
         for line in lines:
             service.read(line)

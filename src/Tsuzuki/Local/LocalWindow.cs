@@ -45,6 +45,7 @@ public sealed class LocalWindow : Window
     private readonly string root;
     private Rectangle area;
     private CancellationTokenSource? cancellation;
+    private Exception? uncaught;
     private Task? running;
     private LocalTranslator? translator;
     private SpatialOcr? preparedOcr;
@@ -207,6 +208,7 @@ public sealed class LocalWindow : Window
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
         catch (Exception error)
         {
+            EventLog.WriteFault("fatal", error, EventLog.Level.Fatal);
             if (ReferenceEquals(preparationCancellation, lifetime))
             {
                 preparationError = error;
@@ -296,7 +298,7 @@ public sealed class LocalWindow : Window
             ValidateModelPaths(saved);
             SaveSettings();
             PrepareModels();
-            cancellation = new CancellationTokenSource();
+            cancellation = new CancellationTokenSource(); uncaught = null;
             settings.IsEnabled = false; start.IsEnabled = false; stop.IsEnabled = true;
             status.Text = "Loading the local models…";
             await preparation;
@@ -321,12 +323,17 @@ public sealed class LocalWindow : Window
                 style.SelectedIndex == 0 ? SubtitleStyle.Overlay : SubtitleStyle.Overwrite, (int)padding.Value,
                 cancellation.Token, hideOriginals, saved.SessionCaptionStyle());
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (uncaught is null)
         {
             // A failed worker shutdown keeps its own status; it is not a clean stop.
             if (ocr?.Shutdown is not { Outcome: "failed" }) status.Text = "Translation stopped.";
         }
-        catch (Exception error) { status.Text = error.Message; }
+        catch (Exception error) when (cancellation is null) { status.Text = error.Message; }   // a choice is missing, nothing ran yet
+        catch (Exception error)
+        {
+            if (uncaught is null && (preparationError is null || error.InnerException != preparationError)) EventLog.WriteFault("fatal", error, EventLog.Level.Fatal);
+            status.Text = (uncaught ?? error).Message + (EventLog.FilePath is { } log ? $" The log file is {log}" : "");
+        }
         finally
         {
             overlay.Clear();
@@ -342,6 +349,15 @@ public sealed class LocalWindow : Window
             }
             settings.IsEnabled = true; start.IsEnabled = true; stop.IsEnabled = false;
         }
+    }
+
+    /// <summary>Ends the running translation after an error nobody caught. False when none runs.</summary>
+    internal bool Fail(Exception error)
+    {
+        if (cancellation is null) return false;
+        uncaught ??= error;
+        cancellation.Cancel();
+        return true;
     }
 
     private static string FindRoot()

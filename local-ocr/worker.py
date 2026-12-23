@@ -3401,7 +3401,7 @@ def serve(stream, emit, handle):
     A thread of its own reads the lines, so that a cancel is seen while a page is in hand.
     """
     arrived, waiting = queue.Queue(), {}
-    stops = {}  # by request id: its stop flag, and None once it has ended, because an id is never used twice
+    stops = {}  # the stop flag of each open request, by its id
 
     def cancel(numbers):
         for number in numbers:
@@ -3411,7 +3411,7 @@ def serve(stream, emit, handle):
             stop.set()
             # Taken here, a waiting request never runs: at this line the app frees the frame it would read.
             if waiting.pop(number, None) is not None:
-                stops[number] = None
+                del stops[number]
                 emit({"id": number, "ev": "canceled"})
 
     def accept(line):
@@ -3433,8 +3433,7 @@ def serve(stream, emit, handle):
                 cancel(numbers)
                 return
             if number == 0 or number in stops:
-                raise ValueError("Expected a new positive request id.")
-            stops[number] = None
+                raise ValueError("Expected a positive request id that is not open.")
             if request.get("op") not in ("read", "unload"):
                 raise ValueError("Unknown operation.")
         except Exception as error:
@@ -3465,10 +3464,26 @@ def serve(stream, emit, handle):
         except Cancelled:
             reply = {"ev": "canceled"}
         except Exception as error:
-            # What a request asks wrongly is raised as a ValueError everywhere; the same request would fail again.
-            reply = {"ev": "error", "code": "invalid" if isinstance(error, ValueError) else "failed", "message": str(error)}
-        stops[number] = None
+            # What a request asks wrongly is raised as a ValueError everywhere. Like a missing file it would fail again; the rest may pass.
+            code = ("missing" if isinstance(error, (FileNotFoundError, ModuleNotFoundError))
+                    else "invalid" if isinstance(error, ValueError) else "failed")
+            reply = {"ev": "error", "code": code, "message": str(error)}
+        del stops[number]  # before the reply: the app may send the same request again
         emit({"id": number, **reply})
+
+
+def slow_parts(detector, recognizer, inpainting):
+    """What runs on the CPU, or the cleaner not at all, because the better way failed. A new process may have it again."""
+    torch = sys.modules.get("torch")
+    gpu = torch is not None and torch.cuda.is_available()  # without one there is no better way than the CPU
+    sessions = [getattr(detector, name, None) for name in ("session", "line_session")]
+    failed = {
+        "detection": gpu and getattr(detector, "device", "cpu") == "cuda" and any(
+            session is not None and "CUDAExecutionProvider" not in session.get_providers() for session in sessions),
+        "recognition": gpu and getattr(recognizer, "allow_cpu_fallback", False) and not recognizer.using_cuda,
+        "cleaning": getattr(inpainting, "failure", None) is not None,
+    }
+    return [name for name in failed if failed[name]]
 
 
 def recover_lettering(image, known, hints, detector, get_recognizer, stop=None):
@@ -3776,6 +3791,11 @@ def main():
     parser.add_argument("--inpainter-model", type=Path,
                         help="Manga inpainting weights; defaults to sibling models/inpainting. Absent weights disable inpainting.")
     args = parser.parse_args()
+    fault = os.environ.get('TSUZUKI_OCR_FAULT', '')
+    fault_kind, _, fault_read = fault.partition('@')
+    if fault and not (fault_kind in ('failed', 'exit', 'hang') and re.fullmatch('[1-9][0-9]*', fault_read)):
+        parser.error('TSUZUKI_OCR_FAULT must be failed, exit or hang, and @<n> for the read that ends so.')
+    reads = 0
     telemetry('start', pid=os.getpid())
     sys.stdout.reconfigure(encoding="utf-8")
     detector = Detector(args.model)
@@ -3808,9 +3828,19 @@ def main():
         print(json.dumps(process_image(image, args.language, None, detector, get_recognizer), ensure_ascii=False))
         return
 
+    def break_down():
+        if fault_kind == 'exit':
+            os._exit(3)
+        if fault_kind == 'hang':
+            threading.Event().wait()
+        raise RuntimeError('This failure was asked for.')
+
     def handle(request, stop):
+        nonlocal reads
         if request["op"] == "unload":
             return {"unloaded": inpainting.unload()}
+        reads += 1
+        spoiled = str(reads) == fault_read
         started, outcome = time.perf_counter(), {'ok': True}
         try:
             request_owner.update((key, request[key]) for key in ('id', 'gen', 'pass') if type(request.get(key)) is int)
@@ -3837,6 +3867,8 @@ def main():
                 inpainting.finish(page, items, inpaint, getattr(detector, 'cleaning_cache', None), protection, diagnostics, stop)
             def report(event):
                 emit({"id": request["id"], "ev": "progress", **event})
+                if spoiled and 'recognized' in event:
+                    break_down()
             reply = process_image(image, language, request.get("known"), detector, get_recognizer,
                                   progress, report, finish, stop, inpaint_only,
                                   request.get("ownership", False), request.get('cleaningMasks', False), scope, bands,
@@ -3846,7 +3878,10 @@ def main():
                 from PIL import Image
                 stop_check(stop)()
                 get_recognizer().recognize([Image.new("RGB", (64, 64), "white")])
-            return reply
+            if spoiled:
+                break_down()
+            slow = slow_parts(detector, recognizer, inpainting)
+            return {**reply, "slow": slow} if slow else reply
         except BaseException as error:
             outcome = {'ok': False, **({'canceled': True} if isinstance(error, Cancelled)
                                        else {'error': type(error).__name__})}

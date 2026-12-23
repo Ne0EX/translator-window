@@ -95,7 +95,8 @@ internal sealed class OverlayPageView(SubtitleOverlay overlay, Action<string> st
                 padding, shot.Frame, allowMissingTranslations: overwrite, captionStyle: profile, cancellationToken: token, preparedCaptions: shot.CaptionStyles);
             trace.Shown("render-provisional", null);
         }
-        catch (SubtitleLayoutException) { /* Continue translating; the final caption may fit differently. */ }
+        // Continue translating; the final caption may fit differently.
+        catch (SubtitleLayoutException error) { trace.Stage("provisional-layout-failed", new { limit = error.Limit }); }
         return true;
     });
 

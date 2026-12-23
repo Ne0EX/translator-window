@@ -487,7 +487,7 @@ Example local manifest:
 
 The processing report uses the domain outcomes `detection-miss`,
 `region-grouping-error`, `unreadable-region`, `recognition-error`,
-`caption-placement-failure`, and `caption-complete`. Without an intended-passage
+`translation-failure`, `caption-placement-failure`, and `caption-complete`. Without an intended-passage
 rectangle, missing text remains `unresolved-before-recognized-text`; the check
 does not guess which earlier stage failed.
 
@@ -964,7 +964,7 @@ set it when using a copied build. `REPLAY_MODEL_DIR` uses the existing replay se
 `REPLAY_RECORDING_REVERSE=1` collects the requests of 100 ms and answers the last one
 first, for QA only. Unset it
 for normal comparisons. Clear all `REPLAY_*` overrides when returning to live QA.
-`TSUZUKI_FAULT` works while recording; replay refuses to start with it.
+`TSUZUKI_LLM_FAULT` works while recording; replay refuses to start with it.
 
 Import/inspect existing outputs (model-free):
 
@@ -1050,8 +1050,10 @@ renderer cache lifetime is fresh per trial. Stage events carry trial order/class
 and known request-key history; the process inventory runs between the timed trials.
 Identity hashing precedes the first trial, warming OS caches. Diagnostics are
 separated under `trial-01`, `trial-02`, etc. Completed-phase quality assertion
-failures remain failures and permit later trials; failed/canceled processing
-stops the sequence and records its unattempted tail. Any retained failure exits 1.
+failures remain failures and permit later trials. So does a page with a passage
+that the translator gave up (`trial-end` with `recoverable: true` and
+`failureCode: "untranslated"`). Any other failed or canceled processing stops the
+sequence and records its unattempted tail. Any retained failure exits 1.
 
 The existing `--performance-self-check` verifies shared lazy worker wrappers,
 ordered trial classes, actual request-key history with null hit telemetry,

@@ -13,6 +13,7 @@
     <Compile Include="../../src/Tsuzuki/Local/WorkerChannel.cs" Link="WorkerChannel.cs" />
     <Compile Include="../../src/Tsuzuki/Local/ChildProcessJob.cs" Link="ChildProcessJob.cs" />
     <Compile Include="../../src/Tsuzuki/Local/EventLog.cs" Link="EventLog.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/Fault.cs" Link="Fault.cs" />
     <Compile Include="../../src/Tsuzuki/Local/ScreenCapture.cs" Link="ScreenCapture.cs" />
     <Compile Include="../../src/Tsuzuki/Local/DesktopDuplicationCapture.cs" Link="DesktopDuplicationCapture.cs" />
     <Compile Include="../../src/Tsuzuki/Local/TextRegion.cs" Link="TextRegion.cs" />

@@ -13,20 +13,15 @@ using System.Threading.Tasks;
 
 namespace Tsuzuki.Local;
 
-/// <summary>A worker's own word that one request failed. The code is "output_limit", "invalid" (asking again gives the same
-/// answer), "protocol", "canceled" or "failed".</summary>
-internal sealed class WorkerException(string code, string message) : InvalidOperationException(message)
-{
-    internal string Code => code;
-}
-
-/// <summary>One worker process and its open requests, in protocol 2 (docs/plans/pipeline/run-structure.md, section 4.7). Every
-/// request has its own id and its own end, so a cancel or an error costs nothing else. The process starts with the first
-/// request, and again with the next one after it was lost.</summary>
+/// <summary>One worker process and its open requests, in protocol 2 (docs/plans/pipeline/run-structure.md, sections 4.7 and 4.11).
+/// Every request has its own id and its own end, so a cancel or an error costs nothing else. The process starts with the first
+/// request. A process that is lost is started again after a pause and gets what it still owes, and a request that "failed" is sent
+/// again, the second time to a new process. Its caller only waits longer, and sees by the run of a reply that they begin anew.</summary>
 internal sealed class WorkerChannel(string source, string title, Func<ProcessStartInfo> launch) : IDisposable
 {
-    /// <summary>What the worker says about a request: "progress", and "result" as the last one.</summary>
-    internal readonly record struct Reply(string Kind, JsonElement Body);
+    /// <summary>What the worker says about a request: "progress", and "result" as the last one. The run counts how often the request has
+    /// been sent: what an earlier run said is void.</summary>
+    internal readonly record struct Reply(string Kind, JsonElement Body, int Run);
 
     internal sealed class Worker(Process process, SafeHandle tree, Task<string> errors)
     {
@@ -35,21 +30,29 @@ internal sealed class WorkerChannel(string source, string title, Func<ProcessSta
         internal readonly CancellationTokenSource Over = new();
         internal readonly Task<string> Errors = errors;
         internal readonly Channel<(string Line, Request? Request)> Lines = Channel.CreateUnbounded<(string, Request?)>();
-        internal readonly Dictionary<long, Request> Open = new();   // under the channel's lock
+        internal readonly Dictionary<long, Request> Open = new();   // under the channel's lock, as all that follows
         internal Task Ended = Task.CompletedTask;
         internal string? Fault;
-        internal bool Lost;
+        internal bool Given, Dismissed, Blamed;   // given up; by our own wish; for one request that is known
+        internal TimeSpan? Pause;   // before the next process; none when it was lost once too often
+        internal string[] Slow = [];
+        internal long Heard = Stopwatch.GetTimestamp();   // its last word, or its first work after a rest
+        internal bool Spoken;
     }
 
     /// <summary>One request on its way. Disposing it before its end cancels it.</summary>
-    internal sealed class Request(WorkerChannel channel, Worker worker, long id, IDisposable? owned, CancellationToken token) : IDisposable
+    internal sealed class Request(WorkerChannel channel, long id, string line, IDisposable? owned, CancellationToken token) : IDisposable
     {
         private readonly Channel<Reply> replies = Channel.CreateUnbounded<Reply>();
         private readonly TaskCompletionSource sent = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private CancellationTokenRegistration watch;
 
         internal long Id => id;
-        internal Worker Worker => worker;
+        internal string Line => line;
+        internal Worker? Worker { get; set; }   // null while it waits for a process
+        internal int Runs { get; set; }
+        internal int Losses { get; set; }
+        internal int Failures { get; set; }
         internal EventLog.Scope? Scope { get; } = EventLog.Context;
         internal bool Canceled { get; set; }
         /// <summary>Completes when the line has left for the worker.</summary>
@@ -58,8 +61,8 @@ internal sealed class WorkerChannel(string source, string title, Func<ProcessSta
         /// cancelled gets nothing more, whatever the worker still says.</summary>
         internal IAsyncEnumerable<Reply> Replies => replies.Reader.ReadAllAsync(token);
 
-        /// <summary>The caller cannot use what the worker said: the process and everything it still has open are given up.</summary>
-        internal void Break(string reason) => channel.Stop(worker, reason);
+        /// <summary>The caller cannot use what the worker said: the process is given up, and this request with it.</summary>
+        internal void Break(string reason) => channel.Break(this, reason);
         public void Dispose() => channel.Cancel(this);
 
         internal void Watch() => watch = token.UnsafeRegister(_ => Dispose(), null);
@@ -79,15 +82,26 @@ internal sealed class WorkerChannel(string source, string title, Func<ProcessSta
     }
 
     private readonly object changing = new();
+    private readonly List<Request> waiting = new();
+    private readonly Queue<long> losses = new();
     private Worker? current;
-    private bool disposed;
+    private bool disposed, resting;
 
     /// <summary>How long a cancelled request may stay open before the worker counts as hung. A model that is being loaded
     /// cannot be interrupted, and ending the worker would make the next page pay for the load again.</summary>
-    internal TimeSpan CancelLimit { get; init; } = TimeSpan.FromSeconds(30);
-    /// <summary>The process is gone or given up: what was learned from it no longer holds.</summary>
-    internal Action? Lost { get; init; }
+    internal TimeSpan CancelLimit { get; set; } = TimeSpan.FromSeconds(30);
+    /// <summary>How long a worker with open requests may say nothing before it counts as hung, and how long before its first word,
+    /// while it loads its models.</summary>
+    internal TimeSpan Silence { get; init; } = TimeSpan.FromSeconds(60);
+    internal TimeSpan FirstWord { get; init; } = TimeSpan.FromSeconds(150);
+    /// <summary>The pauses before a lost worker is started again. One loss more within five minutes, and it is given up.</summary>
+    internal TimeSpan[] Pauses { get; set; } = { TimeSpan.FromSeconds(.5), TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(8) };
+    /// <summary>The process is gone or given up: what was learned from it no longer holds. True when it will be started again.</summary>
+    internal Action<bool>? Lost { get; init; }
     internal bool Running { get { lock (changing) return current is { Process.HasExited: false }; } }
+    /// <summary>What the worker does the slow way because the fast one failed, in its own fixed words and by its last result. A new
+    /// process may have the fast way again.</summary>
+    internal string[] Slow { get { lock (changing) return current?.Slow ?? []; } }
 
     /// <summary>Sends a request; lines leave in the order of the calls. <paramref name="owned"/> belongs to the channel from here on
     /// and is disposed when the worker is done with it.</summary>
@@ -100,14 +114,13 @@ internal sealed class WorkerChannel(string source, string title, Func<ProcessSta
             body["v"] = 2; body["id"] = id;
             // The worker repeats these on its timing lines, so its work can be matched to the page that asked for it.
             if (EventLog.Context is { } scope) { body["gen"] = scope.Gen; body["pass"] = scope.Pass; }
-            string line = body.ToJsonString();
+            request = new Request(this, id, body.ToJsonString(), owned, token);
             lock (changing)
             {
                 ObjectDisposedException.ThrowIf(disposed, this);
-                if (current is null or { Process.HasExited: true }) current = Start();
-                request = new Request(this, current, id, owned, token);
-                current.Open.Add(id, request);
-                current.Lines.Writer.TryWrite((line, request));
+                waiting.Add(request);
+                try { Deliver(); }
+                catch { waiting.Remove(request); throw; }
             }
         }
         catch { owned?.Dispose(); throw; }
@@ -115,33 +128,58 @@ internal sealed class WorkerChannel(string source, string title, Func<ProcessSta
         return request;
     }
 
+    // Under the lock: hands what waits to the process, in order. Not to one that is ending; its reading loop comes back here.
+    private void Deliver()
+    {
+        if (resting || waiting.Count == 0 || current is { Process.HasExited: true }) return;
+        current ??= Start();
+        if (current.Open.Count == 0) current.Heard = Stopwatch.GetTimestamp();
+        // What was open at a loss goes one at a time, so that a second loss has one to blame.
+        while (waiting.Count > 0 && (current.Open.Count == 0 || waiting[0].Losses == 0 && current.Open.Values.All(open => open.Losses == 0)))
+        {
+            var request = waiting[0];
+            waiting.RemoveAt(0);
+            request.Worker = current;
+            request.Runs++;
+            current.Open.Add(request.Id, request);
+            current.Lines.Writer.TryWrite((request.Line, request));
+        }
+    }
+
     /// <summary>Lets the worker end by itself: closes its input and gives it <paramref name="limit"/>. Nothing can be sent afterwards.</summary>
     internal async Task CloseAsync(TimeSpan limit)
     {
         Worker? worker;
-        lock (changing) { disposed = true; worker = current; worker?.Lines.Writer.TryComplete(); }
-        if (worker is null) return;
-        await Task.WhenAny(worker.Ended, Task.Delay(limit)).ConfigureAwait(false);
-        Stop(worker, null);
+        lock (changing) { disposed = true; worker = current; if (worker is not null) { worker.Dismissed = true; worker.Lines.Writer.TryComplete(); } }
+        if (worker is not null) await Task.WhenAny(worker.Ended, Task.Delay(limit)).ConfigureAwait(false);
+        Dispose();
     }
 
-    /// <summary>Ends the worker. The next request starts a new one.</summary>
+    /// <summary>Ends the worker, and with it what it has open. The next request starts a new one.</summary>
     internal void Reset()
     {
         Worker? worker;
-        lock (changing) worker = current;
+        lock (changing) { worker = current; if (worker is not null) worker.Dismissed = true; }
         if (worker is not null) Stop(worker, null);
     }
 
     public void Dispose()
     {
-        lock (changing) disposed = true;
+        Request[] left;
+        lock (changing) { disposed = true; left = waiting.ToArray(); waiting.Clear(); }
         Reset();
+        foreach (var request in left) request.End(Gone("stopped", ""));
     }
+
+    private WorkerException Gone(string code, string said) => new(code, $"{title} stopped. {said[^Math.Min(said.Length, 1000)..]}");
 
     private Worker Start()
     {
-        var process = Process.Start(launch()) ?? throw new InvalidOperationException($"{title} could not be started.");
+        Process process;
+        try { process = Process.Start(launch()) ?? throw new InvalidOperationException("No process."); }
+        // A missing file keeps its own words: they name what to install.
+        catch (Exception error) when (error is Win32Exception or InvalidOperationException or IOException and not FileNotFoundException)
+        { throw new WorkerException("lost", $"{title} could not be started. {error.Message}"); }
         SafeHandle tree;
         try { tree = ChildProcessJob.Add(process); }
         catch { process.Kill(); throw; }
@@ -151,6 +189,7 @@ internal sealed class WorkerChannel(string source, string title, Func<ProcessSta
             worker = new Worker(process, tree, EventLog.ForwardAsync(source, process.StandardError));
             _ = Task.Run(() => WriteAsync(worker));
             worker.Ended = Task.Run(() => ReadAsync(worker));
+            _ = Task.Run(() => WatchAsync(worker));
         }
         EventLog.Write("app", source + ".worker-start", new { processId = process.Id });
         return worker;
@@ -182,15 +221,68 @@ internal sealed class WorkerChannel(string source, string title, Func<ProcessSta
             while (await worker.Process.StandardOutput.ReadLineAsync().WaitAsync(worker.Over.Token).ConfigureAwait(false) is { } line) Route(worker, line);
         }
         catch (OperationCanceledException) { }
-        catch (Exception error) { fault = error.Message; }
+        catch (Exception unread) { fault = unread.Message; }
         Stop(worker, fault);
         // Limited: a program the worker started may keep its error pipe open.
         await Task.WhenAny(Task.WhenAll(worker.Process.WaitForExitAsync(), worker.Errors), Task.Delay(2000)).ConfigureAwait(false);
-        string said = worker.Fault ?? (worker.Errors.IsCompletedSuccessfully ? worker.Errors.Result : "");
-        Request[] open;
-        lock (changing) { open = worker.Open.Values.ToArray(); worker.Open.Clear(); }
-        foreach (var request in open) request.End(new InvalidOperationException($"{title} stopped. {said[^Math.Min(said.Length, 1000)..]}"));
         worker.Process.Dispose();
+        string said = worker.Fault ?? (worker.Errors.IsCompletedSuccessfully ? worker.Errors.Result : "");
+        Request[] over;
+        bool forGood;
+        lock (changing)
+        {
+            var open = worker.Open.Values.OrderBy(request => request.Id).ToArray();
+            worker.Open.Clear();
+            forGood = !worker.Dismissed && worker.Pause is null;
+            // What was at work at two losses may be what ends the worker: it is not sent a third time. A worker takes its lines in order,
+            // four at most at once, so what waits behind them is not to blame.
+            over = open.Where((request, place) => worker.Dismissed || forGood || request.Canceled
+                || !worker.Blamed && place < 4 && ++request.Losses > 1).ToArray();
+            waiting.AddRange(open.Except(over).OrderBy(request => request.Losses));   // whoever may be to blame comes last
+            if (forGood || disposed) { over = over.Concat(waiting).ToArray(); waiting.Clear(); }
+        }
+        var error = Gone(forGood ? "lost" : "stopped", said);
+        if (!worker.Dismissed) EventLog.WriteFault("worker", error);
+        foreach (var request in over) request.End(error);
+        await Task.Delay(worker.Pause ?? TimeSpan.Zero).ConfigureAwait(false);
+        lock (changing)
+        {
+            if (worker.Pause is not null) resting = false;   // a dismissed one may end while the next one is lost and rests
+            over = Array.Empty<Request>();
+            try { if (!disposed) Deliver(); }
+            catch (Exception failure)
+            {
+                EventLog.WriteFault("worker", failure);
+                error = failure as WorkerException ?? Gone("lost", failure.Message);
+                over = waiting.ToArray();
+                waiting.Clear();
+            }
+        }
+        foreach (var request in over) request.End(error);
+    }
+
+    // A worker that has work and says nothing is hung. What takes how long is its own affair, as long as it answers something.
+    private async Task WatchAsync(Worker worker)
+    {
+        long looked = Stopwatch.GetTimestamp();
+        for (bool told = false; ; await Task.Delay(500).ConfigureAwait(false))
+        {
+            TimeSpan silent = TimeSpan.Zero, limit;
+            int open;
+            lock (changing)
+            {
+                if (worker.Given) return;
+                // The computer slept: the clock went on, the worker did not.
+                if (Stopwatch.GetElapsedTime(looked) > TimeSpan.FromSeconds(3)) worker.Heard = Stopwatch.GetTimestamp();
+                looked = Stopwatch.GetTimestamp();
+                open = worker.Open.Count;
+                if (open > 0) silent = Stopwatch.GetElapsedTime(worker.Heard);
+                limit = worker.Spoken ? Silence : FirstWord;
+            }
+            if (silent < TimeSpan.FromSeconds(10)) told = false;
+            else if (!told) { told = true; EventLog.Write("app", source + ".stall", new { open }, silent.TotalMilliseconds, level: EventLog.Level.Warn); }
+            if (silent > limit) Stop(worker, $"It said nothing for {silent.TotalSeconds:F0} s.");
+        }
     }
 
     private void Route(Worker worker, string line)
@@ -201,53 +293,100 @@ internal sealed class WorkerChannel(string source, string title, Func<ProcessSta
         string? kind = Text("ev");
         if (kind is not ("progress" or "result" or "error" or "canceled") || !body.TryGetProperty("id", out var number) || !number.TryGetInt64(out long id))
             throw new InvalidDataException("It sent a line that is not a reply.");
+        var error = kind == "error" ? new WorkerException(Text("code") ?? "failed", $"{title}: {Text("message") ?? "unknown error"}")
+            : kind == "canceled" ? new WorkerException("canceled", $"{title} dropped the request.") : null;
         Request? request;
+        bool again = false;
+        int run = 0;
         lock (changing)
         {
-            worker.Open.TryGetValue(id, out request);
-            if (kind != "progress") worker.Open.Remove(id);
+            worker.Heard = Stopwatch.GetTimestamp();
+            worker.Spoken |= kind is "progress" or "result";   // a cancel is answered also while the models load
+            if (kind == "result")
+                worker.Slow = body.TryGetProperty("slow", out var slow) ? slow.EnumerateArray().Select(name => name.GetString()!).ToArray() : [];
+            if (worker.Open.TryGetValue(id, out request)) run = request.Runs;
+            if (request is not null && kind != "progress")
+            {
+                // A failure that may pass: once more to the same process, and then, with all it has open, to a new one.
+                again = error is { Code: "failed" } && !request.Canceled && !worker.Dismissed && ++request.Failures < 3;
+                if (!again) { worker.Open.Remove(id); if (worker == current) Deliver(); }
+                else if (request.Failures == 1) { request.Runs++; worker.Lines.Writer.TryWrite((request.Line, null)); }
+            }
         }
         if (request is null) throw new InvalidDataException($"It answered request {id}, which is not open. {Text("message")}");
-        if (kind is "progress" or "result") request.Hand(new(kind, body));
-        if (kind == "progress") return;
-        request.End(kind == "result" ? null : kind == "error" ? new WorkerException(Text("code") ?? "failed", $"{title}: {Text("message") ?? "unknown error"}")
-            : new WorkerException("canceled", $"{title} dropped the request."));
+        if (again) EventLog.WriteFault("transient", error!, id: id, scope: request.Scope);
+        if (again && request.Failures == 2) Stop(worker, $"It failed twice on one request. {error!.Message}", blamed: true);
+        if (again) return;
+        if (kind is "progress" or "result") request.Hand(new(kind, body, run));
+        if (kind != "progress") request.End(error);
     }
 
     private void Cancel(Request request)
     {
+        bool unsent;
         lock (changing)
         {
-            if (request.Canceled || !request.Worker.Open.ContainsKey(request.Id)) return;   // told already, or ended
+            unsent = waiting.Remove(request);
+            if (!unsent && (request.Canceled || request.Worker?.Open.ContainsKey(request.Id) != true)) return;   // told already, or ended
             request.Canceled = true;
-            request.Worker.Lines.Writer.TryWrite(($$"""{"v":2,"op":"cancel","ids":[{{request.Id}}]}""", null));
+            if (!unsent) request.Worker!.Lines.Writer.TryWrite(($$"""{"v":2,"op":"cancel","ids":[{{request.Id}}]}""", null));
         }
         EventLog.Write("app", source + ".cancel", id: request.Id, scope: request.Scope);
-        request.Close(new OperationCanceledException());
-        _ = EndOverdueAsync(request);
+        if (unsent) request.End(new OperationCanceledException());
+        else { request.Close(new OperationCanceledException()); _ = EndOverdueAsync(request, request.Worker!); }
     }
 
-    private async Task EndOverdueAsync(Request request)
+    private async Task EndOverdueAsync(Request request, Worker worker)
     {
-        await Task.Delay(CancelLimit).ConfigureAwait(false);
-        lock (changing) if (!request.Worker.Open.ContainsKey(request.Id)) return;
-        Stop(request.Worker, "It did not stop a canceled request.");
+        for (bool loading = true; loading;)
+        {
+            await Task.Delay(CancelLimit).ConfigureAwait(false);
+            lock (changing)
+            {
+                if (!worker.Open.ContainsKey(request.Id)) return;
+                loading = !worker.Spoken && !worker.Given;   // it may read its input only once it has loaded, and that has a limit of its own
+            }
+        }
+        Stop(worker, "It did not stop a canceled request.", blamed: true);
     }
 
-    // Gives a worker up: no further request goes to it, and its reading loop ends the open ones once the process is gone.
-    private void Stop(Worker worker, string? reason)
+    private void Break(Request request, string reason)
+    {
+        Worker? worker;
+        lock (changing) { request.Canceled = true; worker = request.Worker; }
+        request.Close(Gone("stopped", reason));
+        if (worker is not null) Stop(worker, reason, blamed: true);
+    }
+
+    // Gives a worker up: no further request goes to it, and its reading loop decides on the open ones once the process is gone.
+    private void Stop(Worker worker, string? reason, bool blamed = false)
     {
         bool first;
         lock (changing)
         {
             worker.Fault ??= reason;
-            first = !worker.Lost;
-            worker.Lost = true;
-            if (current == worker) current = null;
-            worker.Lines.Writer.TryComplete();
+            first = !worker.Given;
+            if (first)
+            {
+                (worker.Given, worker.Blamed) = (true, blamed);
+                if (!worker.Dismissed) worker.Pause = NextPause();
+                (current, resting) = (null, worker.Pause is not null);
+                worker.Lines.Writer.TryComplete();
+            }
         }
-        if (first) Lost?.Invoke();
+        if (first) Lost?.Invoke(worker.Pause is not null);
         worker.Tree.Dispose();
         worker.Over.CancelAfter(2000);
+    }
+
+    // Under the lock. None after the last pause; whoever comes later starts a new count.
+    private TimeSpan? NextPause()
+    {
+        long now = Stopwatch.GetTimestamp();
+        losses.Enqueue(now);
+        while (Stopwatch.GetElapsedTime(losses.Peek(), now) > TimeSpan.FromMinutes(5)) losses.Dequeue();
+        if (losses.Count <= Pauses.Length) return Pauses[losses.Count - 1];
+        losses.Clear();
+        return null;
     }
 }

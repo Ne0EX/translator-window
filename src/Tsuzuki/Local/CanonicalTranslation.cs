@@ -71,14 +71,19 @@ internal sealed record CanonicalPassageBinding(CanonicalSourcePassage Source,
 
 internal static class CanonicalPassages
 {
-    // Verified rescans re-bind a retained translation to its current view indices instead of asking the worker again.
+    // Verified rescans re-bind a retained translation to its current view indices instead of asking the worker again. A worker that
+    // was started again has forgotten it, and could word it differently.
     internal static CanonicalPassageResult? Reuse(CanonicalPassageBinding binding, IReadOnlyList<CanonicalPassageResult>? retained,
         string source, string target, string? series = null)
-        => retained?.Where(item => item.Translation.Source == binding.Source && item.AssociationId == binding.AssociationId
-                && item.Translation.SourceLanguage == source && item.Translation.TargetLanguage == target)
+    {
+        // A translation names its languages without the reading mode: "ja" for "ja-comic".
+        static bool Same(string one, string other) => one.Split('-', 2)[0].Equals(other.Split('-', 2)[0], StringComparison.OrdinalIgnoreCase);
+        return retained?.Where(item => item.Translation.Source == binding.Source && item.AssociationId == binding.AssociationId
+                && Same(item.Translation.SourceLanguage, source) && Same(item.Translation.TargetLanguage, target))
             .Where(item => item.Translation.Series == series)
             .Select(item => item with { RegionIndices = binding.RegionIndices, SourceOrders = binding.SourceOrders })
             .FirstOrDefault();
+    }
 
     internal static ImmutableArray<CanonicalPassageBinding> Bind(IReadOnlyList<TextRegion> regions,
         IReadOnlyList<CanonicalPassageResult>? retained = null)

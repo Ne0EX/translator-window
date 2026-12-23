@@ -52,6 +52,8 @@ def translator(request):
     if request['op'] == 'start':
         return say(request, parallelism=4)
     note('translate', None, [request['text']])
+    if any(request['text'] == view.get('refused') for view in views):
+        return say(request, 'error', code='output_limit', message='The scripted translator gives this passage up.')
     source = ''.join(f'{len(part.encode())}:{part}' for part in [request['scope'], *request['blocks']])
     # The log's filter lets Latin words through, so check-content-free.py has something to look for.
     say(request, translation='คำแปลที่แต่งขึ้น made up for a test', parallelism=4, canonical=dict(

@@ -102,12 +102,16 @@ internal static class CanonicalChecks
             foreach (string fault in new[] { "bad-source", "bad-configuration", "bad-finish", "bad-glossary", "short-glossary", "old-glossary", "bad-text",
                          "bad-queue", "bad-http", "bad-sum", "bad-attempts", "bad-parallelism", "bad-event" })
             {
-                string pid = (await Translate(Source("kept"))).Text.Split('|')[1];
-                int publications = 0;
-                await Invalid(async () => { await translator.TranslatePassagesAsync(new[] { Region(fault, null, 0, 1, 0) }, "ja-comic", "th", default,
-                    _ => { publications++; return Task.CompletedTask; }); });
-                Require(publications == 0 && translator.CanonicalCacheState is { Entries: 0, Inflight: 0 }, "Malformed output was published or cached: " + fault);
-                Require((await Translate(Source("kept"))).Text.Split('|')[1] != pid, "Malformed output did not retire its worker: " + fault);
+                var kept = await Translate(Source("kept"));
+                int publications = 0, entries = translator.CanonicalCacheState.Entries;
+                calls = Calls();
+                var found = await translator.TranslatePassagesAsync(new[] { Region(fault, null, 0, 1, 0) }, "ja-comic", "th", default,
+                    _ => { publications++; return Task.CompletedTask; });
+                await Invalid(() => Translate(Source(fault)));
+                Require(found.Length == 0 && publications == 0 && Calls() == calls + 1 && translator.CanonicalCacheState is { Inflight: 0 } state && state.Entries == entries,
+                    "Malformed output was published, cached or asked for again: " + fault);
+                Require(ReferenceEquals(kept, await Translate(Source("kept"))) && (await Translate(Source("beside " + fault))).Text.Split('|')[1] == kept.Text.Split('|')[1],
+                    "Malformed output cost another passage: " + fault);
             }
             await Translate(Source("kept")); await Translate(Source("other-configuration")); calls = Calls(); await Translate(Source("kept"));
             Require(Calls() == calls + 1, "A worker that changed its configuration reused what the one before had made");

@@ -49,6 +49,10 @@ class OutputLimitError(ValueError):
     """A complete translation was not produced within this request's output budget."""
 
 
+class EmptyTranslationError(ValueError):
+    """The model had nothing to say. It decodes greedily, so asking again gives the same answer."""
+
+
 class NativeServerError(RuntimeError):
     pass
 
@@ -90,7 +94,7 @@ def complete_text(text, finish_reason):
     if finish_reason != 'stop':
         raise ValueError('The local model returned an invalid finish reason.')
     if not text.strip():
-        raise ValueError('The local model returned an empty translation.')
+        raise EmptyTranslationError('The local model returned an empty translation.')
     return text.strip()
 
 
@@ -172,8 +176,9 @@ class NativeServer:
         except ValueError:
             pass  # close() waits one second for the last lines and then takes the stream away.
 
-    def _call(self, caller, path, body=None, timeout=180):
-        """The body of the reply to one request on the caller's line."""
+    def _call(self, caller, path, body=None, timeout=30):
+        """The body of the reply to one request on the caller's line. A server that sends nothing for thirty seconds
+        hangs: of a hundred jobs the slowest needs three."""
         data = None if body is None else json.dumps(body, ensure_ascii=False).encode('utf-8')
         try:
             if caller.connection is None:
@@ -194,7 +199,7 @@ class NativeServer:
             raise NativeServerError(f'Native translation server answered {path} with HTTP {response.status}.')
         return reply
 
-    def _ask(self, caller, path, body=None, timeout=180):
+    def _ask(self, caller, path, body=None, timeout=30):
         try:
             reply = json.loads(self._call(caller, path, body, timeout))
         except ValueError as error:

@@ -217,7 +217,11 @@ internal sealed class PagePass(SpatialOcr ocr, LocalTranslator translator, IPage
             return result;
         }
         catch (OperationCanceledException) { outcome = "canceled"; throw; }
-        catch (Exception error) { EventLog.WriteFault("pass", error); throw; }
+        catch (Exception error)
+        {
+            if (WorkerException.Cost(error) != Fault.Fatal) EventLog.WriteFault("pass", error);   // whoever ends the session writes what ended it
+            throw;
+        }
         finally
         {
             EventLog.Write("ui", "ui.busy", view.UiTime());
@@ -334,7 +338,13 @@ internal sealed class PagePass(SpatialOcr ocr, LocalTranslator translator, IPage
 
     private async Task<PageState> RecoverAsync(PageState now, CancellationToken token)
     {
-        var regions = await trace.Timed("lettering-recovery", () => ocr.RecoverLetteringAsync(page.Bitmap, now.Regions, now.Captions!.Evidence, token));
+        IReadOnlyList<TextRegion> regions;
+        try { regions = await trace.Timed("lettering-recovery", () => ocr.RecoverLetteringAsync(page.Bitmap, now.Regions, now.Captions!.Evidence, token)); }
+        catch (Exception error) when (error is not OperationCanceledException && WorkerException.Cost(error) != Fault.Fatal)
+        {
+            EventLog.WriteFault("item", error);   // the first reading stands
+            return now;
+        }
         if (ReferenceEquals(regions, now.Regions)) return now;
         int[] changed = Enumerable.Range(0, regions.Count).Where(index => regions[index].ContentRevision != now.Regions[index].ContentRevision
             || regions[index].Bounds != now.Regions[index].Bounds).ToArray();
@@ -355,7 +365,8 @@ internal sealed class PagePass(SpatialOcr ocr, LocalTranslator translator, IPage
         {
             if (!translatorReady)
             {
-                await page.TranslatorReady.WaitAsync(token);
+                // Only the wait counts: a newer start may have succeeded, and what is wrong with the translator its passages say.
+                await page.TranslatorReady.WaitAsync(token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
                 if (!Current(token)) return;
                 translatorReady = true;
             }
@@ -523,8 +534,7 @@ internal sealed class PagePass(SpatialOcr ocr, LocalTranslator translator, IPage
                         new CanonicalSourcePassage(ImmutableArray.Create(sentence), "independent") { NoSheet = true },
                         source, target, cancellation).ConfigureAwait(false)).Text, token).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
-            catch (Exception error) { Trace.TraceWarning("Accent translation unavailable: {0}", error.Message); }
+            catch (Exception error) when (!token.IsCancellationRequested && WorkerException.Cost(error) != Fault.Fatal) { if (error is not WorkerException) EventLog.WriteFault("item", error); }
             foreach (int i in indices)
             {
                 handled.Add(i);
@@ -565,8 +575,7 @@ internal sealed class PagePass(SpatialOcr ocr, LocalTranslator translator, IPage
                         new CanonicalSourcePassage(System.Collections.Immutable.ImmutableArray.Create(span), "independent") { NoSheet = true },
                         source, target, cancellation).ConfigureAwait(false)).Text, token).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
-            catch (Exception error) { System.Diagnostics.Trace.TraceWarning("Accent translation unavailable: {0}", error.Message); }
+            catch (Exception error) when (!token.IsCancellationRequested && WorkerException.Cost(error) != Fault.Fatal) { if (error is not WorkerException) EventLog.WriteFault("item", error); }
             mappings[i] = accents.Select(accent => {
                 var span = mapped[i]?.FirstOrDefault(item => item.SourceText == accent.SourceText);
                 return new AccentMappingResult(accent.SourceText, translations.GetValueOrDefault(accent.SourceText), span,

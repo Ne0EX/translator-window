@@ -109,6 +109,8 @@ internal static partial class Program
         finally { previous?.Dispose(); }
     }
 
+    private sealed class UntranslatedException(int blocks) : Exception($"The translator gave up {blocks} blocks of the page; the event log says why.");
+
     // Shared boundary also supports a bounded model-free control: constructors start no workers.
     private static void RunProcessingTrials(ProcessingTrial[] trials, string root, ProcessingMeasurement measurement,
         Action<SpatialOcr> warm, Action<ProcessingTrial, int, SpatialOcr, LocalTranslator> run)
@@ -129,14 +131,14 @@ internal static partial class Program
             string? failure = null;
             bool recoverable = false;
             try { LogTrial(index + 1, trials[index].TrialClass, () => run(trials[index], index, ocr, translator)); }
-            catch (LocalTranslator.OutputLimitException error) { failure = error.ToString(); failures.Add(error); recoverable = true; }
+            catch (UntranslatedException error) { failure = error.ToString(); failures.Add(error); recoverable = true; }
             catch (Exception error) { failure = error.ToString(); failures.Add(error); }
             finally {
                 measurement.End("processing", failure is null);
                 measurement.Record("trial-end", new { succeeded = failure is null, processingCompleted = measurement.ProcessingCompleted,
-                    recoverable, failureCode = recoverable ? "output_limit" : null, failure });
+                    recoverable, failureCode = recoverable ? "untranslated" : null, failure });
             }
-            // An output limit ends its page only; other incomplete processing still stops the sequence.
+            // A passage that could not be translated fails its page only; other incomplete processing still stops the sequence.
             if (failure is not null && !measurement.ProcessingCompleted && !recoverable) break;
         }
         measurement.Record("sequence-end", new { attemptedTrials = measurement.SampleCount, declaredTrials = trials.Length,
@@ -189,7 +191,7 @@ internal static partial class Program
                 new ProcessingTrial("first.json", "warmup"), new ProcessingTrial("second.json", "warm-uncached"),
                 new ProcessingTrial("first.json", "cached-revisit"), new ProcessingTrial("second.json", "cached-revisit") }), _jsonOptions));
             var trials = ReadProcessingSequence(manifest);
-            foreach (Exception failure in new Exception[] { new LocalTranslator.OutputLimitException("output limit"),
+            foreach (Exception failure in new Exception[] { new UntranslatedException(1),
                 new InvalidOperationException("fatal worker"), new OperationCanceledException("canceled") })
             {
                 var control = new ProcessingMeasurement(new { mode = "recovery-control" }, folder) { IsSequence = true, SampleCount = 0 };
@@ -202,16 +204,16 @@ internal static partial class Program
                     });
                     throw new InvalidOperationException("Sequence must retain its failure.");
                 } catch (AggregateException error) { Require(error.InnerExceptions.Single() == failure, "Original failure must be retained."); }
-                Require(attempted == (failure is LocalTranslator.OutputLimitException ? 3 : 2),
-                    "Only typed output limits may continue after incomplete processing.");
+                Require(attempted == (failure is UntranslatedException ? 3 : 2),
+                    "Only a passage without its translation may let the sequence go on after incomplete processing.");
                 string controlReport = Path.Combine(folder, "control.json");
                 control.Write(controlReport, failure.Message);
                 using var controlJson = JsonDocument.Parse(File.ReadAllText(controlReport));
                 var failedTrial = controlJson.RootElement.GetProperty("events").EnumerateArray()
                     .Where(item => item.GetProperty("stage").GetString() == "trial-end").ElementAt(1).GetProperty("data");
                 Require(!failedTrial.GetProperty("succeeded").GetBoolean()
-                    && failedTrial.GetProperty("recoverable").GetBoolean() == (failure is LocalTranslator.OutputLimitException),
-                    "Recovered output limits must remain failed trials in the report.");
+                    && failedTrial.GetProperty("recoverable").GetBoolean() == (failure is UntranslatedException),
+                    "A page without one of its translations must remain a failed trial in the report.");
             }
             var measurement = new ProcessingMeasurement(new { mode = "sequence-self-check" }, folder) { IsSequence = true, SampleCount = 0 };
             SpatialOcr? firstOcr = null; LocalTranslator? firstTranslator = null;

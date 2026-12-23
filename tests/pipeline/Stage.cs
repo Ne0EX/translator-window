@@ -34,6 +34,12 @@ for line in sys.stdin:
     with open(os.path.join(folder, 'page.json'), encoding='utf-8') as page: script = json.load(page)[kind]
     for step in script:
         if isinstance(step, str): hold(step)
+        elif 'once' in step:
+            if os.path.exists(os.path.join(folder, step['once'])): continue
+            open(os.path.join(folder, step['once']), 'w').close()
+            if step['once'] != 'failed': os._exit(3)
+            say({'id': request['id'], 'ev': 'error', 'code': 'failed', 'message': 'simulated'})
+            break
         elif 'error' in step: say({'id': request['id'], 'ev': 'error', 'code': 'failed', 'message': step['error']})
         else: say({'id': request['id'], 'ev': 'result' if 'regions' in step else 'progress', **step})
 """;
@@ -43,13 +49,18 @@ for line in sys.stdin:
     request = json.loads(line)
     if request['op'] == 'cancel': continue   # everything before it has been answered by now
     note({'text': request['text'], 'scope': request['scope'], 'plain': request['suppressSheet'], 'gen': request.get('gen')})
-    with open(os.path.join(folder, 'page.json'), encoding='utf-8') as page: thai = json.load(page)['thai']
+    with open(os.path.join(folder, 'page.json'), encoding='utf-8') as page: page = json.load(page)
+    thai = page['thai']
     hold('translator')
     hold(request['text'])
+    if request['text'] == page.get('exit') and not os.path.exists(__file__ + '.exit'):
+        open(__file__ + '.exit', 'w').close()
+        os._exit(3)
     source = ''.join(f'{len(text.encode())}:{text}' for text in [request['scope'], *request['blocks']])
     proof = {'sourceRevision': hashlib.sha256(source.encode()).hexdigest().upper(),
              'configurationIdentity': 'A' * 64, 'promptRevision': 'canonical-passage-v5', 'glossaryIdentity': 'none', 'finishReason': 'stop',
              'mangaMode': True, 'promptTokens': 40, 'outputTokenLimit': 128, 'contextTokenLimit': 2048}
+    if request['text'] == page.get('unproved'): proof['sourceRevision'] = 'B' * 64
     say({'id': request['id'], 'ev': 'result', 'translation': thai.get(request['text'], thai['']), 'canonical': proof, 'parallelism': 4})
 """;
 

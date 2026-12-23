@@ -21,6 +21,8 @@ public sealed partial class LocalTranslator
     private readonly Dictionary<string, CanonicalWork> _canonicalPending = new(StringComparer.Ordinal);
     private readonly Dictionary<string, CanonicalCached> _canonicalCache = new(StringComparer.Ordinal);
     private readonly LinkedList<string> _canonicalOrder = new();
+    // Passages this worker cannot translate. Every look at the page asks for them again and gets the same answer at once.
+    private readonly Dictionary<string, WorkerException> _canonicalFailed = new(StringComparer.Ordinal);
     // Every pending job holds one place until it leaves the map.
     private readonly SemaphoreSlim _canonicalPlaces = new(CanonicalPendingLimit, CanonicalPendingLimit);
     private string? _canonicalConfiguration;
@@ -95,7 +97,7 @@ public sealed partial class LocalTranslator
             if (_workerLaunchIdentity is null || _workerLaunchIdentity == now) return;
             _workerLaunchIdentity = null;
         }
-        _channel.Reset();
+        Channel.Reset();
     }
 
     public async Task<CanonicalTranslation> TranslateCanonicalAsync(CanonicalSourcePassage passage,
@@ -148,14 +150,16 @@ public sealed partial class LocalTranslator
                 await foreach (var arrived in Task.WhenEach(open).ConfigureAwait(false))
                 {
                     token.ThrowIfCancellationRequested();
-                    var value = await arrived.ConfigureAwait(false);
+                    CanonicalPassageResult value;
+                    try { value = await arrived.ConfigureAwait(false); }
+                    catch (WorkerException error) when (WorkerException.Cost(error) == Fault.Item) { continue; }   // on record where it failed
                     result.Add(value);
                     if (progress is not null) await progress(value).ConfigureAwait(false);
                 }
             }
             finally
             {
-                // The first failure ends the call. None of the others waits for the worker once it is canceled.
+                // The first failure that is not a passage's own ends the call. None of the others waits for the worker once it is canceled.
                 rest.Cancel();
                 await Task.WhenAll((IEnumerable<Task>)open).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             }
@@ -182,11 +186,8 @@ public sealed partial class LocalTranslator
         {
             CanonicalWork? found = null;
             if (KnownCanonical(job) is { } known) { job.Completion.SetResult(known); found = job; }
-            else if (_canonicalPending.TryGetValue(job.Key, out var pending))
-            {
-                if (pending.Request is { Worker.Lost: true }) Forget(pending);   // it can only fail
-                else { pending.Waiters++; found = pending; }
-            }
+            else if (_canonicalFailed.TryGetValue(job.Key, out var failed)) { job.Completion.SetException(failed); found = job; }
+            else if (_canonicalPending.TryGetValue(job.Key, out var pending)) { pending.Waiters++; found = pending; }
             if (found is not null) { _canonicalPlaces.Release(); return found; }
             _canonicalPending.Add(job.Key, job);
         }
@@ -200,7 +201,7 @@ public sealed partial class LocalTranslator
         {
             var value = (await RequestAsync(job, queuedAt, default).ConfigureAwait(false))!;
             lock (_canonicalLock)
-                if (Forget(job) && !job.Request!.Worker.Lost)
+                if (Forget(job) && job.Request!.Worker is { Given: false })
                 {
                     _canonicalConfiguration = value.ConfigurationIdentity;
                     RememberCanonical(job.Key, value);
@@ -209,7 +210,13 @@ public sealed partial class LocalTranslator
         }
         catch (Exception error)
         {
-            lock (_canonicalLock) Forget(job);
+            lock (_canonicalLock)
+                if (Forget(job) && error is WorkerException failure && WorkerException.Cost(failure) == Fault.Item && job.Request?.Worker is not { Dismissed: true })
+                {
+                    if (_canonicalFailed.Count == 64) _canonicalFailed.Clear();
+                    _canonicalFailed[job.Key] = failure;
+                    EventLog.WriteFault("item", failure, id: job.Request?.Id, scope: job.Request?.Scope);
+                }
             job.Completion.SetException(error);
             _ = job.Completion.Task.Exception;   // seen, also when every caller has left
         }

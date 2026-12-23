@@ -67,7 +67,7 @@ class OnnxMangaRecognizer:
             raise ValueError("Manga recognition device must be auto, cpu, or cuda.")
         self.model_path = Path(model_path).resolve()
         if not self.available(self.model_path):
-            raise ValueError("Local ONNX manga recognizer is incomplete. Run local-ocr/setup.ps1 first.")
+            raise FileNotFoundError("Local ONNX manga recognizer is incomplete. Run local-ocr/setup.ps1 first.")
         generation = json.loads((self.model_path / "generation_config.json").read_text(encoding="utf-8"))
         mismatches = {name: (generation.get(name), value) for name, value in EXPECTED_GENERATION.items()
                       if generation.get(name) != value}

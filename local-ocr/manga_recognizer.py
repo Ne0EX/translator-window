@@ -13,7 +13,7 @@ class TorchMangaRecognizer:
     def __init__(self, model_path, device="auto"):
         model_path = Path(model_path).resolve()
         if not (model_path / "pytorch_model.bin").is_file():
-            raise ValueError("Local Japanese manga recognizer is missing. Run local-ocr/setup.ps1 first.")
+            raise FileNotFoundError("Local Japanese manga recognizer is missing. Run local-ocr/setup.ps1 first.")
         import torch
         from transformers import AutoTokenizer, ViTImageProcessor, VisionEncoderDecoderModel
 
@@ -36,6 +36,10 @@ class TorchMangaRecognizer:
                 raise
             self.device = "cpu"
             self.model.cpu().float()
+
+    @property
+    def using_cuda(self):
+        return self.device == "cuda"
 
     def recognize(self, images):
         if not images:

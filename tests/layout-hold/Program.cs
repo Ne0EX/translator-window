@@ -29,7 +29,7 @@ internal static class Program
             try
             {
                 if (args.Contains("--style-scroll-only")) StyleScrollChecks.Run();
-                else if (args.Contains("--output-limit-only")) await CheckOutputLimit();
+                else if (args.Contains("--failed-pass-only")) { await CheckFailedPass(); await CheckLostReader(); }
                 else if (args.Contains("--accent-mapping-only")) await AccentMappingChecks.Run();
                 else if (args.Contains("--preparation-targets-only")) await CheckPreparationTargets();
                 else if (args.Contains("--repeated-preparation-only")) await CheckRepeatedPassagePreparation();
@@ -54,50 +54,117 @@ internal static class Program
         };
         app.Run();
     }
-    static async Task CheckOutputLimit()
+    // What a pass that fails costs the session (docs/plans/pipeline/run-structure.md, section 4.11).
+    static async Task CheckFailedPass()
     {
         var overlay = new SubtitleOverlay();
         var statuses = new List<string>();
         using var cancellation = new CancellationTokenSource();
         using var navigation = new NavigationInputObserver();
-        ScreenCapture.Marker = 1;
-        var run = new LiveTranslationSession(new LocalTranslator(), overlay, statuses.Add, null, navigation)
+        // Only a page without earlier captions is drawn before it is finished, so the pass that fails is the first.
+        ScreenCapture.Marker = 2;
+        int requests = LocalTranslator.RequestBatches.Count;
+        LocalTranslator.Failure = new InvalidOperationException("The pass broke.");
+        LocalTranslator.FailureGate = new();
+        var start = LocalTranslator.WarmupGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var translator = new LocalTranslator();
+        var reader = new SpatialOcr();
+        var run = new LiveTranslationSession(translator, overlay, statuses.Add, reader, navigation)
             .RunAsync(() => new Rectangle(80, 60, 600, 300), "ja", "th",
                 SubtitleStyle.Overwrite, 6, cancellation.Token, hideOriginals: true);
         try
         {
-            await Until(() => statuses.Any(status => status.Contains("translated blocks")), run);
-            LocalTranslator.OutputLimit = true;
-            ScreenCapture.Marker = 2;
-            await Until(() => statuses.Any(status => status.Contains("output limit")), run);
-            int requests = LocalTranslator.RequestBatches.Count;
-            navigation.SignalForTest();
-            navigation.ReleaseForTest();
+            // A fault of the pass itself: the page is read again, twice, and then left alone until it changes. What it shows stays.
+            string Shown() => string.Join(" | ", ((Canvas)overlay.Content).Children.OfType<Border>()
+                .Select(border => string.Join(' ', ((border.Child as TextBlock)?.Text ?? "").Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))));
+            // The page waits for the translator's start. That one is lost, a later one is not.
+            await Until(() => statuses.Any(status => status.StartsWith("Translating complete source passages", StringComparison.Ordinal)), run);
+            LocalTranslator.WarmupGate = null;
+            translator.Lost!(true);
+            start.SetException(new WorkerException("stopped", "The worker stopped."));
+            await Until(() => Shown().Contains("Earlier completed"), run);
+            LocalTranslator.FailureGate.SetResult();
+            await Until(() => statuses.Any(status => status.Contains("could not be processed")), run);
             await Task.Delay(1400);
-            Require(!run.IsCompleted && LocalTranslator.RequestBatches.Count == requests
-                && ((Canvas)overlay.Content).Children.Count == 0,
-                "Output limit must clear stale/partial captions and wait without retrying the unchanged frame.");
-            LocalTranslator.OutputLimit = false;
-            navigation.SignalForTest();
+            Require(!run.IsCompleted && LocalTranslator.RequestBatches.Count == requests + 3 && Shown().Contains("Earlier completed"),
+                $"A failed pass must be tried three times and keep its captions; it was asked {LocalTranslator.RequestBatches.Count - requests} times, and shows: {Shown()}.");
+
+            // A worker's fault has been tried again before the session hears of it.
+            requests = LocalTranslator.RequestBatches.Count; statuses.Clear();
+            LocalTranslator.Failure = new WorkerException("failed", "The worker broke.");
             ScreenCapture.Marker = 3;
+            await Until(() => statuses.Any(status => status.Contains("could not be processed")), run);
+            await Task.Delay(1400);
+            Require(!run.IsCompleted && LocalTranslator.RequestBatches.Count == requests + 1, "A page whose worker failed was read again unchanged.");
+
+            // Input lifts the block, and so does another page.
+            LocalTranslator.Failure = null;
+            navigation.SignalForTest();
             navigation.ReleaseForTest();
             await Until(() => ((Canvas)overlay.Content).Children.OfType<Border>()
                 .Any(border => border.Child is TextBlock text && text.Text.Contains("Recovered caption")), run);
-            Require(!run.IsCompleted, "Navigation after an output limit must retain the active watcher.");
-            Console.WriteLine("PASS output limit: success/failure/navigation/success, no unchanged retry or stale caption.");
+            Require(!run.IsCompleted, "A failed pass ended the session.");
+
+            // What a worker does the slow way is said with the page, and new processes try for the better way right after it. The next try has to wait.
+            (translator.Slow, reader.Slow) = (["translation"], ["detection"]);
+            ScreenCapture.Marker = 1;
+            await Until(() => statuses.Any(status => status.Contains("translated blocks") && status.Contains("limited after an error: detection, translation")), run);
+            Require(translator is { Restarts: 1, Starts: 3 } && reader.Restarts == 1, "Nobody tried for the better way after the page.");
+            ScreenCapture.Marker = 3;
+            await Until(() => statuses.Count(status => status.Contains("limited after")) >= 2, run);
+            Require(translator is { Restarts: 1, Starts: 3 } && reader.Restarts == 1, "The better way was tried again within ten minutes.");
+            (translator.Slow, reader.Slow) = ([], []);
+            translator.Lost!(false);
+            translator.Lost!(true);
+            reader.Lost!(true);
+            await Until(() => statuses.Count(status => status.Contains("being started again")) == 2 && statuses.Count(status => status.Contains("is running again")) == 2, run);
+            Require(translator.Starts == 4, "A lost worker was not warmed, or one that is given up was.");
+            statuses.Clear();
+            ScreenCapture.Marker = 1;
+            await Until(() => statuses.Any(status => status.Contains("translated blocks")), run);
+            Require(!statuses.Any(status => status.Contains("limited")), "The status still speaks of an error that is over.");
+
+            LocalTranslator.Failure = new WorkerException("lost", "The worker is gone.");
+            ScreenCapture.Marker = 2;
+            try { await run.WaitAsync(TimeSpan.FromSeconds(20)); throw new Exception("The session went on without a worker."); }
+            catch (WorkerException error) { Require(error.Code == "lost" && ((Canvas)overlay.Content).Children.Count == 0, "A session without a worker left its captions."); }
+            Console.WriteLine("PASS failed pass: tried again twice, then left until the page changes; a worker's own failure is not tried again; only a lost worker ends the session.");
         }
         finally
         {
-            LocalTranslator.OutputLimit = false;
+            (LocalTranslator.Failure, LocalTranslator.WarmupGate) = (null, null);
             cancellation.Cancel();
-            try { await run; } catch (OperationCanceledException) { }
+            try { await run; } catch (Exception error) when (error is OperationCanceledException or WorkerException { Code: "lost" }) { }
             overlay.Close();
         }
+    }
+    // A reader that is given up while no page waits for it: only the last request to load hears of it.
+    static async Task CheckLostReader()
+    {
+        var overlay = new SubtitleOverlay();
+        var statuses = new List<string>();
+        var reader = new SpatialOcr();
+        ScreenCapture.Marker = 3;
+        var run = new LiveTranslationSession(new LocalTranslator(), overlay, statuses.Add, reader)
+            .RunAsync(() => new Rectangle(80, 60, 600, 300), "ja-comic", "th", SubtitleStyle.Overwrite, 6, default, hideOriginals: true);
+        try
+        {
+            await Until(() => statuses.Any(status => status.Contains("translated blocks")), run);
+            var start = SpatialOcr.WarmupGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            reader.Lost!(true);
+            start.SetException(new WorkerException("lost", "The reader is gone."));
+            await run.WaitAsync(TimeSpan.FromSeconds(20));
+            throw new Exception("The session went on without a reader.");
+        }
+        catch (WorkerException error) { Require(error.Code == "lost" && ((Canvas)overlay.Content).Children.Count == 0, "A session without a reader left its captions."); }
+        finally { SpatialOcr.WarmupGate = null; overlay.Close(); }
+        Console.WriteLine("PASS lost reader: the session ends when the reader is given up, also between two pages.");
     }
 
     static async Task Check()
     {
-        await CheckOutputLimit();
+        await CheckFailedPass();
+        await CheckLostReader();
         await ModelWarmupChecks.Run();
         StyleScrollChecks.Run();
         await AccentMappingChecks.Run();
@@ -358,10 +425,9 @@ internal static class Program
                 + string.Join(" | ", ((Canvas)overlay.Content).Children.OfType<Border>()
                     .Select(b => b.Child is TextBlock t ? System.Text.Json.JsonSerializer.Serialize(t.Text) : b.Child?.GetType().Name)));
             ScreenCapture.Marker = 4;
-            try { await running.WaitAsync(TimeSpan.FromSeconds(10)); throw new Exception("Invalid model output was swallowed."); }
-            catch (InvalidOperationException error) when (error is not SubtitleLayoutException && error.Message.Contains("empty translation")) { }
-            Require(!overlay.IsVisible, "Fatal model errors must still end and clean up the session.");
-            Console.WriteLine("PASS: live manga stays visible through OCR and layout failure; the next frame recovers, invalid model reply remains fatal.");
+            await Until(() => statuses.Any(s => s.Contains("1 could not be translated")), running);
+            Require(!running.IsCompleted && !overlay.IsVisible, "A passage without a translation must cost its caption, not the session.");
+            Console.WriteLine("PASS: live manga stays visible through OCR and layout failure; the next frame recovers, a passage without a translation costs only its caption.");
         }
         finally
         {
@@ -1931,28 +1997,28 @@ internal static class Program
         foreach (int marker in new[] { 17, 18 })
         {
             var overlay = new SubtitleOverlay();
+            var statuses = new List<string>();
             using var cancellation = new CancellationTokenSource();
             LocalTranslator.Requests.Clear();
             ScreenCapture.Marker = marker;
-            var running = new LiveTranslationSession(new LocalTranslator(), overlay, _ => { })
+            var running = new LiveTranslationSession(new LocalTranslator(), overlay, statuses.Add)
                 .RunAsync(() => new Rectangle(80, 60, 600, 300), "ja-comic", "th", SubtitleStyle.Overwrite, 6,
                     cancellation.Token, hideOriginals: true);
             try
             {
-                try { await running.WaitAsync(TimeSpan.FromSeconds(5)); throw new Exception("Malformed passage was accepted."); }
-                catch (InvalidOperationException error) when (error.Message.Contains("passage membership")) { }
+                await Until(() => statuses.Any(status => status.Contains("could not be processed") && status.Contains("passage membership")), running);
                 Require(LocalTranslator.Requests.Count == 0 && !overlay.IsVisible,
                     "Invalid counts/order must fail explicitly without partial translation or source covers.");
             }
             finally
             {
                 cancellation.Cancel();
-                try { await running; } catch (OperationCanceledException) { } catch (InvalidOperationException) { }
+                try { await running; } catch (OperationCanceledException) { }
                 overlay.Close();
                 ScreenCapture.Marker = 1;
             }
         }
-        Console.WriteLine("PASS: over16 blocks and duplicate order fail at the session boundary without partial captions.");
+        Console.WriteLine("PASS: over16 blocks and duplicate order give the page up without partial captions, and the session goes on.");
     }
 
     static async Task CheckMergedProgressiveReads()
@@ -2341,8 +2407,12 @@ namespace Tsuzuki.Local
 
     public sealed class LocalTranslator
     {
-        public sealed class OutputLimitException(string message) : InvalidOperationException(message);
-        public static bool OutputLimit;
+        public static Exception? Failure;
+        public static TaskCompletionSource FailureGate = new();
+        internal Action<bool>? Lost { get; set; }
+        internal string[] Slow = [];
+        internal int Starts, Restarts;
+        internal void Restart() => Restarts++;
         public LocalTranslator() { }
         public LocalTranslator(string pythonPath, string workerPath, string modelPath) { }
         internal bool Disposed;
@@ -2367,6 +2437,7 @@ namespace Tsuzuki.Local
         internal int Parallelism => _parallelism;
         public async Task StartAsync(CancellationToken token)
         {
+            Starts++;
             if (WarmupGate is { } warmupGate) await warmupGate.Task.WaitAsync(token);
             _parallelism = 4;
         }
@@ -2392,11 +2463,11 @@ namespace Tsuzuki.Local
             }
             for (int index = 0; index < translations.Length; index++)
             {
-                if (OutputLimit)
+                if (Failure is { } failure)
                 {
                     await progress(index, "Earlier completed passage");
-                    await Task.Delay(150, token);
-                    throw new OutputLimitException("Translation reached its output limit.");
+                    await FailureGate.Task.WaitAsync(token);
+                    throw failure;
                 }
                 if (index == 1 && texts[0] == "7-0" && ResumeAfterFailedProgress is { } retryGate)
                 {
@@ -2466,6 +2537,10 @@ namespace Tsuzuki.Local
         internal Func<IReadOnlyList<string>>? TitleCandidates { get; set; }
         internal Task<IReadOnlyList<TextRegion>> RecoverLetteringAsync(Bitmap bitmap, IReadOnlyList<TextRegion> regions,
             IReadOnlyList<SourceStyleEvidence?> evidence, CancellationToken token) => Task.FromResult(regions);
+        internal Action<bool>? Lost { get; set; }
+        internal string[] Slow = [];
+        internal int Restarts;
+        internal void Restart() => Restarts++;
         internal static List<SpatialOcr> Warmed { get; } = new();
         internal static TaskCompletionSource? WarmupGate;
         public static int DisposeAsyncCalls, DisposeCalls;

@@ -2357,7 +2357,7 @@ def check_request_protocol():
         if request['op'] == 'unload':
             return {'unloaded': {}}
         if 'fault' in request:
-            raise {'request': ValueError, 'worker': RuntimeError}[request['fault']]('made up')
+            raise {'request': ValueError, 'worker': RuntimeError, 'file': FileNotFoundError}[request['fault']]('made up')
         if 'page' in request:  # work that ends at its next stop check
             assert stop.wait(10)
             worker.stop_check(stop)()
@@ -2382,7 +2382,7 @@ def check_request_protocol():
     loop = threading.Thread(target=worker.serve, args=(iter(lines.get, None), answers.put, handle), daemon=True)
     loop.start()
     for line, number in ((b'no json', 0), (b'', 0), (b'[]', 0), (b'"\xff"', 0), (b'[' * 100_000, 0), (Long(b'{}'), 0),
-                         ({'v': 1, 'id': 1, 'op': 'read'}, 1), ({'id': 2, 'op': 'write'}, 2), ({'id': 2, 'op': 'read'}, 2),
+                         ({'v': 1, 'id': 1, 'op': 'read'}, 1), ({'id': 2, 'op': 'write'}, 2),
                          ({'op': 'read'}, 0), ({'id': 0, 'op': 'read'}, 0), ({'id': True, 'op': 'read'}, 0),
                          ({'id': '3', 'op': 'read'}, 0), ({'op': 'cancel'}, 0), ({'op': 'cancel', 'ids': ['3']}, 0)):
         send(line)
@@ -2393,10 +2393,15 @@ def check_request_protocol():
     read(3)
     read(4, fault='request')
     read(5, fault='worker')
-    assert [answer() for _ in range(3)] == [{'id': 3, **done}, {'id': 4, 'ev': 'error', 'code': 'invalid', 'message': 'made up'},
-                                            {'id': 5, 'ev': 'error', 'code': 'failed', 'message': 'made up'}]
+    read(2, fault='file')
+    assert [answer() for _ in range(4)] == [{'id': 3, **done}, *({'id': number, 'ev': 'error', 'code': code, 'message': 'made up'}
+                                            for number, code in ((4, 'invalid'), (5, 'failed'), (2, 'missing')))]
+    read(5)
+    assert answer() == {'id': 5, **done}, 'A request that failed may come again under its own id.'
 
     read(6, page=True)
+    read(6)
+    assert answer() == {'id': 6, 'ev': 'error', 'code': 'protocol', 'message': 'Expected a positive request id that is not open.'}
     read(7)
     read(8)
     send({'op': 'cancel', 'ids': [3, 7, 99]})  # one that has ended, one that waits, one that never came
@@ -2411,7 +2416,7 @@ def check_request_protocol():
     ends = [answer() for _ in range(4)]
     assert sorted(ends[:2], key=lambda end: end['id']) == [{'id': 9, 'ev': 'canceled'}, {'id': 10, 'ev': 'canceled'}], ends
     assert ends[2:] == [{'id': 11, 'ev': 'result', 'unloaded': {}}, {'id': 12, **done}], ends
-    assert ran == [3, 4, 5, 6, 8, 9, 11, 12], 'A cancelled request that waited must never run: its frame is gone.'
+    assert ran == [3, 4, 5, 2, 5, 6, 8, 9, 11, 12], 'A cancelled request that waited must never run: its frame is gone.'
 
     # A cancel right behind its request: one of the two threads takes it, and only that one answers. They take turns so
     # often that either can come between two steps of the other.
@@ -2433,6 +2438,88 @@ def check_request_protocol():
     assert sorted((answer()['id'], answer()['id'])) == [300, 301] and answers.empty()
     print('PASS: unusable lines, error codes, cancels of waiting, running, ended and unknown requests, unload order, '
           'one answer per request, end of stdin.')
+
+
+def check_slow_parts():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import worker
+
+    cuda, cpu = (SimpleNamespace(get_providers=lambda names=names: [*names, 'CPUExecutionProvider']) for names in (['CUDAExecutionProvider'], []))
+
+    def slow(gpu=True, device='cuda', session=cuda, line_session=cuda, on_cuda=True, by_itself=True, failure=None):
+        with patch.dict(sys.modules, torch=SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: gpu))):
+            return worker.slow_parts(SimpleNamespace(device=device, session=session, line_session=line_session),
+                                     SimpleNamespace(allow_cpu_fallback=by_itself, using_cuda=on_cuda), SimpleNamespace(failure=failure))
+
+    assert slow() == slow(line_session=None) == []
+    assert slow(session=cpu) == slow(line_session=cpu) == ['detection']
+    assert slow(on_cuda=False) == ['recognition']
+    assert slow(session=cpu, on_cuda=False, failure='load-failed') == ['detection', 'recognition', 'cleaning']
+    assert slow(device='cpu', session=cpu, line_session=cpu, on_cuda=False, by_itself=False) == [], 'The CPU was asked for.'
+    assert slow(gpu=False, session=cpu, line_session=cpu, on_cuda=False, failure='load-failed') == ['cleaning'], 'There is no GPU to lose.'
+    print('PASS: a part that lost its better way in a failure is named, and one that never had it is not.')
+
+
+def check_fault_switch():
+    import contextlib
+    import io
+    import itertools
+    import os
+    import queue
+    import signal
+    import threading
+    from unittest.mock import patch
+    import cv2
+    import numpy as np
+    import worker
+
+    image = base64.b64encode(cv2.imencode('.png', np.zeros((8, 8, 3), np.uint8))[1]).decode('ascii')
+    runner = """import os, sys
+print(os.getpid(), flush=True)
+sys.path.insert(0, sys.argv.pop(1))
+import worker
+def page(image, language, known, detector, get_recognizer, progress, emit, *rest):
+    for name in ('detected', 'recognized', 'recognized'):
+        if progress: emit({name: []})
+    return {'regions': [], 'reused': 0}
+worker.Detector, worker.process_image = (lambda _: None), page
+worker.main()
+"""
+
+    def talk(fault, *requests):
+        """How the worker ends, if it does, and what it says until then or until it is silent."""
+        said, heard, line = [], queue.Queue(), ''
+        with subprocess.Popen([sys.executable, '-B', '-c', runner, str(Path(__file__).parent.resolve()), '--model', 'unused'],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env={**os.environ, 'TSUZUKI_OCR_FAULT': fault}) as process:
+            worker_id = int(process.stdout.readline())  # python.exe of a virtual environment only starts the real one
+            threading.Thread(target=lambda: [heard.put(line) for line in itertools.chain(process.stdout, [None])], daemon=True).start()
+            for number, request in enumerate(requests, 1):
+                process.stdin.write(json.dumps({'v': 2, 'id': number, 'op': 'read', 'image': image, **request}) + '\n')
+            process.stdin.flush()
+            with contextlib.suppress(queue.Empty):
+                while (line := heard.get(timeout=2 if said else 60)) is not None:
+                    reply = json.loads(line)
+                    said.append((reply['id'], reply.get('code', reply['ev'])))
+            silent = process.poll() is None and line is not None
+            if silent:
+                os.kill(worker_id, signal.SIGTERM)
+            ended = process.wait(10)
+        return None if silent else ended, said
+
+    first, spoken = [(1, 'result')], [(2, 'progress')] * 2
+    assert talk('failed@2', {}, {'progress': True}, {}) == (None, [*first, *spoken, (2, 'failed'), (3, 'result')])
+    assert talk('exit@2', {}, {'progress': True}, {}) == (3, first + spoken)
+    assert talk('hang@2', {}, {}, {}) == (None, first), 'A request without progress ends so where its result would be.'
+    for typed in ('exit', 'exit@', 'exit@0', 'exit@2x', 'Exit@2', 'output-limit@1', '@1', ' '):
+        with patch.dict(os.environ, {'TSUZUKI_OCR_FAULT': typed}), patch('sys.argv', ['worker.py', '--model', 'unused']), \
+             patch.object(worker, 'Detector', side_effect=AssertionError(f'{typed!r} passed for a clean run')), \
+             contextlib.redirect_stderr(io.StringIO()) as errors:
+            try:
+                worker.main()
+            except SystemExit as stop:
+                assert stop.code == 2 and 'TSUZUKI_OCR_FAULT' in errors.getvalue()
+    print('PASS: the fault switch ends one read, or the worker with it, and a typing error stops the worker.')
 
 
 def check_unload_protocol():
@@ -3438,6 +3525,8 @@ def main():
         check_cleaning(existing_checks=False)
         check_warm_inpainting()
         check_request_protocol()
+        check_slow_parts()
+        check_fault_switch()
         check_two_threads()
         check_unload_protocol()
         check_cancel()

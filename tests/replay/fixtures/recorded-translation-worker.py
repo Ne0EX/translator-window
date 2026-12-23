@@ -197,7 +197,7 @@ def emit(value):
 
 
 def failed(number, problem):
-    emit({'id': number, 'ev': 'error', 'code': 'failed', 'message': str(problem)})
+    emit({'id': number, 'ev': 'error', 'code': 'invalid', 'message': str(problem)})   # asking again gives the same answer
 
 
 def replay(store, reverse):
@@ -333,7 +333,7 @@ def main():
     mode = os.environ.get('REPLAY_RECORDING_MODE')
     require(mode in ('record', 'replay'), 'set REPLAY_RECORDING_MODE=record or replay')
     require(args.model is not None, '--model is required')
-    require(mode == 'record' or not os.environ.get('TSUZUKI_FAULT'), 'TSUZUKI_FAULT needs the real worker')
+    require(mode == 'record' or not os.environ.get('TSUZUKI_LLM_FAULT'), 'TSUZUKI_LLM_FAULT needs the real worker')
     worker = Path(os.environ.get('REPLAY_REAL_WORKER', Path(__file__).resolve().parents[3] / 'local-model/worker.py')).resolve()
     require(mode != 'replay' or args.store.is_file(), 'store missing; no model fallback')
     config = identity(worker, args.model, args.device)

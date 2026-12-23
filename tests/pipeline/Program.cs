@@ -48,6 +48,7 @@ internal static partial class Program
                 await Rescan(stage);
                 await Merged(stage);
                 await Stale(stage);
+                await Again(stage);
                 await Faults(stage);
             }
             await Alone(args[0]);
@@ -92,9 +93,9 @@ internal static partial class Program
     private static object[] Whole(Box[] page) => new object[] { new { regions = page.Select(box => Json(box, true, true)), reused = 0 } };
     private static object Batch(Box[] page, Box[] read) => new { recognized = read.Select(box => new { index = Array.IndexOf(page, box), text = box.Text }) };
 
-    private static void Script(Stage stage, object[] read, Dictionary<string, string>? thai = null) => stage.Script(new { read, thai = thai ?? Thai,
+    private static void Script(Stage stage, object[] read, Dictionary<string, string>? thai = null, object? cleaner = null, Box? art = null) => stage.Script(new { read, thai = thai ?? Thai,
         recover = new object[] { new { regions = new[] { Json(Shout with { Text = ShoutReadAgain }, true) } } },
-        clean = new object[] { "cleaner", new { regions = new[] { new Dictionary<string, object>(Json(Speech, true)) { ["patchMissing"] = "not-produced" } } } } });
+        clean = new object[] { cleaner ?? "cleaner", new { regions = new[] { new Dictionary<string, object>(Json(art ?? Speech, true)) { ["patchMissing"] = "not-produced" } } } } });
 
     private static SourceStyleEvidence? Evidence(TextRegion region)
     {
@@ -275,6 +276,37 @@ internal static partial class Program
         Console.WriteLine("PASS: a replaced or cancelled page stops, reaches nothing, and leaves the workers ready for the next one.");
     }
 
+    /// <summary>A reader that fails or is lost in the middle of a page begins it anew. The captions stay, and nothing is sent twice.</summary>
+    private static async Task Again(Stage stage)
+    {
+        stage.Evidence = _ => null;
+        stage.Ocr.Channel.Pauses = Enumerable.Repeat(TimeSpan.FromMilliseconds(20), 9).ToArray();
+        var lost = new List<bool>();
+        stage.Ocr.Lost = lost.Add;
+        using var bitmap = Picture();
+        foreach (string end in new[] { "failed", "exit" })
+        {
+            var page = Page.Select(box => box with { Text = box.Text + end }).ToArray();   // new texts, or the cache would answer
+            var read = Reads(page, page[2], page[5]);
+            Script(stage, read[..3].Append(new { once = end }).Concat(read[3..]).ToArray(), cleaner: end == "exit" ? new { once = "exit while cleaning" } : null, art: page[2]);
+            stage.Hold("reader");
+            int asked = stage.Asked().Length, reads = stage.Requests("reader").Length;
+            var running = stage.Run(bitmap);
+            await stage.Until(() => stage.Frames("present").Any(frame => frame.TranslatedBlockCount == 2), "the first batch on screen");
+            stage.Release("reader");
+            var final = await running ?? throw new Exception("A page that was read again gave no result.");
+            int[] shown = stage.Frames("present").Select(frame => frame.TranslatedBlockCount).ToArray();
+            Require(final.TranslatedBlockCount == page.Length && shown.SequenceEqual(shown.Order()), $"Captions went away while the page was read again ({end}): " + string.Join(", ", shown));
+            Require(stage.Requests("reader")[reads..].Count(request => request.GetProperty("kind").GetString() == "read") == 2
+                && stage.Asked()[asked..].Distinct().Count() == stage.Asked().Length - asked, $"The page was not read twice, or a passage was sent twice ({end}).");
+            Require(stage.Requests("reader")[reads..].Count(request => request.GetProperty("kind").GetString() == "clean") == (end == "exit" ? 2 : 1)
+                && final.Regions[2].Cover.Parts[0].Patch is PatchState.Missing { Reason: PatchFailure.NotProduced }, $"The cleaning did not say what became of it ({end}).");
+        }
+        Require(lost.SequenceEqual(new[] { true, true }), "The two losses of the reader were not told: " + string.Join(", ", lost));
+        stage.Ocr.Lost = null;
+        Console.WriteLine("PASS: a reader that fails or is lost begins the page anew; the captions stay, and nothing is sent twice.");
+    }
+
     private static async Task Faults(Stage stage)
     {
         using var bitmap = Picture();
@@ -353,7 +385,7 @@ internal static partial class Program
             Require(pass.Count(line => Event(line) == "pass.start") == 1 && pass.Count(line => Event(line) == "pass.end") == 1, "A pass must have one start and one end on record.");
             return pass.Single(line => Event(line) == "pass.end").GetProperty("data").GetProperty("outcome").GetString()!;
         }).ToArray();
-        Require(outcomes.SequenceEqual(new[] { "ready", "ready", "ready", "ready", "dropped", "dropped", "canceled", "ready", "dropped", "ready", "failed", "ready" }),
+        Require(outcomes.SequenceEqual(new[] { "ready", "ready", "ready", "ready", "dropped", "dropped", "canceled", "ready", "ready", "ready", "dropped", "ready", "failed", "ready" }),
             "The outcomes on record are not those of the passes that ran: " + string.Join(", ", outcomes));
         Require(lines.Where(line => Event(line)!.StartsWith("llm.request", StringComparison.Ordinal) || Event(line)!.StartsWith("ocr.", StringComparison.Ordinal) && Event(line) != "ocr.worker-start")
             .All(line => line.TryGetProperty("pass", out var pass) && pass.GetInt32() > 0), "A worker request on record does not name its pass.");

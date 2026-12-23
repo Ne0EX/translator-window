@@ -730,7 +730,7 @@ public sealed class SubtitleOverlay : Window
     private void FinishDeferredRender(Action render)
     {
         try { render(); ConfirmRender(); }
-        catch (SubtitleLayoutException) { RestorePrevious(); }
+        catch (SubtitleLayoutException error) { EventLog.WriteFault("item", error); RestorePrevious(); }
         catch (OperationCanceledException) { RestorePrevious(); }
     }
 
@@ -3660,8 +3660,7 @@ public sealed class SubtitleOverlay : Window
             if (deferredAuto.Contains(i) || passageFollowers.Contains(i)) continue;
             if (string.IsNullOrWhiteSpace(translations[i]) && !canonicalByRegion.ContainsKey(i))
             {
-                if (string.IsNullOrWhiteSpace(regions[i].Text)
-                    || allowMissingTranslations && style == SubtitleStyle.Overwrite) continue;
+                if (allowMissingTranslations || string.IsNullOrWhiteSpace(regions[i].Text)) continue;
                 throw new InvalidOperationException("The local model returned an empty translation; subtitles were not shown.");
             }
             var source = sources[i];

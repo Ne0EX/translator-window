@@ -68,6 +68,7 @@ internal sealed class NavigationInputObserver : IDisposable
         }
         catch (Exception error) when (error is Win32Exception or InvalidOperationException)
         {
+            EventLog.WriteFault("slow", error);
             RemoveRegistration();
             if (_hookAdded)
             {

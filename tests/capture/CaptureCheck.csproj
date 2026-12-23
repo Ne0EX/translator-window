@@ -10,6 +10,8 @@
   <ItemGroup>
     <Compile Include="../../src/Tsuzuki/Local/DesktopDuplicationCapture.cs" Link="DesktopDuplicationCapture.cs" />
     <Compile Include="../../src/Tsuzuki/Local/ScreenCapture.cs" Link="ScreenCapture.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/EventLog.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/Fault.cs" />
     <Compile Include="../../src/Tsuzuki/Local/TextRegion.cs" Link="TextRegion.cs" />
     <Compile Include="../../src/Tsuzuki/Local/OwnershipMask.cs" />
   </ItemGroup>

@@ -2071,6 +2071,7 @@ internal static partial class Program
         _processingMeasurement?.Record("source-coverage", SourceCoverage(fixture));
         _processingMeasurement?.Record("renderer-result", new { captionCount = result.Items.Count(item => item.Kind == "caption"), fonts = result.Items.Where(item => item.Kind == "caption").Select(item => new { item.Typeface, item.FontWeight, item.FontSize }).Distinct().ToArray() });
         if (diagnostics is not null) WriteDiagnostics(diagnostics, fixture, frame, result, "complete-processing");
+        if (page.UntranslatedBlocks is { Length: > 0 } untranslated) throw new UntranslatedException(untranslated.Length);
         // Joined passage members carry no per-region text; their captions together must show the whole passage.
         // A lobe of only marks (……, ?) shows its own marks, so punctuation is not counted as passage text; words are.
         string Squash(string text) => string.Concat(text.Where(character => !char.IsWhiteSpace(character)
@@ -2829,8 +2830,9 @@ internal static partial class Program
             if (!TextRegion.TranslationReady(contract)[index]) return "unresolved-passage";
         }
         if (passage.RegionId is not null)
-            return result.Items.Any(item => item.Kind == "caption" && item.RegionId == passage.RegionId)
-                ? "caption-complete" : "caption-placement-failure";
+            return result.Items.Any(item => item.Kind == "caption" && item.RegionId == passage.RegionId) ? "caption-complete"
+                : result.Outcomes.ElementAtOrDefault(Array.FindIndex(fixture.Regions, region => region.Id == passage.RegionId)) is { Placement: "pending" }
+                    ? "translation-failure" : "caption-placement-failure";
         if (passage.Bounds is not { } intended || fixture.DetectedRegions is null)
             return "unresolved-before-recognized-text";
         var detected = fixture.DetectedRegions.Where(bounds => bounds.Drawing.IntersectsWith(intended.Drawing)).ToArray();

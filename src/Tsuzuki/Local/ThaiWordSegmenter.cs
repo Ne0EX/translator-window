@@ -62,6 +62,7 @@ internal static class ThaiWordSegmenter
             or DllNotFoundException or TypeInitializationException or InvalidDataException or JsonException or KeyNotFoundException
             or FormatException or ArgumentException)
         {
+            EventLog.WriteFault("slow", exception);
             LoadFailure = exception.GetType().Name + ": " + exception.Message;
             return null;
         }

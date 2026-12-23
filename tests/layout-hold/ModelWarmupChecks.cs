@@ -46,6 +46,14 @@ internal static class ModelWarmupChecks
             Require(best.Shutdown is not null && Field<SpatialOcr?>("preparedOcr") is null,
                 "Stop releases the transferred worker without starting a new warmup.");
 
+            Require(!window.Fail(new InvalidOperationException("nothing runs")), "Without a translation an uncaught error is not the window's.");
+            started = (Task)typeof(LocalWindow).GetMethod("StartAsync", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(window, null)!;
+            await Task.Delay(30);
+            Require(window.Fail(new InvalidOperationException("an uncaught error")), "An uncaught error found no translation to end.");
+            await started;
+            Require(Field<TextBlock>("status").Text.StartsWith("an uncaught error", StringComparison.Ordinal) && Field<Button>("start").IsEnabled,
+                "An uncaught error must end the translation, say why, and leave the program ready.");
+
             SpatialOcr.WarmupGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             Field<ComboBox>("readingMode").SelectedIndex = 0;
             var abandoned = Field<SpatialOcr>("preparedOcr");

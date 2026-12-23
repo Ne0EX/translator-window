@@ -66,7 +66,8 @@ internal static partial class Program
                 "The last draw requires completed art preparation for its exact caption targets.");
             long started = Stopwatch.GetTimestamp();
             overlay.RenderPrepared(bounds, page.Regions, page.Translations, SubtitleStyle.Overwrite, page.PreparedStyles, 6, page.Frame, japaneseToThai,
-                captionStyle: profile, cancellationToken: token, canonicalPassages: page.CanonicalPassages, preparedCaptions: page.CaptionStyles);
+                allowMissingTranslations: page.UntranslatedBlocks.Length > 0, captionStyle: profile, cancellationToken: token,
+                canonicalPassages: page.CanonicalPassages, preparedCaptions: page.CaptionStyles);
             overlay.ConfirmRender();
             Trace("render-final", new { milliseconds = Stopwatch.GetElapsedTime(started).TotalMilliseconds,
                 regions = page.Regions.Count, translated = page.TranslatedBlockCount });

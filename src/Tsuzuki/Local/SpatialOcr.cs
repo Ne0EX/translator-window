@@ -34,7 +34,6 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
     private readonly string dataPath;
 
     private readonly string? detectorPython, detectorWorker, detectorModel;
-    private readonly WorkerChannel detector;
     private static long stageRequestId;
     private volatile bool stopping, workerRan;
     private readonly Lazy<Task<WorkerShutdown>> shutdown;
@@ -47,11 +46,18 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
         detectorWorker = detectorWorkerPath;
         detectorModel = detectorModelPath;
         Reading = reading ?? ReadingSessionOptions.Fast;
-        detector = new WorkerChannel("ocr", "Local manga detector", Launch);
+        Channel = new WorkerChannel("ocr", "Local manga detector", Launch) { Lost = again => Lost?.Invoke(again) };
         shutdown = new(() => Task.Run(ShutdownAsync));
     }
 
     public ReadingSessionOptions Reading { get; }
+    internal WorkerChannel Channel { get; }
+    /// <summary>Told when the worker is gone. True when it will be started again.</summary>
+    internal Action<bool>? Lost { get; set; }
+    /// <summary>What the worker does the slow way, or not at all, since a failure: "detection", "recognition", "cleaning".</summary>
+    internal string[] Slow => Channel.Slow;
+    /// <summary>Ends the worker, so that the next request starts a new one.</summary>
+    internal void Restart() => Channel.Reset();
     // QA-only sink: absent in the product settings, no diagnostic arrays retained in regions.
     internal Action<string>? CleaningDiagnostics { get; set; }
     internal Func<IReadOnlyList<string>>? TitleCandidates { get; set; }
@@ -237,6 +243,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
         {
             token.ThrowIfCancellationRequested();
             // Optional art failure must retain the already translated page and its fitted cover.
+            EventLog.WriteFault("item", error);
             Missing(PatchFailure.InferenceFailed, error.Message);
         }
         token.ThrowIfCancellationRequested();
@@ -460,7 +467,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
     {
         ThrowIfStopping();
         if (!File.Exists(detectorPython) || !File.Exists(detectorWorker) || !File.Exists(detectorModel))
-            throw new InvalidOperationException("Local manga detector is missing. Run local-ocr/setup.ps1, then select the installed Python runtime.");
+            throw new FileNotFoundException("Local manga detector is missing. Run local-ocr/setup.ps1, then select the installed Python runtime.");
         var imageBounds = new Rectangle(0, 0, bitmap.Width, bitmap.Height);
         if (knownRegions.Count > 4096 || knownRegions.Any(region => region.Bounds.Width <= 0 || region.Bounds.Height <= 0
             || region.Bounds.X < 0 || region.Bounds.Y < 0
@@ -468,6 +475,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
             || (long)region.Bounds.Y + region.Bounds.Height > imageBounds.Height
             || string.IsNullOrWhiteSpace(region.Text) || region.Text.Length > 4096))
             throw new ArgumentException("Known OCR regions must have valid image bounds and nonempty text.", nameof(knownRegions));
+        int begun = 0, shown = 0;   // the run whose replies are taken, and how many texts the caller has seen
         TextRegion[]? detected = null;
         bool[]? recognized = null;
         int initialReused = 0;
@@ -487,19 +495,28 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                     !warm && !inpaintOnly && Reading.AutoStyling,
                     !warm && !inpaintOnly && Reading.Inpainting && CleaningDiagnostics is not null, protectedRegions,
                     CleaningDiagnostics is not null && Reading.Inpainting && !deferInpainting, readingScope, chromeBands, letteringRecovery);
-                using var request = detector.Send(stageTrace.Id, body, token, frame);
+                using var request = Channel.Send(stageTrace.Id, body, token, frame);
                 workerRan = true;
                 await request.Sent;
                 stageTrace.Invoke("dispatched", new { inpaintOnly });
                 if (inpaintOnly) stageTrace.Invoke("inpaint-start", null);
-                await foreach (var (kind, reply) in request.Replies)
+                await foreach (var (kind, reply, run) in request.Replies)
                 {
                     token.ThrowIfCancellationRequested();
+                    if (run != begun)
+                    {
+                        // The request was sent again, and its answer begins anew.
+                        (begun, detected, recognized, initialReused, suppressProgress) = (run, null, null, 0, false);
+                        remainingMaskPixels = remainingSupportPixels = OwnershipMask.MaxFramePixels;
+                    }
                     bool show;
                     // A worker that says one thing wrong is not believed in anything else. The caller's own callback is not its fault.
                     try { show = Accept(kind, reply); }
                     catch (Exception error) when (error is not OperationCanceledException) { request.Break(error.Message); throw; }
-                    if (show) await progress!(detected!.ToArray());
+                    // An answer that begins anew has nothing to show until it is past what the caller has seen.
+                    if (!show || recognized!.Count(value => value) is var texts && texts <= shown) continue;
+                    shown = texts;
+                    await progress!(detected!.ToArray());
                 }
                 foreach (var (index, vertical) in unread)
                 {
@@ -563,7 +580,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                 throw new InvalidOperationException("Local manga detector returned an ambiguous response.");
             if (hasRegions)
             {
-                if (root.EnumerateObject().Any(property => property.Name is not ("id" or "ev" or "regions" or "reused"))
+                if (root.EnumerateObject().Any(property => property.Name is not ("id" or "ev" or "regions" or "reused" or "slow"))
                     || finalRegions.ValueKind != JsonValueKind.Array || finalRegions.GetArrayLength() > 4096)
                     throw new InvalidOperationException("Local manga detector returned invalid final metadata.");
                 bool hasReused = root.TryGetProperty("reused", out var reused);
@@ -1029,7 +1046,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
             _ => throw new InvalidOperationException($"No local OCR model is configured for '{language}'.")
         };
         if (!File.Exists(Path.Combine(dataPath, model + ".traineddata")))
-            throw new InvalidOperationException($"Local OCR model '{model}' is missing. Run scripts/setup-ocr.ps1, then rebuild, or copy {model}.traineddata into {dataPath}.");
+            throw new FileNotFoundException($"Local OCR model '{model}' is missing. Run scripts/setup-ocr.ps1, then rebuild, or copy {model}.traineddata into {dataPath}.");
         var mine = Interlocked.Exchange(ref fallback, null);
         if (mine?.Model != model)
         {
@@ -1241,16 +1258,17 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
         string failure = "worker-exited";
         try
         {
-            if (detector.Running)
+            if (Channel.Running)
             {
-                request = detector.Send(Interlocked.Increment(ref stageRequestId), new JsonObject { ["op"] = "unload" }, deadline.Token);
-                await foreach (var (kind, reply) in request.Replies) unloaded = kind == "result" ? ParseUnloaded(reply) : null;
+                Channel.Pauses = [];   // no process after this one
+                request = Channel.Send(Interlocked.Increment(ref stageRequestId), new JsonObject { ["op"] = "unload" }, deadline.Token);
+                await foreach (var (kind, reply, _) in request.Replies) unloaded = kind == "result" ? ParseUnloaded(reply) : null;
                 if (unloaded is null) failure = "malformed-ack";
-                else await detector.CloseAsync(TimeSpan.FromSeconds(2));
+                else await Channel.CloseAsync(TimeSpan.FromSeconds(2));
             }
         }
         catch (OperationCanceledException) { failure = "timeout"; }
-        catch (InvalidOperationException error) { if (error is WorkerException || request?.Worker.Fault is not null) failure = "malformed-ack"; }
+        catch (InvalidOperationException error) { if (error is not WorkerException { Code: "lost" or "stopped" } || request?.Worker?.Fault is not null) failure = "malformed-ack"; }
         finally { Dispose(); }
         return (unloaded ?? (request is null && !workerRan ? new WorkerShutdown("not-started") : new WorkerShutdown("failed", Failure: failure)))
             with { Elapsed = watch.Elapsed };
@@ -1281,7 +1299,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
     public void Dispose()
     {
         stopping = true;
-        detector.Dispose();
+        Channel.Dispose();
         KeepFallback(null);
     }
 

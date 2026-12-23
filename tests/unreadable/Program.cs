@@ -308,7 +308,8 @@ for line in sys.stdin:
                     "Live progress must check established lettering bounds and retain a once-delivered mask through final publication.");
             }
 
-            // Neither a callback that fails nor an error of the worker costs more than its own request.
+            // Neither a callback that fails nor an error of the worker costs more than its own request. The worker's error is
+            // tried again, the last time by another process.
             foreach (var (mode, message) in new[] { ("callback-error", "expected callback failure"), ("error", "Local manga detector: expected worker failure") })
             {
                 try
@@ -318,8 +319,10 @@ for line in sys.stdin:
                     throw new Exception($"OCR mode '{mode}' did not fail.");
                 }
                 catch (InvalidOperationException error) { Require(error.Message == message, $"OCR mode '{mode}' failed with another error: {error.Message}"); }
-                var resumed = await Start("next", CancellationToken.None, _ => Task.CompletedTask);
-                Require(resumed.Regions[0].Text == $"next|{workerPid}", $"OCR mode '{mode}' poisoned the next reply or restarted the detector.");
+                string[] resumed = (await Start("next", CancellationToken.None, _ => Task.CompletedTask)).Regions[0].Text.Split('|');
+                Require(resumed[0] == "next" && (int.Parse(resumed[1]) == workerPid) == (mode == "callback-error"),
+                    $"OCR mode '{mode}' poisoned the next reply, or the wrong failure restarted the detector.");
+                workerPid = int.Parse(resumed[1]);
             }
 
             foreach (string mode in new[] { "duplicate", "mismatch", "missing-progress", "bad-reused", "ambiguous", "overflow", "ownership-final-moved" })
@@ -432,6 +435,7 @@ while (request := lines.get()) is not None:
             "A never-started worker must report not-started once, however often it is shut down.");
         string goneWorker = ShutdownWorker("gone");
         var gone = new SpatialOcr(tessdata, python, goneWorker, goneWorker);
+        gone.Channel.Pauses = [];   // no process after this one
         using (var bitmap = new Bitmap(200, 100))
         {
             var recognized = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -555,7 +559,7 @@ for line in sys.stdin:
         Require(await Process(false) is null, "An entirely unreadable page must not publish a translated frame.");
         Require(statuses.Any(text => text.Contains("could not be read") && text.Contains("try zooming in")),
             "Unreadable frame must explain why the changed view was cleared.");
-        Console.WriteLine("PASS: mapped BGRA transport and progressive OCR keep every reply with its request, survive callback failures and worker errors on the same worker, replace a worker after malformed progress, release mappings, retain unreadable source bounds, keep rejected patches region-local, and record acknowledged or failed worker shutdowns. "
+        Console.WriteLine("PASS: mapped BGRA transport and progressive OCR keep every reply with its request, survive callback failures on the same worker, replace a worker that fails twice or sends malformed progress, release mappings, retain unreadable source bounds, keep rejected patches region-local, and record acknowledged or failed worker shutdowns. "
             + (visual ? "The test-owned desktop overlay rendered ready captions only; no GPU used."
                 : "No desktop or GPU used."));
     }
@@ -866,8 +870,7 @@ while (request := lines.get()) is not None:
         }
         File.WriteAllText(modeFile, "hang");
         File.Delete(marker);
-        var channel = (WorkerChannel)typeof(SpatialOcr).GetField("detector", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(ocr)!;
-        typeof(WorkerChannel).GetProperty("CancelLimit", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(channel, TimeSpan.FromSeconds(1));
+        ocr.Channel.CancelLimit = TimeSpan.FromSeconds(1);
         using (var process = Process.GetProcessById(firstPid))
         {
             _ = process.Handle;

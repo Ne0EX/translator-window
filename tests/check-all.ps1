@@ -48,6 +48,10 @@ if (-not $SkipPython) {
     Step ocr-contract { & $Python -B local-ocr/check.py --device-self-check }
     Step unreadable { Run tests/unreadable/UnreadableCheck.csproj unreadable @() }
     Step pipeline { Run tests/pipeline/PipelineCheck.csproj pipeline @($Python) }
+    Step catches {
+        & $Python -B tests/check-catches.py --self-check
+        if ($LASTEXITCODE -eq 0) { & $Python -B tests/check-catches.py --root . }
+    }
     # The build step made the app without the QA writers; the unreadable step made the QA build it runs against.
     Step content-free {
         & $Python -B tests/check-content-free.py --self-check

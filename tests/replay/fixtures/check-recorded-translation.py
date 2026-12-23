@@ -134,10 +134,10 @@ def check(folder):
     for mutation in mutations:
         rejected(lambda: store.lookup(recorded.stored(dict(joined, **mutation))), 'changed source/configuration passed lookup')
     (miss, after), code, _ = talk(dict(joined, **mutations[-1]), single, answers=2)
-    assert (miss['id'], miss['ev'], miss['code']) == (5, 'error', 'failed') and after == replayed[2], 'a miss costs its own request only'
+    assert (miss['id'], miss['ev'], miss['code']) == (5, 'error', 'invalid') and after == replayed[2], 'a miss costs its own request only'
     assert 'lookup miss' in miss['message'] and 'no model fallback' in miss['message']
-    _, code, errors = talk(answers=0, TSUZUKI_FAULT='output-limit@1')
-    assert code == 2 and 'TSUZUKI_FAULT' in errors, 'a replay cannot make a fault, and must not pass for a clean run'
+    _, code, errors = talk(answers=0, TSUZUKI_LLM_FAULT='output-limit@1')
+    assert code == 2 and 'TSUZUKI_LLM_FAULT' in errors, 'a replay cannot make a fault, and must not pass for a clean run'
     assert not worker.with_suffix('.started').exists(), 'replay started a worker'
     dead, code, errors = talk(start, passage(5, 'stop'), answers=2, mode='record')
     assert code == 2 and outline(dead) == [(1, 'result')] and 'real worker stopped' in errors, (dead, errors)

@@ -1,5 +1,5 @@
 """Runs the real ReplayCheck on scripted workers and made-up pages, without a model and in about ten seconds: a warm-up, a second look,
-a page held during a scroll, a page turn, and a page whose second look fails. Compares the passes, what the workers were asked, the
+a page held during a scroll, a page turn, a passage that the translator gives up, and a page whose second look fails. Compares the passes, what the workers were asked, the
 report and the files with what README.md promises, and hands the log to pipeline-timeline.py --order and to check-content-free.py.
 
 Usage: check-scripted-replay.py COMMAND...   the command that starts ReplayCheck, such as: dotnet bin/ReplayCheck.dll
@@ -18,15 +18,16 @@ import venv
 TESTS = Path(__file__).resolve().parent.parent
 BALLOONS = [[40, 40, 120, 120], [370, 40, 120, 120]]
 VIEWS = [{'width': 800 + 8 * number, 'balloons': BALLOONS, 'texts': [f'これは試験のための短い文です{kana}', f'ふたつ目の吹き出しの文です{kana}']}
-         for number, kana in enumerate('あいうえおか')]
+         for number, kana in enumerate('あいうえおかき')]
 VIEWS[1]['again'] = [VIEWS[1]['texts'][0], '背景が変わった後の新しい文です']   # what the second look finds
 VIEWS[4]['untilTurn'] = True
 VIEWS[5]['again'] = None   # the second look fails
-TRIALS = [(0, {}), (1, {'pass': 'rescan'}), (2, {'pass': 'held'}), (3, {'turnFrom': 'view-04.json', 'turnAfterMs': 300}), (5, {'pass': 'rescan'})]
+VIEWS[6]['refused'] = VIEWS[6]['texts'][0]
+TRIALS = [(0, {}), (1, {'pass': 'rescan'}), (2, {'pass': 'held'}), (3, {'turnFrom': 'view-04.json', 'turnAfterMs': 300}), (6, {}), (5, {'pass': 'rescan'})]
 # Trial, generation, whether it is a second look, how it ends, whether it draws before its end. A text that has changed waits for the last draw.
 PASSES = [
     [1, 0, False, 'ready', True], [2, 0, False, 'ready', True], [2, 1, True, 'ready', False], [3, 0, False, 'ready', False],
-    [4, 0, False, 'canceled', False], [4, 1, False, 'ready', True], [5, 0, False, 'ready', True], [5, 1, True, 'failed', False]]
+    [4, 0, False, 'canceled', False], [4, 1, False, 'ready', True], [5, 0, False, 'ready', True], [6, 0, False, 'ready', True], [6, 1, True, 'failed', False]]
 
 
 def final(view):
@@ -113,19 +114,22 @@ def check(command, root):
                               for role in ('local-ocr', 'local-model'))
         # A busy computer may turn before the page to leave is asked for at all.
         expect('the looks the reader was asked for', [asked for asked in reader if asked[0] != 'clean' and asked[1] != 4],
-               [['read', 0, []], ['read', 1, []], ['look again', 1, VIEWS[1]['texts']], ['read', 2, []], ['read', 3, []], ['read', 5, []], ['look again', 5, VIEWS[5]['texts']]])
-        expect('the pages that were cleaned', sorted({view for what, view, _ in reader if what == 'clean'}), [0, 1, 2, 3, 5])
+               [['read', 0, []], ['read', 1, []], ['look again', 1, VIEWS[1]['texts']], ['read', 2, []], ['read', 3, []], ['read', 6, []], ['read', 5, []],
+                *[['look again', 5, VIEWS[5]['texts']]] * 3])   # twice in one process, once in the next
+        expect('the pages that were cleaned', sorted({view for what, view, _ in reader if what == 'clean'}), [0, 1, 2, 3, 5, 6])
         expect('the texts the translator was asked for', sorted(text for _, _, texts in translator for text in texts),
                sorted([text for view, _ in TRIALS for text in VIEWS[view]['texts']] + VIEWS[1]['again'][1:]))
 
         ended = [event for event in report['events'] if event['stage'] == 'trial-end']
         expect('the exit code', done.returncode, 1)
-        expect('the trials that succeeded', [event['data']['succeeded'] for event in ended], [True] * 4 + [False])
-        expect('the pages left, by trial', [Path(event['trial'].get('turnFrom') or '-').name for event in ended], ['-', '-', '-', 'view-04.json', '-'])
+        expect('the trials that succeeded', [event['data']['succeeded'] for event in ended], [True] * 4 + [False] * 2)
+        expect('the failures that let the next trial run', [event['data']['failureCode'] for event in ended], [None] * 4 + ['untranslated', None])
+        expect('the pages left, by trial', [Path(event['trial'].get('turnFrom') or '-').name for event in ended], ['-', '-', '-', 'view-04.json', '-', '-'])
         expect('the pages among the inputs', sorted(Path(file['path']).name for event in report['events'] if event['stage'] == 'sequence-inputs'
-                                                    for file in event['data']['fixtures']), [f'view-{number:02}.json' for number in range(6)])
+                                                    for file in event['data']['fixtures']), [f'view-{number:02}.json' for number in range(7)])
         *good, failed = (json.loads((run / f'trial-{order:02}/view-{view:02}.json').read_text(encoding='utf-8')) for order, (view, _) in enumerate(TRIALS, 1))
         expect('the exported texts', [[region['recognizedText'] for region in view['regions']] for view in good], [final(VIEWS[view]) for view, _ in TRIALS[:-1]])
+        expect('the stages of the page with a passage given up', [passage['observedStage'] for passage in good[-1]['stageOutcomes']], ['translation-failure', 'caption-complete'])
         expect('the file of the failed page', [failed['failureStage'], failed['fallbackReason'].split(': ')[-1], failed['regions'],
                                                [passage['observedStage'] for passage in failed['stageOutcomes']]],
                ['unknown', 'The scripted reader fails on this look.', None, ['page-failed'] * 2])
@@ -139,7 +143,7 @@ def check(command, root):
         raise
     if wrong:
         sys.exit('\n'.join(wrong))
-    print('PASS scripted replay: second look, held page, page turn and failed page behave as the README says; no models.')
+    print('PASS scripted replay: second look, held page, page turn, given-up passage and failed page behave as the README says; no models.')
 
 
 if __name__ == '__main__':

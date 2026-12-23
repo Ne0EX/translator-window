@@ -114,8 +114,8 @@ internal sealed class EventLog
 
     private static object Unwritable(Exception error) => new { unwritable = error.GetType().Name };
 
-    internal static void WriteFault(string faultClass, Exception error, Level level = Level.Error)
-        => Write("app", "fault", new { @class = faultClass }, level: level, error: error);
+    internal static void WriteFault(string faultClass, Exception error, Level level = Level.Error, long? id = null, Scope? scope = null)
+        => Write("app", "fault", new { @class = faultClass, code = (error as WorkerException)?.Code }, id: id, level: level, error: error, scope: scope);
 
     /// <summary>What the log has cost so far. Neither time may pass 1% of the time the passes take.</summary>
     internal static void WriteCost()

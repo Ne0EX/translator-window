@@ -19,10 +19,15 @@ requests on stdin, events on stdout.
 {"id":9,"ev":"canceled"}
 ```
 
-`id` is a positive whole number that is never used twice. Every request ends with exactly one
+`id` is a positive whole number that is not in use. Every request ends with exactly one
 `result`, `error` or `canceled`. The error code is `protocol` for a line that is no request (with
-id 0 if it names none), `invalid` for a request that would fail again in the same way, and
-`failed` for anything else. The worker goes on after all of them.
+id 0 if it names none), `invalid` for a request that would fail again in the same way, `missing`
+for a file the worker cannot work without, and `failed` for anything else. Only `failed` may pass
+when the app sends the request again, under the same `id`. The worker goes on after all of them.
+
+Every result names the parts that lost their better way in a failure, for example
+`"slow":["detection","cleaning"]`: `detection` and `recognition` run on the CPU although there is a
+GPU, `cleaning` could not be loaded. A new process may have the better way again.
 
 Requests run one at a time in the order they came, while a thread of its own reads the next lines.
 A cancel has no answer of its own: a waiting request ends at once and never runs, the one in hand
@@ -62,6 +67,10 @@ A request may carry the whole numbers `gen` and `pass`. They change no answer. W
 on stderr, `{"id":17,"gen":42,"pass":7,"ev":"t","stage":"detect-model","ms":812.4}`,
 which the app writes to its event log. The lines hold numbers and fixed names, never
 page text. Set the variable only for a process that reads this stderr.
+
+For checks of the app, `TSUZUKI_OCR_FAULT=<kind>@<n>` spoils the n-th `read` request, after its
+first `recognized` event if it has one: `failed` ends it with that code, `exit` takes the whole
+worker along, and `hang` never answers. With any other value the worker does not start.
 
 An optional `"ownership":true` adds an 8-bit grayscale PNG at `ownership.png` to
 recognized regions, including reused text in the detected header. Each mask is

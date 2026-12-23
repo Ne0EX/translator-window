@@ -42,6 +42,7 @@ public static class ScreenCapture
                 }
                 catch (Exception error) when (IsExpectedCaptureFailure(error))
                 {
+                    if (_failedTarget is null) EventLog.WriteFault("slow", error);
                     RecordFailure(bounds);
                 }
             }
@@ -59,6 +60,7 @@ public static class ScreenCapture
                 }
                 catch (Exception error) when (IsExpectedCaptureFailure(error))
                 {
+                    EventLog.WriteFault("slow", error);
                     DisableNative(bounds);
                 }
             }

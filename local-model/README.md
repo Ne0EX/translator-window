@@ -43,17 +43,21 @@ Requests and replies (protocol 2), one JSON object per line:
   `suppressSheet` leaves the term sheet out. `canonical` is the proof of the result:
   source, configuration, prompt and glossary revisions, token budgets, and the times
   that `llama-server` reports.
-- Each `id` is a new positive number and ends once, with `result`, `error` or
-  `canceled`. Requests end in the order in which they are ready.
+- Each `id` is a positive number that is not in use, and ends with `result`, `error` or
+  `canceled`. Requests end in the order in which they are ready. The app may send a
+  request that ended with `failed` again under its `id`.
 - Four passages run at a time, one per slot of the server, and the next one starts when
-  one ends. The legacy fallback runs one at a time and reports `"parallelism":1`.
+  one ends. The legacy fallback runs one at a time and reports `"parallelism":1`. When
+  something faster failed before, every result also says `"slow":["translation"]`: a new
+  process may be faster again.
 - `cancel` takes requests back and has no reply of its own. A waiting request ends at
   once. For a running one the worker closes the streamed completion, and the server
   frees the slot at the next token. The legacy fallback stops at its next token too.
 - `error` has a `code`: `output_limit` (the translation reached its token limit, with
   `llama-server` also in the stricter second attempt), `invalid` (the request cannot be
-  served, now or later), `protocol` (an unusable line) or `failed`. An error costs its
-  own request only.
+  served, or the model has nothing to say to it), `missing` (a file the worker cannot work
+  without), `protocol` (an unusable line) or `failed`. Only `failed` may pass when the
+  request is sent again. An error costs its own request only.
 - The end of stdin cancels everything and ends the server and the worker.
 
 The server's RAM prompt-state cache is disabled because requests do not reuse server
@@ -67,8 +71,10 @@ prompt. With `TSUZUKI_EVENT_LOG=1` in its environment the worker names them and 
 app writes both to its event log. A stage line holds numbers, hashes and fixed names,
 never text. Set the variable only for a process that reads this stderr.
 
-For checks of the app, `TSUZUKI_FAULT=output-limit@<n>` ends the n-th `translate` request
-as a second output limit would. With any other value the worker does not start.
+For checks of the app, `TSUZUKI_LLM_FAULT=<kind>@<n>` spoils the n-th `translate` request:
+`output-limit` ends it as a second output limit would, `failed` with that code, `exit`
+takes the whole worker along, and `hang` keeps its slot and never answers. With any other
+value the worker does not start.
 
 Supported UI codes are `ja`, `ko`, `en`, and `th`; tags such as `ja-vert`,
 `en-US`, and `th-TH` normalize to their language prefix. A passage is limited to

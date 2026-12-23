@@ -10,11 +10,13 @@ using var worker = new ScriptedWorker(args[0]);
 // Limited: an answer that never arrives must fail the check, not hang it.
 await PassageJobChecks.Run(worker).WaitAsync(TimeSpan.FromMinutes(2));
 await CanonicalChecks.Run(worker).WaitAsync(TimeSpan.FromMinutes(2));
-var ids = worker.Lines().Where(line => line.TryGetProperty("id", out _)).Select(line => line.GetProperty("id").GetInt64()).ToArray();
-if (ids.Distinct().Count() != ids.Length) throw new Exception("Two translators of one program used the same request id.");
+// A request that is sent again keeps its id, and nothing else of the whole program has it.
+if (worker.Lines().Where(line => line.TryGetProperty("id", out _)).GroupBy(line => line.GetProperty("id").GetInt64(), line => line.GetRawText())
+    .Any(lines => lines.Distinct().Count() != 1)) throw new Exception("Two requests of one program used the same id.");
 
 /// <summary>A worker that speaks protocol 2 and does what the text of a passage says. "hold ..." stays open until the check frees it
-/// or the app cancels it, "deaf ..." does not even hear the cancel. Every translation names its process and its request.</summary>
+/// or the app cancels it, "deaf ..." does not even hear the cancel, "... once" goes wrong only the first time. Every translation names
+/// its process and its request.</summary>
 sealed class ScriptedWorker(string python) : IDisposable
 {
     private readonly string path = Write(Path.Combine(Path.GetTempPath(), "translator-check-" + Guid.NewGuid() + ".py"));
@@ -84,6 +86,7 @@ def answer(request):
     proof.update({'other-configuration': {'configurationIdentity': 'C' * 64}, 'bad-configuration': {'configurationIdentity': 'invalid'},
         'bad-source': {'sourceRevision': 'B' * 64}, 'bad-finish': {'finishReason': 'length'}, 'bad-glossary': {'glossaryIdentity': 'vocab-0123abcg'},
         'short-glossary': {'glossaryIdentity': 'vocab-123abcd'}, 'old-glossary': {'glossaryIdentity': 'unidic-names-v1+vocab-0123abcd'}}.get(text, {}))
+    if text == 'bad-event': held.append(request)
     reply(request, 'progress' if text == 'bad-event' else 'result', canonical=proof, parallelism=3 if text == 'bad-parallelism' else 4,
         translation=' ' if text == 'bad-text' else f'{text}|{os.getpid()}|{request["id"]}')
 
@@ -108,9 +111,13 @@ def free():
 threading.Thread(target=free, daemon=True).start()
 
 for line in sys.stdin:
-    with open(__file__ + '.calls', 'a', encoding='utf-8') as log: log.write(line)
+    with open(__file__ + '.calls', 'a+', encoding='utf-8') as log:
+        log.write(line)
+        log.seek(0)
+        again = log.read().count(line) > 1
     request = json.loads(line)
     text = request.get('text', '')
+    if again: text = text.removeprefix('die once').removeprefix('error once')
     if request['op'] == 'cancel':
         with state:
             for item in [item for item in held if item['id'] in request['ids'] and not item['text'].startswith('deaf')]:
@@ -119,9 +126,9 @@ for line in sys.stdin:
     elif request['op'] == 'start': reply(request, 'result', parallelism=4)
     elif text.startswith(('hold', 'deaf')):
         with state: held.append(request)
-    elif text == 'die': os._exit(3)
+    elif text.startswith('die'): os._exit(3)
     elif text == 'limit': reply(request, 'error', code='output_limit', message='Translation reached its output limit')
-    elif text == 'error': reply(request, 'error', code='failed', message='forced failure')
+    elif text.startswith('error'): reply(request, 'error', code='failed', message='forced failure')
     else:
         answer(request)
         if text == 'exit': break

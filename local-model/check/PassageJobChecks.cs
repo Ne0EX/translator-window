@@ -18,6 +18,7 @@ internal static class PassageJobChecks
     {
         string model = Path.GetTempPath();
         using var translator = worker.Translator(model);
+        translator.Channel.Pauses = Enumerable.Repeat(TimeSpan.FromMilliseconds(20), 99).ToArray();   // it loses many workers here
         Task<CanonicalTranslation> Ask(string text, CancellationToken token = default)
             => translator.TranslateCanonicalAsync(new(ImmutableArray.Create(text), "independent"), "ja-comic", "th", token);
         Task<ImmutableArray<CanonicalPassageResult>> Page(string[] texts, Func<string, Task>? progress = null, CancellationToken token = default)
@@ -133,28 +134,40 @@ internal static class PassageJobChecks
         using (var go = new ManualResetEventSlim())
         {
             var kept = await Held("kept", "translation-passage-received", go);
-            await Fails<InvalidOperationException>(Ask("bad-source"), "invalid response");
+            await Fails(Ask("die"), "stopped", "Local translation stopped.");
             go.Set();
             var value = await kept;
             Require(translator.Parallelism == 1 && translator.CanonicalCacheState.Entries == 0, "A lost worker still names its slots or fills the cache");
             Require(Pid(await Ask("kept")) != Pid(value), "A job whose worker is gone wrote the cache");
         }
 
-        // The broken worker's other request is over, even if nobody has told its callers yet.
-        using (var go = new ManualResetEventSlim())
-        {
-            calls = worker.Calls();
-            var doomed = await Held("deaf doomed", "translation-request-dispatched", go);
-            await Sent(calls + 1, "the request that the worker takes along");
-            await Fails<InvalidOperationException>(Ask("bad-source"), "invalid response");
-            var retried = Ask("deaf doomed");
-            await Sent(calls + 3, "the same passage in the next worker, not in a request that can only fail");
-            go.Set();
-            await Fails<InvalidOperationException>(doomed, "Local translation worker stopped.");
-            worker.Free("deaf doomed");
-            first = await Ask("first");
-            Require(Pid(await retried) == Pid(first), "The next worker did not answer the passage asked again");
-        }
+        long[] Ids() => worker.Requests().Skip(calls).Select(line => line.GetProperty("id").GetInt64()).ToArray();
+        // A lost worker is started again and gets what it still owes, in order and under the same ids. The callers only wait longer.
+        calls = worker.Calls();
+        var owed = Ask("hold owed");
+        await Sent(calls + 1, "the request that the worker owes");
+        var once = Ask("die once");
+        var joined = Ask("hold owed");
+        await Sent(calls + 3, "the first request again, alone");
+        worker.Free("hold owed");
+        var paid = await owed;
+        first = await once;
+        Require(Pid(paid) == Pid(first) && ReferenceEquals(paid, await joined) && worker.Asked().Skip(calls).SequenceEqual(["hold owed", "die once", "hold owed", "die once"])
+            && Ids() is [var a, var b, var c, var d] && a == c && b == d, "A lost worker's requests did not go to the next one");
+
+        // A failure that may pass is tried again: in the same process, then in a new one. The third costs the passage, and nobody else's.
+        calls = worker.Calls();
+        Require(Pid(await Ask("error once")) == Pid(first) && worker.Calls() == calls + 2, "A failure that passed cost the worker");
+        calls = worker.Calls();
+        translating = Page(["hold near 1", "error", "hold near 2"]);
+        await Sent(calls + 7, "the third try, in a new worker");
+        await Fails(Ask("error"), "failed", "Local translation: forced failure");
+        worker.Free("hold near 1", "hold near 2");
+        values = await translating;
+        first = await Ask("first");
+        Require(values.Select(value => value.Translation.Source.SourceText).SequenceEqual(["hold near 1", "hold near 2"]) && values.All(value => Pid(value.Translation) == Pid(first))
+            && worker.Asked().Skip(calls).SequenceEqual(["hold near 1", "error", "hold near 2", "error", "hold near 1", "error", "hold near 2", "first"])
+            && Ids().Distinct().Count() == 4, "A failure that lasted did not end after three tries, or cost another passage");
 
         // 64 places. A canceled page sends nothing more, also when a place that it frees reaches its own waiting passage.
         string[] many = Enumerable.Range(0, 70).Select(index => $"hold {index:00}").ToArray();
@@ -192,30 +205,64 @@ internal static class PassageJobChecks
         Require(values.Select(value => value.Translation.Source.SourceText).SequenceEqual(many)
             && worker.Asked().Skip(calls).Where(text => text != "hold behind").SequenceEqual(many), "Passages beyond the 64th lost their order");
 
-        // One failure ends the page. What is there stays, and so does the worker.
-        async Task FailedPage<T>(string failing, string message, Func<string, Task>? progress = null) where T : Exception
-        {
-            calls = worker.Calls(); cancels = worker.Canceled().Length;
-            await Fails<T>(Page([$"hold {failing} 1", failing, $"hold {failing} 2"], progress), message);
-            Require(translator.CanonicalCacheState.Inflight == 0, "The failed page left jobs behind");
-            await ScriptedWorker.Until(() => worker.Canceled().Length == cancels + 2, "the cancel of the page's other requests");
-            Require(Pid(await Ask("after " + failing)) == Pid(first) && ReferenceEquals(first, await Ask("first")) && translator.Parallelism == 4
-                && worker.Calls() == calls + 4, "A failure that names one request cost the worker or its cache");
-        }
-        await FailedPage<LocalTranslator.OutputLimitException>("limit", "Local translation: Translation reached its output limit", _ => throw new Exception("A failed page got a translation."));
-        await FailedPage<InvalidOperationException>("error", "Local translation: forced failure");
-        await FailedPage<CallbackFailure>("plain", "", _ => throw new CallbackFailure());
-        calls = worker.Calls();
-        await Ask("plain");
-        Require(worker.Calls() == calls, "A passage that arrived was not kept because its page failed later");
+        // A passage that cannot be translated costs itself: the page goes on, the worker stays, and nobody asks for it again.
+        calls = worker.Calls(); cancels = worker.Canceled().Length;
+        translating = Page(["hold beside 1", "limit", "hold beside 2"]);
+        await Sent(calls + 3, "a page with a passage that is too long");
+        await Fails(Ask("limit"), "output_limit", "Local translation: Translation reached its output limit");
+        worker.Free("hold beside 1", "hold beside 2");
+        values = await translating;
+        Require(values.Select(value => value.Translation.Source.SourceText).SequenceEqual(["hold beside 1", "hold beside 2"])
+            && worker.Calls() == calls + 3 && worker.Canceled().Length == cancels && translator.CanonicalCacheState.Inflight == 0,
+            "A passage that is too long cost another one, or was asked for again");
+        Require(Pid(await Ask("after the limit")) == Pid(first) && ReferenceEquals(first, await Ask("first")) && translator.Parallelism == 4,
+            "A failure that names one request cost the worker or its cache");
 
+        // The caller's own failure ends its page. What is there stays, and so does the worker.
+        calls = worker.Calls(); cancels = worker.Canceled().Length;
+        await Fails<CallbackFailure>(Page(["hold callback 1", "plain", "hold callback 2"], _ => throw new CallbackFailure()), "");
+        Require(translator.CanonicalCacheState.Inflight == 0, "The failed page left jobs behind");
+        await ScriptedWorker.Until(() => worker.Canceled().Length == cancels + 2, "the cancel of the page's other requests");
+        await Ask("plain");
+        Require(worker.Calls() == calls + 3, "A passage that arrived was not kept because its page failed later");
+
+        // What is open at two losses is what ends the worker, because after the first one passages go one at a time. It is given up.
+        calls = worker.Calls();
         var open = Ask("hold open");
         await Sent(calls + 1, "a request to be open when the worker dies");
-        await Fails<InvalidOperationException>(Ask("die"), "Local translation worker stopped.");
-        await Fails<InvalidOperationException>(open, "Local translation worker stopped.");
-        Require(translator.CanonicalCacheState is { Entries: 0, Inflight: 0 } && translator.Parallelism == 1, "A dead worker left its cache, jobs or slots");
+        var deadly = Ask("die always");
+        await Sent(calls + 3, "the other request again, alone");
+        worker.Free("hold open");
+        await Fails(deadly, "stopped", "Local translation stopped.");
+        Require(Pid(await open) != Pid(first), "A passage paid for another one that ends the worker");
+        Require(translator.CanonicalCacheState is { Entries: 0, Inflight: 0 } && translator.Parallelism == 1 && worker.Calls() == calls + 4,
+            "A dead worker left its cache, jobs or slots");
         var next = await Ask("first");
         Require(Pid(next) != Pid(first) && translator.Parallelism == 4, "The next call did not start a new worker");
+
+        // What was on its way when a file of the translator changed is no passage's fault either: it is asked again.
+        calls = worker.Calls();
+        open = Ask("hold changed");
+        await Sent(calls + 1, "a request to be open when a file changes");
+        File.SetLastWriteTimeUtc(worker.FilePath, DateTime.UtcNow.AddMinutes(1));
+        next = await Ask("first");
+        await Fails(open, "stopped", "Local translation stopped.");
+        open = Ask("hold changed");
+        await Sent(calls + 3, "the same request again");
+        worker.Free("hold changed");
+        Require(Pid(await open) == Pid(next), "A passage was refused because the app changed its worker");
+
+        // A worker that will not stay is no passage's fault: the page fails, and the session with it.
+        using (var tired = worker.Translator(model))
+        {
+            var told = new List<bool>();
+            tired.Lost = told.Add;
+            tired.Channel.Pauses = [];
+            await Fails(tired.TranslatePassagesAsync([new TextRegion("die at once", new Rectangle(0, 10, 40, 80), null, 0, 1, SourceCompleteness.Complete,
+                SourceCompleteness.Complete, PassageMembershipEvidence.IndependentDetection, PassageMembershipConfidence.Confirmed)], "ja-comic", "th", default),
+                "lost", "Local translation stopped.");
+            Require(told.SequenceEqual([false]), "Nobody was told that the worker is gone for good");
+        }
 
         using (var missing = new LocalTranslator(worker.FilePath + ".missing", worker.FilePath, model))
         {
@@ -230,10 +277,10 @@ internal static class PassageJobChecks
         using var process = Process.GetProcessById(int.Parse(Pid(next)));
         translator.Dispose();
         Require(process.WaitForExit(5000), "Dispose did not stop the worker");
-        await Fails<InvalidOperationException>(open, "Local translation worker stopped.");
+        await Fails(open, "stopped", "Local translation stopped.");
         await Fails<ObjectDisposedException>(Ask("first"), "");
         Console.WriteLine("PASS: passage jobs: warm-up and slots, reading/arrival/result order, one arrival at a time, shared jobs, leaving and asking again, "
-            + "nothing cached from canceled jobs or lost workers, 64 places, output limit/worker error/callback failure on a live worker, worker death, missing runtime, disposal.");
+            + "nothing cached from canceled jobs or lost workers, 64 places, a lost worker's debts paid by the next, failures that pass, last or end a page, missing runtime, disposal.");
     }
 
     private static void Require(bool valid, string message) { if (!valid) throw new Exception(message); }
@@ -252,11 +299,14 @@ internal static class PassageJobChecks
     }
     private static async Task Canceled(Task action)
     { try { await action.WaitAsync(TimeSpan.FromSeconds(10)); throw new Exception("Cancellation ignored"); } catch (OperationCanceledException) { } }
-    private static async Task Fails<T>(Task action, string message) where T : Exception
+    private static async Task<T> Fails<T>(Task action, string message) where T : Exception
     {
         Exception? met = null;
         try { await action.WaitAsync(TimeSpan.FromSeconds(10)); }
         catch (Exception error) { met = error; }
         if (met?.GetType() != typeof(T) || !met.Message.Contains(message)) throw new Exception($"Expected {typeof(T).Name} \"{message}\", met {met}");
+        return (T)met;
     }
+    private static async Task Fails(Task action, string code, string message)
+    { var error = await Fails<WorkerException>(action, message); Require(error.Code == code, $"\"{message}\" has the code {error.Code}, not {code}"); }
 }
