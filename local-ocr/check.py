@@ -2120,7 +2120,7 @@ def check_stepped_lobes():
     pair = worker.visual_regions(seam, [dict(x=136, y=56, width=128, height=374)])
     assert [(b['x'], b['y'], b['width'], b['height']) for b in pair] == [(170, 60, 90, 124), (140, 250, 90, 166)], pair
     # Cut by the bottom of the view, the lower one is no part of the upper one's passage.
-    pair = worker.visual_regions(seam[:438], [dict(x=136, y=56, width=128, height=374)])
+    pair = worker.visual_regions(seam[:430], [dict(x=136, y=56, width=128, height=374)])
     assert len(pair) == 2 and not any('passageId' in part for part in pair), pair
     # The same under the browser's bar, where the picture itself does not end.
     barred = seam.copy()

@@ -2295,13 +2295,18 @@ def stacked_lobes(gray, region):
         return [region]
     lobes = [cv2.boundingRect(np.uint8(ink & np.isin(marks, np.unique(owner[side])))) for side in (upper, ~upper)]
 
-    def cut_off(paper, box, start):
-        """The paper of a lobe ends level across it, less than a glyph from its lettering; half glyphs may hang there."""
-        ends = paper[:, x-left+box[0]:x-left+box[0]+box[2]].argmax(axis=0)
-        return start-ends.min() < glyph and np.ptp(np.flatnonzero(ends <= ends.min()+1)) >= .5*box[2]
+    def cut_off(paper, dark, lettering, box):
+        """The paper of a lobe ends level across it, a glyph or less from its lettering or with half glyphs hanging there."""
+        columns = slice(x-left+box[0], x-left+box[0]+box[2])
+        ends = paper[:, columns].argmax(axis=0)
+        level = np.flatnonzero(ends <= ends.min()+1)
+        room = [marks[:, columns][:, level[0]:level[-1]+1].any(axis=1).argmax()-ends.min() for marks in (dark, lettering)]
+        return np.ptp(level) >= .5*box[2] and (0 <= room[0] <= 2 or 0 <= room[1] <= glyph)
 
     # shortcut: a light browser bar runs on as paper and is not seen; hand the page's bounds down when one matters.
-    if cut_off(balloon, lobes[0], y-top) or cut_off(balloon[::-1], lobes[1], balloon.shape[0]-(y-top+height)):
+    dark, lettering = np.zeros((2, *balloon.shape), bool)
+    dark[y-top:y-top+height, x-left:x-left+width], lettering[y-top:y-top+height, x-left:x-left+width] = crop < 220, ink
+    if cut_off(balloon, dark, lettering, lobes[0]) or cut_off(balloon[::-1], dark[::-1], lettering[::-1], lobes[1]):
         # The view or the browser's bar cuts one of them: its half sentence has no room for Thai and must not take the whole one's caption along.
         return [dict(region, x=int(x+bx), y=int(y+by), width=int(bw), height=int(bh), vertical=True) for bx, by, bw, bh in lobes]
     return [dict(strip_origin(region), x=int(x+bx), y=int(y+by), width=int(bw), height=int(bh), vertical=True,

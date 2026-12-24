@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Immutable;
 using System.Linq;
+using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -59,6 +60,42 @@ internal static partial class Program
         }
         finally { overlay.Close(); }
         CheckMarginFailureRecovery();
+        CheckLongWordInSmallLobe();
+    }
+
+    // A small lobe whose longest word is wider than its safe room: the text stays over its own lobe, on narrow lines,
+    // and does not run across the opening into the neighbouring lobe.
+    private static void CheckLongWordInSmallLobe()
+    {
+        const int width = 700, height = 520;
+        var page = new DrawingVisual();
+        using (var dc = page.RenderOpen())
+        {
+            dc.DrawRectangle(Brushes.White, null, new Rect(0, 0, width, height));
+            var balloon = Geometry.Combine(new EllipseGeometry(new Point(450, 200), 200, 160), new EllipseGeometry(new Point(278, 340), 46, 80),
+                GeometryCombineMode.Union, null);
+            dc.DrawGeometry(null, new Pen(Brushes.Black, 3), balloon);
+            foreach (var (left, top, count) in new[] { (470, 120, 6), (430, 120, 6), (268, 300, 3) })
+                for (int at = 0; at < count; at++) dc.DrawRectangle(Brushes.Black, null, new Rect(left, top + at * 26, 20, 20));
+        }
+        var frame = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32); frame.Render(page); frame.Freeze();
+        var regions = new[] { new Drawing.Rectangle(430, 120, 60, 150), new Drawing.Rectangle(268, 300, 20, 72) }.Select((bounds, order) =>
+            new TextRegion("本文", bounds, "joined", order, 2, SourceCompleteness.Complete, SourceCompleteness.Complete,
+                PassageMembershipEvidence.ObservedContainerConnection, PassageMembershipConfidence.Confirmed, null,
+                new Drawing.Rectangle(200, 40, 450, 395))
+            { Cover = RegionCover.Single(new CoverPart(new(0, 0, bounds.Width, bounds.Height), new(0, 0, bounds.Width, bounds.Height), new PatchState.NotNeeded())) }).ToArray();
+        var overlay = new SubtitleOverlay { Opacity = 0, ShowActivated = false };
+        try
+        {
+            overlay.Render(new Drawing.Rectangle(0, 0, width, height), regions, new[] { "มีคณะวิชาต่างๆ เช่น", "และคณะศิลปกรรมศาสตร์..." },
+                SubtitleStyle.Overwrite, 6, frame, japaneseToThai: true);
+            var caption = ((Canvas)overlay.Content).Children.OfType<Border>().Single(border => border.Child is TextBlock && Equals(border.Tag, 1));
+            var text = (TextBlock)caption.Child;
+            Console.WriteLine($"small lobe: width={caption.ActualWidth:n0} size={text.FontSize} {overlay.Outcomes[1].Style} {text.Text.ReplaceLineEndings("|")}");
+            Require(overlay.Outcomes[1].Style.Contains("local-overflow") && text.FontSize == 12 && text.Text.Contains('\n'),
+                "A long word in a small lobe must be set small, on narrow lines, not on one line across the neighbouring lobe.");
+        }
+        finally { overlay.Close(); }
     }
 
     private static void CheckMarginFailureRecovery()
