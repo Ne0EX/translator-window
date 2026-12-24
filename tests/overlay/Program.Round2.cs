@@ -117,6 +117,7 @@ internal static partial class Program
         CheckContainerFringe();
         CheckColoredFrame();
         CheckContourAnchor();
+        CheckBlankColumn();
         CheckPendingNeighbourCover();
         CheckKeptMark();
         CheckOverlappingBadge();
@@ -236,6 +237,48 @@ internal static partial class Program
         var round = new Drawing.Rectangle(188, 101, 124, 124);
         var touched = Placed(people, level, g => Balloon(g, round)).Bounds;
         Require(round.Contains(touched), $"An outline that is only touched is better than rows beyond it: {touched} in {round}.");
+    }
+
+    // Upright lettering between ruled lines, with blank paper above and below it.
+    private static void CheckBlankColumn()
+    {
+        const int width = 700, height = 500;
+        var sources = new[] { new Drawing.Rectangle(280, 245, 76, 84), new Drawing.Rectangle(488, 157, 58, 83) };
+        var page = new DrawingVisual();
+        using (var dc = page.RenderOpen())
+        {
+            var white = Brushes.White; var black = Brushes.Black;
+            dc.DrawRectangle(white, null, new System.Windows.Rect(0, 0, width, height));
+            void Line(double x0, double y0, double x1, double y1, double w)
+                => dc.DrawLine(new Pen(black, w), new System.Windows.Point(x0, y0), new System.Windows.Point(x1, y1));
+            Line(226, 228.5, 497, 228.5, 1); Line(264.5, 231, 264.5, 449, 2); Line(130, 306.5, 274, 306.5, 1);
+            Line(360, 306.5, 506, 306.5, 2); Line(338, 229.5, 482, 229.5, 2); Line(548, 229.5, 696, 229.5, 2);
+            foreach (var source in sources)
+            {
+                double glyph = Math.Min(24, Math.Max(12, source.Width * (source.Width > 44 ? .45 : .85)));
+                for (double x = source.Right - glyph; x >= source.Left - 1; x -= glyph + 3)
+                    for (double y = source.Top; y + glyph <= source.Bottom + 1; y += glyph + 2)
+                        dc.DrawText(new FormattedText("あ", System.Globalization.CultureInfo.GetCultureInfo("ja-JP"),
+                            System.Windows.FlowDirection.LeftToRight, new Typeface("Yu Gothic"), glyph * .92, black, 1),
+                            new System.Windows.Point(x, y - glyph * .2));
+            }
+        }
+        var frame = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
+        frame.Render(page); frame.Freeze();
+        var regions = sources.Select(source => new TextRegion("本文のことば", source, TextCompleteness: SourceCompleteness.Complete,
+            MembershipEvidence: PassageMembershipEvidence.IndependentDetection, MembershipConfidence: PassageMembershipConfidence.Confirmed)).ToArray();
+        var overlay = new SubtitleOverlay { Opacity = 0, ShowActivated = false };
+        try
+        {
+            overlay.RenderPrepared(new(0, 0, width, height), regions, new[] { "เอ๊ะ?!", "ความรู้สึกแบบนี้คืออะไรกันแน่" }, SubtitleStyle.Overwrite,
+                new SourceStyleEvidence[2], 6, frame, japaneseToThai: true,
+                captionStyle: CaptionStyles.ResolveInstalled(new CaptionStyleOptions(CaptionRole.Auto)), schedulePreparation: false);
+            var text = (TextBlock)((Canvas)overlay.Content).Children
+                .OfType<Border>().Single(b => b.Child is TextBlock && Equals(b.Tag, 1)).Child;
+            Require(text.Text.Split('\n').Length <= 3, "Blank paper beside lettering must not turn a three-line block into a column: "
+                + text.Text.Replace("\r", "").Replace('\n', '|') + " at " + text.FontSize);
+        }
+        finally { overlay.Close(); InpaintedArt.Clear(); }
     }
 
     private static void CheckContourAnchor()
