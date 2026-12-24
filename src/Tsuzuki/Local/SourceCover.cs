@@ -433,7 +433,7 @@ public static class SourceCover
         Rectangle text, Rectangle search, SourceCoverPlan? footprint, IReadOnlyList<Rectangle> letteringAreas,
         Func<int, bool> reserveFlood,
         CancellationToken cancellationToken, bool sealGaps = false, bool alternateFill = false, bool relaxedPaper = false,
-        Action? observedOpenPaper = null)
+        Action? observedOpenPaper = null, TextRegion? region = null)
     {
         if (!IsWithinBudget(search) || !search.Contains(text)) return null;
         var originalSearch = search;
@@ -616,7 +616,7 @@ public static class SourceCover
         // A detected box can include its frame: a thin closed ring is not the paper inside it.
         if (tail < text.Width * text.Height / 2)
             return alternateFill ? null : TryCreateBubble(pixels, width, height, text, originalSearch, footprint,
-                letteringAreas, reserveFlood, cancellationToken, sealGaps, alternateFill: true, relaxedPaper: relaxedPaper);
+                letteringAreas, reserveFlood, cancellationToken, sealGaps, alternateFill: true, relaxedPaper: relaxedPaper, region: region);
         // Detector rounding can include the outline's antialias fringe; the contour mask still excludes that outline.
         bool containsText = Rectangle.Inflate(bounds, 2, 2).Contains(text);
         if ((!containsText && (whitePaper || !Rectangle.Inflate(bounds,
@@ -739,8 +739,9 @@ public static class SourceCover
             && reserveFlood(count) ? (bool[])inside.Clone() : null;
         int supportChecks = 0;
         int[]? rowSpans = null, columnSpans = null;
-        foreach (var component in components.Where(c => c.Owner < 0))
-            if (!SupportedStem(component.Bounds, component.Pixels) && !TerminalDot(component.Bounds)) PreserveUnclaimed(component.Bounds);
+        // Decided for all of them first: putting one back takes the paper around the next one out of the contour.
+        foreach (var component in components.Where(c => c.Owner < 0 && !SupportedStem(c.Bounds, c.Pixels) && !TerminalDot(c.Bounds) && !Detected(c.Bounds, c.Pixels)).ToArray())
+            PreserveUnclaimed(component.Bounds);
         // OCR corners can cross the exterior of offset joined bubbles; only the qualified contour is painted.
         // Neutral near-white paper uses white reconstruction; retain the sampled color for qualification and tinted fills.
         var reconstructionFill = whitePaper ? new Pixel(255, 255, 255) : fill;
@@ -753,7 +754,7 @@ public static class SourceCover
         if (whitePaper && !relaxedPaper && UncoveredInk() && !plan.ContainsLettering(pixels, width, text, _ => { }, cancellationToken, contour: true))
         {
             var retry = TryCreateBubble(pixels, width, height, text, originalSearch, footprint, letteringAreas, reserveFlood,
-                cancellationToken, sealGaps, alternateFill, relaxedPaper: true);
+                cancellationToken, sealGaps, alternateFill, relaxedPaper: true, region: region);
             if (retry is null) return plan;
             // Relax interior gaps, never the strict contour's pale outline or exterior paper.
             var contour = new List<(Rectangle Area, SourceCoverPlan? Cover)>();
@@ -786,6 +787,28 @@ public static class SourceCover
             && dot.Top >= stem.Bounds.Bottom && dot.Top - stem.Bounds.Bottom <= Math.Max(3, dot.Height)
             && Math.Abs(dot.Left + dot.Right - stem.Bounds.Left - stem.Bounds.Right) <= 2 * stem.Bounds.Width
             && stem.Bounds.Bottom >= owners[stem.Owner].Bottom - letteringFringe);
+
+        // The box can cut its own lettering by a pixel or two while the mask still covers it.
+        // The mask also covers lines nobody read: they lie farther out and must stay. A ruled line runs on past the fringe.
+        bool Detected(Rectangle island, int islandPixels)
+        {
+            if (region?.StyleSupport is not { } mask || mask.ReadLabels() is not { } labels
+                || !Rectangle.Inflate(region.Bounds, 3, 3).IntersectsWith(island) || !Fringed(region.Bounds, island)
+                // A line drawn through the lettering goes with the fill: that cover must stay incomplete, the art patch keeps the line.
+                || components.Any(c => c.Owner >= 0 && !Fringed(owners[c.Owner], c.Bounds))) return false;
+            int bare = 0; // ink the mask leaves out; lettering inside a drawn bracket's rectangle must not vote for the bracket
+            var around = Rectangle.Intersect(Rectangle.Inflate(island, 1, 1), search);
+            for (int y = around.Top; y < around.Bottom; y++)
+            for (int x = around.Left; x < around.Right; x++)
+            {
+                int index = (y - search.Top) * search.Width + x - search.Left;
+                if (!inside[index]) return false; // a piece of the outline, joined to it by a corner
+                if (holes[index] && !(mask.Bounds.Contains(x, y) && mask.LabelAt(labels, x - mask.Bounds.X, y - mask.Bounds.Y) == 1)) bare++;
+            }
+            return bare * 2 < islandPixels;
+        }
+
+        bool Fringed(Rectangle box, Rectangle ink) => Rectangle.Inflate(box, letteringFringe, letteringFringe).Contains(ink);
 
         List<(Rectangle Bounds, int Owner)> StrokeAnchors()
         {
@@ -1066,7 +1089,7 @@ public static class SourceCover
         // search with every wall one pixel thicker; qualified lettering and the closed-contour checks still apply.
         SourceCoverPlan? Sealed() => whitePaper && footprint?.Classification == SourceCoverClass.Plain
             ? TryCreateBubble(pixels, width, height, text, originalSearch, footprint, letteringAreas, reserveFlood,
-                cancellationToken, sealGaps: true, alternateFill: alternateFill, relaxedPaper: relaxedPaper) : null;
+                cancellationToken, sealGaps: true, alternateFill: alternateFill, relaxedPaper: relaxedPaper, region: region) : null;
 
         SourceCoverPlan? SealedAt(Point edge)
         {

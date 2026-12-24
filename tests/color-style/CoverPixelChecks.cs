@@ -244,6 +244,7 @@ internal static partial class Program
         Require(source.AsSpan().SequenceEqual(original), "Container qualification must not mutate the captured source.");
         CheckSupportedContainerStems();
         CheckUnclaimedFringeCompleteness();
+        CheckClippedLettering();
     }
 
     private static void CheckUnclaimedFringeCompleteness()
@@ -301,6 +302,43 @@ internal static partial class Program
             Require(!incomplete!.Within(lobe, _ => { }, default)!.ContainsLettering(pixels, width, text, _ => { }, default, contour: true, lobe: lobe),
                 "A lobe still misses a known glyph that lies wholly inside it.");
         }
+    }
+
+    private static void CheckClippedLettering()
+    {
+        const int width = 220, height = 220;
+        var pixels = Enumerable.Repeat((byte)255, width * height * 4).ToArray();
+        void Paint(Rectangle box, byte shade)
+        {
+            for (int y = box.Top; y < box.Bottom; y++) for (int x = box.Left; x < box.Right; x++)
+                for (int c = 0; c < 3; c++) pixels[(y * width + x) * 4 + c] = shade;
+        }
+        Paint(new Rectangle(0, 0, width, height), 0); Paint(new Rectangle(20, 20, 180, 180), 255);
+        var text = new Rectangle(70, 55, 60, 95);
+        foreach (int y in new[] { 60, 85, 110 })
+        { Paint(new Rectangle(80, y, 3, 16), 0); Paint(new Rectangle(80, y + 5, 16, 3), 0); }
+        // A stroke cut off by the box, a mark farther out right above it, a ruled line, and a spur of the outline with a piece at its corner.
+        Paint(new Rectangle(131, 88, 5, 3), 0); Paint(new Rectangle(133, 82, 3, 4), 0); Paint(new Rectangle(25, 104, 170, 3), 0);
+        Paint(new Rectangle(133, 20, 2, 30), 0); Paint(new Rectangle(131, 50, 2, 3), 0);
+        SourceCoverPlan? Cover(Rectangle lettering) => SourceCover.TryCreateBubble(pixels, width, height, text,
+            new Rectangle(0, 0, width, height), null, new[] { text }, _ => true, default, region: new TextRegion("text", text)
+            { StyleSupport = new OwnershipMask(lettering, Enumerable.Repeat((byte)1, lettering.Width * lettering.Height).ToArray()) });
+        var mask = new Rectangle(68, 30, 102, 150);
+        var detected = Cover(mask);
+        Require(detected is not null && detected.Covers(133, 89),
+            "A stroke one pixel outside its box, under the lettering mask, must go with its lettering, whatever is put back beside it.");
+        Require(!detected!.Covers(100, 105) && !detected.Covers(135, 84) && !detected.Covers(131, 51),
+            "A ruled line through the box, a mark farther away and a corner-joined piece of the outline must stay, whatever the mask covers.");
+        Require(Cover(text) is { } boxed && !boxed.Covers(133, 89), "Ink outside both the box and the mask must stay.");
+        Paint(new Rectangle(25, 104, 170, 3), 255);
+        var bracket = new[] { new Rectangle(64, 50, 1, 105), new Rectangle(64, 50, 21, 1), new Rectangle(64, 154, 21, 1) };
+        foreach (var side in bracket) Paint(side, 0);
+        Require(Cover(mask) is { } bracketed && !bracketed.Covers(64, 70),
+            "A bracket drawn around the lettering must stay: the lettering inside its rectangle is not its own ink.");
+        foreach (var side in bracket) Paint(side, 255);
+        Paint(new Rectangle(50, 104, 100, 3), 0);
+        Require(Cover(mask) is { } crossed && !crossed.Covers(133, 89),
+            "A cover that fills a shorter ruled line with the lettering must stay incomplete.");
     }
 
     private static void CheckSupportedContainerStems()

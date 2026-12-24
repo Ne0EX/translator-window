@@ -12,8 +12,46 @@ using Drawing = System.Drawing;
 
 internal static partial class Program
 {
+    // The box and its lettering mask are page coordinates, the source rectangle is not: here the page lies its own size away from the desktop's corner.
+    private static void CheckClippedLetteringCover()
+    {
+        const int width = 220, height = 220;
+        var page = new Drawing.Rectangle(0, 0, width, height);
+        var text = new Drawing.Rectangle(70, 55, 60, 95);
+        var capture = page; capture.Offset(300, 240);
+        var source = text; source.Offset(capture.Location);
+        var bytes = Enumerable.Repeat((byte)255, width * height * 4).ToArray();
+        void Paint(int left, int top, int w, int h, byte shade)
+        {
+            for (int y = top; y < top + h; y++) for (int x = left; x < left + w; x++)
+                for (int c = 0; c < 3; c++) bytes[(y * width + x) * 4 + c] = shade;
+        }
+        Paint(0, 0, width, height, 0); Paint(20, 20, 180, 180, 255);
+        foreach (int y in new[] { 60, 85, 110 }) { Paint(80, y, 3, 16, 0); Paint(80, y + 5, 16, 3, 0); }
+        Paint(131, 88, 5, 3, 0);
+        var frame = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, bytes, width * 4);
+        frame.Freeze();
+        var region = new TextRegion("ordinary", text);
+        foreach (var candidate in new[] { region, region with { StyleSupport = new OwnershipMask(page, Enumerable.Repeat((byte)1, width * height).ToArray()) } })
+        {
+            var overlay = new SubtitleOverlay { Opacity = 0, ShowActivated = false };
+            try
+            {
+                var cover = (System.Runtime.CompilerServices.ITuple?)typeof(SubtitleOverlay).GetMethod("SourceCoverForFrame", BindingFlags.NonPublic | BindingFlags.Instance)!
+                    .Invoke(overlay, new object?[] { candidate, source, Drawing.Rectangle.Inflate(source, 5, 5), capture, bytes, frame, new[] { source },
+                        new DisplayLettering?[1], new DisplayLettering?[1],
+                        Activator.CreateInstance(typeof(SubtitleOverlay).GetNestedType("RenderWorkBudget", BindingFlags.NonPublic)!,
+                            new object[] { (long)width * height, 1 }), default(System.Threading.CancellationToken), null, null, null, null });
+                Require(cover?[4] is SourceCoverPlan plan && plan.Covers(81, 90) && plan.Covers(133, 89) == candidate.StyleSupport is not null,
+                    "The balloon cover takes a stroke just outside its box exactly when the lettering mask has it, wherever the page lies.");
+            }
+            finally { overlay.Close(); }
+        }
+    }
+
     private static void CheckDeliveredBackground()
     {
+        CheckClippedLetteringCover();
         const int width = 240, height = 240;
         var source = new Drawing.Rectangle(90, 75, 50, 90);
         var capture = new Drawing.Rectangle(0, 0, width, height);

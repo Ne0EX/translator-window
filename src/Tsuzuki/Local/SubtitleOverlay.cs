@@ -5852,7 +5852,7 @@ public sealed class SubtitleOverlay : Window
                     plan = SourceCover.TryCreateBubble(pixels, capture.Width, capture.Height,
                         containerSource, search, footprint, Array.ConvertAll(sources, area => {
                             area.Offset(-capture.X, -capture.Y); return area;
-                        }), pixels => workBudget.TryBubble(pixels) || !(budgetDenied = true), cancellationToken);
+                        }), pixels => workBudget.TryBubble(pixels) || !(budgetDenied = true), cancellationToken, region: region);
                     if (plan is not null || footprint is null || passageSources is not { Length: > 1 }) break;
                 }
                 if (plan is not null && footprint is not null)
