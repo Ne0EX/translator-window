@@ -93,6 +93,16 @@ internal static class SubtitleLayout
         return ends[^1];
     }
 
+    // Two words lean on each other: a particle stands on either side, or a linking word joins them. An honorific
+    // still never leaves its name.
+    internal static bool Leans(string before, string after)
+    {
+        string left = ThaiTail(before.TrimEnd()), right = ThaiHead(after.TrimStart());
+        if (new[] { "คุง", "ซัง", "ซามะ", "จัง" }.Any(honorific => right.StartsWith(honorific, StringComparison.Ordinal))) return false;
+        return ParticlePenalty(left) > 0 || ParticlePenalty(right) > 0 || Proclitics.Contains(left) || OpenerRun(left)
+            || right is "ของ" or "แห่ง";
+    }
+
     // The last phrase, after a space or a mark, is nothing but words that open the next one, and more was said before it.
     internal static bool EndsOnOpener(string text)
     {

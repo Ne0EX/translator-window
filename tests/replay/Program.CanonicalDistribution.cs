@@ -48,6 +48,17 @@ internal static partial class Program
         var brief = ThaiPassageDistribution.Propose("คำพูดนั้น…", 2, default, null, new[] { "ことば", "それは" });
         Require(brief.Length == 1 && brief[0][0].Slice("คำพูดนั้น…") == "คำพูด",
             "A balloon of two lobes gets both halves of a short utterance, even when only a leaning word can be cut off.");
+        // With no phrase boundary it parts beside a particle only: a mark alone, a name and its honorific stay on one side.
+        foreach (var (whole, opening) in new[] { ("…ใช่ไหม", "…ใช่"), ("…นั่นสินะ", "…นั่น"), ("… ขอบคุณนะ", "… ขอบคุณ"),
+            ("ฮารุกะนะ", "ฮารุกะ"), ("ทานากะซังครับ", "ทานากะซัง"), ("ซาโตะคุงนะ", "ซาโตะคุง") })
+        {
+            var parted = ThaiPassageDistribution.Propose(whole, 2, default, null, new[] { "あい", "うえお" });
+            Require(parted.Length > 0 && parted[0][0].Slice(whole).TrimEnd() == opening,
+                "A short utterance parts between whole words: " + whole + " -> " + (parted.Length == 0 ? "none" : parted[0][0].Slice(whole)));
+        }
+        foreach (string whole in new[] { "เดี๋ยว", "เกลียด", "อะไร", "ปลาย...", "เดี๋ยว...!", "โอฮาโย", "ฮารุกะ", "ลาก่อน" })
+            Require(ThaiPassageDistribution.Propose(whole, 2, default, null, new[] { "まって", "よね" }).Length == 0,
+                "A single word or compound is never cut over two lobes, nor marks left alone in one: " + whole);
         var halves = ThaiPassageDistribution.Propose(utterance, 2, default, null, new[] { "ザラメの", "恋は甘くない" })[0];
         Require(halves[0].Slice(utterance) == "ความรักของซาราเมะ" && halves[1].Slice(utterance) == "ไม่หวานเลย",
             "One utterance across two lobes splits at a balanced word break, never inside the name or around ของ or เลย: "
