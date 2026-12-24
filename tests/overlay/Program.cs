@@ -326,7 +326,8 @@ internal static partial class Program
             "Particle stacks lean on the preceding word without swallowing a following verb or explicit pause.");
         Require(SubtitleLayout.BreakPenalty("จริง ๆ ", "สินะ...") >= 1 && SubtitleLayout.BreakPenalty("จู่ ๆ ", "ก็") < 1
             && SubtitleLayout.BreakPenalty("ถูก", "สั่ง") >= 1 && SubtitleLayout.BreakPenalty("อีก", "ต่างหาก") >= 1
-            && SubtitleLayout.BreakPenalty("นิด", "หน่อย") >= 1 && SubtitleLayout.BreakPenalty("ตอบ", "ผิด") >= 1,
+            && SubtitleLayout.BreakPenalty("นิด", "หน่อย") >= 1 && SubtitleLayout.BreakPenalty("ตอบ", "ผิด") >= 1
+            && SubtitleLayout.BreakPenalty("ทอด", "ทิ้ง") >= 1,
             "A particle after a spaced repeat mark, a passive ถูก and a split collocation are bad line breaks.");
         Require(SubtitleLayout.BreakPenalty("นากาซึ", "มากิ") >= 1 && SubtitleLayout.BreakPenalty("ชิโระ", "ฮิโกะ") >= 1
             && SubtitleLayout.BreakPenalty("ภูเขา", "จิเซะ") < 1 && SubtitleLayout.BreakPenalty("อิวาโนะ", "ฮิเมะ") < 1,

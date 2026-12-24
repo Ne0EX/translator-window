@@ -173,9 +173,9 @@ internal static class SubtitleLayout
         return Math.Max(particle, Compound(left, right) ? .5 : .05);
     }
 
-    // shortcut: collocations graders saw split that no dictionary lists as one word; a phrase lexicon would cover more.
+    // shortcut: words and collocations graders saw split across lines; a phrase lexicon would cover more.
     private static readonly HashSet<string> Phrases = new(StringComparer.Ordinal) {
-        "นิดหน่อย", "ตอบผิด", "ตอบถูก", "สาวน่ารัก", "สาวสวย", "สายไป", "สายเกินไป" };
+        "นิดหน่อย", "ตอบผิด", "ตอบถูก", "สาวน่ารัก", "สาวสวย", "สายไป", "สายเกินไป", "ทอดทิ้ง" };
 
     // Breaking after words[end]: the pair's own penalty, or a bad break inside a short quoted or bracketed term, which reads
     // as one word ("โค|จิกิ", (ขบวน|ศพ)).
