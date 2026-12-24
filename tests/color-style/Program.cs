@@ -112,6 +112,15 @@ internal static partial class Program
                 new Rectangle(30 * zoom, 30 * zoom, 150 * zoom, 140 * zoom), CancellationToken.None) == 24 * zoom,
                 "Body lettering scale must follow source zoom in pixels before conversion to display DIP.");
         }
+
+        // A short cry: one glyph as wide as its column, with the three dots of a leader under it.
+        var column = Enumerable.Repeat((byte)255, 60 * 100 * 4).ToArray();
+        foreach (var (top, left, side) in new[] { (10, 21, 22), (40, 29, 6), (50, 29, 6), (60, 29, 6) })
+        for (int y = top; y < top + side; y++)
+        for (int x = left; x < left + side; x++)
+            column[(y * 60 + x) * 4] = column[(y * 60 + x) * 4 + 1] = column[(y * 60 + x) * 4 + 2] = 0;
+        Require(SourceCover.EstimateLetterHeight(column, 60, 100, new Rectangle(20, 8, 24, 60), CancellationToken.None) == 22,
+            "The dots of a leader must not measure the lettering of a column whose glyph is as wide as the column.");
     }
 
     private static void CheckPlainCover()

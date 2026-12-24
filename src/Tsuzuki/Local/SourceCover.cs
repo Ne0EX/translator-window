@@ -388,6 +388,7 @@ public static class SourceCover
         var visited = new bool[length];
         var queue = new int[length];
         var heights = new List<int>();
+        int column = 0;
         int head = 0, tail = 0;
         for (int seed = 0; seed < length; seed++)
         {
@@ -407,14 +408,20 @@ public static class SourceCover
                 if (y > 0) Visit(index - text.Width);
                 if (y + 1 < text.Height) Visit(index + text.Width);
             }
-            int extent = bottom - top + 1;
+            int extent = bottom - top + 1, span = right - left + 1;
             // ponytail: connected body strokes estimate glyph scale; disconnected scripts may use the fallback.
-            if (tail >= 8 && extent >= 6 && extent < text.Height * .7
-                && right-left+1 < text.Width * .7 && extent < (right-left+1)*4)
-                heights.Add(extent);
+            if (tail >= 8 && extent >= 6 && extent < text.Height * .7 && extent < span * 4)
+            {
+                if (span < text.Width * .7) heights.Add(extent);
+                // A glyph of a box one column wide is as wide as the box; it does not vote, but see below.
+                else if (extent * 4 <= text.Width * 5 && span * 2 < extent * 3) column = Math.Max(column, extent);
+            }
         }
         heights.Sort();
-        return heights.Count < 3 ? null : heights[heights.Count * 4 / 5];
+        if (heights.Count < 3) return null;
+        int result = heights[heights.Count * 4 / 5];
+        // Under a third of the box's width the votes are the dots of a leader or furigana, not its letters.
+        return result * 3 < text.Width && column > 0 ? column : result;
 
         bool Ink(int index)
         {
