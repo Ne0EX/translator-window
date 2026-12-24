@@ -1982,6 +1982,39 @@ def _paragraph_bounds(ink):
     return candidates[0] if len(candidates) == 1 else None
 
 
+def lettering_paper(gray, labels, left, top):
+    """The closed paper that carries the lettering of a box it does not fill: of two boxes joined at a corner, or lobes set
+    diagonally, half of their common bounds lies outside. 0 when no one paper carries it, or when the paper leaves the
+    lettering no margin: the white rim of display lettering and a patch of light art are closed white too.
+    `left`, `top`: where the box stands in `labels`."""
+    height, width = gray.shape
+    carried = np.zeros(int(labels.max())+1)
+    _, marks, stats, _ = cv2.connectedComponentsWithStats(np.uint8(gray < 220))
+    for bx, by, bw, bh, area in stats[1:]:
+        if max(bw, bh) > .6*min(width, height) or area < 4:
+            continue  # balloon outlines and art lines, not glyphs
+        around = labels[max(0, top+by-3):top+by+bh+3, max(0, left+bx-3):left+bx+bw+3]
+        shares = np.bincount(around[around > 0], minlength=1)
+        if shares.sum() >= .3*around.size and shares.max() >= .9*shares.sum():
+            carried[shares.argmax()] += area
+    label = int(carried.argmax())
+    if (carried[label] < max(16, .8*carried.sum())
+            or any((side == label).any() for side in (labels[0], labels[-1], labels[:, 0], labels[:, -1]))):
+        return 0
+    contours, _ = cv2.findContours(np.uint8(labels == label), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    inside = cv2.drawContours(np.zeros(labels.shape, np.uint8), contours, -1, 1, cv2.FILLED)
+    # Every mark the outline holds counts, a glyph as wide as its column too; a dash says nothing about the glyph size.
+    held = np.bincount(marks[inside[top:top+height, left:left+width] > 0], minlength=len(stats))
+    held = [mark for mark in range(1, len(stats)) if stats[mark, 4] >= 4 and held[mark] >= .9*stats[mark, 4]]
+    glyphs = [max(stats[mark, 2:4]) for mark in held if max(stats[mark, 2:4]) <= 3*min(stats[mark, 2:4])]
+    if not glyphs:
+        return 0
+    margin = 2*max(3, round(.25*np.percentile(glyphs, 90)))+1
+    inside = cv2.erode(inside, np.ones((margin, margin), np.uint8))[top:top+height, left:left+width]
+    ink = np.isin(marks, held)
+    return label if np.count_nonzero(ink & (inside > 0)) >= .98*np.count_nonzero(ink) else 0
+
+
 def paper_pieces(image, gray, region, labels, x0, y0, regions=()):
     """One column box over two balloons (a short reply below a line, in its own balloon): each glyph belongs to the paper
     around it, so lettering split between separate balloons is separate regions. None when it is one balloon, or when the
@@ -2466,7 +2499,8 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
             for bx, by, bw, bh in boxes:
                 counts = np.bincount(labels[by-y0:by-y0+bh, bx-x0:bx-x0+bw].ravel(), minlength=1)
                 counts[0] = 0
-                selected.append(int(counts.argmax()) if counts.max() > bw*bh*.5 else 0)
+                selected.append(int(counts.argmax()) if counts.max() > bw*bh*.5
+                                else lettering_paper(_gray[by:by+bh, bx:bx+bw], labels, bx-x0, by-y0))
             label = selected[0]
             if not label or len(set(selected)) != 1:
                 break

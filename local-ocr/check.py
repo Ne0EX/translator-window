@@ -2046,6 +2046,30 @@ def check_stepped_lobes():
     split = worker.visual_regions(chain, [dict(x=112, y=90, width=359, height=204)])
     assert [(b['x'], b['y'], b['width'], b['height']) for b in split] == [(376, 103, 90, 150), (275, 95, 50, 150), (117, 165, 55, 124)], split
     assert len({b['passageId'] for b in split}) == 1 and [b['passageOrder'] for b in split] == [0, 1, 2]
+    # Two caption boxes joined at a corner: half of the lettering's bounds lies outside their paper.
+    steps = np.full((560, 480, 3), 255, np.uint8)
+    steps[::12] = 90  # speed lines around the boxes
+    for grow, tone in ((3, 0), (0, 255)):
+        cv2.rectangle(steps, (230 - grow, 60 - grow), (400 + grow, 290 + grow), (tone,) * 3, -1)
+        cv2.rectangle(steps, (100 - grow, 255 - grow), (255 + grow, 500 + grow), (tone,) * 3, -1)
+    for left, top, glyphs in ((350, 100, 6), (310, 100, 6), (270, 100, 5), (150, 290, 7)):
+        for index in range(glyphs):
+            steps[top + index * 26:top + index * 26 + 20, left:left + 20] = 0
+    split = worker.visual_regions(steps, [dict(x=145, y=95, width=230, height=375)])
+    assert [(b['x'], b['y'], b['width'], b['height']) for b in split] == [(270, 100, 100, 150), (150, 290, 20, 176)], split
+    assert len({b['passageId'] for b in split}) == 1 and [b['passageOrder'] for b in split] == [0, 1]
+    # The white rim of display lettering on dark art is closed white too, but no balloon: one word stays one region.
+    ink = np.zeros((420, 200), np.uint8)
+    for top in (60, 113):
+        cv2.rectangle(ink, (82, top), (118, top + 36), 1, 5)
+        cv2.line(ink, (82, top + 18), (118, top + 18), 1, 5)
+        cv2.circle(ink, (100, top + 9), 2, 1, -1)
+    for top in (171, 193, 215):
+        cv2.circle(ink, (100, top), 5, 1, -1)
+    rimmed = np.zeros((420, 200, 3), np.uint8)
+    rimmed[cv2.dilate(ink, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))) > 0] = 255
+    rimmed[ink > 0] = 0
+    assert len(worker.visual_regions(rimmed, [dict(x=74, y=52, width=53, height=174)])) == 1
     print("PASS: lobes whose columns step at a waist split by whole columns into one passage; a short first line stays; "
           "a chain of three lobes side by side keeps one visual block per lobe.")
 
