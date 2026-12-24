@@ -450,6 +450,7 @@ Also:
 | E7 | The three-part release gate holds | GPU replay in the app's order: `report.json` `succeeded` with the expected `sampleCount`; coverage gate with no new failing region; cleaning and translation read by the sprint `qa-grader`. | Yes |
 | E8 | Emphasis is unchanged | Per region, the accent list and the accent-to-Thai mapping equal the baseline. | Phase 0 |
 | E9 | No page content on disk outside a QA build (Q13) | `tests/check-all.ps1` checks statically that the assembly built without the QA property holds no QA writer, and that every disk write in `src/Tsuzuki/Local` and in the worker scripts is inside the QA block or on an allow-list of the settings file and the log. After each replay the gate runs a script that parses every line of the session log. It fails if any string value holds a non-ASCII character, or a recognised text or a translation of twelve or more characters from that run's view JSON. | Phase 0 |
+| E10 | Measured styles are unchanged | Per region, what was measured of the lettering equals a baseline run that read the same text. | After phase 5 |
 
 Translator wording varies from run to run (`docs/agents/reading-qa/README.md`). A wording difference under the live translator is therefore not a failure of E3 or E5. A quality claim still needs the grader.
 
@@ -699,6 +700,15 @@ One row per finished phase. Evidence stays under `<qa>`; this table holds the nu
 - The long run: 260 pages in 44 minutes in one process, passed, nothing out of order. Private memory, first third against last third: app 1081 and 917 MB, reader 3860 and 3865, model server 2942 and 2945, GPU 4857 and 4851.
 - Runs: `timing\final`, `first`, `first-turn`, `soak` and `turn-memory` under `<qa>\pipeline-design-20261214`.
 
+**After phase 5, the reading fixes.** Ten commits, `e0db74d` to `594f468`, change layout, cleaning, measured styles and what is held back, each on purpose. They came from sprints 21 and 22, whose last grade is `pass`. `f1d90f8` adds E10.
+
+- The gate of `f1d90f8` passed all 14 steps against new baselines: the layout of the graded draft (`layout-full\build-final-9fd746a`) and `equivalence-reading` (five runs of T1, three each of the other two sets). A run of an earlier build of the draft, not part of the baselines, equals them too. Compare later work with these, not with `equivalence-p0`.
+- The text read, its boxes and its flags equal phase 0 on all 28 pages, but for the flag of what is now held back.
+- Each commit builds by itself. The checks and the gate ran on the last one only.
+- Time on T1, five runs a build, alternating with phase 5: first caption 2178 ms (3030), last new caption 6294 (7281), final render 7482 (8689), reader 4733 (5811), a free slot with a ready passage 388 ms (485). The gain is the reader's own arithmetic; measuring every region costs less than that.
+- Against phase 0, measured in other hours (3076, 8100 and 10274 ms), that is about 22% for the last new caption and 27% for the final render, over the targets of 12% and 18% that phase 6 missed. This is an estimate until both run in turns.
+- Runs: `timing\cost-before` and `cost-after`.
+
 ## 8. For the session that executes this
 
 **Read first.** `AGENTS.md`, `docs/plans/reading-quality-tasks/implementation-handoff.md`, `docs/agents/reading-qa/README.md`, this file, the three reviews (section 2.1), then the map of the slice being changed.
@@ -715,7 +725,7 @@ One row per finished phase. Evidence stays under `<qa>`; this table holds the nu
 powershell -File <tools>\desktop-lane.ps1 powershell -File <checkout>\tests\pipeline-gate.ps1 -Tag <new tag> [-LayoutBaseline <dir>] [-Equivalence <dir>] [-Resume]
 ```
 
-It builds with SDK 10, builds the two extra overlay check projects, runs `check-all` in the GPU lane, lays out 205 views and compares them with the baseline, and runs Doctor. Then it replays three sets in the app's order: the 13 dense views, 6 views with coloured words, and 9 views with a second look or a page held during a scroll. On those it runs the report and coverage gates, searches the event log for page text (E9) and for steps out of order (Q1 to Q5), prints the timeline and compares every set with its recorded baseline (E3, E4, E6, E8). All steps run even when one fails. The script exits non-zero when a step failed, and it never overwrites an earlier output. After a step that failed for want of memory or a quiet computer, `-Resume` with the same tag and commit keeps the build, `check-all` and layout that passed and runs the rest again.
+It builds with SDK 10, builds the two extra overlay check projects, runs `check-all` in the GPU lane, lays out 205 views and compares them with the baseline, and runs Doctor. Then it replays three sets in the app's order: the 13 dense views, 6 views with coloured words, and 9 views with a second look or a page held during a scroll. On those it runs the report and coverage gates, searches the event log for page text (E9) and for steps out of order (Q1 to Q5), prints the timeline and compares every set with its recorded baseline (E3, E4, E6, E8, E10). All steps run even when one fails. The script exits non-zero when a step failed, and it never overwrites an earlier output. After a step that failed for want of memory or a quiet computer, `-Resume` with the same tag and commit keeps the build, `check-all` and layout that passed and runs the rest again.
 
 **Timing.**
 
