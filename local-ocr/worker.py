@@ -1566,11 +1566,98 @@ def recognition_crops(image, region):
     return [crop for crop, _ in recognition_parts(image, region)]
 
 
+def horizontal_lines(image, region):
+    """The lines of a horizontal paragraph, upright and in pieces of about ten characters, when its characters would reach
+    the 224-pixel encoder below twelve pixels: the reader makes up text there. None to read the box whole."""
+    x, y, width, height = (region[key] for key in ('x', 'y', 'width', 'height'))
+    if width < height or width*height > RECOGNITION_TRANSFORM_PIXELS:
+        return None
+    crop = image[y:y+height, x:x+width]
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    threshold, _ = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    if np.median(gray) <= threshold:
+        return None
+    _, marks, stats, _ = cv2.connectedComponentsWithStats(np.uint8(gray <= threshold))
+    extents = np.maximum(stats[:, 2], stats[:, 3])
+    glyphs = extents <= height/2
+    glyphs[0] = False
+    # Marks taller than half the box are its lettering, not a drawing, when they hold the ink: a title over its ruby.
+    if np.count_nonzero(glyphs) < 8 or stats[glyphs, 4].sum() < .6*stats[1:, 4].sum():
+        return None
+    order = np.argsort(extents[glyphs])
+    areas = stats[glyphs, 4][order]
+    cell = float(extents[glyphs][order[np.searchsorted(np.cumsum(areas), areas.sum()/2)]])
+    if cell < 8 or 224*cell/(width+16) >= 12:
+        return None
+    ys, xs = np.nonzero(glyphs[marks])
+    # The slope that gathers the ink in the fewest rows; an upright reading wins a near tie.
+    slopes = np.tan(np.radians(sorted(np.arange(-10, 10.5, .5), key=abs)))
+    best = slope = 0
+    for candidate in slopes:
+        rows = ys-xs*candidate
+        gathered = float(np.sum(np.bincount((rows-rows.min()).astype(int)).astype(float)**2))
+        if gathered > best*1.02:
+            best, slope = gathered, float(candidate)
+    rows = ys-xs*slope
+    low = float(rows.min())
+    rows = (rows-low).astype(int)
+    edges = np.flatnonzero(np.diff(np.r_[0, np.int8(np.bincount(rows) >= 2), 0]))
+    bands = [[int(a), int(b)] for a, b in zip(edges[::2], edges[1::2])]
+    lines = [band for band in bands if band[1]-band[0] >= .6*cell]
+    if not lines or max(b-a for a, b in lines) > 2.2*cell:
+        return None
+    size = float(np.median([b-a for a, b in lines]))
+    # Ruby, and the head of a line that is not quite parallel, belong to the line they touch; smaller lettering farther
+    # off (the date under a title) is a line of its own, unless the box cuts it: then it is the neighbour's.
+    for a, b in [band for band in bands if band not in lines]:
+        line = min(lines, key=lambda line: max(line[0]-b, a-line[1]))
+        if max(line[0]-b, a-line[1]) <= size/4:
+            line[:] = min(a, line[0]), max(b, line[1])
+        elif b-a >= size/4 and not any(
+                0 <= y+outside < len(image) and np.any(cv2.cvtColor(image[y+outside:y+outside+1, x:x+width], cv2.COLOR_BGR2GRAY)[
+                    0, xs[(rows >= a) & (rows < b) & (ys == edge)]] <= threshold)
+                for edge, outside in ((0, -1), (height-1, height))):
+            lines.append([a, b])
+    if len(lines) < 2:
+        return None  # A single line is read better whole, with its context.
+    lines.sort()
+    # From the page and not the box, which cuts the ends of slanted lines.
+    lead = int(size)
+    flat = cv2.warpAffine(image, np.float32([[1, 0, -x], [-slope, 1, slope*x-y-low+lead]]),
+                          (width, int(rows.max())+1+2*lead), borderValue=(255, 255, 255))
+    result = []
+    for index, (a, b) in enumerate(lines):
+        top = max(a-int(size/4), (lines[index-1][1]+a)//2 if index else a-8)
+        bottom = min(b+int(size/4), (b+lines[index+1][0])//2 if index+1 < len(lines) else b+8)
+        inked = np.bincount(xs[(rows >= a) & (rows < b)], minlength=width) > 0
+        edges = np.flatnonzero(np.diff(np.r_[0, np.int8(inked), 0]))
+        runs = list(zip(edges[::2], edges[1::2]))
+        left, right = int(runs[0][0]), int(runs[-1][1])
+        # A gap inside one glyph (い) is no cut: its two sides fit one character cell.
+        gaps = [(int(q), int(r)) for (p, q), (r, s) in zip(runs, runs[1:]) if s-p > size*1.1]
+        count = int(np.ceil((right-left)/(10*size)))
+        cuts = [left]
+        for part in range(1, count):
+            wanted = left+(right-left)*part/count
+            near = [gap for gap in gaps if abs(sum(gap)/2-wanted) <= (right-left)/count/4
+                    and np.count_nonzero(inked[cuts[-1]:gap[0]]) >= 2*size and np.count_nonzero(inked[gap[1]:right]) >= 2*size]
+            if near:
+                cuts.append(int(sum(max(near, key=lambda gap: (min(gap[1]-gap[0], size/2), -abs(sum(gap)/2-wanted))))//2))
+        for start, stop in zip(cuts, cuts[1:]+[right]):
+            above = max(0, int(top+low+min(start*slope, stop*slope)))
+            below = min(height, int(np.ceil(bottom+low+max(start*slope, stop*slope))))
+            piece = flat[top+lead:bottom+lead, start:stop]
+            result.append((cv2.copyMakeBorder(piece, 6, 6, 6, 6, cv2.BORDER_CONSTANT, value=(255, 255, 255)),
+                           (x+start, y+above, stop-start, below-above)))
+    return result
+
+
 def reading_parts(image, region):
     """Bound recognition resolution without changing visual blocks or passage evidence."""
-    # shortcut: axis-aligned vertical units only; extend after slanted/horizontal extraction is measured.
     parts = recognition_parts(image, region)
-    if len(parts) != 1 or parts[0][1] is None or not region.get('vertical', False):
+    if not region.get('vertical', False) and parts[0][1] is not None:
+        return horizontal_lines(image, region) or parts
+    if len(parts) != 1 or parts[0][1] is None:
         return parts
     x, y, width, height = (region[key] for key in ('x', 'y', 'width', 'height'))
     if width*height > RECOGNITION_TRANSFORM_PIXELS:
@@ -3925,7 +4012,7 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
                         if (vertical and h < 2*w) or (not vertical and w < 2*h):
                             break
                         lines.append({'text': part, 'bounds': [x-region['x'], y-region['y'], w, h], 'vertical': vertical})
-                    if len(lines) == len(parts):
+                    if len(lines) == len(parts) <= 16:  # The most the app takes.
                         region['accentLines'] = lines
                     elif ownership:
                         check()

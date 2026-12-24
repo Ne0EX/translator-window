@@ -2806,6 +2806,8 @@ internal static partial class Program
     // A line break may stand for the space it replaced (display fits trim it there); a space dropped inside a line still fails.
     private static bool SameCaptionText(string? text, string? translation)
     {
+        // A line break the translator wrote is a space the wrapping may move.
+        translation = translation?.Replace("\r", "").Replace('\n', ' ');
         if (CaptionText(text) == translation) return true;
         var lines = (text ?? "").Replace("\r", "").Split('\n');
         return translation is not null && lines.Length > 1

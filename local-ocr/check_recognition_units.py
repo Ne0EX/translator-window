@@ -27,7 +27,52 @@ def check_cover(image, region, parts, margin=2):
     assert np.all(owners == 1), 'Recognition must retain every source pixel exactly once inside the owner.'
 
 
+def check_horizontal_lines():
+    """A paragraph of long horizontal lines is read line by line, slanted or not; nothing of it is left out."""
+    def paragraph(slope, lines=5, count=25, small=False):
+        page = np.full((420, 700, 3), 255, np.uint8)
+        for line in range(lines):
+            for index in range(count):
+                left, size = 60+index*20, 9 if small and line == lines-1 else 16
+                top = int(110+line*30+left*slope)
+                page[top:top+size, left:left+size] = 0
+        ys, xs = np.nonzero(page[:, :, 0] == 0)
+        return page, dict(x=int(xs.min()), y=int(ys.min()), width=int(np.ptp(xs))+1, height=int(np.ptp(ys))+1, vertical=False)
+
+    for slope, small in ((0, False), (-.0875, False), (.0875, False), (0, True)):
+        page, region = paragraph(slope, small=small)
+        parts = worker.reading_parts(page, region)
+        assert len(parts) in (15, 20), (slope, small, [box for _, box in parts])
+        inked = sum(int(np.count_nonzero(crop[:, :, 0] < 128)) for crop, _ in parts)
+        assert abs(inked-np.count_nonzero(page[:, :, 0] < 128)) <= .06*inked, (slope, small, inked)
+        for _, (left, top, width, height) in parts:
+            assert (region['x'] <= left and region['y'] <= top and left+width <= region['x']+region['width']
+                    and top+height <= region['y']+region['height'] and min(width, height) > 0)
+    # The tail of the paragraph above, cut by the box, is not a line of this one.
+    page, region = paragraph(0)
+    page[80:96, 60:300:20] = 0
+    page[80:96, 61:300:20] = 0
+    region.update(y=91, height=region['height']+region['y']-91)
+    for index in range(12):
+        page[80:96, 60+index*20:76+index*20] = 0
+    assert len(worker.reading_parts(page, region)) == 20
+    # One long line keeps its context, and so does a title whose ruby alone would pass for a paragraph.
+    page, region = paragraph(0, lines=1); region.update(y=region['y']-12, height=40)
+    assert len(worker.reading_parts(page, region)) == 1
+    title = np.full((80, 500, 3), 255, np.uint8)
+    for index in range(12):
+        title[34:70, 19+index*38:55+index*38] = 0
+        title[38:66, 23+index*38:51+index*38] = 255
+        title[6:16, 22+index*38:32+index*38] = title[6:16, 36+index*38:46+index*38] = 0
+        title[20:30, 22+index*38:32+index*38] = title[20:30, 36+index*38:46+index*38] = 0
+    assert len(worker.reading_parts(title, dict(x=18, y=4, width=456, height=68, vertical=False))) == 1
+    # Lines the encoder still resolves are read together: the reader needs their context.
+    page, region = paragraph(0, count=11)
+    assert len(worker.reading_parts(page, region)) == 1
+
+
 def check_geometry():
+    check_horizontal_lines()
     image = np.full((260, 360, 3), 255, np.uint8)
     for left in range(20, 340, 40):
         for top in range(20, 240, 24):
