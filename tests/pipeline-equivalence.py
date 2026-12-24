@@ -11,8 +11,9 @@ The checks are those of docs/plans/pipeline/run-structure.md, section 5.1:
       waited for may be cancelled here when it was read anew after it was sent, so that no region has it at the end
   E6  cleaning: the state, missing reason and delivered patch of every region
   E8  emphasis: the coloured words of every region and their place in the Thai text
-A view passes when it equals at least one baseline run. E3, E6 and E8 follow from what was read, so they use only the
-baseline runs with the same OCR output for that view. The Thai wording may differ from run to run: E8 then compares the
+  E10 styles: what was measured of the lettering of every region
+A view passes when it equals at least one baseline run. E3, E6, E8 and E10 follow from what was read, so they use only
+the baseline runs with the same OCR output for that view. The Thai wording may differ from run to run: E8 then compares the
 coloured words but not their place, and says so.
 
 Exit 0: no difference. 1: a check failed. 2: something is missing, or a check had nothing to compare.
@@ -30,7 +31,8 @@ import sys
 import tempfile
 
 CHECKS = {'E4': ('ocr', 'OCR output', 'regions'), 'E3': ('prompts', 'prompts', 'prompts sent'),
-          'E6': ('cleaning', 'cleaning', 'regions with a patch'), 'E8': ('emphasis', 'emphasis', 'regions with coloured words')}
+          'E6': ('cleaning', 'cleaning', 'regions with a patch'), 'E8': ('emphasis', 'emphasis', 'regions with coloured words'),
+          'E10': ('styles', 'measured styles', 'regions with a style')}
 NEEDS = {'prompts': 'finished trial in a session log', 'cleaning': 'cleaning reply for a delivered patch'}
 OCR_FIELDS = ('bounds', 'recognizedText', 'passageId', 'passageOrder', 'passageCount', 'textCompleteness',
               'containerCompleteness', 'membershipEvidence', 'membershipConfidence', 'sourceAssociationId',
@@ -158,6 +160,7 @@ def load(run):
             'canceled': counts and [left for _, left in counts],
             'cleaning': None if None in covers else covers,
             'emphasis': emphasis(saved['preparedStyling']['Prepared'], groups),
+            'styles': [digests(found or {}) for found in saved['preparedStyling']['Prepared']['Evidence']],
             'revisions': revisions}
     return views
 
@@ -314,7 +317,7 @@ def compare(baseline, run, checks=CHECKS):
 def self_check():
     """Made-up replays in a temporary folder: every check equal, different and not comparable."""
     def replay(folder, *, text='red door', thai='pratu si daeng', colour='#FFFF0000', start=9, result='sentence-markers',
-               missing=None, mask='m1', png='p1', reply=True, sent=(0, 1), no_sheet=False, log=True, first_pass=1, trial=1,
+               height=30.0, missing=None, mask='m1', png='p1', reply=True, sent=(0, 1), no_sheet=False, log=True, first_pass=1, trial=1,
                coloured=True, extra=None, canceled=False, **failure):
         texts, placed = ['old lamp', text], result == 'sentence-markers'
         flags = dict.fromkeys(OCR_FIELDS) | {'passageOrder': 0, 'passageCount': 1, 'titleSubstitution': None}
@@ -324,7 +327,7 @@ def self_check():
                                      'coverParts': [cover] if index == 0 else []} for index, words in enumerate(texts)],
                 'preparedStyling': {'Prepared': {
                     'Targets': ['khom kao', thai],
-                    'Evidence': [None, {'Accents': [{'SourceText': 'red', 'Foreground': colour}] if coloured else []}],
+                    'Evidence': [None, {'LetterHeight': height, 'Accents': [{'SourceText': 'red', 'Foreground': colour}] if coloured else []}],
                     'AccentMappings': [[], [{'SourceText': 'red', 'Translation': 'daeng' if placed else None,
                                              'Result': result}] if coloured else []],
                     'Emphasis': [None, [{'SourceText': 'red', 'TargetText': 'daeng', 'TargetStart': start,
@@ -375,14 +378,14 @@ def self_check():
     with tempfile.TemporaryDirectory() as temporary:
         # The number of a pass counts from the start of the program, so it differs between equal runs.
         baseline = case(0, f'E4 OCR output: {same} (2 regions)', f'E3 prompts: {same} (3 prompts', f'E6 cleaning: {same} (1 regions',
-                        f'E8 emphasis: {same} (1 regions', first_pass=7)
+                        f'E8 emphasis: {same} (1 regions', f'E10 measured styles: {same} (1 regions', first_pass=7)
         assert not any(word in baseline.read_text() for word in ('lamp', 'door', 'red', 'khom', 'pratu', 'daeng', '#FF'))
         assert run('record', '--out', baseline, baseline.parent / 'run-0')[0] == 2, 'a baseline is never overwritten'
         code, output = run('compare', '--baseline', baseline, baseline.parent / 'run-1', '--checks', 'E4', 'E6')
         assert code == 0 and [line[:2] for line in output.splitlines()] == ['E4', 'E6'], output
 
         case(1, 'E4 OCR output: ' + other, 'trial-01/view-00 region 1: recognizedText', 'E3 prompts: ' + none, 'E6 cleaning: ' + none,
-             'E8 emphasis: ' + none, 'no baseline run has the same OCR output: trial-01/view-00', text='blue door')
+             'E8 emphasis: ' + none, 'E10 measured styles: ' + none, 'no baseline run has the same OCR output: trial-01/view-00', text='blue door')
         case(0, 'E4 OCR output: ' + same, base=({}, {'text': 'blue door'}), text='blue door')
         case(2, 'E4 OCR output: ' + none, 'this run has no finished view: trial-01/view-00', failureStage='translation')
         case(2, 'E4 OCR output: 0 of 2 views compared', 'the baseline has no finished view: trial-02/view-00', trial=2)
@@ -410,7 +413,9 @@ def self_check():
         case(0, 'E6 cleaning: ' + same, 'E6 cleaning: in 1 of 1 views, 1 vary between the runs', base=({}, {'mask': 'm2'}), mask='m2')
         case(2, 'E6 cleaning: ' + none, 'this run has no cleaning reply', 'E8 emphasis: ' + same, reply=False)
 
-        case(1, 'E8 emphasis: ' + other, 'region 1: accents, place', colour='#FF0000FF')
+        case(1, 'E8 emphasis: ' + other, 'region 1: accents, place', 'E10 measured styles: ' + other, 'region 1: Accents', colour='#FF0000FF')
+        case(1, 'E10 measured styles: ' + other, 'region 1: LetterHeight\n', 'E8 emphasis: ' + same, height=31.5)
+        case(0, 'E10 measured styles: ' + same, base=({}, {'height': None}), height=None)
         case(1, 'E8 emphasis: ' + other, 'region 1: place\n', start=0)
         case(1, 'E8 emphasis: ' + other, 'region 1: place, unplaced', result='marker-unavailable', thai='pratu daeng')
         for change in {'thai': 'pratu daeng', 'start': 6}, {'result': 'marker-changed-text'}:

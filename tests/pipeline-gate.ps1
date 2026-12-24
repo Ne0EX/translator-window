@@ -2,7 +2,7 @@
 # Steps: build, check-all, 205-view layout against a baseline, Doctor, a replay of three sets (the 13 dense views; 6 views with
 # coloured words; 9 views with a second look or a page held during a scroll), report and coverage gates, the event log searched
 # for page text (E9) and for steps out of order (Q1 to Q5), its timeline, and every set compared with its recorded baseline
-# (E3, E4, E6; E8 needs coloured words).
+# (E3, E4, E6, E10; E8 needs coloured words).
 # Exit 0 = every step passed, 1 = a step failed (all steps still run), 2 = not started.
 # Usage: pipeline-gate.ps1 -Tag <new tag> [-Root <clean checkout>] [-LayoutBaseline <layout_full.py output>]
 #        [-Equivalence <folder with dense.json, colour.json and states.json of pipeline-equivalence.py record>] [-KeepBuilds]
@@ -19,7 +19,7 @@ $env:PYTHONIOENCODING = 'utf-8'; $env:DOTNET_ROOT = Split-Path $dotnet
 
 $gate = "$design\gate-$Tag"; $build = "$gate\build-$Tag"; $out = "$set\out-$Tag"
 $sets = [ordered]@{   # where each set is replayed to, its samples and its equivalence checks
-    dense = $out, 13, ('E3', 'E4', 'E6'); colour = "$gate\colour-out", 6, ('E3', 'E4', 'E6', 'E8'); states = "$gate\states-out", 9, ('E3', 'E4', 'E6') }
+    dense = $out, 13, ('E3', 'E4', 'E6', 'E10'); colour = "$gate\colour-out", 6, ('E3', 'E4', 'E6', 'E8', 'E10'); states = "$gate\states-out", 9, ('E3', 'E4', 'E6', 'E10') }
 $dirty = @(git -C $Root status --short)
 if ($dirty.Count) { "STOP the checkout is not clean: $($dirty.Count) path(s)"; exit 2 }
 $head = git -C $Root rev-parse HEAD; $passed = @()
