@@ -2300,8 +2300,9 @@ def stacked_lobes(gray, region):
         columns = slice(x-left+box[0], x-left+box[0]+box[2])
         ends = paper[:, columns].argmax(axis=0)
         level = np.flatnonzero(ends <= ends.min()+1)
-        room = [marks[:, columns][:, level[0]:level[-1]+1].any(axis=1).argmax()-ends.min() for marks in (dark, lettering)]
-        return np.ptp(level) >= .5*box[2] and (0 <= room[0] <= 2 or 0 <= room[1] <= glyph)
+        # Only what stands on the paper counts: the box may reach over its end, into the browser's bar.
+        near, own = (marks[ends.min():, columns][:, level[0]:level[-1]+1].any(axis=1) for marks in (dark, lettering))
+        return np.ptp(level) >= .5*box[2] and (near[:3].any() or own[:int(glyph)+1].any())
 
     # shortcut: a light browser bar runs on as paper and is not seen; hand the page's bounds down when one matters.
     dark, lettering = np.zeros((2, *balloon.shape), bool)

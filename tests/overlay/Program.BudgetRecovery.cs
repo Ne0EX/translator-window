@@ -84,18 +84,24 @@ internal static partial class Program
                 PassageMembershipEvidence.ObservedContainerConnection, PassageMembershipConfidence.Confirmed, null,
                 new Drawing.Rectangle(200, 40, 450, 395))
             { Cover = RegionCover.Single(new CoverPart(new(0, 0, bounds.Width, bounds.Height), new(0, 0, bounds.Width, bounds.Height), new PatchState.NotNeeded())) }).ToArray();
-        var overlay = new SubtitleOverlay { Opacity = 0, ShowActivated = false };
-        try
+        const string Many = "แต่ถ้าเธอไม่มาที่นี่กับฉันในวันนี้ก็ไม่เป็นไรนะ เพราะเรายังมีเวลาอีกมาก และฉันจะรอเธอที่นี่ทุกวันจนกว่าจะได้พบกันอีก";
+        foreach (string piece in new[] { "และคณะศิลปกรรมศาสตร์...", Many })
         {
-            overlay.Render(new Drawing.Rectangle(0, 0, width, height), regions, new[] { "มีคณะวิชาต่างๆ เช่น", "และคณะศิลปกรรมศาสตร์..." },
-                SubtitleStyle.Overwrite, 6, frame, japaneseToThai: true);
-            var caption = ((Canvas)overlay.Content).Children.OfType<Border>().Single(border => border.Child is TextBlock && Equals(border.Tag, 1));
-            var text = (TextBlock)caption.Child;
-            Console.WriteLine($"small lobe: width={caption.ActualWidth:n0} size={text.FontSize} {overlay.Outcomes[1].Style} {text.Text.ReplaceLineEndings("|")}");
-            Require(overlay.Outcomes[1].Style.Contains("local-overflow") && text.FontSize == 12 && text.Text.Contains('\n'),
-                "A long word in a small lobe must be set small, on narrow lines, not on one line across the neighbouring lobe.");
+            var overlay = new SubtitleOverlay { Opacity = 0, ShowActivated = false };
+            try
+            {
+                overlay.Render(new Drawing.Rectangle(0, 0, width, height), regions, new[] { "มีคณะวิชาต่างๆ เช่น", piece },
+                    SubtitleStyle.Overwrite, 6, frame, japaneseToThai: true);
+                var caption = ((Canvas)overlay.Content).Children.OfType<Border>().Single(border => border.Child is TextBlock && Equals(border.Tag, 1));
+                var text = (TextBlock)caption.Child;
+                double scale = VisualTreeHelper.GetDpi(overlay).DpiScaleX, wide = caption.ActualWidth * scale, tall = caption.ActualHeight * scale;
+                Console.WriteLine($"small lobe: {wide:n0}x{tall:n0} px size={text.FontSize} {overlay.Outcomes[1].Style} lines={text.Text.Split('\n').Length}");
+                Require(overlay.Outcomes[1].Style.Contains("local-overflow") && text.FontSize == 12,
+                    "The picture must reach the last placement of a small lobe, at the smallest size.");
+                Require(wide <= 170 && tall <= 220, $"The text of a small lobe must keep near its lettering, neither one line nor one thin column: {wide:n0}x{tall:n0}");
+            }
+            finally { overlay.Close(); }
         }
-        finally { overlay.Close(); }
     }
 
     private static void CheckMarginFailureRecovery()

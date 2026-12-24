@@ -4208,7 +4208,7 @@ public sealed class SubtitleOverlay : Window
             var words = thai ? Words(value) : value.Split(' ').Select((word, at) => at == 0 ? word : " " + word).ToArray();
             if (words.Length == 0) continue;
             // Use the existing default body target (16 DIP), never the 12-DIP emergency size over art. A lobe of a joined
-            // balloon stands on paper beside its neighbours, so there the smallest size and the narrowest lines come first.
+            // balloon stands on paper beside its neighbours: the smallest size there, and lines that keep to its own lettering.
             bool lobe = regions[index].PassageCount > 1;
             double size = lobe ? Math.Max(12, Math.Ceiling(12 * scaleY)) : Math.Max(16, Math.Ceiling(16 * scaleY));
             var foreground = regionStyles[index].Foreground;
@@ -4225,8 +4225,7 @@ public sealed class SubtitleOverlay : Window
             var blockers = sources.Where((_, at) => at != index).Concat(placed).ToArray();
             PlannedCaption? best = null;
             (long Overlap, bool Shifted, double Primary, double Secondary, double Distance) bestCost = (long.MaxValue, true, double.MaxValue, double.MaxValue, double.MaxValue);
-            foreach (double width in lobe ? new[] { Math.Ceiling(minimum) }
-                : Enumerable.Range(1, words.Length).Select(lines => Math.Ceiling(Math.Max(minimum, total / lines)))
+            foreach (double width in Enumerable.Range(1, words.Length).Select(lines => Math.Ceiling(Math.Max(minimum, total / lines)))
                          .Append(Math.Ceiling(minimum)).Append(captureBounds.Width * scaleX - 2 * pad).Distinct())
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -4263,6 +4262,7 @@ public sealed class SubtitleOverlay : Window
                     double art = geometryPixels is null ? 0 : ReadablePlacement.Detail(geometryPixels,
                         captureBounds.Width, captureBounds.Height, local, own) * w * h;
                     var container = sourceCovers[index] is { ClosedContainer: true } closed ? closed.Bounds : source;
+                    if (lobe) container.Intersect(Drawing.Rectangle.Inflate(source, (int)(2 * size / scaleX), (int)(2 * size / scaleY)));
                     var inside = Drawing.Rectangle.Intersect(container, bounds);
                     long spill = (long)w * h - (long)inside.Width * inside.Height;
                     bool shifted = point.X != x || point.Y != y;

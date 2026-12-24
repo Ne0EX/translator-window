@@ -2123,6 +2123,15 @@ def check_stepped_lobes():
     pair = worker.visual_regions(seam[:430], [dict(x=136, y=56, width=128, height=374)])
     assert len(pair) == 2 and not any('passageId' in part for part in pair), pair
     # The same under the browser's bar, where the picture itself does not end.
+    # The bar cuts a glyph and the detector's box reaches a little into the bar, at the bottom and at the top.
+    for rows, box in ((slice(413, None), (56, 358)), (slice(0, 63), (62, 368))):
+        cut = seam.copy()
+        cut[rows] = 32
+        pair = worker.visual_regions(cut, [dict(x=136, y=box[0], width=128, height=box[1])])
+        assert len(pair) == 2 and not any('passageId' in part for part in pair), pair
+    # Whole lettering with free paper before the cut is one passage, also in a box with a wide margin.
+    pair = worker.visual_regions(seam[:443], [dict(x=120, y=40, width=160, height=403)])
+    assert len(pair) == 2 and all('passageId' in part for part in pair), pair
     barred = seam.copy()
     barred[:50] = 32
     pair = worker.visual_regions(barred, [dict(x=136, y=56, width=128, height=374)])
