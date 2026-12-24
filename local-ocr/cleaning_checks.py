@@ -92,6 +92,53 @@ def check_ownership_reaches_patch():
     assert item['cleaning']['maskKind']=='rect' and item['cleaning']['fallback'] is None
 
 
+def check_drawing_survives_cleaning():
+    page=np.full((80,220,3),170,np.uint8)  # grey ground, so that the box needs a patch
+    support=np.zeros((80,220),np.uint8)
+    for x in (20,85):
+        support[24:56,x:x+24]=1
+    page[support!=0]=0
+    page[24:56,150:174]=0  # a letter the detector does not mark
+    figure=np.zeros((80,220),bool)
+    figure[40:80,197:207]=True  # reaches in from below the box
+    figure[50:54,188:191]=True  # a detail of it that touches nothing
+    page[figure]=30
+    detector=SimpleNamespace(frame_segmentation=(support.astype(np.float32)*.9,220,80),
+        detect=lambda image,**kwargs:[dict(x=10,y=10,width=200,height=60,vertical=False)])
+    recognizer=SimpleNamespace(recognize=lambda crops:['日本語'])
+    class Filler(Inpainter):
+        def __init__(self): pass
+        def inpaint(self,image,mask): return np.full_like(image,17)
+    with patch('ownership.ownership_mask',return_value=None), \
+         patch.object(worker,'split_chart_regions',side_effect=lambda image,regions:regions), \
+         patch.object(worker,'visual_regions',side_effect=lambda image,regions,**_:regions), \
+         patch.object(worker,'recognition_images',return_value=[None]):
+        region=worker.process_image(page,'ja',None,detector,lambda:recognizer,cleaning_masks=True,
+            finish=lambda image,regions:worker.attach_inpainting(image,regions,Filler(),{},
+                                                                 mask_cache=detector.cleaning_cache))['regions'][0]
+    art=region['inpaint']
+    after=page.copy()
+    cut=cv2.imdecode(np.frombuffer(base64.b64decode(art['png']),np.uint8),cv2.IMREAD_COLOR)
+    after[art['y']:art['y']+cut.shape[0],art['x']:art['x']+cut.shape[1]]=cut
+    assert np.array_equal(after[figure],page[figure]), 'A drawing in the lettering box must survive cleaning.'
+    assert np.all(after[24:56,20:44]==17) and np.all(after[24:56,85:109]==17)
+    assert np.all(after[24:56,150:174]==17), 'An unmarked letter that stands free must still be erased.'
+
+
+def check_missed_letters_are_still_erased():
+    page=np.full((120,100,3),255,np.uint8)
+    letters=np.zeros((120,100),bool)
+    letters[40:60,40:60]=letters[70:90,40:60]=True
+    page[letters]=0
+    page[:8]=0  # a line across the box
+    page[8:24,42:58]=0  # a letter the detector missed, in the marked column and touching that line
+    curve=(np.arange(100,120),np.arange(40,60))  # a thin stroke of a drawing in the same column
+    page[curve]=0
+    hole=cleaning.plan(page,(0,0,100,120),letters=letters,glyph=20).hole
+    assert np.all(hole[8:24,42:58]), 'A letter missed in a marked column must still be erased.'
+    assert not hole[:8].any() and not hole[curve].any(), 'A line across the box and a thin curve must stay.'
+
+
 def check_segmentation_cleaning():
     page=np.zeros((9,14,3),np.uint8)
     page[4,4:8]=200
@@ -223,6 +270,10 @@ def check_feathered_tile_split():
 
 def run(report_path=None,existing_checks=True):
     checks=[]
+    check_drawing_survives_cleaning()
+    checks.append('a drawing that reaches into the lettering box survives; unmarked free letters do not')
+    check_missed_letters_are_still_erased()
+    checks.append('a missed letter in a marked column is erased beside a line across the box; a thin curve stays')
     # These are literal raster-distance expectations, not production outputs
     # reused as expected values. T19 specifies twice the ridge radius.
     for width,expected in ((1,2),(2,2),(3,4),(4,4),(5,6),(6,6),(7,8),(8,8)):

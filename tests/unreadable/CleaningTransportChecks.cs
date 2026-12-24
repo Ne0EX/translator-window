@@ -119,9 +119,9 @@ for line in sys.stdin:
             await ocr.RecognizeTextFrameAsync(bitmap, "ja-comic", CancellationToken.None,
                 Array.Empty<TextRegion>(), regions => Task.CompletedTask);
             using var productRequest = JsonDocument.Parse(File.ReadAllLines(requests).Last());
-            Require(!productRequest.RootElement.TryGetProperty("cleaningMasks", out _)
+            Require(productRequest.RootElement.GetProperty("cleaningMasks").GetBoolean()
                 && productRequest.RootElement.TryGetProperty("ownership", out _) == styling,
-                "Product recognition requests ownership only for styling and never asks for unusable cleaning masks.");
+                "Product recognition asks for cleaning masks, which keep drawings out of the rebuilt box, and for ownership only for styling.");
         }
         Console.WriteLine("PASS: Best/Custom deferred scalar refs, progressive retention, malformed-ref fallback, Latin protection, final mask precedence and QA reply capture.");
     }

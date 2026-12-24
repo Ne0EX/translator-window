@@ -14,6 +14,8 @@ MAX_NATIVE_PIXELS = 4_000_000
 MAX_PNG_BYTES = 2_000_000
 MAX_PNG_TEXT = 4*((MAX_PNG_BYTES+2)//3)
 MAX_CACHED_PNG_TEXT = 8_388_608
+# Ink this far from its ground is a stroke of a drawing or of a letter; less is paper and its noise.
+DRAWN_STEP = 40
 
 
 class AllocationLimit(ValueError):
@@ -78,6 +80,50 @@ def protection(box, protected):
         right,bottom=min(x+w,px+pw),min(y+h,py+ph)
         if right>left and bottom>top: output[top-y:bottom-y,left-x:right-x]=1
     return output
+
+
+def drawn_art(pixels,letters,glyph,vertical):
+    """Drawn pixels of a lettering box that are not its lettering. The lettering lies inside its box with a margin,
+    so other ink that reaches the edge comes from a drawing outside, and ink close to it belongs to that drawing."""
+    reach=int(np.clip(np.ceil(glyph*.2),3,24))
+    def distance(mask): return cv2.distanceTransform(np.uint8(~mask),cv2.DIST_L2,cv2.DIST_MASK_PRECISE)
+    from_letters=distance(letters)
+    near=from_letters<=reach
+    ring=~near&(from_letters<=2*reach)
+    ground=np.median(pixels[ring],axis=0) if np.count_nonzero(ring)>=16 else np.full(3,255.)
+    ink=np.abs(pixels-ground).max(axis=2)>DRAWN_STEP
+    # A line across the whole box is a panel border or a page edge. It is set apart, or it would join every letter
+    # that touches it into one shape.
+    lines=np.zeros_like(ink)
+    lines[ink.mean(axis=1)>=.9]=True
+    lines[:,ink.mean(axis=0)>=.9]=True
+    lines&=ink&~near
+    count,labels,stats,_=cv2.connectedComponentsWithStats(np.uint8(ink&~near&~lines))
+    # A letter the detector missed is no larger than the marked ones, is not a thin curve, and stands in their column,
+    # or, in a box that is not upright, close to them in their row.
+    def aligned(axis):
+        held=np.concatenate(([0],np.cumsum(letters.any(axis=axis))))
+        start,length=stats[:,axis],stats[:,axis+2]
+        return held[start+length]-held[start]>=.5*length
+    edges=np.flatnonzero(np.diff(np.concatenate(([False],letters.any(axis=0 if vertical else 1),[False]))))
+    size=min(glyph,np.quantile(edges[1::2]-edges[::2],.75))
+    lettered=aligned(0)
+    if not vertical:
+        close=np.zeros(count,bool);close[labels[from_letters<=2*size]]=True
+        lettered|=aligned(1)&close
+    lettered&=(stats[:,2:4].max(axis=1)<=1.2*size)&(stats[:,4]>=.15*stats[:,2]*stats[:,3])
+    lettered[0]=False
+    drawn=np.zeros(count,bool)
+    drawn[np.concatenate((labels[0],labels[-1],labels[:,0],labels[:,-1]))]=True
+    if lines.any(): drawn[labels[distance(lines)<=1.5]]=True
+    drawn&=~lettered;drawn[0]=False
+    if drawn.any():
+        # One step only: a face's features stand free of its outline.
+        drawn[labels[distance(drawn[labels])<=reach]]=True
+        drawn&=~lettered;drawn[0]=False
+    keep=drawn[labels]|lines
+    if not keep.any(): return keep
+    return (distance(keep)<=2)&~near&~lettered[labels]
 
 
 def segmentation_mask(image, probability, protected, scale):
@@ -145,12 +191,15 @@ class Plan:
         return result
 
 
-def plan(image,box,protected=(),check=None):
+def plan(image,box,protected=(),check=None,letters=None,glyph=0,vertical=True):
+    """The whole lettering box is rebuilt, except what the detector's letters prove to be a drawing in it."""
     if check is not None: check()
     box,context=bounded_geometry(image,box)
     _,_,w,h=box
     if min(w,h)<2: return None
     hole=np.uint8(protection(box,protected)==0)*255
+    if letters is not None and letters[:h,:w].any():
+        hole[drawn_art(crop(image,box),letters[:h,:w],glyph,vertical)]=0
     if not hole.any(): return None
     alpha=np.float32(hole>0)
     digest=hashlib.sha256()

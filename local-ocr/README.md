@@ -96,10 +96,14 @@ the segmentation head for its own support, followed by Lab layer nesting. Encode
 hash plus relative geometry/protected regions, within the same frame-pixel cache
 budget. Unknown masks retain OCR. The cleaning candidate is built independently
 from detector segmentation (`maskKind: seg`) and does not depend on Lab ownership.
-The worker cannot score a candidate against clean ground truth or identify all
-protected art, so it currently delivers a rectangular patch with `maskKind: rect`
-and `fallback: seg-unverified` when a seg candidate exists. Known protected region
-boxes remain excluded. The planes are transient and limited to 262,144 decoded pixels per
+The worker cannot score a candidate against clean ground truth, and segmentation
+misses whole columns at times, so it delivers a rectangular patch with
+`maskKind: rect` and `fallback: seg-unverified` when a seg candidate exists. The
+candidate is used to tell letters from drawing: ink that is not a letter and reaches
+the edge of the lettering box, or stands a letter's reach from such ink, is left out
+of the rectangle and stays on the page. Ink no larger than a letter and in line with
+the marked ones still counts as lettering. Known protected region boxes remain
+excluded. The planes are transient and limited to 262,144 decoded pixels per
 region and 1,048,576 per frame. The stderr ownership timing includes shared-frame
 detector inference and layer/mask work, and reports cache hits. The model-free
 30-balloon check enforces 3000 ms cold and 300 ms reused budgets (excluding real

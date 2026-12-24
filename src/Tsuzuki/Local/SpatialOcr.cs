@@ -504,7 +504,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                 var (body, frame) = EncodeComicRequest(bitmap, language, knownRegions,
                     progress is not null, warm, Reading.Inpainting && !deferInpainting, inpaintOnly,
                     !warm && !inpaintOnly && Reading.AutoStyling,
-                    !warm && !inpaintOnly && Reading.Inpainting && CleaningDiagnostics is not null, protectedRegions,
+                    !warm && !inpaintOnly && Reading.Inpainting, protectedRegions,
                     CleaningDiagnostics is not null && Reading.Inpainting && !deferInpainting, readingScope, chromeBands, letteringRecovery);
                 using var request = Channel.Send(stageTrace.Id, body, token, frame);
                 workerRan = true;

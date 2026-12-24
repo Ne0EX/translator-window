@@ -3332,8 +3332,8 @@ def attach_inpainting(image, regions, inpainter, cache, stop=None, mask_cache=No
                         and overlap(core, other_box) >= other_box[2] * other_box[3] * .8):
                     continue
                 others.append(other_box)
-            # The worker has neither clean ground truth nor a protected-art plane;
-            # segmentation alone cannot prove it is safer than the rectangle.
+            # Segmentation misses whole columns at times, so it does not bound the hole. It tells the letters from the
+            # drawing around them, and only the drawing is left out of the rectangle.
             unverified_seg = resolved is not None and resolved[2] == 'seg'
             if resolved is not None and resolved[2]=='glyph' and (region.get('titleSubstitution') or {}).get('source')=='glyph-components':
                 from cleaning import glyph_plan
@@ -3346,7 +3346,14 @@ def attach_inpainting(image, regions, inpainter, cache, stop=None, mask_cache=No
             elif (region.get('titleSubstitution') or {}).get('source')=='glyph-components':
                 region['patchMissing']='not-produced'
                 continue
-            else:proposal = plan(image, box, protected=others, check=check)
+            else:
+                letters = None
+                if unverified_seg:
+                    labels, scale, _ = resolved
+                    letters = np.repeat(np.repeat((labels > 0) & (labels < 5), scale, 0), scale, 1)
+                proposal = plan(image, box, protected=others, check=check, letters=letters,
+                                glyph=(region['width'] * region['height'] / max(1, len(own_text))) ** .5,
+                                vertical=region.get('vertical', region['height'] > region['width'] * .8))
             if proposal is None:
                 continue
             if unverified_seg:
