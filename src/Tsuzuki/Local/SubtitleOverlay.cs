@@ -2688,7 +2688,7 @@ public sealed class SubtitleOverlay : Window
                 or ResolvedCover.FallbackSquare { Complete: true }
                 || cover.Resolved is ResolvedCover.Erased && cover.Bounds.Contains(sources[index]));
 
-        PlannedCaption? Sticker(int index, string value)
+        PlannedCaption? Sticker(int index, string value, string[]? breaks = null)
         {
             var source = sources[index];
             // A fitted fallback square for a missing patch still anchors its caption; a rejected no-patch cover does not.
@@ -2698,7 +2698,7 @@ public sealed class SubtitleOverlay : Window
             var appearance = CaptionAppearance(regionStyles[index],
                 sourceCovers[index] is { Plan.Classification: SourceCoverClass.Plain } paperCover ? paperCover.Background : null);
             bool thai = value.Any(character => character is >= '฀' and <= '๿');
-            var words = thai ? Words(value) : value.Split(' ').Select((word, at) => at == 0 ? word : " " + word).ToArray();
+            var words = breaks ?? (thai ? Words(value) : value.Split(' ').Select((word, at) => at == 0 ? word : " " + word).ToArray());
             // Captions planned for the other blocks (a passage's other lobes) are obstacles too, not only placed ones.
             var others = OtherPlacementObstacles(index).Concat(placed)
                 .Concat(autoPlans.Where(plan => plan.Key != index && plan.Value is not null).Select(plan => plan.Value!.Bounds)).ToArray();
@@ -2849,7 +2849,8 @@ public sealed class SubtitleOverlay : Window
             foreach (var (floor, tier, grow) in attempts)
             {
                 largest = Math.Max(largest, floor);
-                if (tier == 0 && !printLike) continue;
+                // A retry in place of a note passes its own breaks; it never takes the anywhere tier, across a panel border.
+                if (tier == 0 && !printLike || tier == 3 && breaks is not null) continue;
                 (int Size, TextBlock Text, Drawing.Rectangle Bounds)? best = null;
                 // Last, the source's own width: a tall column wedged between balloons may only fit inside its footprint.
                 foreach (double factor in new[] { 1.0, 1.5, 2.0, 2.5, 3.0, 0.0, -1.0 })
@@ -3322,6 +3323,14 @@ public sealed class SubtitleOverlay : Window
             => sourceCovers[index] is { } cover
                 && Math.Abs(bounds.Left + bounds.Width / 2d - cover.Bounds.Left - cover.Bounds.Width / 2d) <= 1
                 && Math.Abs(bounds.Top + bounds.Height / 2d - cover.Bounds.Top - cover.Bounds.Height / 2d) <= 1;
+
+        // No place was found: a numbered note, or the Japanese, is next. First a compound word breaks into its parts.
+        PlannedCaption? BeforeNote(int index, string value)
+        {
+            if (style != SubtitleStyle.Overwrite || canonicalByRegion.ContainsKey(index)
+                || !value.Any(character => character is >= '\u0e00' and <= '\u0e7f')) return null;
+            return Sticker(index, value, ThaiWords(value, allowCompoundBreaks: true));
+        }
 
         PlannedCaption? Choose(int index, string value, PlannedCaption? fitted)
         {
@@ -3848,7 +3857,7 @@ public sealed class SubtitleOverlay : Window
                 }
                 // Later blocks avoid this block's chosen caption, not the fit it superseded (kj 3/27: a box replacing a fit
                 // left the fit's paper blocked, and the narrow column between had no room).
-                autoPlans[i] = planned;
+                autoPlans[i] = planned ??= BeforeNote(i, translation);
                 if (planned is null) marginIndices.Add(i);
                 else
                 {
@@ -4139,7 +4148,7 @@ public sealed class SubtitleOverlay : Window
                 stickered = true;
             }
             if ((caption is null || position is null) && style == SubtitleStyle.Overwrite
-                && !canonicalByRegion.ContainsKey(i) && Choose(i, translation, null) is { } sticker)
+                && !canonicalByRegion.ContainsKey(i) && (Choose(i, translation, null) ?? BeforeNote(i, translation)) is { } sticker)
             {
                 caption = sticker.Caption; position = sticker.Bounds; selectedFontSize = sticker.FontSize; displayText = sticker.Text;
                 stickered = true;

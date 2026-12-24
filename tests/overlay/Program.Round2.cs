@@ -121,6 +121,7 @@ internal static partial class Program
         CheckPendingNeighbourCover();
         CheckKeptMark();
         CheckOverlappingBadge();
+        CheckNarrowBlock(48, new Drawing.Rectangle(350, 100, 60, 220), "รับผิดชอบ");
         CheckPassageClearance();
         CheckLargeFreeLabel(automatic);
         CheckFreeLabels(automatic);
@@ -440,6 +441,36 @@ internal static partial class Program
         Require(SubtitleLayout.PlacementObstacles(neighbor, ownMask, true).Any(source.IntersectsWith)
             && !SubtitleLayout.PlacementObstacles(neighbor, ownMask, false).Any(source.IntersectsWith),
             "A possible badge reserves its actual source corner; a pending neighbor has no badge.");
+    }
+
+    // A block boxed in on every side, whose long word is wider than its column until a compound breaks into its parts.
+    private static void CheckNarrowBlock(int columnWidth, Drawing.Rectangle beside, string value)
+    {
+        const int width = 900, height = 420;
+        using var bitmap = new Drawing.Bitmap(width, height);
+        using (var g = Drawing.Graphics.FromImage(bitmap)) g.Clear(Drawing.Color.White);
+        using var png = new MemoryStream(); bitmap.Save(png, Drawing.Imaging.ImageFormat.Png); png.Position = 0;
+        var frame = BitmapFrame.Create(png, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad); frame.Freeze();
+        var sources = new[] { new Drawing.Rectangle(300, 100, columnWidth, 220), beside, new Drawing.Rectangle(200, 100, 100, 220),
+            new Drawing.Rectangle(200, 30, 300, 66), new Drawing.Rectangle(200, 328, 300, 60) };
+        var regions = sources.Select(source => new TextRegion("本文本文", source, TextCompleteness: SourceCompleteness.Complete,
+            MembershipEvidence: PassageMembershipEvidence.SourceAnnotation,
+            MembershipConfidence: PassageMembershipConfidence.Confirmed)).ToArray();
+        var overlay = new SubtitleOverlay();
+        try
+        {
+            overlay.Render(new Drawing.Rectangle(0, 0, width, height), regions,
+                sources.Select((_, at) => at == 0 ? value : "เมือง").ToArray(), SubtitleStyle.Overwrite, 6, frame, japaneseToThai: true);
+            var label = ((Canvas)overlay.Content).Children.OfType<Border>()
+                .SingleOrDefault(border => border.Child is TextBlock && Equals(border.Tag, 0));
+            Require(overlay.Outcomes[0].Placement == "local" && label is not null,
+                $"A boxed-in column of {columnWidth} pixels keeps its Thai in place.");
+            var dpi = VisualTreeHelper.GetDpi(overlay);
+            int right = (int)Math.Round((Canvas.GetLeft(label!) + label!.Width) * dpi.DpiScaleX)
+                + System.Windows.Forms.SystemInformation.VirtualScreen.Left;
+            Require(right <= beside.Left + 1, $"The caption stops where the neighbour's lettering begins: {right} > {beside.Left}.");
+        }
+        finally { overlay.Close(); }
     }
 
     private static void CheckPassageClearance()
