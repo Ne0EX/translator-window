@@ -128,7 +128,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
     /// <summary>The lettering whose first reading or outline is not proved, always whole titles; empty when it is more than one request can take.</summary>
     internal static int[] UnsureLettering(IReadOnlyList<TextRegion> regions, IReadOnlyList<SourceStyleEvidence?> evidence)
     {
-        bool Eligible(int i) => !regions[i].KeepOriginal && regions[i].Text.Length is >= 2 and <= 24
+        bool Eligible(int i) => regions[i].Disposition != SourceTextDisposition.LatinKept && regions[i].Text.Length is >= 2 and <= 24
             && regions[i].TitleSubstitution is null
             && evidence[i] is { Role: LetteringRole.Title or LetteringRole.Heading or LetteringRole.Display or LetteringRole.Banner,
                 Footprint: not null, LetterHeight: > 0 }
@@ -168,8 +168,14 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
             result[i] = reply.Regions[n].TitleUnreadable && TitleLettering.NeedsColourRecovery(evidence[i])
                 ? regions[i] with { TitleSubstitution = new TitleSubstitution(regions[i].Text, regions[i].Text, 0, 0,
                     "plate-title-unreadable") }
-                : reply.Regions[n] with { SourceAssociationId = null };
+                : reply.Regions[n] with { SourceAssociationId = null, SecondLookFailed = reply.Regions[n].TitleUnreadable };
         }
+        // A reading that was held back gives way only to a surer one, and all parts of it together.
+        foreach (var parts in ordered.GroupBy(i => regions[i].PassageId ?? $"independent:{i}"))
+            if (parts.Any(i => regions[i].TitleUnreadable) && (parts.Any(i => result[i].TitleUnreadable)
+                || !(TitleLettering.Sureness(parts.Select(i => result[i])) > TitleLettering.Sureness(parts.Select(i => regions[i])))))
+                foreach (int i in parts) result[i] = regions[i];
+        if (result.SequenceEqual(regions)) return regions;
         return TextRegion.ClassifySourceText(result, "ja-comic");
     }
 
@@ -299,8 +305,7 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                     foreach (var region in current)
                     {
                         if (region.PassageId is not null || region.ContainerCompleteness == SourceCompleteness.Complete
-                            || region.Bounds.Width < 2.5 * region.Bounds.Height || region.Bounds.Height < 12
-                            || region.KeepOriginal) continue;
+                            || region.Bounds.Width < 2.5 * region.Bounds.Height || region.Bounds.Height < 12) continue;
                         var cropBounds = Rectangle.Intersect(new Rectangle(0,0,bitmap.Width,bitmap.Height),
                             Rectangle.Inflate(region.Bounds, ScrollAlignment.ComicCropPadding,ScrollAlignment.ComicCropPadding));
                         using var originalCrop = Crop(cropBounds);
@@ -437,7 +442,9 @@ public sealed class SpatialOcr : IDisposable, IAsyncDisposable
                     var evidence = first.SourceEvidenceBounds is { } one && second.SourceEvidenceBounds is { } two
                         ? System.Drawing.Rectangle.Union(System.Drawing.Rectangle.Union(one, two), bounds) : (System.Drawing.Rectangle?)null;
                     first.Ownership?.TakeLabels(); second.Ownership?.TakeLabels();
-                    list[a] = Kept(bounds) with { Text = first.Text + second.Text[shared..], SourceEvidenceBounds = evidence, Ownership = null };
+                    double? score = TitleLettering.Sureness(new[] { first, second });
+                    list[a] = Kept(bounds) with { Text = first.Text + second.Text[shared..], SourceEvidenceBounds = evidence, Ownership = null,
+                        RecognitionScore = score, TitleUnreadable = (first.TitleUnreadable || second.TitleUnreadable) && !(score > TitleLettering.UnsureReading) };
                     list.RemoveAt(b); changed = true;
                 }
         }

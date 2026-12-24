@@ -111,6 +111,12 @@ internal static partial class Program
         Require(fragments.Count == 2 && fragments[0].Text == "好みだとか良いとかそういう言葉ほど出てこなくて余計なことばかり言ってしまう"
             && fragments[0].Bounds == new Drawing.Rectangle(1251, 1179, 468, 272) && fragments[1].Text == "あの時から",
             "Overlapping fragments of one narration join at their shared column; separate text stays separate.");
+        foreach (var (one, two, held) in new[] { (-.6, -.05, false), (-.05, -.6, false), (-.9, -.5, true), (-.5, -.9, true) })
+        {
+            TextRegion Part(string text, int y, double score) => new(text, new Drawing.Rectangle(100, y, 40, 120)) { RecognitionScore = score, TitleUnreadable = score <= TitleLettering.UnsureReading };
+            var whole = SpatialOcr.WithoutContainedDuplicates(new[] { Part("あいうえおかき", 100, one), Part("えおかきくけ", 150, two) });
+            Require(whole.Count == 1 && whole[0].TitleUnreadable == held, $"Joined fragments are held back whole or not at all, by all their letters: {one}, {two}.");
+        }
         var reread = SpatialOcr.WithoutContainedDuplicates(new[] {
             new TextRegion("夢も諦めてメックニュー", new Drawing.Rectangle(2344, 1003, 41, 119)),
             new TextRegion("夢も諦めてみじめに出戻り", new Drawing.Rectangle(2318, 1004, 53, 156)),

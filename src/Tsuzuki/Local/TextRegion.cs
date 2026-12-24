@@ -225,7 +225,9 @@ public sealed record TextRegion(string Text, Rectangle Bounds,
     string? SourceAssociationId = null, Rectangle? SourceEvidenceBounds = null)
 {
     internal TitleSubstitution? TitleSubstitution { get; init; }
+    // The original stays: the reading is too unsure (UNSURE_READING in local-ocr/worker.py), or the second look failed.
     internal bool TitleUnreadable { get; init; }
+    internal bool SecondLookFailed { get; init; }
     internal double? RecognitionScore { get; init; }
     // Bounds are relative to the region, so verified scroll reuse retains the line geometry.
     internal SourceTextLine[]? AccentLines { get; init; }
@@ -240,6 +242,7 @@ public sealed record TextRegion(string Text, Rectangle Bounds,
     internal string? OwnershipReason { get; init; }
     internal SourceTextDisposition Disposition { get; init; }
     internal bool KeepOriginal => TitleUnreadable || Disposition == SourceTextDisposition.LatinKept;
+    internal string KeptReason => Disposition == SourceTextDisposition.LatinKept ? "latin-kept" : SecondLookFailed ? "title-unreadable" : "unsure-reading";
     internal string? LatinDisposition => Disposition switch {
         SourceTextDisposition.LatinKept => "latin-kept", SourceTextDisposition.LatinMixed => "latin-mixed", _ => null
     };
@@ -312,7 +315,8 @@ public sealed record TextRegion(string Text, Rectangle Bounds,
                      .Where(item => item.Region.PassageId is not null).GroupBy(item => item.Region.PassageId))
         {
             var blocks = group.OrderBy(item => item.Region.PassageOrder).ToArray();
-            if (!blocks.Any(item => item.Region.KeepOriginal)
+            // A balloon that is held back whole stays one, for the second look.
+            if (!blocks.Any(item => item.Region.KeepOriginal) || blocks.All(item => item.Region.TitleUnreadable)
                 || blocks.Length != blocks[0].Region.PassageCount
                 || !blocks.Select(item => item.Region.PassageOrder).SequenceEqual(Enumerable.Range(0, blocks.Length))
                 || blocks.Any(item => item.Region.TextCompleteness != SourceCompleteness.Complete

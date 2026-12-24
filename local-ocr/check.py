@@ -626,7 +626,6 @@ def check_title_progress():
             assert item['text'] == final['regions'][item['index']]['text']
             if item['index'] in (3, 4):
                 assert item['titleSubstitution'] == final['regions'][item['index']]['titleSubstitution']
-                assert item['recognitionScore'] == -.25
         events.clear()
         cancel_first = True
         try:
@@ -743,7 +742,7 @@ def check_title_verification():
     reused, count = worker.reconcile_known_regions([regions[0]], [plain], 400, 300)
     assert count == 1 and reused[0]['accentLines'] == original['accentLines']
     reused, count = worker.reconcile_known_regions([regions[0]], [{**plain, 'titleUnreadable': True}], 400, 300)
-    assert count == 0 and 'titleUnreadable' not in reused[0]
+    assert count == 1 and reused[0]['titleUnreadable'] and reused[0]['recognitionScore'] == -.84
     for bad in [[{'text': title, 'bounds': [79, 0, 2, 20], 'vertical': False}],
                 [{'text': '別', 'bounds': [0, 0, 80, 20], 'vertical': False}]]:
         try:
@@ -768,6 +767,85 @@ def check_title_verification():
         assert result['regions'][0]['text'] == text and not result['regions'][0].get('titleUnreadable', False), result
     check_title_progress()
     print('PASS: independent title reads/order margin, short-beam floor, bounded candidates, progress/reuse and no SFX keep.')
+
+
+def check_unsure_readings():
+    """An unsure reading over art is held back, a balloon whole or not at all, and the page keeps what was decided."""
+    import numpy as np
+    import worker
+    from onnx_recognizer import Reading
+    from unittest.mock import patch
+
+    image = np.full((60, 1400, 3), 255, np.uint8)
+    image[:, 100:] = np.arange(1300)[:, None] % 251  # Art, but for the first region.
+    def balloon(name, order): return dict(passageId=name, passageOrder=order, passageCount=2)
+    # Text, letters mean and balloon of each region, from left to right. The tall fourth one goes through the title check.
+    page = [('かみのうえ', -.9, {}), ('えのうえ…', -.55, {}), ('はっきり', -.5499, {}), ('なまえだよ', -.9, {}),
+            ('うん', -.9, balloon('sure', 0)), ('そうだとおもう', -.1, balloon('sure', 1)),
+            ('ええ', -.2, balloon('torn', 0)), ('ひとつ', -.3, {}), ('ふたつ', -.3, {}),
+            ('よくよめないところ', -.8, balloon('torn', 1)), ('……！？', None, {})]
+    boxes = [dict(x=20 + 120 * index, y=12, width=40, height=36 if index == 3 else 20, **passage)
+             for index, (*_, passage) in enumerate(page)]
+    name = {'from': 'なまえだよ', 'to': 'なまえです', 'score': -.2, 'beamScore': -.9, 'source': 'page:7'}
+    reads = []
+
+    class Detector:
+        def detect(self, _image, **_options): return [dict(box) for box in current]
+    class Recognizer:
+        score_candidates = None
+        def recognize(self, crops):
+            texts = []
+            for index in (int(crop[0, 0, 0]) for crop in crops):
+                reads.append(index)
+                texts.append(Reading(page[index][0]))
+                texts[-1].letters = [page[index][1]] * sum(map(str.isalnum, texts[-1]))
+            return texts
+
+    def scan(known=None, emit=None, found=(None, None)):
+        reads.clear()
+        with patch.object(worker, 'split_chart_regions', side_effect=lambda _image, items: items), \
+                patch.object(worker, 'visual_regions', side_effect=lambda _image, items, **_: items), \
+                patch.object(worker, 'reading_parts', side_effect=lambda _image, region:
+                             [(np.full((8, 8, 3), region['x'] // 120, np.uint8), None)]), \
+                patch.object(worker, 'prepare_recognition_images', side_effect=lambda crops: crops), \
+                patch.object(worker, 'title_accent_lines', return_value=None), \
+                patch.object(worker, 'page_candidate_texts', return_value={}), \
+                patch.object(worker, 'verify_page_title', return_value=found):
+            return worker.process_image(image, 'ja', known, Detector(), Recognizer, emit is not None, emit)['regions']
+    def held(regions): return {region['x'] // 120 for region in regions if region.get('titleUnreadable')}
+
+    # The guess itself must be in a picture. A balloon outline that runs through the margin makes no picture, nor does a dark plate.
+    ground = np.full((100, 700, 3), 255, np.uint8)
+    ground[:, 300:500] = np.arange(200)[:, None] % 251
+    ground[:, 500:] = 51
+    ground[:, 30:36] = 0
+    def part(x, text, score): return dict(x=x, y=30, width=40, height=40, text=text, recognitionScore=score)
+    def guess(x): return part(x, 'うんうん', -.9)
+    assert worker.over_art(ground, *worker.patch_box(guess(40)), (40, 30, 40, 40)), 'The eraser keeps its own, stricter test'
+    assert [worker.unsure(ground, [guess(x)]) for x in (40, 380, 580)] == [False, True, False]
+    assert worker.unsure(ground, [guess(380), part(150, 'うん', -.5)]) and not worker.unsure(ground, [guess(150), part(380, 'うん', -.5)])
+
+    current, lines = boxes, []
+    first = scan(None, lambda event: lines.append(json.loads(json.dumps(event.get('recognized', [])))), (name, -.9))
+    assert held(first) == {1, 6, 9} and first[3]['text'] == name['to'], first
+    assert [region.get('recognitionScore') for region in first] == [score for _, score, _ in page]
+    items = [item for line in lines for item in line]
+    assert sorted(item['index'] for item in items) == list(range(len(page))), items
+    for item in items:
+        assert all(item.get(key) == first[item['index']].get(key)
+                   for key in ('text', 'recognitionScore', 'titleUnreadable', 'titleSubstitution')), item
+    assert any({6, 9} <= {item['index'] for item in line} for line in lines), 'Both parts of a balloon arrive together'
+
+    # On the next scan everything stays. Only the renamed title is read again; what proved its name has left the page.
+    image[0, 0] = 0
+    again = scan(first)
+    assert reads == [3] and [(region['text'], region.get('titleUnreadable')) for region in again] == [
+        (region['text'], region.get('titleUnreadable')) for region in first], (reads, again)
+    # A balloon that comes further into view is decided anew, by all its letters.
+    current, page[4] = boxes[4:6], ('うんうん', -.9, balloon('sure', 0))
+    assert held(scan([{**again[5], 'text': 'そう', 'recognitionScore': -.1}])) == {4, 5} and reads == [4]
+    assert held(scan([{**again[4], 'titleUnreadable': True}])) == set() and reads == [5]
+    print('PASS: unsure lettering over art is held back, balloons whole, in the batch line, the reply and the next scan.')
 
 
 def check_joined_crops():
@@ -3575,6 +3653,9 @@ def main():
         check_page_candidate_lines()
         check_title_accent_lines()
         check_title_verification()
+        check_unsure_readings()
+        from check_onnx_recognizer import check_letter_scores
+        check_letter_scores()
         from check_lettering import check as check_lettering
         check_lettering()
         from check_colour_regions import check as check_colour_regions

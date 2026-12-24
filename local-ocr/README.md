@@ -62,6 +62,12 @@ text agreement, and starts translating recognized blocks before the result.
 Pages that may need the Windows vertical-column replacement wait for that final
 geometry so captions cannot appear over boxes that will be discarded.
 
+The parts of one balloon come together, with the batch that reads the last of them.
+`recognitionScore` is the mean log probability of a region's letters. Lettering over art
+at or below `UNSURE_READING` also carries `titleUnreadable`, a balloon whole or not at all:
+the app leaves the original there. It sends both back with a known region, so what was
+decided stays while the region does.
+
 A request may carry the whole numbers `gen` and `pass`. They change no answer. With
 `TSUZUKI_EVENT_LOG=1` in its environment the worker names them and the `id` in one JSON line per stage
 on stderr, `{"id":17,"gen":42,"pass":7,"ev":"t","stage":"detect-model","ms":812.4}`,

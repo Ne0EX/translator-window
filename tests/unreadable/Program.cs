@@ -255,6 +255,12 @@ for line in sys.stdin:
         continue
     say('progress', detected=[header])
     text = f'{mode}|{pid}'
+    if mode.startswith('unsure'):
+        decision = {'recognitionScore':-.9, 'titleUnreadable':True}
+        say('progress', recognized=[dict(decision, index=0, text=text)])
+        if mode == 'unsure-dropped': del decision['titleUnreadable']
+        say('result', regions=[dict(header, text=text, **decision)], reused=0)
+        continue
     if mode == 'duplicate':
         say('progress', recognized=[{'index':0,'text':text},{'index':0,'text':text}])
         continue
@@ -308,6 +314,14 @@ for line in sys.stdin:
                     "Live progress must check established lettering bounds and retain a once-delivered mask through final publication.");
             }
 
+            bool heldBack = false;
+            var unsure = await Start("unsure", CancellationToken.None, regions => { heldBack |= regions[0].TitleUnreadable; return Task.CompletedTask; });
+            Require(heldBack && unsure.Regions[0] is { TitleUnreadable: true, RecognitionScore: -.9, KeptReason: "unsure-reading" },
+                "A reading that is held back must be so in its batch and in the final reply.");
+            string limit = File.ReadLines(Path.Combine(root, "local-ocr/worker.py")).Single(line => line.StartsWith("UNSURE_READING = ", StringComparison.Ordinal));
+            Require(double.Parse(limit.Split(' ')[^1], System.Globalization.CultureInfo.InvariantCulture) == TitleLettering.UnsureReading,
+                "The reader and the app hold back at different limits.");
+
             // Neither a callback that fails nor an error of the worker costs more than its own request. The worker's error is
             // tried again, the last time by another process.
             foreach (var (mode, message) in new[] { ("callback-error", "expected callback failure"), ("error", "Local manga detector: expected worker failure") })
@@ -325,7 +339,7 @@ for line in sys.stdin:
                 workerPid = int.Parse(resumed[1]);
             }
 
-            foreach (string mode in new[] { "duplicate", "mismatch", "missing-progress", "bad-reused", "ambiguous", "overflow", "ownership-final-moved" })
+            foreach (string mode in new[] { "duplicate", "mismatch", "missing-progress", "bad-reused", "ambiguous", "overflow", "ownership-final-moved", "unsure-dropped" })
             {
                 try
                 {

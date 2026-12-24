@@ -270,13 +270,15 @@ internal sealed class PagePass(SpatialOcr ocr, LocalTranslator translator, IPage
         // Only the newest snapshot matters: it holds everything the ones before it did.
         var snapshots = Channel.CreateBounded<TextRegion[]>(new BoundedChannelOptions(1) {
             FullMode = BoundedChannelFullMode.DropOldest, SingleReader = true, SingleWriter = true, AllowSynchronousContinuations = false });
+        // More of a title may be in view now than when its second look failed.
+        var readBefore = known.Where(region => !region.SecondLookFailed).ToArray();
         bool readable = false, proved = false;
         // On one side the page is read and its passages are asked for, on the other their translations are taken and drawn.
         // Neither waits for the other, and a failure of one stops both.
         var regions = await PumpProgressAsync<(CanonicalPassageResult, PageState), IReadOnlyList<TextRegion>>(arrivals, async (_, stop) =>
         {
             var read = await PumpProgressAsync<TextRegion[], (IReadOnlyList<TextRegion> Regions, bool HasOcrInputProof)>(snapshots,
-                (publish, readToken) => trace.Timed("ocr", () => ocr.RecognizeTextFrameAsync(page.Bitmap, page.Source, readToken, known,
+                (publish, readToken) => trace.Timed("ocr", () => ocr.RecognizeTextFrameAsync(page.Bitmap, page.Source, readToken, readBefore,
                     progressive ? current => { trace.Passages("read", current); return publish(current.ToArray()); } : null, reach, bands)),
                 async (reader, readToken) => {
                     while (await reader.WaitToReadAsync(readToken))
@@ -375,8 +377,11 @@ internal sealed class PagePass(SpatialOcr ocr, LocalTranslator translator, IPage
         if (!manga && page.Provisional) await view.PresentPendingAsync(Shot(now), token);
         translating.Start();
         view.Status("Translating complete source passages on this computer\u2026");
+        // What was held back on the page before had its second look there. It gets another when more parts of it are in view.
+        var unseen = now.Captions!.Evidence.Select((item, index) => now.Regions[index] is { TitleUnreadable: true } held && verifiedRegions.Any(region =>
+            region is { TitleUnreadable: true, SecondLookFailed: false } && region.Bounds == held.Bounds && region.PassageCount >= held.PassageCount) ? null : item).ToArray();
         if (ocr.Reading.AutoStyling && TextRegion.IsJapanese(page.Source)
-            && SpatialOcr.UnsureLettering(now.Regions, now.Captions!.Evidence) is { Length: > 0 } unsure)
+            && SpatialOcr.UnsureLettering(now.Regions, unseen) is { Length: > 0 } unsure)
         {
             // Titles wait: reading a part again can change what it is joined with. Nothing else depends on it. One that was asked
             // for during the reading stays on its way until the list below, which names it or drops it.
@@ -410,8 +415,10 @@ internal sealed class PagePass(SpatialOcr ocr, LocalTranslator translator, IPage
         try { regions = await trace.Timed("lettering-recovery", () => ocr.RecoverLetteringAsync(page.Bitmap, now.Regions, now.Captions!.Evidence, unsure, token)); }
         catch (Exception error) when (error is not OperationCanceledException && WorkerException.Cost(error) != Fault.Fatal)
         {
-            EventLog.WriteFault("item", error);   // the first reading stands
-            return now;
+            // The first reading stands. What it holds back has not had its second look, so the next scan reads it again.
+            EventLog.WriteFault("item", error);
+            return await ChangeAsync("recovery", held => Task.FromResult(held.Amend(held.Regions.Select((region, index) =>
+                region.TitleUnreadable && unsure.Contains(index) ? region with { SecondLookFailed = true } : region).ToArray())), token);
         }
         if (ReferenceEquals(regions, now.Regions)) return now;
         int[] changed = Enumerable.Range(0, regions.Count).Where(index => regions[index].ContentRevision != now.Regions[index].ContentRevision

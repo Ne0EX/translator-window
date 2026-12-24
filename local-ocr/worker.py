@@ -1040,7 +1040,7 @@ def reconcile_known_regions(regions, known, width, height, strip_scope=None, chr
         if type(item.get('stripOnly', False)) is not bool:
             raise ValueError('Invalid strip detection provenance.')
         # Re-read cached decisions made by the old score/overlap title heuristic.
-        if item.get('titleUnreadable') or item.get('titleSubstitution') is not None and id(item) not in verified_titles:
+        if item.get('titleSubstitution') is not None and id(item) not in verified_titles:
             continue
         core = (x, y, box_width, box_height)
         guard = (max(0, x - 8), max(0, y - 8),
@@ -3025,8 +3025,8 @@ def verify_page_title(image, index, regions, candidates, crops, recognizer, titl
             'source': sources[text]}, beam_score
 
 
-def over_art(image, x, y, width, height, core=None):
-    """Only flat paper around the lettering can be rebuilt by the eraser."""
+def surroundings(image, x, y, width, height, core=None):
+    """The median colour of the ring around the lettering, and how much of the ring has it. (None, 1) without a ring."""
     full_height, full_width = image.shape[:2]
     left, top = max(0, x - 3), max(0, y - 3)
     right, bottom = min(full_width, x + width + 3), min(full_height, y + height + 3)
@@ -3036,10 +3036,43 @@ def over_art(image, x, y, width, height, core=None):
     ring[max(0, cy - top):max(0, cy - top + ch), max(0, cx - left):max(0, cx - left + cw)] = False
     pixels = window[ring]
     if len(pixels) == 0:
-        return False
+        return None, 1
     paper = np.median(pixels, axis=0)
-    flat = (np.abs(pixels - paper).max(axis=1) <= 8).mean() >= 0.9
-    return not (flat and paper.mean() >= 200)
+    return paper, (np.abs(pixels - paper).max(axis=1) <= 8).mean()
+
+
+def over_art(image, x, y, width, height, core=None):
+    """Only flat paper around the lettering can be rebuilt by the eraser."""
+    paper, share = surroundings(image, x, y, width, height, core)
+    return paper is not None and not (share >= 0.9 and paper.mean() >= 200)
+
+
+def in_picture(image, region):
+    """No one colour holds most of the ground. A balloon whose outline or neighbour runs into the ring is no picture, nor is a dark plate."""
+    core = tuple(region[key] for key in ("x", "y", "width", "height"))
+    return surroundings(image, *patch_box(region), core)[1] < .5
+
+
+# Lettering over art keeps its original when the mean log probability of its letters is this or lower: the reading is a guess.
+# From 950 judged captions on 84 pages (2026-12-23): 16 were down here inside a picture, 14 wrong and 2 slightly wrong. On plainer ground (one
+# colour held 52% of the ring or more there, 24% or less in the pictures) a guess is still shown: a readable balloon is not left out. TitleLettering.UnsureReading (C#) is the same limit for the parts of a title, which only
+# the app joins: change both together.
+UNSURE_READING = -.55
+
+
+def letters_mean(reads):
+    """How sure the recogniser was of the letters in all crops of a region. None without a letter."""
+    letters = [step for read in reads for step in getattr(read, 'letters', ())]
+    return round(sum(letters) / len(letters), 4) if letters else None
+
+
+def unsure(image, parts):
+    """One unsure part in a picture puts the whole region or balloon to the test, by the mean over all its letters."""
+    parts = [part for part in parts if part.get('recognitionScore') is not None]
+    letters = [sum(map(str.isalnum, part['text'])) for part in parts]
+    return (any(part['recognitionScore'] <= UNSURE_READING and not part.get('titleSubstitution') and in_picture(image, part)
+                for part in parts)
+            and sum(part['recognitionScore'] * count for part, count in zip(parts, letters)) <= UNSURE_READING * sum(letters))
 
 
 class Cancelled(BaseException):
@@ -3538,7 +3571,7 @@ def recover_lettering(image, known, hints, detector, get_recognizer, stop=None):
         text,score=reading;old=region['text']
         region.update(zip(('x','y','width','height'),map(int,recovered['bounds'])))
         region.update(text=text,titleSubstitution=dict(source='glyph-components',score=score,beamScore=score,**{'from':old,'to':text}),
-                      recognitionScore=score,titleUnreadable=False,vertical=recovered['vertical'])
+                      recognitionScore=letters_mean([text]),titleUnreadable=False,vertical=recovered['vertical'])
         classify_patch_need(image,[region]);region['needsPatch']=True
         region['patchMissing']='disabled'
         x,y,w,h=region['letteringBounds'];cx,cy,cw,ch=recovered['bounds']
@@ -3689,8 +3722,29 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
         verify_titles = hasattr(recognizer, 'score_candidates') and len(regions) <= 128
         heights = [min(region['width'], region['height']) for region in regions]
         median_height = float(np.median(heights)) if heights else 0
-        held = []
+        # A title keeps the name it was given on the page before: what proved it may have left the page.
+        named = [item for item in known or ()
+                 if (item.get('titleSubstitution') or {}).get('source', '').startswith(('page:', 'context'))]
+        names = [region.get('titleSubstitution') for region in reconcile_known_regions(
+            regions, named, width, height, verified_titles={id(item) for item in named})[0]]
+        held, waiting = [], []
         batch_size = 8 if progress else 32
+
+        def report(items):
+            """A balloon is held back whole or not at all. Known parts may change with it: a progressive read, which reported them, has none."""
+            for item in items:
+                region = regions[item['index']]
+                parts = [region] if region.get('passageId') is None else [
+                    part for part in regions if part.get('passageId') == region['passageId'] and 'text' in part]
+                hold = unsure(image, parts)
+                for part in (*parts, item):
+                    part.pop('titleUnreadable', None)
+                    if hold:
+                        part['titleUnreadable'] = True
+            if progress:
+                for start in range(0, len(items), 8):
+                    emit({"recognized": items[start:start + 8]})
+
         for offset in range(0, len(pending), batch_size):
             check()
             batch = pending[offset:offset + batch_size]
@@ -3739,6 +3793,9 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
                     if ownership or cleaning_masks:
                         attach([region])
                     item = {"index": index, "text": text}
+                    score = letters_mean(parts)
+                    if score is not None:
+                        region['recognitionScore'] = item['recognitionScore'] = score
                     if 'accentLines' in region:
                         item['accentLines'] = region['accentLines']
                     if region.get("ownershipReason") is not None:
@@ -3754,9 +3811,9 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
                         item["vertical"] = region.get("vertical", bool(region["height"] > region["width"] * .8))
                         if "rotationDeg" in region:
                             item["rotationDeg"] = region["rotationDeg"]
-                    if (verify_titles and len(group) == 1 and 4 <= len(title_letters(text)) <= 24
+                    if not region.get('passageId') and (names[index] or verify_titles
+                            and len(group) == 1 and 4 <= len(title_letters(text)) <= 24
                             and min(region['width'], region['height']) >= 1.5 * median_height
-                            and not region.get('passageId')
                             and region.get('membershipEvidence') == 'IndependentDetection'
                             and region.get('containerCompleteness') != 'Complete'):
                         held.append((index, region, group, item))
@@ -3767,14 +3824,17 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
             if ownership or cleaning_masks:
                 telemetry('read-ownership', ownership_seconds - earlier_ownership, batch=offset // batch_size,
                           count=sum('text' in region for _, region in batch))
-            if progress and recognized:
-                emit({"recognized": recognized})
+            # The parts of one balloon are decided and reported together, with the batch that reads its last part.
+            later = {region.get('passageId') for _, region in pending[offset + batch_size:]} - {None}
+            recognized = waiting + recognized
+            waiting = [item for item in recognized if regions[item['index']].get('passageId') in later]
+            report([item for item in recognized if regions[item['index']].get('passageId') not in later])
         if held:
             candidates = page_candidate_texts(image, regions, recognizer, check)
             for index, region, group, item in held:
                 check()
-                substitution, score = verify_page_title(image, index, regions, candidates, group, recognizer,
-                                                        title_candidates)
+                substitution = names[index] or verify_page_title(image, index, regions, candidates, group, recognizer,
+                                                                 title_candidates)[0]
                 if substitution is not None:
                     region['text'] = item['text'] = substitution['to']
                     region['titleSubstitution'] = item['titleSubstitution'] = substitution
@@ -3787,9 +3847,6 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
                         lines = title_accent_lines(image, region, substitution['to'], recognizer)
                         if lines is not None:
                             region['accentLines'] = item['accentLines'] = lines
-                if score is not None:
-                    region['recognitionScore'] = item['recognitionScore'] = score
-                if substitution is not None:
                     x, y, w, h = (region[key] for key in ('x', 'y', 'width', 'height'))
                     crop_hash = hashlib.sha256(image[y:y+h, x:x+w].tobytes()).digest()
                     candidate_set = tuple(sorted({text for values in candidates.values() for text in values}
@@ -3801,8 +3858,7 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
                     title_cache[key] = deepcopy({key: value for key, value in region.items()
                         if key in ('x', 'y', 'width', 'height', 'text', 'titleSubstitution', 'recognitionScore',
                                    'accentLines', 'stripOnly')})
-                if progress:
-                    emit({'recognized': [item]})
+                report([item])
     return complete()
 
 

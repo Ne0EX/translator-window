@@ -114,6 +114,19 @@ internal static partial class Program
             .All(value => value.PassageId is null), "Different lettering colours do not prove a shared title.");
         Require(TitleLettering.Group(columns, new[] { matching[0], matching[1] with { GroupingStrokeMin = .15, GroupingStrokeMax = .2 } })
             .All(value => value.PassageId is null), "Different source stroke evidence must not group titles.");
+        // The reader judges each column alone. A joined title is held back whole or not at all, by the mean over all its letters.
+        TextRegion Column(int i, int letters, double score, bool held = false) => columns[i] with { Text = new string('字', letters), RecognitionScore = score, TitleUnreadable = held };
+        foreach (var (parts, held) in new[] { (new[] { Column(0, 4, -.9, true), Column(1, 2, -.3) }, true), (new[] { Column(0, 2, -.9, true), Column(1, 8, -.1) }, false) })
+        {
+            var title = TitleLettering.Group(parts, matching);
+            Require(title.All(part => part.PassageCount == 2 && part.TitleUnreadable == held), "Half a title was held back, or not by all its letters.");
+            Require(TitleLettering.Group(title.Select(part => part with { PassageId = null, PassageOrder = 0, PassageCount = 1 }).ToArray(), matching)
+                .All(part => part.PassageCount == 2 && part.TitleUnreadable == held), "The next scan reads the parts back and must decide the same.");
+        }
+        Require(TitleLettering.Group(new[] { Column(0, 4, -.9, true) with { TitleSubstitution = new TitleSubstitution("字", "字", 0, 0, "page:7") }, Column(1, 2, -.3) }, matching)
+            .All(part => part.PassageCount == 2 && !part.TitleUnreadable), "A title with a name found elsewhere is not held back.");
+        Require(TitleLettering.Group(new[] { Column(0, 4, -.9, true) with { SecondLookFailed = true }, Column(1, 2, -.3) }, matching).All(part => part.PassageId is null),
+            "A column whose second look failed is not joined.");
         var scrolled = grouped.Select(value => value with { Bounds = new Rectangle(value.Bounds.X, value.Bounds.Y + 20,
             value.Bounds.Width, value.Bounds.Height) }).ToArray();
         Require(TitleLettering.Group(scrolled, matching).Select(value => value.PassageId).SequenceEqual(grouped.Select(value => value.PassageId)),

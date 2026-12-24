@@ -221,6 +221,9 @@ internal static partial class Program
                 && titleAgain.LayoutProfiles!.SequenceEqual(title.LayoutProfiles!),
                 "A rejected heading fit is cached without losing its abstention or changing body fallback geometry.");
             SamePlacement(Frame(40), regions, evidence, title);
+            var heldBack = regions.Select((region, index) => region with { TitleUnreadable = index == 0 }).ToArray();
+            Require(overlay.PrepareCaptionStylesAsync(Frame(40), heldBack, targets, evidence, profile, default).GetAwaiter().GetResult().Evidence.SequenceEqual(title.Evidence),
+                "A title that is held back is measured like any other: its second look needs the measure, and its neighbours their size.");
             for (int i = 1; i < regions.Length; i++)
                 Require(title.Evidence[i] is not null && title.Hierarchies[i] == CaptionHierarchy.Body
                     && title.Profiles[i].DisplayFit is null && title.Evidence[i] == display.Evidence[i],

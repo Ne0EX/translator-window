@@ -17,7 +17,7 @@ using PageFrame = Tsuzuki.Local.LiveTranslationSession.TranslatedFrame;
 // scripted workers and a scripted window. Q1 to Q12 are the invariants of docs/plans/pipeline/run-structure.md, section 3.
 internal static partial class Program
 {
-    private sealed record Box(string Text, Rectangle Bounds, string? Passage = null, int Order = 0, int Count = 1, bool Art = false);
+    private sealed record Box(string Text, Rectangle Bounds, string? Passage = null, int Order = 0, int Count = 1, bool Art = false, double? Score = null, bool Failed = false);
 
     private static readonly Box LobeOne = new("今日は雨が降るから", new(100, 100, 60, 150), "balloon", 0, 2);
     private static readonly Box LobeTwo = new("傘を持って行こう", new(180, 100, 60, 150), "balloon", 1, 2);
@@ -52,6 +52,7 @@ internal static partial class Program
                 await Stale(stage);
                 await Again(stage);
                 await Faults(stage);
+                await Unsure(stage);
             }
             await Alone(args[0]);
             EventLog.Close();
@@ -78,7 +79,7 @@ internal static partial class Program
         var region = new Dictionary<string, object> { ["x"] = box.Bounds.X, ["y"] = box.Bounds.Y, ["width"] = box.Bounds.Width, ["height"] = box.Bounds.Height,
             ["vertical"] = true, ["textCompleteness"] = "Complete", ["containerCompleteness"] = "Complete", ["membershipConfidence"] = "Confirmed",
             ["membershipEvidence"] = box.Passage is null ? "IndependentDetection" : "ObservedContainerConnection" };
-        if (read) region["text"] = box.Text;
+        if (read) Reading(box, region);
         if (box.Passage is { } passage) { region["passageId"] = passage; region["passageOrder"] = box.Order; region["passageCount"] = box.Count; }
         if (box.Art)
         {
@@ -89,16 +90,24 @@ internal static partial class Program
         return region;
     }
 
+    private static Dictionary<string, object> Reading(Box box, Dictionary<string, object> item)
+    {
+        item["text"] = box.Text;
+        if (box.Score is { } score) { item["recognitionScore"] = score; item["titleUnreadable"] = score <= TitleLettering.UnsureReading; }
+        return item;
+    }
+
     // A reader that finds every box, reads them in two batches with a pause between, and repeats them all at the end.
     private static object[] Reads(Box[] page, params Box[] first) => new object?[] {
         new { detected = page.Select(box => Json(box, false)) }, Batch(page, first), "reader",
         first.Length < page.Length ? Batch(page, page.Except(first).ToArray()) : null, Whole(page)[0] }.OfType<object>().ToArray();
     // A second look asks for no progress.
     private static object[] Whole(Box[] page) => new object[] { new { regions = page.Select(box => Json(box, true, true)), reused = 0 } };
-    private static object Batch(Box[] page, Box[] read) => new { recognized = read.Select(box => new { index = Array.IndexOf(page, box), text = box.Text }) };
+    private static object Batch(Box[] page, Box[] read) => new { recognized = read.Select(box => Reading(box, new() { ["index"] = Array.IndexOf(page, box) })) };
 
-    private static void Script(Stage stage, object[] read, Dictionary<string, string>? thai = null, object? cleaner = null, Box? art = null) => stage.Script(new { read, thai = thai ?? Thai,
-        recover = new object[] { "recover", new { regions = new[] { Json(Shout with { Text = ShoutReadAgain }, true) } } },
+    // The second look flags only what it could not read. It tells how sure it was of the rest, and the app compares.
+    private static void Script(Stage stage, object[] read, Dictionary<string, string>? thai = null, object? cleaner = null, Box? art = null, bool broken = false, params Box[] again) => stage.Script(new { read, thai = thai ?? Thai,
+        recover = broken ? new object[] { new { error = "simulated" } } : new object[] { "recover", new { regions = again.DefaultIfEmpty(Shout with { Text = ShoutReadAgain }).Select(box => new Dictionary<string, object>(Json(box, true)) { ["titleUnreadable"] = box.Failed }) } },
         clean = new object[] { cleaner ?? "cleaner", new { regions = new[] { new Dictionary<string, object>(Json(art ?? Speech, true)) { ["patchMissing"] = "not-produced" } } } } });
 
     private static SourceStyleEvidence? Evidence(TextRegion region)
@@ -396,6 +405,62 @@ internal static partial class Program
         Console.WriteLine("PASS: an unreadable page clears the captions, and a failed read leaves the window alone.");
     }
 
+    /// <summary>A reading that is held back is done with: the art stays, nothing waits for it, and it is not read again while it stands.</summary>
+    private static async Task Unsure(Stage stage)
+    {
+        stage.Evidence = Evidence;
+        Box one = LobeOne with { Text = "なぞのもじ", Score = -.7, Art = true }, two = LobeTwo with { Text = "よめないもじ", Score = -.7, Art = true }, shout = Shout with { Score = -.9 };
+        var page = new[] { one, two, Speech, shout };
+        using var bitmap = Picture();
+        JsonElement[] Reader(string kind) => stage.Requests("reader").Where(request => request.GetProperty("kind").GetString() == kind).ToArray();
+        string[] Known(string kind) => Reader(kind)[^1].GetProperty("known").EnumerateArray().Select(text => text.GetString()!).ToArray();
+        // The second look at the shout finds nothing, then something even less sure, then something surer.
+        foreach (var again in new[] { shout with { Failed = true }, shout with { Text = ShoutReadAgain, Score = -.95 }, shout with { Text = ShoutReadAgain, Score = -.2 } })
+        {
+            bool better = again.Score == -.2;
+            Script(stage, Reads(page, one, two, Speech), again: again);
+            stage.Hold("reader");
+            int asked = stage.Asked().Length;
+            var running = stage.Run(bitmap);
+            // By now everything the first batch has for the translator is on its way.
+            await stage.Until(() => stage.Frames("present").Any(), "the first batch on screen");
+            stage.Release("reader");
+            var final = await running ?? throw new Exception("A page with unsure lettering gave no result.");
+            Require(final.Regions.Select(region => (region.Text, region.RecognitionScore, region.KeepOriginal)).SequenceEqual(new[] { (one.Text, one.Score, true), (two.Text, two.Score, true),
+                (Speech.Text, null, false), better ? (again.Text, again.Score, false) : (shout.Text, shout.Score, true) }), "Held back or not: " + string.Join(" | ", final.Regions));
+            Require(!stage.Asked()[asked..].Any(text => text.Contains(one.Text) || text.Contains(two.Text) || text == shout.Text),
+                "Unsure lettering was sent to the translator: " + string.Join(" | ", stage.Asked()[asked..]));
+            Require(Known("clean").SequenceEqual(new[] { Speech.Text }), "Art that stays was cleaned.");
+            Require(final.TranslatedBlockCount == (better ? 2 : 1) && final.UnreadableCount == 0 && !final.CaptionStyles!.PendingInpaint, "The page waits for lettering that is held back.");
+            if (better) continue;
+
+            int looks = Reader("recover").Length;
+            Script(stage, Whole(page), again: again);
+            var second = await stage.Run(bitmap, final) ?? throw new Exception("The rescan gave no result.");
+            Require(Known("read").Length == page.Length && Reader("recover").Length == looks && second.Regions.Select(region => (region.Text, region.KeepOriginal))
+                .SequenceEqual(final.Regions.Select(region => (region.Text, region.KeepOriginal))), "Lettering that is held back was read again.");
+            // More of a title may be in view than when its second look failed.
+            await stage.Run(bitmap, final with { Regions = final.Regions.Select((region, index) => region with { SecondLookFailed = index == 3 }).ToArray() });
+            Require(!Known("read").Contains(shout.Text), "A title is not read again after its second look failed.");
+        }
+        // A second look that breaks is none. The next scan has it.
+        Script(stage, Whole(page), broken: true);
+        var unlooked = await stage.Run(bitmap) ?? throw new Exception("A page whose second look broke gave no result.");
+        Script(stage, Whole(page), again: shout with { Text = ShoutReadAgain, Score = -.2 });
+        var looked = await stage.Run(bitmap, unlooked) ?? throw new Exception("The scan after a broken second look gave no result.");
+        Require(unlooked.Regions[3] is { KeepOriginal: true, Text: var held } && held == shout.Text && looked.Regions[3] is { KeepOriginal: false, Text: ShoutReadAgain },
+            "A second look that broke counts as done: " + string.Join(" | ", looked.Regions));
+        // Half a title is held back. Then the other half comes into view.
+        stage.Evidence = region => Evidence(region) is { Role: LetteringRole.Title } title ? title with { Foreground = Colors.Red } : null;
+        Box right = TitleOne with { Score = -.9 }, left = TitleTwo with { Score = -.9 };
+        Script(stage, Reads(new[] { Speech, right }, Speech), again: right with { Failed = true });
+        var half = await stage.Run(bitmap) ?? throw new Exception("Half a title gave no result.");
+        Script(stage, Whole(new[] { Speech, right, left }), again: new[] { right with { Score = -.1 }, left with { Score = -.1 } });
+        var whole = await stage.Run(bitmap, half) ?? throw new Exception("The whole title gave no result.");
+        Require(half.Regions[1].KeepOriginal && whole.Regions.Skip(1).All(region => region is { KeepOriginal: false, PassageCount: 2 }), "A title gets no second look when the rest of it comes into view.");
+        Console.WriteLine("PASS: unsure lettering keeps its art, is neither sent, cleaned nor read again, and gives way only to a surer second look.");
+    }
+
     /// <summary>Q11: a translation is taken only while its passage stands as it was sent.</summary>
     private static void Deliveries()
     {
@@ -470,7 +535,8 @@ internal static partial class Program
             Require(pass.Count(line => Event(line) == "pass.start") == 1 && pass.Count(line => Event(line) == "pass.end") == 1, "A pass must have one start and one end on record.");
             return pass.Single(line => Event(line) == "pass.end").GetProperty("data").GetProperty("outcome").GetString()!;
         }).ToArray();
-        Require(outcomes.SequenceEqual(new[] { "ready", "ready", "ready", "ready", "ready", "ready", "dropped", "dropped", "canceled", "ready", "ready", "ready", "dropped", "ready", "failed", "ready" }),
+        Require(outcomes.SequenceEqual(new[] { "ready", "ready", "ready", "ready", "ready", "ready", "dropped", "dropped", "canceled", "ready", "ready", "ready", "dropped", "ready", "failed" }
+            .Concat(Enumerable.Repeat("ready", 12))),
             "The outcomes on record are not those of the passes that ran: " + string.Join(", ", outcomes));
         Require(lines.Where(line => Event(line)!.StartsWith("llm.request", StringComparison.Ordinal) || Event(line)!.StartsWith("ocr.", StringComparison.Ordinal) && Event(line) != "ocr.worker-start")
             .All(line => line.TryGetProperty("pass", out var pass) && pass.GetInt32() > 0), "A worker request on record does not name its pass.");

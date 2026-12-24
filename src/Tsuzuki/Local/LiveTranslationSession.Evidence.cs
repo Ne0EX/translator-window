@@ -141,7 +141,7 @@ public sealed partial class LiveTranslationSession
                     displayFit = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].DisplayFit : null,
                     placementOutcome = index < _overlay.Outcomes.Count ? _overlay.Outcomes[index].Placement : "unreviewed",
                     passageContext = contexts[index], semanticAccuracy = "unreviewed",
-                    groupingOutcome = region.TitleUnreadable ? "title-unreadable" : region.KeepOriginal ? "latin-kept" : !ready[index] ? "unresolved-passage" : region.PassageId is null ? "independent"
+                    groupingOutcome = region.KeepOriginal ? region.KeptReason : !ready[index] ? "unresolved-passage" : region.PassageId is null ? "independent"
                         : contexts[index].Length == 0 ? "incomplete-passage" : "ordered-passage"
                 }).ToArray(),
                 captions = borders.Select(border => {

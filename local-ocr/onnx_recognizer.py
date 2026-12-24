@@ -39,14 +39,19 @@ SHRINK = ort.RunOptions()
 SHRINK.add_run_config_entry("memory.enable_memory_arena_shrinkage", "gpu:0")
 
 
+class Reading(str):
+    """The text of one crop. letters holds the log probability of each letter and digit the model chose freely."""
+    letters = ()
+
+
 class _BeamHypotheses:
     def __init__(self):
         self.items = []
 
-    def add(self, tokens, score):
+    def add(self, tokens, steps, score):
         normalized = score / (len(tokens) ** EXPECTED_GENERATION["length_penalty"])
         if len(self.items) < 4 or normalized > self.items[0][0]:
-            self.items.append((normalized, tokens.copy()))
+            self.items.append((normalized, tokens.copy(), steps.copy()))
             self.items.sort(key=lambda item: item[0])
             if len(self.items) > 4:
                 self.items.pop(0)
@@ -174,11 +179,12 @@ class OnnxMangaRecognizer:
                 if tuple(sequence[index:index + 2]) == prefix:
                     scores[row, sequence[index + 2]] = -np.inf
 
-    def _advance(self, logits, sequences, beam_scores, finished):
+    def _advance(self, logits, sequences, steps, beam_scores, finished):
         batch, beams = beam_scores.shape
-        scores = self._log_softmax(logits)
-        self._ban_repeated_trigrams(scores, sequences)
-        scores = scores.reshape(batch, beams, -1) + beam_scores[:, :, None]
+        choices = self._log_softmax(logits)
+        first = choices.argmax(axis=1)
+        self._ban_repeated_trigrams(choices, sequences)
+        scores = choices.reshape(batch, beams, -1) + beam_scores[:, :, None]
         flat = scores.reshape(batch, -1)
         candidate_ids = np.argpartition(flat, -2 * beams, axis=1)[:, -2 * beams:]
         candidate_scores = np.take_along_axis(flat, candidate_ids, axis=1)
@@ -199,7 +205,7 @@ class OnnxMangaRecognizer:
                     source = image_index * beams + source_beam
                     if token == EXPECTED_GENERATION["eos_token_id"]:
                         if rank < beams:
-                            finished[image_index].add(sequences[source], float(score))
+                            finished[image_index].add(sequences[source], steps[source], float(score))
                     else:
                         active.append((np.append(sequences[source], token), float(score), source))
                     if len(active) == beams:
@@ -212,8 +218,11 @@ class OnnxMangaRecognizer:
             next_sequences.extend(item[0] for item in active)
             next_scores.extend(item[1] for item in active)
             sources.extend(item[2] for item in active)
-        return (np.stack(next_sequences), np.asarray(next_scores, dtype=np.float32).reshape(batch, beams),
-                np.asarray(sources, dtype=np.int64))
+        sequences, sources = np.stack(next_sequences), np.asarray(sources, dtype=np.int64)
+        # A token the ban forced says nothing about how sure the reading is.
+        chosen = np.where(np.isneginf(choices[sources, first[sources]]), np.nan, choices[sources, sequences[:, -1]])
+        return (sequences, np.column_stack((steps[sources], chosen)),
+                np.asarray(next_scores, dtype=np.float32).reshape(batch, beams), sources)
 
     def _run_bound(self, session, cpu_inputs, device_inputs, shrink=False):
         binding = session.io_binding()
@@ -244,12 +253,13 @@ class OnnxMangaRecognizer:
                 if best is None or active_score >= best[0]:
                     outputs.append(None)
                     continue
-            outputs.append(None if best is None else best[1])
+            outputs.append(None if best is None else best[1:])
         return outputs
 
     def _generate_cuda(self, hidden):
         batch = hidden.shape()[0]
         sequences = np.full((batch * 4, 1), EXPECTED_GENERATION["decoder_start_token_id"], dtype=np.int64)
+        steps = np.zeros((batch * 4, 1), dtype=np.float32)
         beam_scores = np.full((batch, 4), -1e9, dtype=np.float32)
         beam_scores[:, 0] = 0
         finished = [_BeamHypotheses() for _ in range(batch)]
@@ -267,7 +277,7 @@ class OnnxMangaRecognizer:
                     {"input_ids": sequences[:, -1:], "beam_indices": sources}, device_inputs,
                     sequences.shape[1] == 2,  # The first cached step frees the previous batch's past.
                 )
-            sequences, beam_scores, sources = self._advance(logits, sequences, beam_scores, finished)
+            sequences, steps, beam_scores, sources = self._advance(logits, sequences, steps, beam_scores, finished)
             if all(item.done for item in finished):
                 return self._finalize(finished, sequences, beam_scores, False)
             past = present
@@ -276,6 +286,7 @@ class OnnxMangaRecognizer:
     def _generate_cpu(self, hidden):
         batch = hidden.shape[0]
         sequences = np.full((batch * 4, 1), EXPECTED_GENERATION["decoder_start_token_id"], dtype=np.int64)
+        steps = np.zeros((batch * 4, 1), dtype=np.float32)
         beam_scores = np.full((batch, 4), -1e9, dtype=np.float32)
         beam_scores[:, 0] = 0
         finished = [_BeamHypotheses() for _ in range(batch)]
@@ -291,17 +302,19 @@ class OnnxMangaRecognizer:
                 inputs.update(zip(self.past_names, past))
                 result = self.decoder_with_past.run(None, inputs)
             logits, present = result[0][:, -1, :], result[1:]
-            sequences, beam_scores, sources = self._advance(logits, sequences, beam_scores, finished)
+            sequences, steps, beam_scores, sources = self._advance(logits, sequences, steps, beam_scores, finished)
             if all(item.done for item in finished):
                 return self._finalize(finished, sequences, beam_scores, False)
             past = present
         return self._finalize(finished, sequences, beam_scores, True)
 
-    def _decode(self, tokens):
-        if tokens is None:
+    def _decode(self, hypothesis):
+        if hypothesis is None:
             return ""
-        text = "".join(self.vocab[token] for token in tokens if 4 < token < len(self.vocab))
-        return "".join(text.split())
+        kept = [(self.vocab[token], float(step)) for token, step in zip(*hypothesis) if 4 < token < len(self.vocab)]
+        reading = Reading("".join("".join(piece for piece, _ in kept).split()))
+        reading.letters = [step for piece, step in kept if any(map(str.isalnum, piece)) and np.isfinite(step)]
+        return reading
 
     def score_candidates(self, image, candidates):
         """Mean teacher-forced token log probability, including EOS; unknown strings abstain."""

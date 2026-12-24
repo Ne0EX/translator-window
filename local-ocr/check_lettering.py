@@ -62,10 +62,17 @@ def check():
     original_recover=lettering.recover
     try:
         lettering.recover=lambda *args,**kwargs:None
-        retry=worker.recover_lettering(np.full((220,220,3),255,np.uint8),known,
-            [dict(role='Title',height=40,colour=[0,0,0],stroke=[.05,.1],extent=[20,20,50,150])],
-            SimpleNamespace(),lambda:None)
+        blank=np.full((220,220,3),255,np.uint8)
+        hints=[dict(role='Title',height=40,colour=[0,0,0],stroke=[.05,.1],extent=[20,20,50,150])]
+        retry=worker.recover_lettering(blank,known,hints,SimpleNamespace(),lambda:None)
         assert len(retry['regions'])==1 and retry['regions'][0]['titleUnreadable'], 'Re-read a prior verified title; abstain per group'
+        from onnx_recognizer import Reading
+        beam=Reading('ABCDE');beam.letters=[-.1,-.3]
+        lettering.recover=lambda *args,**kwargs:dict(bounds=[20,20,50,150],core=glyphs,labels=glyphs,vertical=True,glyphHeight=40)
+        held=dict(x=20,y=20,width=50,height=150,text='VWXYZ',recognitionScore=-.9,titleUnreadable=True)
+        again,=worker.recover_lettering(blank,[held],hints,SimpleNamespace(),lambda:SimpleNamespace(
+            recognize=lambda _:[beam,'ABC','CDE'],score_candidates=lambda *_:[-.01]))['regions']
+        assert [again[key] for key in ('text','recognitionScore','titleUnreadable')]==['ABCDE',-.2,False], 'A second look tells how sure it was'
     finally:lettering.recover=original_recover
     print('PASS: seeded colour hysteresis, component-aligned splits, disk versus letter stroke')
 

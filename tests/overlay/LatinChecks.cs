@@ -155,6 +155,9 @@ internal static partial class Program
             && TextRegion.TranslationReady(marksAndReply).SequenceEqual(new[] { false, true })
             && CanonicalPassages.Bind(marksAndReply).Single().Source.SourceText == "が",
             "A kept marks lobe must not suppress or duplicate its joined one-kana reply.");
+        var heldBack = grouped.Skip(1).Select((region, order) => region with { PassageOrder = order, PassageCount = 2, TitleUnreadable = true }).ToArray();
+        Require(ReferenceEquals(heldBack, TextRegion.ClassifySourceText(heldBack, "ja")) && CanonicalPassages.Bind(heldBack).IsEmpty,
+            "A balloon that is held back whole stays one balloon, and nothing of it is translated.");
         foreach (var incomplete in new[] { grouped.Take(2).ToArray(),
                      new[] { grouped[0], grouped[1], grouped[2] with { Text = "", TextCompleteness = SourceCompleteness.Unknown } } })
         {
@@ -181,17 +184,19 @@ internal static partial class Program
         var overlay = new SubtitleOverlay();
         try
         {
-            foreach (string keptText in pauseMarks.Prepend("Next"))
+            foreach (var (keptRegion, reason) in pauseMarks.Prepend("Next").Select(text => (latin with { Text = text }, "latin-kept")).Concat(new[] {
+                (latin with { Text = "本文", TitleUnreadable = true }, "unsure-reading"),
+                (latin with { Text = "本文", TitleUnreadable = true, SecondLookFailed = true }, "title-unreadable") }))
             foreach (var role in new[] { CaptionRole.Auto, CaptionRole.Dialogue })
             {
-                var observed = TextRegion.ClassifySourceText(new[] { japanese, latin with { Text = keptText } }, "ja");
+                var observed = TextRegion.ClassifySourceText(new[] { japanese, keptRegion }, "ja");
                 overlay.Render(new(0, 0, width, height), observed, new[] { "ดี", "must not appear" },
                     SubtitleStyle.Overwrite, 6, frame, japaneseToThai: true,
                     captionStyle: CaptionStyles.ResolveInstalled(new CaptionStyleOptions(role)));
                 var borders = ((Canvas)overlay.Content).Children.OfType<Border>().ToArray();
                 Require(borders.All(border => !Equals(border.Tag, 1))
-                    && overlay.Outcomes[1] is { Cover: "visible-source", CoverKind: "none", Placement: "latin-kept" },
-                    $"Kept source has neither a caption nor an erase in Auto or explicit body style: {keptText}.");
+                    && overlay.Outcomes[1] is { Cover: "visible-source", CoverKind: "none" } outcome && (outcome.Placement, outcome.CoverReason) == (reason, reason),
+                    $"Kept source has neither a caption nor an erase in Auto or explicit body style: {keptRegion.Text} ({reason}).");
                 var desktop = Forms.SystemInformation.VirtualScreen;
                 var scale = PresentationSource.FromVisual(overlay)!.CompositionTarget!.TransformFromDevice;
                 foreach (var border in borders)

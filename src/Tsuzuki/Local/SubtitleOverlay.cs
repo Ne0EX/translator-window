@@ -1525,7 +1525,7 @@ public sealed class SubtitleOverlay : Window
         double scale = frame is null ? 1 : 96 / frame.DpiY;
         if (!autoStyling || frame is null || preparation.Pixels is null) return 24 / scale;
         var image = new Drawing.Rectangle(0, 0, frame.PixelWidth, frame.PixelHeight);
-        var sources = regions.Where(region => !region.KeepOriginal && image.Contains(region.Bounds)
+        var sources = regions.Where(region => region.Disposition != SourceTextDisposition.LatinKept && image.Contains(region.Bounds)
             && preparation.Bands.GetValueOrDefault(region.Bounds) is null).Select(region => region.Bounds).ToArray();
         var added = sources.Where(source => !preparation.BodyHeights.ContainsKey(source)).Distinct().ToArray();
         var measured = new double?[added.Length];
@@ -1611,7 +1611,7 @@ public sealed class SubtitleOverlay : Window
         for (int i = 0; i < regions.Count; i++)
         {
             // Punctuation alone cannot acquire a title role from recovered geometry; keep its legacy paper-qualified scale.
-            if (regions[i].KeepOriginal || bands[i] || evidence[i] is null || !regions[i].Text.Any(char.IsLetter)
+            if (regions[i].Disposition == SourceTextDisposition.LatinKept || bands[i] || evidence[i] is null || !regions[i].Text.Any(char.IsLetter)
                 || evidence[i] is { Footprint: not null, ScaleIsEstimate: false }) continue;
             var key = (regions[i].Bounds, regions[i].SourceEvidenceBounds ?? regions[i].Bounds);
             if (!preparation.Geometry.TryGetValue(key, out var geometry))
@@ -1634,12 +1634,12 @@ public sealed class SubtitleOverlay : Window
         double bodyReference = PrepareBodySize(preparation, frame, regions, autoStyling, token);
         bool sameHeadingRegions = preparation.HeadingRegions.Length == regions.Count;
         for (int i = 0; sameHeadingRegions && i < regions.Count; i++)
-            sameHeadingRegions = preparation.HeadingRegions[i] == (regions[i].Bounds, regions[i].KeepOriginal);
+            sameHeadingRegions = preparation.HeadingRegions[i] == (regions[i].Bounds, regions[i].Disposition == SourceTextDisposition.LatinKept);
         if (!sameHeadingRegions)
         {
             preparation.Headings.Clear();
             preparation.HeadingRegions = new (Drawing.Rectangle, bool)[regions.Count];
-            for (int i = 0; i < regions.Count; i++) preparation.HeadingRegions[i] = (regions[i].Bounds, regions[i].KeepOriginal);
+            for (int i = 0; i < regions.Count; i++) preparation.HeadingRegions[i] = (regions[i].Bounds, regions[i].Disposition == SourceTextDisposition.LatinKept);
         }
         bool sameRegions = preparation.CueRegions.Length == regions.Count;
         for (int i = 0; sameRegions && i < regions.Count; i++)
@@ -4396,7 +4396,7 @@ public sealed class SubtitleOverlay : Window
                         || withheldReasons[index].StartsWith("credit-", StringComparison.Ordinal) ? "source-preserved" : "layout-failed",
                     CoverReason: withheldReasons[index],
                     MaskKind: FinalMaskKind(regions[index], measured[index]), MeasuredStyle: measured[index], FaceMatch: appliedProfiles[index].Match);
-                if (regions[index].KeepOriginal) return new CaptionOutcome("visible-source", regions[index].TitleUnreadable ? "title-unreadable" : "latin-kept", CoverReason: regions[index].TitleUnreadable ? "title-unreadable" : "latin-kept");
+                if (regions[index].KeepOriginal) return new CaptionOutcome("visible-source", regions[index].KeptReason, CoverReason: regions[index].KeptReason);
                 if (!translationReady[index]) return new CaptionOutcome("visible-source", allowMissingTranslations ? "pending" : "incomplete-source",
                     MaskKind: FinalMaskKind(regions[index], measured[index]), MeasuredStyle: measured[index], FaceMatch: appliedProfiles[index].Match);
                 // The leader carries the complete passage; this member is an explicit local-placement failure.

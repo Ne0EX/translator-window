@@ -39,11 +39,11 @@ def check_beam_rules():
 
     hypotheses = _BeamHypotheses()
     for score in (-10.0, -9.0, -8.0, -7.0, -100.0):
-        hypotheses.add(np.asarray([2, 5, 6]), score)
+        hypotheses.add(np.asarray([2, 5, 6]), np.zeros(3), score)
     assert hypotheses.done and len(hypotheses.items) == 4
 
     finished = _BeamHypotheses()
-    finished.add(np.asarray([2, 5]), -8.0)
+    finished.add(np.asarray([2, 5]), np.zeros(2), -8.0)
     sequences = np.asarray([[2, 6, 7], [2, 6, 8], [2, 6, 9], [2, 6, 10]])
     # The unfinished beam wins HF finalization and therefore must become the same empty result
     # as the Torch wrapper's missing-EOS guard.
@@ -52,16 +52,54 @@ def check_beam_rules():
     ) == [None]
     assert np.array_equal(OnnxMangaRecognizer._finalize(
         [finished], sequences, np.asarray([[-100.0, -101.0, -102.0, -103.0]]), True,
-    )[0], np.asarray([2, 5]))
+    )[0][0], np.asarray([2, 5]))
 
     completed = _BeamHypotheses()
     for score in (-8.0, -9.0, -10.0, -11.0):
-        completed.add(np.asarray([2, 5]), score)
+        completed.add(np.asarray([2, 5]), np.zeros(2), score)
     mixed = OnnxMangaRecognizer._finalize(
         [completed, _BeamHypotheses()], np.vstack((sequences, sequences)),
         np.asarray([[0.0, 0.0, 0.0, 0.0], [-1.0, -9.0, -10.0, -11.0]]), True,
     )
-    assert np.array_equal(mixed[0], np.asarray([2, 5])) and mixed[1] is None
+    assert np.array_equal(mixed[0][0], np.asarray([2, 5])) and mixed[1] is None
+
+
+def check_letter_scores():
+    """Every score belongs to its own token after the beams were sorted, and none to a token that the repeat ban forced."""
+    recognizer = OnnxMangaRecognizer.__new__(OnnxMangaRecognizer)
+    recognizer.vocab = ['[PAD]', '[UNK]', '[CLS]', '[SEP]', '[MASK]', 'あ', 'い', 'ー', '７', '・', '…']
+    table = np.random.default_rng(5).normal(0, 2, (16, 11, 11, 11)).astype(np.float32)
+
+    def logits(image, prefix):
+        # Only the last two tokens count, so that the model likes to repeat itself; a long text wants to end.
+        row = table[image][tuple(prefix[-2:]) if len(prefix) > 1 else (0, 0)].copy()
+        row[3] += len(prefix) - 9
+        return row
+
+    class Decoder:
+        def run(self, _outputs, inputs):
+            tokens = inputs['input_ids']
+            prefixes = tokens if 'past' not in inputs else np.hstack((inputs['past'][inputs['beam_indices']], tokens))
+            return [np.stack([logits(row // 4, prefix) for row, prefix in enumerate(prefixes)])[:, None], prefixes]
+
+    recognizer.decoder_init = recognizer.decoder_with_past = Decoder()
+    recognizer.past_names = ['past']
+    forced = 0
+    for image, (tokens, steps) in enumerate(recognizer._generate_cpu(np.zeros((16, 1, 1)))):
+        for position in range(1, len(tokens)):
+            free = recognizer._log_softmax(logits(image, tokens[:position])[None])
+            allowed = free.copy()
+            recognizer._ban_repeated_trigrams(allowed, tokens[None, :position])
+            banned = np.isneginf(allowed[0, free.argmax()])
+            forced += banned
+            assert np.isclose(steps[position], np.nan if banned else free[0, tokens[position]], equal_nan=True), (image, position)
+        reading = recognizer._decode((tokens, steps))
+        assert reading == ''.join(recognizer.vocab[token] for token in tokens if token > 4)
+    assert forced, 'The check needs a repeat'
+    reading = recognizer._decode((np.asarray([2, 2, 5, 9, 6, 10, 5, 7, 8]),
+                                  np.asarray([0, -9, -.5, -9, np.nan, -9, -.25, -.125, -1])))
+    assert reading == 'あ・い…あー７' and reading.letters == [-.5, -.25, -.125, -1], reading.letters
+    assert recognizer._decode(None) == ''
 
 
 def check_limits_and_fallback():
@@ -288,12 +326,13 @@ def main():
     parser.add_argument("--regions", type=Path)
     args = parser.parse_args()
     check_beam_rules()
+    check_letter_scores()
     check_limits_and_fallback()
     check_config_validation()
     check_precision_selection()
     check_encoder_provider_options()
     check_cuda_dll_loading()
-    print("PASS: beam rules, config and precision selection, 64-crop limit, and CUDA fallback.")
+    print("PASS: beam rules, letter scores, config and precision selection, 64-crop limit, and CUDA fallback.")
     provided = (args.model, args.image, args.regions)
     if any(provided):
         if not all(provided):

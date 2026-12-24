@@ -47,6 +47,18 @@ internal static class TitleLettering
         => regions.Select((region, i) => evidence[i]?.Role is LetteringRole.Title or LetteringRole.Heading or LetteringRole.Display or LetteringRole.Banner
             ? region with { TextCompleteness = SourceCompleteness.Unknown } : region).ToArray();
 
+    // UNSURE_READING in local-ocr/worker.py, for the parts of a title, which are joined only here. Change both together.
+    internal const double UnsureReading = -.55;
+
+    /// <summary>How sure the reader was of a whole: the mean over all letters of its parts. Null when it told no score.</summary>
+    internal static double? Sureness(IEnumerable<TextRegion> parts)
+    {
+        var read = parts.Where(part => part.RecognitionScore is not null)
+            .Select(part => (Score: part.RecognitionScore!.Value, Letters: part.Text.Count(char.IsLetterOrDigit))).ToArray();
+        int letters = read.Sum(part => part.Letters);
+        return letters == 0 ? null : Math.Round(read.Sum(part => part.Score * part.Letters) / letters, 4);
+    }
+
     internal static bool NeedsColourRecovery(SourceStyleEvidence? source)
         => source is { GlyphOwnership: false, Fill: null, Foreground: { } colour, Outline: not null,
                 Role: LetteringRole.Title or LetteringRole.Heading or LetteringRole.Display or LetteringRole.Banner }
@@ -98,7 +110,7 @@ internal static class TitleLettering
     internal static IReadOnlyList<TextRegion> Group(IReadOnlyList<TextRegion> regions, IReadOnlyList<SourceStyleEvidence?> evidence)
     {
         if (regions.Count != evidence.Count) throw new ArgumentException("Every title needs source evidence.");
-        var candidates = Enumerable.Range(0, regions.Count).Where(i => !regions[i].KeepOriginal
+        var candidates = Enumerable.Range(0, regions.Count).Where(i => regions[i].Disposition != SourceTextDisposition.LatinKept && !regions[i].SecondLookFailed
             && (regions[i].PassageId is null || regions[i].PassageId!.StartsWith("lettering:", StringComparison.Ordinal))
             && !string.IsNullOrWhiteSpace(regions[i].Text) && regions[i].TextCompleteness == SourceCompleteness.Complete
             && evidence[i] is { Role: LetteringRole.Title or LetteringRole.Heading or LetteringRole.Banner, GroupingColor: not null,
@@ -121,10 +133,13 @@ internal static class TitleLettering
                 : "lettering:" + Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
                     string.Join(";", members.Select(i => regions[i].Bounds.ToString())))));
             grouped ??= regions.ToArray();
+            // Held back whole or not at all, and not when a name found elsewhere has replaced the reading of a part.
+            bool unsure = members.Any(i => regions[i].TitleUnreadable) && members.All(i => regions[i].TitleSubstitution is null)
+                && Sureness(members.Select(i => regions[i])) <= UnsureReading;
             for (int order = 0; order < members.Count; order++)
             {
                 int i = members[order]; used.Add(i);
-                grouped[i] = regions[i] with { PassageId = identity, PassageOrder = order, PassageCount = members.Count,
+                grouped[i] = regions[i] with { PassageId = identity, PassageOrder = order, PassageCount = members.Count, TitleUnreadable = unsure,
                     MembershipEvidence = PassageMembershipEvidence.SharedLettering, MembershipConfidence = PassageMembershipConfidence.Confirmed };
             }
         }
@@ -510,7 +525,7 @@ internal sealed class SourceStyleCache
         int pixelBudget = 16_384, CancellationToken token = default, bool knownBalloon = false)
     {
         token.ThrowIfCancellationRequested();
-        if ((uint)index >= regions.Count || knownBalloon || regions[index].KeepOriginal
+        if ((uint)index >= regions.Count || knownBalloon || regions[index].Disposition == SourceTextDisposition.LatinKept
             || EndsSentence(regions[index].Text)
             || evidence is not { LetterHeight: > 0, ScaleIsEstimate: false }
             || !double.IsFinite(evidence.LetterHeight.Value) || !double.IsFinite(bodyHeight) || bodyHeight <= 0
@@ -532,7 +547,7 @@ internal sealed class SourceStyleCache
         var isolated = Rectangle.Inflate(source, Math.Max(4, (int)Math.Ceiling(bodyHeight * .5)),
             Math.Max(4, (int)Math.Ceiling(bodyHeight * .5)));
         for (int i = 0; i < regions.Count; i++)
-            if (i != index && !regions[i].KeepOriginal && isolated.IntersectsWith(regions[i].Bounds)) return (false, 0);
+            if (i != index && regions[i].Disposition != SourceTextDisposition.LatinKept && isolated.IntersectsWith(regions[i].Bounds)) return (false, 0);
 
         int sampled = 0;
         bool exhausted = false;
