@@ -53,11 +53,21 @@ internal static partial class Program
             ("…แต่ก็ไม่เป็นอย่างที่หวังไว้เลย", new[] { "...けど", "うまくいかなくて" }, "…แต่ก็"),
             ("อย่างที่ควรจะเป็น… เหมือนใบไม้ของต้นชวน และมีดอกไม้ที่สวยงามเช่นกัน เอาล่ะ ขอเครื่องดื่มสักหน่อย",
                 new[] { "さすがは椿の葉のように広い心と輝く花の天皇様。", "さ、ぜひ御酒を。" },
-                "อย่างที่ควรจะเป็น… เหมือนใบไม้ของต้นชวน และมีดอกไม้ที่สวยงามเช่นกัน ") })
+                "อย่างที่ควรจะเป็น… เหมือนใบไม้ของต้นชวน และมีดอกไม้ที่สวยงามเช่นกัน "),
+            ("เมื่อวานฉันปลูกต้นไม้ต้นเล็กไว้หน้าบ้านด้วยล่ะ… รดน้ำเสร็จช่วยบอกหน่อยว่าดอกไม้บานหรือยัง?",
+                new[] { "昨日は家の前に小さい木を植えたんだよ...", "水をやったら教えて", "花はもう咲いたの?" },
+                "เมื่อวานฉันปลูกต้นไม้ต้นเล็กไว้หน้าบ้านด้วยล่ะ… รดน้ำเสร็จช่วยบอกหน่อยว่า"),
+            ("ร้านในตลาดขายของไม่เหมือนกันเลย วันนี้มีผลไม้ให้เลือกเยอะ ทั้งแอปเปิล ส้มญี่ปุ่น องุ่น แตงโม และเมลอน ... ด้วยนะ",
+                new[] { "市場の店はどこも品ぞろえが違って", "りんごみかんぶどうすいか桃メロン", "......もあるよね" },
+                "ร้านในตลาดขายของไม่เหมือนกันเลย วันนี้มีผลไม้ให้เลือกเยอะ ทั้งแอปเปิล ส้มญี่ปุ่น องุ่น แตงโม และเมลอน ... "),
+            ("คุณครูบอกว่าพรุ่งนี้โรงเรียนหยุด", new[] { "うちの先生が言うにはね", "明日は休みだって" }, "คุณครูบอกว่า"),
+            ("ฉันชอบดอกไม้สีขาวมากกว่าดอกไม้สีแดง", new[] { "白い花のほうが", "赤い花より好き" }, "ฉันชอบดอกไม้สีขาว"),
+            ("แน่นอนว่าดอกไม้จะบานพรุ่งนี้", new[] { "もちろん花は", "明日咲くよ" }, "แน่นอนว่าดอกไม้") })
         {
-            var split = ThaiPassageDistribution.Propose(whole, 2, default, null, sources);
-            Require(split.Length > 0 && split[0][0].Slice(whole) == opening,
-                "A connected utterance splits at the model's pause or a clause start: " + whole + " -> "
+            // The opening is all that stands before the last lobe.
+            var split = ThaiPassageDistribution.Propose(whole, sources.Length, default, null, sources);
+            Require(split.Length > 0 && whole[..split[0][^1].Start] == opening,
+                "A connected utterance splits at the model's pause, a clause start or after what a verb reports, and no lobe gets a scrap: " + whole + " -> "
                 + (split.Length == 0 ? "none" : string.Join(" / ", split[0].Select(span => span.Slice(whole))))
                 + " | " + string.Join("|", SubtitleOverlay.ThaiWords(whole).Select(token => string.Join(" ", token.Select(c => ((int)c).ToString("X"))))));
         }

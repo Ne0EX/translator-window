@@ -54,6 +54,7 @@ internal static class ThaiPassageDistribution
         if (string.Concat(tokens) != canonical) throw new InvalidOperationException("Thai segmentation changed canonical text.");
         int position = 0;
         var cuts = new List<(int Position, int Rank)>();
+        var reports = new HashSet<int>();
         for (int at = 0; at < tokens.Length - 1; at++)
         {
             position += tokens[at].Length;
@@ -66,6 +67,10 @@ internal static class ThaiPassageDistribution
             string following = canonical[position..].TrimStart();
             bool clause = new[] { "แต่", "เพราะ", "ดังนั้น", "แล้ว", "จึง", "เมื่อ", "ถ้า", "หรือ", "และ", "เอาล่ะ" }
                 .Any(start => following.StartsWith(start, StringComparison.Ordinal));
+            // What is said after ว่า (that, whether) may open the next lobe; กว่า (than) and แต่ว่า (but) lean on the words that follow.
+            if (tokens[at].TrimEnd() is var word && word.EndsWith("ว่า", StringComparison.Ordinal) && !word.EndsWith("กว่า", StringComparison.Ordinal)
+                && !new[] { "เหมือน", "แน่นอน", "แต่", "เพราะ", "แม้", "หาก", "กับ", "หรือ", "ไม่" }
+                    .Any(link => previous.EndsWith(link + "ว่า", StringComparison.Ordinal))) reports.Add(position);
             // Thai separates phrases and clauses with spaces, so a space is a natural boundary like a clause start; a space
             // that opens a clause is as strong as punctuation.
             // One utterance split across lobes may also break between words, never off a particle or a linking word.
@@ -111,10 +116,15 @@ internal static class ThaiPassageDistribution
         // lobe's share at half weight (Thai and Japanese lengths only roughly agree), so a long lobe never gets a scrap
         // because a pause came early. A lobe that speaks words never takes
         // a piece without Thai letters (a leading "…" cut off on its own).
-        double Cost(int rank) => rank switch { <= 0 => 0, 1 => .1, 2 => .8, _ => 1.5 };
+        double Cost(int cut) => rankAt[cut] switch { <= 0 => 0, 1 => .1, 2 => reports.Contains(cut) ? .3 : .8, _ => 1.5 };
+        // A lobe with less than half its share got a scrap and pays, unless the model set those words off: by punctuation, or an opening by a space (อ้อ ).
+        double Scrap(ImmutableArray<CanonicalTextSpan> spans) => spans.Select((span, index) => Closed(span.Start)
+            && (Closed(span.Start + span.Length) || index == 0 && char.IsWhiteSpace(canonical[span.Length - 1])) ? 0
+            : Math.Max(0, 1 - 2 * span.Length / (shares[index] * canonical.Length))).Sum();
+        bool Closed(int cut) => cut == 0 || cut == canonical.Length || ".!?;。！？…\n".Contains(canonical[..cut].TrimEnd(' ').LastOrDefault());
         return results.OrderBy(spans => spans.Where((span, index) => lobes[index].Any(char.IsLetter)
                 && !span.Slice(canonical).Any(char.IsLetter)).Any())
-            .ThenBy(spans => spans.Skip(1).Sum(span => Cost(rankAt[span.Start]))
+            .ThenBy(spans => spans.Skip(1).Sum(span => Cost(span.Start)) + Scrap(spans)
                 + .5 * spans.Select((span, index) => Math.Abs(span.Length - shares[index] * canonical.Length)).Sum() / canonical.Length)
             .ToArray();
     }
