@@ -2058,6 +2058,27 @@ def check_stepped_lobes():
     split = worker.visual_regions(steps, [dict(x=145, y=95, width=230, height=375)])
     assert [(b['x'], b['y'], b['width'], b['height']) for b in split] == [(270, 100, 100, 150), (150, 290, 20, 176)], split
     assert len({b['passageId'] for b in split}) == 1 and [b['passageOrder'] for b in split] == [0, 1]
+    # Two boxes that overlap at a corner: the lettering parts inside the overlap, in line with neither inward corner.
+    overlap = np.full((480, 420, 3), 255, np.uint8)
+    for grow, tone in ((3, 0), (0, 255)):
+        cv2.rectangle(overlap, (230 - grow, 60 - grow), (330 + grow, 210 + grow), (tone,) * 3, -1)
+        cv2.rectangle(overlap, (100 - grow, 130 - grow), (290 + grow, 420 + grow), (tone,) * 3, -1)
+    for left, top, glyphs in ((275, 78, 3), (257, 168, 5), (222, 168, 8), (187, 168, 8), (152, 168, 3)):
+        for index in range(glyphs):
+            overlap[top + index * 26:top + index * 26 + 20, left:left + 20] = 0
+    split = worker.visual_regions(overlap, [dict(x=147, y=73, width=153, height=302)])
+    assert [(b['x'], b['y'], b['width'], b['height']) for b in split] == [(275, 78, 20, 72), (152, 168, 125, 202)], split
+    # A balloon of two lobes whose outline has a break: its white runs on into the page.
+    broken = page([((270, 150), (75, 115)), ((160, 280), (95, 125))],
+                  [(285, 70, 6), (250, 70, 6), (190, 170, 7), (155, 170, 7), (120, 170, 7)])
+    broken[140:154, 340:356] = 255
+    split = worker.visual_regions(broken, [dict(x=115, y=65, width=195, height=330)])
+    assert [(b['x'], b['y'], b['width'], b['height']) for b in split] == [(250, 70, 55, 150), (120, 170, 90, 176)], split
+    assert len({b['passageId'] for b in split}) == 1 and [b['passageOrder'] for b in split] == [0, 1]
+    # One oval with such a break stays one region.
+    oval = page([((200, 200), (110, 150))], [(240, 90, 3), (205, 90, 8), (170, 90, 8), (135, 90, 7)])
+    oval[190:204, 305:320] = 255
+    assert len(worker.visual_regions(oval, [dict(x=130, y=85, width=135, height=215)])) == 1
     # A white badge inside a button is not the paper of the button's text.
     button = np.full((200, 420, 3), 255, np.uint8)
     button[70:130, 60:360] = (70, 130, 220)

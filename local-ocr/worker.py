@@ -2019,6 +2019,71 @@ def lettering_paper(gray, labels, left, top):
     return label if np.count_nonzero(ink & (inside > 0)) >= .98*np.count_nonzero(ink) else 0
 
 
+def lobed_lettering(ink):
+    """Whether the lettering of a box can be that of two lobes: its columns step, a gap as wide as a glyph runs through it, or
+    an outline cuts into it as a notch does. Only a cue, so that not every text on an open page is searched for a break."""
+    if stepped_columns(ink):
+        return True
+    height, width = ink.shape
+    _, _, stats, _ = cv2.connectedComponentsWithStats(np.uint8(ink))
+    sizes = [max(w, h) for _, _, w, h, area in stats[1:] if area >= 4 and max(w, h) <= .6*min(ink.shape)]
+    glyph = np.percentile(sizes, 90) if sizes else 0
+    return glyph >= 8 and (any(np.diff(np.flatnonzero(ink.any(axis=axis))).max(initial=0) > glyph for axis in (0, 1))
+                           or any((x == 0 or x+w == width) and w > glyph and h < height and area < .3*w*h
+                                  for x, y, w, h, area in stats[1:]))
+
+
+def sealed_papers(gray, paper, box):
+    """The paper of a balloon whose outline has a small break, through which its white runs on into the page: what is left round
+    the lettering of `box` once the break is bridged, for breaks up to 8, 16 and 32 pixels. Only a proposal: the caller takes
+    it when notches of that paper part the lettering."""
+    x, y, width, height = box
+    solid = paper.astype(np.uint8)
+    # Lettering is no outline: what lies wholly round the box is white too, unlike an outline that crosses it.
+    around = solid[max(0, y-4):y+height+4, max(0, x-4):x+width+4]
+    _, marks, stats, _ = cv2.connectedComponentsWithStats(1-around)
+    inner = ((stats[:, 0] > 0) & (stats[:, 1] > 0) & (stats[:, 0]+stats[:, 2] < around.shape[1]) & (stats[:, 1]+stats[:, 3] < around.shape[0]))
+    inner[0] = False
+    around[inner[marks]] = 1
+    depth = cv2.distanceTransform(solid, cv2.DIST_L2, 3)
+    for reach in (4, 8, 16):
+        _, labels = cv2.connectedComponents(np.uint8(depth > reach))
+        counts = np.bincount(labels[y:y+height, x:x+width].ravel(), minlength=2)
+        counts[0] = 0
+        label = int(counts.argmax())
+        if (counts[label] < .5*width*height
+                or any((edge == label).any() for edge in (labels[0], labels[-1], labels[:, 0], labels[:, -1]))):
+            continue
+        near = cv2.distanceTransform(np.uint8(labels != label), cv2.DIST_L2, 3) <= reach
+        yield np.uint8(near & paper)
+
+
+def sealed_lobes(image, gray, region, papers, x0, y0, regions, depth):
+    """The lobes of a balloon with a break in its outline, or None when no proposed paper parts its lettering."""
+    for sealed in papers:
+        for whole in (recover_lobe_lettering(gray, region, sealed, x0, y0, regions), region):
+            if whole is None:
+                continue
+            children = visual_regions(image, [whole], depth, (x0, y0, sealed, True), _corners=True, _gray=gray)
+            # Every lobe holds a word: a lone mark, or a stroke of art set apart, is none.
+            marks = [[area for *_, area in cv2.connectedComponentsWithStats(np.uint8(
+                gray[child['y']:child['y']+child['height'], child['x']:child['x']+child['width']] < 220))[2][1:] if area >= 4]
+                for child in children]
+            if len(children) > 1 and min(map(len, marks)) >= 2 and min(map(sum, marks)) >= .1*sum(map(sum, marks)) and all(
+                    child.get('membershipConfidence') == 'Confirmed' and child.get('containerCompleteness') == 'Complete'
+                    for child in children):
+                # A detector box over one lobe and part of its neighbour: a lobe that has a box of its own is not read twice.
+                own = [child for child in children if not any(
+                    max(0, min(child['x']+child['width'], other['x']+other['width'])-max(child['x'], other['x']))
+                    * max(0, min(child['y']+child['height'], other['y']+other['height'])-max(child['y'], other['y']))
+                    >= .5*child['width']*child['height']
+                    for other in regions if any(other[key] != region[key] for key in ('x', 'y', 'width', 'height')))]
+                if len(own) == len(children):
+                    return children
+                return [dict(region, vertical=True, **{key: child[key] for key in ('x', 'y', 'width', 'height')}) for child in own]
+    return None
+
+
 def paper_pieces(image, gray, region, labels, x0, y0, regions=()):
     """One column box over two balloons (a short reply below a line, in its own balloon): each glyph belongs to the paper
     around it, so lettering split between separate balloons is separate regions. None when it is one balloon, or when the
@@ -2518,6 +2583,16 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
             pad *= 2
             x0, y0, x1, y1 = grown
         region = dict(region, sourceEvidenceBounds=[x0, y0, x1-x0, y1-y0])
+        if label and len(set(selected)) == 1 and open_support and _paper_clip is None and not _corners and _recover \
+                and lobed_lettering(_gray[y:y+height, x:x+width] < 220):
+            children = sealed_lobes(image, _gray, region, sealed_papers(_gray[y0:y1, x0:x1], labels == label, (x-x0, y-y0, width, height)),
+                                    x0, y0, regions, _depth)
+            # A paper that parts its lettering without the bridge keeps what is known of it.
+            if children is not None and len(visual_regions(image, [region], _depth, _recover=False, _gray=_gray, check=check)) > 1:
+                children = None
+            if children is not None:
+                result.extend(children)
+                continue
         if not label or len(set(selected)) != 1:
             # One detector box over lettering in separate balloons (no paper joins them): one region per balloon.
             if _paper_clip is None and (pieces := paper_pieces(image, _gray, region, labels, x0, y0, regions)):
@@ -2620,6 +2695,23 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
                 turns = edges[:, 0]*after[:, 1] - edges[:, 1]*after[:, 0]
                 area = np.sum(poly[:, 0]*np.roll(poly[:, 1], -1) - poly[:, 1]*np.roll(poly[:, 0], -1))
                 inward = np.roll(poly, -1, axis=0)[(turns*area < 0) & (lengths >= 8) & (np.roll(lengths, -1) >= 8)]
+                # Two boxes that overlap at a corner step at both ends of the overlap, and their lettering parts anywhere in
+                # it: each side of the gap then lies in a box of its own.
+                junctions = [(inward[k], min(np.delete(inward, k, axis=0), key=lambda other: np.hypot(*(inward[k]-other))))
+                             for k in range(len(inward))] if len(inward) > 1 else []
+                spots = np.argwhere(ink)[:, ::-1] + (x-x0, y-y0)
+                def parted(axis, start, stop):
+                    before = spots[:, axis] <= start
+                    for a, b in junctions:
+                        (ax, ay), (bx, by) = sorted((a, b), key=lambda corner: corner[1])
+                        if not min(a[axis], b[axis]) <= start < stop <= max(a[axis], b[axis]):
+                            continue
+                        right = 1 if ax < bx else -1  # the upper box lies to the right of the lower one, or to its left
+                        upper = ((spots[:, 0]-ax)*right >= -2) & (spots[:, 1] <= by+2)
+                        lower = ((spots[:, 0]-bx)*right <= 2) & (spots[:, 1] >= ay-2)
+                        if upper[before].all() and lower[~before].all() or lower[before].all() and upper[~before].all():
+                            return True
+                    return False
                 def line(lines, at, step):
                     # The lettering line (column or row) next to a gap, and where its glyphs start and end.
                     end = at
@@ -2634,7 +2726,8 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
                     solid = np.count_nonzero(lines, axis=0) >= 3  # a stray ink pixel is no lettering line
                     filled = np.flatnonzero(solid)
                     for start, stop in zip(filled, filled[1:]):
-                        if stop-start < 4 or not any(start-4 <= corner[axis]-offset <= stop+4 for corner in inward):
+                        if stop-start < 4 or not (any(start-4 <= corner[axis]-offset <= stop+4 for corner in inward)
+                                                  or parted(axis, start+offset, stop+offset)):
                             continue
                         # Lines of one box start and end together; the next box's lettering is offset at both ends.
                         (thick_a, first_a, last_a), (thick_b, first_b, last_b) = line(lines, start, -1), line(lines, stop, 1)
