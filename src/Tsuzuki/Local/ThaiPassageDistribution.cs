@@ -68,8 +68,16 @@ internal static class ThaiPassageDistribution
             // A phrase of nothing but linking words opens the next lobe, it does not close this one; a lobe may still say just that.
             if (words && rank >= 0 && SubtitleLayout.EndsOnOpener(previous)) { leaning.Add(position); continue; }
             string following = canonical[position..].TrimStart();
-            bool clause = new[] { "แต่", "เพราะ", "ดังนั้น", "แล้ว", "จึง", "เมื่อ", "ถ้า", "หรือ", "และ", "เอาล่ะ" }
-                .Any(start => following.StartsWith(start, StringComparison.Ordinal));
+            bool Opens(params string[] starts) => starts.Any(start => following.StartsWith(start, StringComparison.Ordinal));
+            // Without a pause, แล้ว closes the words before it when a mark or another clause follows it (ใช่แล้ว นั่น,
+            // อีกต่อไปแล้วฉัน): that clause starts after it. Before a verb it means "then" and opens one.
+            bool closes = rank > 1 && Opens("แล้ว") && (following.Length == 4 || !char.IsLetter(following[4])
+                || new[] { "นั้น", "นั่น", "นี้", "ดังนั้น", "แต่", "ฉัน", "ผม" }.Any(next => following[4..].StartsWith(next, StringComparison.Ordinal)));
+            bool clause = Opens("แต่", "เพราะ", "ดังนั้น", "จึง", "เมื่อ", "ถ้า", "หรือ", "และ", "เอาล่ะ") || !closes && Opens("แล้ว")
+                || rank > 1 && previous.EndsWith("แล้ว", StringComparison.Ordinal) && Opens("นั่น", "ฉัน", "ผม");
+            // จริง ๆ แล้ว (actually) is one expression, and ถึงอย่างนั้น (even so) opens what follows, with or without a space.
+            if (words && (Opens("แล้ว") && new[] { "จริง", "จริงๆ", "จริง ๆ" }.Any(end => previous.EndsWith(end, StringComparison.Ordinal))
+                || previous.EndsWith("ถึงอย่างนั้น", StringComparison.Ordinal))) { leaning.Add(position); continue; }
             // What is said after ว่า (that, whether) may open the next lobe; กว่า (than) and แต่ว่า (but) lean on the words that follow.
             if (tokens[at].TrimEnd() is var word && word.EndsWith("ว่า", StringComparison.Ordinal) && !word.EndsWith("กว่า", StringComparison.Ordinal)
                 && !new[] { "เหมือน", "แน่นอน", "แต่", "เพราะ", "แม้", "หาก", "กับ", "หรือ", "ไม่" }
