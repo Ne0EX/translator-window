@@ -166,7 +166,11 @@ internal static partial class Program
         using var bitmap = Picture();
         var running = stage.Run(bitmap);
         await stage.Until(() => stage.Frames("present").Any(frame => frame.TranslatedBlockCount == 2), "the first captions on screen");
+        // The loss waits for the caption of the passage before it: an answer that is not on screen yet goes with the process.
+        stage.Hold(page[3].Text);
         stage.Release("reader");
+        await stage.Until(() => stage.Frames("present").Any(frame => frame.TranslatedBlockCount == 4), "the captions before the loss");
+        stage.Release(page[3].Text);
         var final = await running ?? throw new Exception("A page whose translator was lost gave no result.");
         string[] sent = stage.Asked()[asked..];
         Require(sent.Distinct().Count() == page.Length - 1 && sent.GroupBy(text => text).All(group => group.Count() == (group.Key == page[3].Text ? 2 : 1)),
