@@ -41,6 +41,9 @@ internal static partial class Program
         Require(ThaiPassageDistribution.Propose("น้องสาวช่วยพี่ชาย", 3, default).Length == 0,
             "More lobes than natural clauses must not force arbitrary word cuts.");
         const string utterance = "ความรักของซาราเมะไม่หวานเลย";
+        var brief = ThaiPassageDistribution.Propose("คำพูดนั้น…", 2, default, null, new[] { "ことば", "それは" });
+        Require(brief.Length == 1 && brief[0][0].Slice("คำพูดนั้น…") == "คำพูด",
+            "A balloon of two lobes gets both halves of a short utterance, even when only a leaning word can be cut off.");
         var halves = ThaiPassageDistribution.Propose(utterance, 2, default, null, new[] { "ザラメの", "恋は甘くない" })[0];
         Require(halves[0].Slice(utterance) == "ความรักของซาราเมะ" && halves[1].Slice(utterance) == "ไม่หวานเลย",
             "One utterance across two lobes splits at a balanced word break, never inside the name or around ของ or เลย: "

@@ -54,6 +54,7 @@ internal static class ThaiPassageDistribution
         if (string.Concat(tokens) != canonical) throw new InvalidOperationException("Thai segmentation changed canonical text.");
         int position = 0;
         var cuts = new List<(int Position, int Rank)>();
+        var leaning = new List<int>();   // Word breaks beside a particle or a linking word.
         var reports = new HashSet<int>();
         for (int at = 0; at < tokens.Length - 1; at++)
         {
@@ -65,7 +66,7 @@ internal static class ThaiPassageDistribution
                 : previous.Length > 0 && ".!?;。！？…".Contains(previous[^1]) ? 0
                 : char.IsWhiteSpace(canonical[position - 1]) ? 1 : 2;
             // A phrase of nothing but linking words opens the next lobe, it does not close this one; a lobe may still say just that.
-            if (words && rank >= 0 && SubtitleLayout.EndsOnOpener(previous)) continue;
+            if (words && rank >= 0 && SubtitleLayout.EndsOnOpener(previous)) { leaning.Add(position); continue; }
             string following = canonical[position..].TrimStart();
             bool clause = new[] { "แต่", "เพราะ", "ดังนั้น", "แล้ว", "จึง", "เมื่อ", "ถ้า", "หรือ", "และ", "เอาล่ะ" }
                 .Any(start => following.StartsWith(start, StringComparison.Ordinal));
@@ -82,7 +83,10 @@ internal static class ThaiPassageDistribution
             // A possessive binds to the noun before it, so it never opens a lobe (ความรักของซาราเมะ).
             else if (words && SubtitleLayout.BreakPenalty(tokens, at) < 1 && tokens[at + 1] is not ("ของ" or "แห่ง"))
                 cuts.Add((position, SubtitleLayout.Fragment(tokens[at]) || SubtitleLayout.Fragment(tokens[at + 1]) ? 3 : 2));
+            else if (words) leaning.Add(position);
         }
+        // Lobes that got no phrase would show no Thai at all, so a short utterance breaks at such a word too.
+        if (cuts.Count < blocks - 1) cuts.AddRange(leaning.Select(cut => (cut, 3)));
         var ranked = cuts.OrderBy(cut => cut.Rank).ThenBy(cut => cut.Position).ToArray();
         var results = new List<ImmutableArray<CanonicalTextSpan>>();
         var chosen = new List<int>();
