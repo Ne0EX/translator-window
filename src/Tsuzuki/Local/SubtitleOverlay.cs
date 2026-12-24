@@ -2826,6 +2826,9 @@ public sealed class SubtitleOverlay : Window
                 return accepted;
             }
             int largest = (int)Math.Clamp(Math.Round(sourceScale), 12, 40);
+            // What a caption of full size does not pay for the blank paper beside its lettering; a smaller one gains nothing by it.
+            double Blank(int size, Drawing.Rectangle bounds)
+                => size >= largest && MostlyPaper(bounds, OwnGround(index), Colors.White) ? 3 * Spill(index, bounds) : 0;
             // The page's size is a floor first; only when nothing fits at it does the sticker shrink to the old minimum
             // (Shape() then charges for the shrink), so a caption is never lost to the floor.
             int pageFloor = plannedSizes.TryGetValue(index, out var pageSize) ? (int)Math.Max(12, Math.Ceiling(pageSize * .8)) : 12;
@@ -2860,7 +2863,7 @@ public sealed class SubtitleOverlay : Window
                     }
                 }
                 // The last tier takes any place, so the largest size may leave the caption's own ground: there the sizes are weighed.
-                if (tier == 3 && best is { } largestFit && Spill(index, largestFit.Bounds) > 0)
+                if (tier == 3 && best is { } largestFit && Spill(index, largestFit.Bounds) > 0 && Blank(largestFit.Size, largestFit.Bounds) == 0)
                 {
                     double least = double.PositiveInfinity;
                     foreach (double factor in new[] { 1.0, 1.5, 2.0, 2.5, 3.0, 0.0 })
@@ -2878,7 +2881,7 @@ public sealed class SubtitleOverlay : Window
                         : tier == 0 && sourceCovers[index] is { Plan.Classification: SourceCoverClass.Plain }
                             ? paper : Brushes.Transparent,
                     Padding = new Thickness(PaintPadding(chosenSize)) }, chosenBounds, chosenSize, text.Text);
-                double cost = 4 * Math.Max(0, sourceScale - chosenSize) / sourceScale + StickerCost(index, caption, tier)
+                double cost = 4 * Math.Max(0, sourceScale - chosenSize) / sourceScale + StickerCost(index, caption, tier) - Blank(chosenSize, chosenBounds)
                     // An opaque expansion also paints over unowned source pixels, even when its glyphs clear a rule.
                     + (!ResolvedAppliedCover(index) && !source.Contains(chosenBounds) ? 3 : 0);
                 PlacementTrace?.Invoke($"region={index} sticker candidate tier={tier} size={chosenSize} cost={cost}");
@@ -3276,12 +3279,17 @@ public sealed class SubtitleOverlay : Window
             return RuleThroughOutside(area, own) || CrossesNearLine(index, rows) || ReadablePlacement.CoversOffPage(offPage, area);
         }
 
-        // The share of a caption outside its own ground: the cover of its lettering, or without one the lettering itself.
-        double Spill(int index, Drawing.Rectangle bounds)
+        Drawing.Rectangle OwnGround(int index)
         {
             var evidence = regions[index].SourceEvidenceBounds ?? regions[index].Bounds;
             evidence.Offset(captureBounds.Location);
-            var inside = Drawing.Rectangle.Intersect(Drawing.Rectangle.Union(sourceCovers[index] is { } cover ? cover.Bounds : evidence, sources[index]), bounds);
+            return Drawing.Rectangle.Union(sourceCovers[index] is { } cover ? cover.Bounds : evidence, sources[index]);
+        }
+
+        // The share of a caption outside its own ground: the cover of its lettering, or without one the lettering itself.
+        double Spill(int index, Drawing.Rectangle bounds)
+        {
+            var inside = Drawing.Rectangle.Intersect(OwnGround(index), bounds);
             return 1 - (double)inside.Width * inside.Height / Math.Max(1L, (long)bounds.Width * bounds.Height);
         }
 
