@@ -6,17 +6,17 @@ import lettering
 
 def check():
     # An invalid main colour cannot be rescued by accent palettes; do not scan those palettes.
-    original_norm = np.linalg.norm
+    original_hysteresis = lettering.colour_hysteresis
     planes = []
     try:
-        def count_planes(value, *args, **kwargs):
-            if value.ndim == 3: planes.append(value.shape)
-            return original_norm(value, *args, **kwargs)
-        np.linalg.norm = count_planes
+        def count_planes(distance):
+            planes.append(distance.shape)
+            return original_hysteresis(distance)
+        lettering.colour_hysteresis = count_planes
         blank = np.full((180, 500, 3), (100, 170, 230), np.uint8)
         assert lettering.recover(blank, (60, 60, 360, 50), (60, 60, 360, 50), 50, [100, 170, 230], None) is None
         assert len(planes) == 1, 'An unqualified main colour must stop before full-frame accent scans'
-    finally: np.linalg.norm = original_norm
+    finally: lettering.colour_hysteresis = original_hysteresis
     distance=np.full((12,20),50.,np.float32)
     distance[2:7,2:5]=5
     distance[2:7,5:9]=15

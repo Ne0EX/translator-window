@@ -918,6 +918,11 @@ def check_missing_lobe_lettering():
     assert blocks[0]['y'] <= 95 and blocks[0]['y']+blocks[0]['height'] >= 133, blocks
     assert blocks[1]['y'] >= 280 and [block['passageOrder'] for block in blocks] == [0, 1]
     assert np.array_equal(image, original), 'Recovering missed lettering must not change source pixels.'
+    moved = worker.visual_regions(cv2.copyMakeBorder(image, 300, 0, 300, 0, cv2.BORDER_REPLICATE), [dict(region, x=495, y=580)])
+    assert [(block['x']-300, block['y']-300) for block in moved] == [(block['x'], block['y']) for block in blocks], moved
+    toned = np.where(image == 100, 231, image).astype(np.uint8)
+    toned[130:150, 270:300] = np.where(toned[130:150, 270:300] == 0, 231, toned[130:150, 270:300])
+    assert worker.visual_regions(toned, [region]) == blocks, 'Light tone beyond a gap in the outline is not paper.'
 
     outside = empty.copy()
     outside[95:133, 60:63] = 0
@@ -930,8 +935,10 @@ def check_missing_lobe_lettering():
         cv2.ellipse(sweat, (225, top+4), (4, 5), 0, 0, 180, (0, 0, 0), 1)
         sweat[top:top+5, 221] = 0
         sweat[top:top+5, 229] = 0
-    opened = image.copy()
-    opened[:95, 215:225] = 255
+    opened = [image.copy() for _ in range(4)]
+    for picture, way_out in zip(opened, (
+            np.s_[:95, 215:225], np.s_[380:, 215:225], np.s_[135:145, :165], np.s_[135:145, 275:])):
+        picture[way_out] = 255
     tone = empty.copy()
     for top in range(95, 132, 7):
         for left in (211, 218, 225):
@@ -945,7 +952,7 @@ def check_missing_lobe_lettering():
         cv2.fillPoly(hearts, [np.array([[221, top+3], [229, top+3], [225, top+9]])], (0, 0, 0))
         cv2.fillPoly(drops, [np.array([[225, top], [221, top+8], [225, top+11], [229, top+8]])], (0, 0, 0))
         large_marks[top:top+17, 216:233] = 0
-    for control in (outside, lone, attached, sweat, opened, tone, hearts, drops, large_marks):
+    for control in (outside, lone, attached, sweat, *opened, tone, hearts, drops, large_marks):
         assert len(worker.visual_regions(control, [region])) == 1, 'Unqualified marks must not create a lobe.'
     irregular = empty.copy()
     for top in (80, 87, 100, 107):
@@ -954,6 +961,15 @@ def check_missing_lobe_lettering():
     known = dict(x=225, y=95, width=3, height=38)
     independent = worker.visual_regions(image, [region, known])
     assert len(independent) == 2 and not any('passageId' in block for block in independent), independent
+    joined = np.full_like(image, 100)
+    for colour, radii in ((0, (65, 100)), (255, (62, 97))):
+        for cy in (140, 290):
+            cv2.ellipse(joined, (220, cy), radii, 0, 0, 360, (colour,)*3, -1)
+    joined[:60, 215:225] = 255
+    for top in (95, 120, 145, 245, 270, 295):
+        joined[top:top+13, 205:216] = joined[top:top+13, 225:236] = 0
+    lobes = worker.visual_regions(joined, [dict(x=195, y=90, width=50, height=240)])
+    assert [lobe['containerCompleteness'] for lobe in lobes] == ['Incomplete']*2, 'The look at the corners must know that the paper is open.'
     print('PASS: missed lettering is recovered only across a verified closed lobe neck; unclaimed marks stay independent.')
 
 
@@ -1528,6 +1544,48 @@ def check_membership_matrix():
     print('PASS: source-annotated unequal two/three-lobe vertical/horizontal/diagonal membership and order survive fresh zoom observations; hidden-third source stays unresolved; neutral narration/chart/sign paper and complete lettering in a clipped single container remain eligible.')
 
 
+def check_pixel_arithmetic():
+    """Rewritten pixel arithmetic against the plain form it stands for, or against a drawn answer."""
+    import numpy as np
+    import lettering
+    import ownership
+    import worker
+
+    page = np.random.default_rng(7).integers(0, 256, (60, 90, 3), np.uint8)
+    page[10:40, 20:70] = page[10:40, 20:70] // 96 * 96
+    assert np.array_equal(worker.darkest(page), page.min(axis=2))
+    modes, counts = np.unique((page[::2, ::2]//16).reshape(-1, 3), axis=0, return_counts=True)
+    assert lettering.common_colours(page) == [(modes[i]*16+7).tolist() for i in np.argsort(counts)[-6:][::-1]]
+    lab = np.float32(page) / 7
+    assert np.array_equal(ownership.squared_distance(lab, lab[0, 0]), np.sum((lab-lab[0, 0])**2, axis=-1))
+    crop = np.full((100, 200, 3), 255, np.uint8)
+    crop[40:60, 60:120] = (30, 30, 200)
+    assert worker.prepare_recognition_images([crop])[0].size == (76, 36), 'Enclosed coloured lettering keeps its own margin.'
+    letters = np.zeros((140, 260), np.uint8)
+    sheet = np.full((140, 260, 3), (190, 215, 235), np.uint8)
+    for left, colour in ((30, (20, 20, 20)), (100, (40, 40, 200)), (170, (200, 60, 30))):
+        letters[30:110, left:left+60] = 1
+        sheet[30:110, left:left+60] = colour
+    support = np.float32(letters) * .9
+    ownership.hysteresis(support)[:] = 5
+    assert np.array_equal(ownership.hysteresis(support), letters), 'Callers mark the plane they are given.'
+    ink, reason = ownership.ink_plane(sheet, support, 20)
+    assert reason is None and np.array_equal(ink, letters), 'Ink is what differs from the paper around the lettering.'
+    print('PASS: darkest channel, colour counts, distances, coloured crops, remembered support and ink equal their plain forms.')
+
+
+def check_box_selection():
+    import numpy as np
+    import worker
+
+    # Two columns, a third beside them and one elsewhere; a paragraph over the first two and a larger one over all three.
+    boxes = [(100, 100, 80, 200, .9), (190, 100, 80, 200, .85), (280, 100, 100, 200, .8), (600, 100, 80, 200, .7),
+             (100, 100, 170, 200, .6), (100, 100, 280, 200, .5)]
+    kept = worker.select_text_boxes(np.array([[x+w/2, y+h/2, w, h, score, 1] for x, y, w, h, score in boxes], np.float32))
+    assert np.rint(kept).tolist() == [[600, 100, 80, 200], [100, 100, 280, 200]], kept
+    print('PASS: a paragraph takes in its columns and the smaller paragraph found before it; a column elsewhere stays.')
+
+
 def check_paragraph_refinement():
     import types
     import numpy as np
@@ -1586,6 +1644,15 @@ def check_narrow_container():
     image[:] = 255
     cv2.rectangle(image, (50, 30), (92, 650), (160, 160, 160), 1)
     assert worker.narrow_container_regions(image, []) == [], 'Empty frame accepted'
+    # At the limits: the smallest frame, as thick as it may be, and the squarest one.
+    for width, thick in ((18, 3), (25, 1)):
+        image[:] = 255
+        image[30:330, 50:50+width] = 160
+        image[30+thick:330-thick, 50+thick:50+width-thick] = 255
+        for y in range(45, 315, 12):
+            image[y:y+4, 56:44+width] = 40
+        region, = worker.narrow_container_regions(image, [])
+        assert [region[k] for k in ('x', 'y', 'width', 'height')] == [53, 33, width-6, 294], region
     print('PASS: closed narrow text columns recover once and fold without losing ink; open and empty frames stay excluded.')
 
 
@@ -2971,12 +3038,30 @@ def check_ownership():
     probability = np.where(expected == 1, .70, np.where(expected > 0, .35, 0)).astype(np.float32)
     actual = ownership.ownership_mask(image, probability)
     assert actual is not None and np.array_equal(actual, expected), 'Three hard layers must retain their literal labels.'
+    palette = np.array([(45, 80, 110), (230, 240, 250), (10, 40, 210), (180, 220, 20)], np.uint8)
+    for rows in (5, 6):
+        gapped = expected.copy()
+        for x in (20, 85, 150):
+            gapped[30:30+rows, x-3:x] = 3
+            gapped[30:30+rows, x+24:x+30] = 0
+        actual = ownership.ownership_mask(palette[gapped], np.float32([0, .7, .35, .35])[gapped])
+        assert (actual is None) if rows == 6 else np.array_equal(actual, gapped), 'A layer may miss its neighbours on a tenth of its outline.'
+    lined = np.minimum(expected, 2)
+    page = palette[lined]
+    page[(lined != 0) & (cv2.erode(np.minimum(lined, 1), np.ones((3, 3), np.uint8)) == 0)] = (94, 40, 150)
+    assert np.array_equal(ownership.ownership_mask(page, np.float32([0, .7, .35])[lined]), lined), 'A hairline at the edge is no layer.'
     single = np.zeros_like(expected)
     for x in (20, 85, 150):
         single[24:56, x:x+24] = 1
     solid = np.full_like(image, (45, 80, 110))
     solid[single == 1] = (230, 240, 250)
     assert np.array_equal(ownership.ownership_mask(solid, np.float32(single) * .9), single)
+    thin = np.zeros((9, 17), np.uint8)   # Three thin strokes and a dot: one pixel is left of the core.
+    for left in (2, 6, 10):
+        thin[2:7, left:left + 2] = 1
+    thin[2:5, 13:16] = 1
+    for _ in range(3):
+        assert np.array_equal(ownership.ownership_mask(np.where(thin[..., None], 0, 255).astype(np.uint8).repeat(3, 2), np.float32(thin)), thin)
     assert ownership.ownership_mask(image, np.minimum(probability, .699)) is None, 'Weak support cannot seed itself.'
     assert ownership.ownership_mask(image, np.zeros_like(probability)) is None, 'Art without segmentation is Unknown.'
     assert ownership.ownership_mask(image, np.full_like(probability, .9)) is None, 'Support over 70% is Unknown.'
@@ -3508,6 +3593,8 @@ def main():
         check_mixed_visual_blocks()
         check_empty_mixed_lettering()
         check_membership_matrix()
+        check_pixel_arithmetic()
+        check_box_selection()
         check_paragraph_refinement()
         check_narrow_container()
         check_angled_crop()

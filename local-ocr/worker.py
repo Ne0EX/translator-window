@@ -7,6 +7,7 @@ import argparse
 import base64
 from collections import Counter
 from copy import deepcopy
+from functools import cache
 import gc
 import hashlib
 import json
@@ -60,6 +61,11 @@ def resolve_detector_model(model):
             if hashlib.file_digest(stream, "sha256").hexdigest() == BLOCKS_SHA256:
                 return blocks
     return model
+
+
+def darkest(image):
+    # Same values as image.min(axis=2) on BGR, ~15x faster than a strided last-axis reduction.
+    return np.minimum(np.minimum(image[..., 0], image[..., 1]), image[..., 2])
 
 
 def same_strip_lettering(image, candidate, existing):
@@ -458,6 +464,12 @@ class Detector:
 def narrow_container_regions(image, regions):
     # ponytail: closed, upright skinny white boxes; unframed columns need trained line grouping.
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    # A box kept below has a closed ring of light pixels three pixels inside its outline, so a light piece as tall and
+    # narrow. Without one, spare a page the search through tens of thousands of outlines.
+    _, _, pieces, _ = cv2.connectedComponentsWithStats(np.uint8(gray >= 200), connectivity=4)
+    wide, tall = pieces[:, 2], pieces[:, 3]
+    if not np.any((wide >= 16-6) & (tall >= 300-6) & (wide * 12 <= tall)):
+        return []
     contours, _ = cv2.findContours(np.uint8(gray < 200), cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
     recovered = []
     for contour in sorted(contours, key=cv2.contourArea, reverse=True):
@@ -680,13 +692,22 @@ def select_text_boxes(predictions):
     boxes[:, :2] -= boxes[:, 2:] / 2
     selected = np.asarray(cv2.dnn.NMSBoxes(boxes.tolist(), confidence.tolist(), 0.3, 0.35)).flatten().tolist()
     recovered, unions = set(), set()
+
+    def contents():
+        """Row by proposal, column by selected box: the box has .15 to .65 of the proposal's area and lies in it."""
+        x, y, width, height = boxes.T
+        area, inner = width * height, np.array(selected, int)
+        shared = (np.maximum(0, np.minimum.outer(x + width, (x + width)[inner]) - np.maximum.outer(x, x[inner]))
+                  * np.maximum(0, np.minimum.outer(y + height, (y + height)[inner]) - np.maximum.outer(y, y[inner])))
+        return ((0.15 * area[:, None] <= area[inner]) & (area[inner] <= 0.65 * area[:, None])
+                & (shared >= 0.8 * width[inner] * height[inner]))
+
+    held = contents()
     for parent in selected:
         if confidence[parent] <= 0.4:
             continue
         parent_area = boxes[parent, 2] * boxes[parent, 3]
-        children = [i for i in selected if i != parent
-                    and 0.15 * parent_area <= boxes[i, 2] * boxes[i, 3] <= 0.65 * parent_area
-                    and overlap(boxes[parent], boxes[i]) >= 0.8 * boxes[i, 2] * boxes[i, 3]]
+        children = [selected[n] for n in np.flatnonzero(held[parent]) if selected[n] != parent]
         for offset, first in enumerate(children):
             for second in children[offset + 1:]:
                 a, b = boxes[first], boxes[second]
@@ -702,10 +723,7 @@ def select_text_boxes(predictions):
     for parent in np.argsort(confidence)[::-1]:
         if parent in selected or confidence[parent] <= .4:
             continue
-        area = boxes[parent, 2] * boxes[parent, 3]
-        children = [i for i in selected if i not in unions and confidence[i] > .4
-                    and .15 * area <= boxes[i, 2] * boxes[i, 3] <= .65 * area
-                    and overlap(boxes[parent], boxes[i]) >= .8 * boxes[i, 2] * boxes[i, 3]]
+        children = [i for i in (selected[n] for n in np.flatnonzero(held[parent])) if i not in unions and confidence[i] > .4]
         if len(children) < 2:
             continue
         adjacent = True
@@ -721,6 +739,7 @@ def select_text_boxes(predictions):
             boxes[parent] = [left, top, right-left, bottom-top]
             unions.update(children)
             selected.append(int(parent))
+            held = contents()
     accepted = []
     for index in selected:
         if index in unions or (confidence[index] <= 0.4 and index not in recovered):
@@ -1963,12 +1982,12 @@ def _paragraph_bounds(ink):
     return candidates[0] if len(candidates) == 1 else None
 
 
-def paper_pieces(image, region, labels, x0, y0, regions=()):
+def paper_pieces(image, gray, region, labels, x0, y0, regions=()):
     """One column box over two balloons (a short reply below a line, in its own balloon): each glyph belongs to the paper
     around it, so lettering split between separate balloons is separate regions. None when it is one balloon, or when the
     "paper" is not balloons at all (white inside glyphs on screentone, logos, buttons)."""
     x, y, width, height = (region[key] for key in ('x', 'y', 'width', 'height'))
-    _, blob_labels, blob_stats, _ = cv2.connectedComponentsWithStats(np.uint8(image[y:y+height, x:x+width].min(axis=2) < 220))
+    _, blob_labels, blob_stats, _ = cv2.connectedComponentsWithStats(np.uint8(gray[y:y+height, x:x+width] < 220))
     owners, glyph_ink, components = {}, 0, {}
     for component, (bx, by, bw, bh, area) in enumerate(blob_stats[1:], 1):
         if max(bw, bh) > .6*min(width, height) or area < 4:
@@ -2029,7 +2048,7 @@ def paper_pieces(image, region, labels, x0, y0, regions=()):
                 contours, _ = cv2.findContours(support, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
                 cv2.drawContours(support, contours, -1, 1, cv2.FILLED)
                 inside = support[y-y0:y-y0+height, x-x0:x-x0+width]
-                lettering = (image[y:y+height, x:x+width].min(axis=2) < 220) & (inside != 0)
+                lettering = (gray[y:y+height, x:x+width] < 220) & (inside != 0)
                 bx, by, bw, bh = cv2.boundingRect(np.uint8(lettering))
                 # Adjacent enclosed paper can own a glyph without containing any of its ink.
                 if bw <= 0 or bh <= 0:
@@ -2037,7 +2056,7 @@ def paper_pieces(image, region, labels, x0, y0, regions=()):
                 child = dict(region, x=x+bx, y=y+by, width=bw, height=bh)
                 # Stanza spacing is not another balloon: mixed recovery requires an outline-supported neck.
                 pieces.extend(visual_regions(image, [child], _paper_clip=(x0, y0, support, True),
-                                             _recover=False, _corners=True, _paragraphs=False))
+                                             _recover=False, _corners=True, _gray=gray, _paragraphs=False))
             else:
                 unclaimed = [blob for blob in group if not any(
                     (other['x'], other['y'], other['width'], other['height']) != (x, y, width, height)
@@ -2099,9 +2118,9 @@ def paper_pieces(image, region, labels, x0, y0, regions=()):
             for left, top, right, bottom in sorted(boxes, key=lambda box: (-box[2], box[1]))]
 
 
-def recover_lobe_lettering(image, region, silhouette, x0, y0, regions):
+def recover_lobe_lettering(gray, region, silhouette, x0, y0, regions):
     x, y, width, height = (region[key] for key in ('x', 'y', 'width', 'height'))
-    ink = np.uint8((image[y0:y0+silhouette.shape[0], x0:x0+silhouette.shape[1]].min(axis=2) < 220)
+    ink = np.uint8((gray[y0:y0+silhouette.shape[0], x0:x0+silhouette.shape[1]] < 220)
                    & (silhouette != 0))
     _, _, stats, _ = cv2.connectedComponentsWithStats(ink)
     candidates = []
@@ -2364,13 +2383,12 @@ def notch_corridor(silhouette, ink, dark, offset, corners, reach):
 
 
 def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _recover=True, _gray=None, _paragraphs=True,
-                   check=lambda: None):
+                   check=lambda: None, _paper=None):
     # Crop reductions revisit the same page pixels; one scalar plane preserves every contour decision.
     if not regions:
         return []
     if _gray is None:
-        # Same values as image.min(axis=2) on BGR, ~15x faster than a strided last-axis reduction.
-        _gray = np.minimum(np.minimum(image[..., 0], image[..., 1]), image[..., 2])
+        _gray = darkest(image)
     result = []
     for region in regions:
         check()
@@ -2386,7 +2404,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
         # Restore must prove the context used to judge an independent region, including any clipped continuation.
         if (x1-x0+16)*(y1-y0+16) <= 2_000_000:
             region = dict(region, sourceEvidenceBounds=[x0, y0, x1-x0, y1-y0])
-        if _paper_clip is None and width >= height*1.5 and not any(key in region for key in
+        if _paper is None and _paper_clip is None and width >= height*1.5 and not any(key in region for key in
                 ('foldColumn', 'recognitionPerspective', 'recognitionAffine')):
             # Reuse the same contour test for horizontal chains; rotate only a bounded geometry crop.
             if (x1-x0+16)*(y1-y0+16) <= 2_000_000:
@@ -2427,10 +2445,14 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
         if (x1-x0+16)*(y1-y0+16) > 2_000_000:
             result.append(region)
             continue
-        while True:
+        if _paper is not None:
+            x0, y0, x1, y1, labels, selected, open_support = _paper
+            label = selected[0]
+        while _paper is None:
             # Light screentone leaves white gaps between its dots that chain a balloon to the whole panel; an opening
             # keeps solid paper only.
-            paper = cv2.morphologyEx(np.uint8(_gray[y0:y1, x0:x1] >= 232), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+            _, paper = cv2.threshold(_gray[y0:y1, x0:x1], 231, 1, cv2.THRESH_BINARY)
+            paper = cv2.morphologyEx(paper, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
             if _paper_clip is not None:
                 cx, cy, clipped, _ = _paper_clip
                 support = np.zeros_like(paper)
@@ -2439,17 +2461,16 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
                 if right > left and bottom > top:
                     support[top-y0:bottom-y0, left-x0:right-x0] = clipped[top-cy:bottom-cy, left-cx:right-cx]
                 paper &= support
-            _, labels, stats, _ = cv2.connectedComponentsWithStats(paper)
+            _, labels = cv2.connectedComponents(paper)
             selected = []
             for bx, by, bw, bh in boxes:
-                counts = np.bincount(labels[by-y0:by-y0+bh, bx-x0:bx-x0+bw].ravel(), minlength=len(stats))
+                counts = np.bincount(labels[by-y0:by-y0+bh, bx-x0:bx-x0+bw].ravel(), minlength=1)
                 counts[0] = 0
                 selected.append(int(counts.argmax()) if counts.max() > bw*bh*.5 else 0)
             label = selected[0]
             if not label or len(set(selected)) != 1:
                 break
-            sx, sy, sw, sh, _ = stats[label]
-            open_support = sx == 0 or sy == 0 or sx+sw == x1-x0 or sy+sh == y1-y0
+            open_support = any((edge == label).any() for edge in (labels[0], labels[-1], labels[:, 0], labels[:, -1]))
             # A balloon larger than the first context window only looks open; observe more paper before
             # treating it as an open container, within the same pixel budget.
             grown = (max(0, x-pad*2), max(0, y-pad*2), min(image.shape[1], x+width+pad*2), min(image.shape[0], y+height+pad*2))
@@ -2461,16 +2482,17 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
         region = dict(region, sourceEvidenceBounds=[x0, y0, x1-x0, y1-y0])
         if not label or len(set(selected)) != 1:
             # One detector box over lettering in separate balloons (no paper joins them): one region per balloon.
-            if _paper_clip is None and (pieces := paper_pieces(image, region, labels, x0, y0, regions)):
+            if _paper_clip is None and (pieces := paper_pieces(image, _gray, region, labels, x0, y0, regions)):
                 result.extend(pieces)
                 continue
             result.append(region)
             continue
-        if diagonal and _paper_clip is None and (pieces := paper_pieces(image, region, labels, x0, y0, regions)):
+        if diagonal and _paper_clip is None and (pieces := paper_pieces(image, _gray, region, labels, x0, y0, regions)):
             result.extend(pieces)
             continue
+        silhouette = (labels == label).view(np.uint8)
+        sx, sy, sw, sh = cv2.boundingRect(silhouette)
         clipped_view = x0+sx == 0 or y0+sy == 0 or x0+sx+sw == image.shape[1] or y0+sy+sh == image.shape[0]
-        silhouette = np.uint8(labels == label)
         contours, _ = cv2.findContours(silhouette, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         cv2.drawContours(silhouette, contours, -1, 1, cv2.FILLED)
         ink = ((_gray[y:y+height, x:x+width] < 220)
@@ -2478,7 +2500,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
         source_closed = not open_support and (_paper_clip is None or _paper_clip[3])
         region = contain_lettering(dict(region, sourceEvidenceBounds=list(map(int, [x0+sx, y0+sy, sw, sh]))))
         if source_closed and _paper_clip is None and not _corners and _recover:
-            expanded = recover_lobe_lettering(image, region, silhouette, x0, y0, regions)
+            expanded = recover_lobe_lettering(_gray, region, silhouette, x0, y0, regions)
             if expanded is not None:
                 children = visual_regions(image, [expanded], _depth, (x0, y0, silhouette, True), _corners=True, _gray=_gray)
                 if len(children) > 1 and all(child.get('membershipConfidence') == 'Confirmed'
@@ -2545,7 +2567,6 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
                 paragraphs = None
         if diagonal or _corners or paragraphs or stepped:
             yy, xx = np.indices(ink.shape)
-            paper_y, paper_x = np.nonzero(silhouette)
             total_ink = np.count_nonzero(ink)
             candidates = []
             candidate_lines = []
@@ -2630,6 +2651,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
                     # A neck pinches: each lobe is wider along the cut than the cut itself. Two columns of one
                     # balloon (a thought cloud's scallops give it concave corners) only have a full-height gap.
                     # Lobes joined along a wide, shallow notch pinch less: 1.33x the cut suffices (a scalloped cloud reaches 1.30).
+                    paper_y, paper_x = np.nonzero(silhouette)
                     across = ((paper_x-a[0])*dy - (paper_y-a[1])*dx)/length
                     along = ((paper_x-a[0])*dx + (paper_y-a[1])*dy)/length
                     spans = [np.ptp(along[side]) for side in (across > 0, across < 0) if np.any(side)]
@@ -2848,8 +2870,9 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
             if not diagonal and not _corners and (len(parts) >= 2 or wide_gap(column_gaps(
                     _gray[y:y+height, x:x+width] < 220))):
                 # Stepped narration boxes overlap into one paper shape that widens where they meet, so no row pinches;
-                # their concave corners can still show the neck.
-                result.extend(visual_regions(image, [region], _depth, _paper_clip, _corners=True, _gray=_gray))
+                # their concave corners can still show the neck. The paper found here is the same for that look.
+                result.extend(visual_regions(image, [region], _depth, _paper_clip, _corners=True, _gray=_gray,
+                                             _paper=(x0, y0, x1, y1, labels, selected, open_support)))
                 continue
             result.append(region)
             continue
@@ -2867,14 +2890,14 @@ def prepare_recognition_images(crops):
     group = []
     for crop in crops:
         paper = np.median(crop, axis=(0, 1))
-        grayscale = crop.min(axis=2)
+        grayscale = darkest(crop)
         # ponytail: crop median approximates neutral near-white paper;
         # textured-background failures would need segmentation instead.
         if np.median(grayscale) >= 232 and paper.max() - paper.min() <= 8:
             # Normalize enclosed colored lettering, whose darkest-channel input
             # is sensitive to tiny detector-margin changes. Color in the context
             # border may be neighboring artwork; retain that crop unchanged.
-            colored = (crop.max(axis=2) - grayscale > 32) & (grayscale < 220)
+            colored = (255 - darkest(255 - crop) - grayscale > 32) & (grayscale < 220)
             x, y, width, height = cv2.boundingRect(np.uint8(colored))
             if (width and height and x >= 8 and y >= 8
                     and x + width <= crop.shape[1] - 8 and y + height <= crop.shape[0] - 8):
@@ -3562,9 +3585,10 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
     if not hasattr(detector, 'verified_title_cache'):
         detector.verified_title_cache = {}
     title_cache = detector.verified_title_cache
-    # The whole-frame digest also invalidates page candidate evidence when neighbouring text changes.
-    title_context = (hashlib.sha256(str(image.shape).encode() + image.tobytes()).digest(),
-                     tuple(sorted(set(title_candidates))))
+    # The whole-frame digest also invalidates page candidate evidence when neighbouring text changes. Most pages have no
+    # such evidence to look up or keep, and then nobody waits for it.
+    title_context = cache(lambda: (hashlib.sha256(str(image.shape).encode() + image.tobytes()).digest(),
+                                   tuple(sorted(set(title_candidates)))))
     ownership_seconds = 0
     ownership_used = 0
 
@@ -3625,7 +3649,7 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
     # Inpaint-only requests erase already-read text; OCR cache admission must not drop them.
     verified_titles = {id(item) for item in known or ()} if inpaint_only else set()
     if language == 'ja' and not inpaint_only:
-        cached = [deepcopy(value) for key, value in title_cache.items() if key[:2] == title_context]
+        cached = [deepcopy(value) for key, value in title_cache.items() if key[:2] == title_context()]
         if cached:
             boxes = {tuple(item[key] for key in ('x', 'y', 'width', 'height')) for item in cached}
             known = [item for item in known or ()
@@ -3770,7 +3794,7 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
                     crop_hash = hashlib.sha256(image[y:y+h, x:x+w].tobytes()).digest()
                     candidate_set = tuple(sorted({text for values in candidates.values() for text in values}
                                                  | set(title_candidates)))
-                    key = (*title_context, (x, y, w, h), crop_hash, candidate_set)
+                    key = (*title_context(), (x, y, w, h), crop_hash, candidate_set)
                     # Same bounded lifetime as the existing ownership cache; retain no source pixels.
                     if len(title_cache) >= 128:
                         title_cache.pop(next(iter(title_cache)))

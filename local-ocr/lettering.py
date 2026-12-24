@@ -2,7 +2,18 @@
 import cv2
 import numpy as np
 
+from ownership import squared_distance
+
 MAX_PIXELS = 2_000_000
+
+
+def common_colours(seed):
+    """The six most frequent colours of a crop in steps of 16, the most frequent first."""
+    # Counts packed triples: the rows, order and counts of np.unique(axis=0), ~20x faster.
+    counts=np.bincount((seed[::2,::2]//16).reshape(-1,3) @ np.array([256,16,1],np.uint16))
+    kinds=np.flatnonzero(counts)
+    return [[int(level)*16+7 for level in np.unravel_index(kind,(16,16,16))]
+            for kind in kinds[np.argsort(counts[kinds])[-6:][::-1]]]
 
 
 def sibling_boxes(image, regions, check=lambda: None):
@@ -14,9 +25,7 @@ def sibling_boxes(image, regions, check=lambda: None):
         check()
         if w<4*h or h<12 or w*h>budget:continue
         seed=image[y:y+h,x:x+w]
-        modes,counts=np.unique((seed[::2,::2]//16).reshape(-1,3),axis=0,return_counts=True)
-        candidates=[(modes[i]*16+7).tolist() for i in np.argsort(counts)[-6:][::-1]
-                    if np.ptp(modes[i].astype(int)*16)>=64]
+        candidates=[colour for colour in common_colours(seed) if max(colour)-min(colour)>=64]
         for colour in candidates:
             family=recover(image,(x,y,w,h),(x,y,w,h),h,colour,None,check)
             if family is None:continue
@@ -25,7 +34,7 @@ def sibling_boxes(image, regions, check=lambda: None):
             budget-=rw*rh
             lab=cv2.cvtColor(image[ry:ry+rh,rx:rx+rw].astype(np.float32)/255,cv2.COLOR_BGR2LAB)
             target=cv2.cvtColor(np.float32([[family['fill']]])/255,cv2.COLOR_BGR2LAB)[0,0]
-            plane=colour_hysteresis(np.linalg.norm(lab-target,axis=2))
+            plane=colour_hysteresis(np.sqrt(squared_distance(lab,target)))
             _,labels,stats,_=cv2.connectedComponentsWithStats(plane,8)
             rows=[]
             for label,(a,b,c,d,area) in sorted(enumerate(stats[1:],1),key=lambda item:item[1][1]+item[1][3]/2):
@@ -132,16 +141,14 @@ def recover(image, box, extent, glyph_height, colour, stroke, check=lambda: None
     extended = chromatic and stroke is None
     colours = [list(colour)]
     if not chromatic or extended:
-        seed = image[y:y+h,x:x+w]
-        modes,counts = np.unique((seed[::2,::2]//16).reshape(-1,3),axis=0,return_counts=True)
-        modes = [(modes[i]*16+7).tolist() for i in np.argsort(counts)[-6:][::-1]]
+        modes = common_colours(image[y:y+h,x:x+w])
         colours = colours + modes if extended else modes
     palettes = []
     for value in colours:
         check()
         target = cv2.cvtColor(np.float32([[value]])/255,cv2.COLOR_BGR2LAB)[0,0]
         # Same Euclidean Lab distance used by the existing colour/group comparison.
-        plane = colour_hysteresis(np.linalg.norm(lab-target,axis=2))
+        plane = colour_hysteresis(np.sqrt(squared_distance(lab,target)))
         count,labels,stats,_ = cv2.connectedComponentsWithStats(plane,8)
         if count > 8192: return None
         pieces = []
@@ -150,17 +157,12 @@ def recover(image, box, extent, glyph_height, colour, stroke, check=lambda: None
             if cw > glyph_height*1.8 or ch > glyph_height*1.8: continue
             transverse = abs(cx+rx+cw/2-x-w/2) if vertical else abs(cy+ry+ch/2-y-h/2)
             if transverse > glyph_height*(.5 if extended and value!=list(colour) else .8): continue
-            bit = labels[cy:cy+ch,cx:cx+cw] == label
-            interval = stroke_interval(bit,glyph_height)
-            padded = np.pad(bit,1)
-            perimeter = np.count_nonzero(padded[1:] != padded[:-1]) + np.count_nonzero(padded[:,1:] != padded[:,:-1])
-            proxy = 2*int(area)/max(1,perimeter)/ch
             major = ch >= glyph_height/1.8 and cw >= glyph_height/12
             if extended and not major:
                 across_start,across_end=(cx+rx,cx+rx+cw) if vertical else (cy+ry,cy+ry+ch)
                 start,end=(x,x+w) if vertical else (y,y+h)
                 if across_start<start-glyph_height/12 or across_end>end+glyph_height/12:continue
-            pieces.append(dict(label=label,box=(int(cx),int(cy),int(cw),int(ch)),area=int(area),stroke=interval,proxy=proxy,major=major))
+            pieces.append(dict(label=label,box=(int(cx),int(cy),int(cw),int(ch)),major=major))
         if extended:
             # Detached strokes at a glyph cell's centre still establish its full scale.
             groups=[]
@@ -177,16 +179,21 @@ def recover(image, box, extent, glyph_height, colour, stroke, check=lambda: None
                 if c>glyph_height*1.8 or d>glyph_height*1.8:continue
                 bit=np.isin(labels[b:b+d,a:a+c],[p['label'] for p in group])
                 merged[b:b+d,a:a+c][bit]=number
-                area=int(bit.sum());padded=np.pad(bit,1)
-                perimeter=np.count_nonzero(padded[1:]!=padded[:-1])+np.count_nonzero(padded[:,1:]!=padded[:,:-1])
-                combined.append(dict(label=number,box=(a,b,c,d),area=area,stroke=stroke_interval(bit,glyph_height),
-                    proxy=2*area/max(1,perimeter)/d,major=d>=local_height/1.8 and c>=local_height/12))
+                combined.append(dict(label=number,box=(a,b,c,d),major=d>=local_height/1.8 and c>=local_height/12))
             labels,pieces=merged,combined
         palettes.append((value,labels,pieces))
         # Accent colours cannot establish a missing primary stroke interval.
         if chromatic and stroke is None and len(palettes) == 1:
             if sum(p['major'] and x-rx <= p['box'][0] < x-rx+w for p in pieces) < 2:
                 return None
+        # Measured last: most calls end above, and merged parts are never looked at one by one.
+        for p in pieces:
+            a,b,c,d = p['box']
+            bit = labels[b:b+d,a:a+c] == p['label']
+            area = int(bit.sum())
+            padded = np.pad(bit,1)
+            perimeter = np.count_nonzero(padded[1:] != padded[:-1]) + np.count_nonzero(padded[:,1:] != padded[:,:-1])
+            p.update(area=area,stroke=stroke_interval(bit,glyph_height),proxy=2*area/max(1,perimeter)/d)
     if diagnostics is not None:
         diagnostics['paletteCounts']=[dict(colour=c,boxes=[p['box'] for p in ps],major=[bool(p['major']) for p in ps]) for c,_,ps in palettes]
     if chromatic:

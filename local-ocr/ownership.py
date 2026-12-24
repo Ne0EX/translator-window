@@ -7,37 +7,51 @@ REGION_PIXELS = 262_144
 FRAME_PIXELS = 1_048_576
 
 
+latest = np.empty(0), None
+
+
 def hysteresis(probability):
+    global latest
     if probability.ndim != 2 or probability.size > REGION_PIXELS or not np.isfinite(probability).all():
         return None
-    count, components = cv2.connectedComponents(np.uint8(probability >= .35))
-    seeded = np.zeros(count, bool)
-    seeded[np.unique(components[probability >= .70])] = True
-    seeded[0] = False
-    return np.uint8(seeded[components])
+    # A crop is asked for twice running: for its style and its cleaning mask, then for its layers and its ink.
+    known, support = latest
+    if not np.array_equal(known, probability):
+        count, components = cv2.connectedComponents(np.uint8(probability >= .35))
+        seeded = np.zeros(count, bool)
+        seeded[np.unique(components[probability >= .70])] = True
+        seeded[0] = False
+        support = np.uint8(seeded[components])
+        latest = probability.copy(), support
+    return support.copy()
+
+
+def squared_distance(pixels, colour):
+    """np.sum((pixels - colour) ** 2, axis=-1) for three channels: the same bits, several times faster."""
+    a, b, c = (pixels[..., channel] - colour[..., channel] for channel in range(3))
+    return a * a + b * b + c * c
 
 
 def touches_edge(mask):
     return bool(mask[0].any() or mask[-1].any() or mask[:, 0].any() or mask[:, -1].any())
 
 
-def cluster_layers(lab, support, count, core=None):
-    pixels = lab[support != 0]
-    training = lab[core != 0] if core is not None else pixels
-    if not len(training):
-        return None
-    sample = training[::max(1, len(training) // 16_384)].copy()
+def cluster_layers(lab, support, count, pixels, sample):
     centers = [sample[len(sample) // 2]]
+    distances = [squared_distance(sample, centers[0])]
     for _ in range(1, count):
-        distance = np.min([np.sum((sample - center) ** 2, axis=1) for center in centers], axis=0)
+        distance = np.min(distances, axis=0)
         if distance.max() < 1:
             break
         centers.append(sample[distance.argmax()])
-    initial = np.argmin(np.asarray([np.sum((sample - center) ** 2, axis=1) for center in centers]), axis=0)
-    _, _, centers = cv2.kmeans(sample, len(centers), initial.astype(np.int32),
+        distances.append(squared_distance(sample, centers[-1]))
+    initial = np.argmin(distances, axis=0)
+    # OpenCV takes a single row for three points of one number, and answers with one number.
+    points = sample.T if len(sample) == 1 else sample
+    _, _, centers = cv2.kmeans(points, len(centers), np.resize(initial, len(points)).astype(np.int32),
                               (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_MAX_ITER, 30, .05),
                               1, cv2.KMEANS_USE_INITIAL_LABELS)
-    distances = np.asarray([np.sum((pixels - center) ** 2, axis=1) for center in centers])
+    distances = np.asarray([squared_distance(pixels, np.broadcast_to(center, 3)) for center in centers])
     nearest = distances.argmin(axis=0)
     if np.percentile(np.sqrt(distances.min(axis=0)), 90) > 10:
         return None
@@ -61,20 +75,16 @@ def cluster_layers(lab, support, count, core=None):
     if (depths[1:] < 0).any():
         return None
     layer_count = int(depths.max() + 1)
-    layers = np.zeros_like(plane)
-    for index in range(1, len(centers) + 1):
-        layers[plane == index] = layer_count - depths[index]
+    layer_of = np.uint8([0, *(layer_count - depths[1:])])
+    layers = layer_of[plane]
     for layer in range(1, layer_count + 1):
         mask = layers == layer
-        boundary, allowed = 0, 0
-        for a, b in ((layers[1:], layers[:-1]), (layers[:, 1:], layers[:, :-1])):
-            for own, other in ((a, b), (b, a)):
-                edge = (own == layer) & (other != layer)
-                boundary += int(edge.sum())
-                valid = ((other == layer - 1) & (layer > 1)) | (other == layer + 1)
-                if layer == layer_count:
-                    valid |= other == 0
-                allowed += int((edge & valid).sum())
+        beside = contacts[layer_of == layer].sum(axis=0)
+        boundary = int(beside[layer_of != layer].sum())
+        valid = ((layer_of == layer - 1) & (layer > 1)) | (layer_of == layer + 1)
+        if layer == layer_count:
+            valid |= layer_of == 0
+        allowed = int(beside[valid].sum())
         if not boundary or allowed < boundary * .9:
             return None
         # Colour gradients can split one layer into several clusters; noise cannot.
@@ -135,9 +145,11 @@ def ownership_mask(image, probability):
     if not core.any():
         return None
     lab = cv2.cvtColor(image.astype(np.float32) / 255, cv2.COLOR_BGR2LAB)
-    for training in (core, None):
+    pixels = lab[support != 0]
+    for training in (lab[core != 0], pixels):
+        sample = training[::max(1, len(training) // 16_384)].copy()
         for count in range(2, 6):
-            layers = cluster_layers(lab, support, count, training)
+            layers = cluster_layers(lab, support, count, pixels, sample)
             if layers is None:
                 continue
             layer_count = int(layers.max())
@@ -202,7 +214,9 @@ def ink_plane(image, probability, letter_height, protected=None):
     if support is None or not support.any() or support.mean() > .7 or touches_edge(support):
         return None, 'ink:support'
     radius = max(2, int(np.ceil(.1 * letter_height)))
-    support = cv2.dilate(support, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1)))
+    ellipse = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
+    # A dilation that counts the support under the ellipse: cv2.dilate visits every pixel of so large a one.
+    support = np.uint8(cv2.filter2D(support, cv2.CV_32F, ellipse, borderType=cv2.BORDER_CONSTANT) > .5)
     if touches_edge(support):
         return None, 'ink:clipped'
     distance = cv2.distanceTransform(1 - support, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
@@ -212,12 +226,14 @@ def ink_plane(image, probability, letter_height, protected=None):
         ring &= protected == 0
     if np.count_nonzero(ring) < 16:
         return None, 'ink:ground'
-    lab = cv2.cvtColor(image.astype(np.float32) / 255, cv2.COLOR_BGR2LAB).astype(np.float64)
-    ground = np.median(lab[ring], axis=0)
-    # Only the support and its ground ring are read; skip CIEDE2000 on the rest of the crop.
-    difference = np.zeros(lab.shape[:2])
+    # Only the support and its ground ring are read, and each of their colours once: a page repeats a few hundred.
     used = (support != 0) | ring
-    difference[used] = delta_e00(lab[used], ground)
+    pixels = image[used]
+    _, first, colour = np.unique(pixels @ np.array([1, 256, 65536], np.uint32), return_index=True, return_inverse=True)
+    lab = cv2.cvtColor(pixels[first][None].astype(np.float32) / 255, cv2.COLOR_BGR2LAB)[0].astype(np.float64)
+    ground = np.median(lab[colour[ring[used]]], axis=0)
+    difference = np.zeros(ring.shape)
+    difference[used] = delta_e00(lab, ground)[colour]
     cut = 20.0
     if np.percentile(difference[ring], 90) > 12:
         values = np.uint8(np.clip(np.rint(difference[support != 0]), 0, 255))
