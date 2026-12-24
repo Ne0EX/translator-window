@@ -709,6 +709,13 @@ One row per finished phase. Evidence stays under `<qa>`; this table holds the nu
 - Against phase 0, measured in other hours (3076, 8100 and 10274 ms), that is about 22% for the last new caption and 27% for the final render, over the targets of 12% and 18% that phase 6 missed. This is an estimate until both run in turns.
 - Runs: `timing\cost-before` and `cost-after`.
 
+**The split-balloon round, 2026-12-24.** The commits after `594f468`, up to `dbfcd6c`, change where balloons are divided and where the last resort puts text, each on purpose.
+
+- The gate of `dbfcd6c` passed all 14 steps on the first try, against `layout-full\probe-r11` and `equivalence-r21`. Compare later work with these.
+- The colour set of `equivalence-r21` is recorded from several runs. A second look at the lettering races with an open request, which is then cancelled and asked again, so a baseline of one run can fail by chance. Run nothing heavy beside the gate.
+- The gate passed `81b9a84` too, which had two faults that a reviewer found with made pictures. A passed gate does not replace a review of the changed rule.
+- Still open before this plan is closed: a live read, with the user's word.
+
 ## 8. For the session that executes this
 
 **Read first.** `AGENTS.md`, `docs/plans/reading-quality-tasks/implementation-handoff.md`, `docs/agents/reading-qa/README.md`, this file, the three reviews (section 2.1), then the map of the slice being changed.
