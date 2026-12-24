@@ -175,7 +175,7 @@ def check_wide_detection():
         assert worker.keep_strip_regions(chart + joined, []) == [chart[2]]
         assert worker.keep_strip_regions([joined[1]], [(1000, 300, 1600, 1600)], [joined[0]]) == [joined[1]]
         # Grouping may create an off-scope chart child after initial strip admission.
-        grouped = [dict(region, text=region.get('text', f'chart-{i}')) for i, region in enumerate(chart + joined)]
+        grouped = [dict(region, text=region.get('text', f'chart-{i}')) for i, region in enumerate(chart + [dict(part, y=700) for part in joined])]
         fake = SimpleNamespace(detect=lambda _image, **_options: [grouped[0]])
         with patch.object(worker, 'split_chart_regions', return_value=grouped), \
                 patch.object(worker, 'visual_regions', side_effect=lambda _image, items, **_: items), \
@@ -2035,6 +2035,9 @@ def check_stepped_lobes():
                  [(285, 70, 6), (250, 70, 6), (190, 170, 7), (155, 170, 7), (120, 170, 7)])
     split = worker.visual_regions(lobes, [dict(x=115, y=65, width=195, height=330)])
     assert [(b['x'], b['y'], b['width'], b['height']) for b in split] == [(250, 70, 55, 150), (120, 170, 90, 176)], split
+    # The same balloon in black with white lettering.
+    dark = worker.visual_regions(255 - lobes, [dict(x=115, y=65, width=195, height=330)])
+    assert [(b['x'], b['y'], b['width'], b['height']) for b in dark] == [(250, 70, 55, 150), (120, 170, 90, 176)], dark
     assert len({b['passageId'] for b in split}) == 1 and [b['passageOrder'] for b in split] == [0, 1]
     # One oval whose sentence has a short first line (縁談は | 断わられたことに…) stays one region.
     oval = page([((200, 200), (110, 150))], [(240, 90, 3), (205, 90, 8), (170, 90, 8), (135, 90, 7)])
@@ -2068,6 +2071,25 @@ def check_stepped_lobes():
             overlap[top + index * 26:top + index * 26 + 20, left:left + 20] = 0
     split = worker.visual_regions(overlap, [dict(x=147, y=73, width=153, height=302)])
     assert [(b['x'], b['y'], b['width'], b['height']) for b in split] == [(275, 78, 20, 72), (152, 168, 125, 202)], split
+    # The same with lettering so close across the overlap that only a cut from corner to corner clears it.
+    close = np.full((480, 420, 3), 255, np.uint8)
+    for grow, tone in ((3, 0), (0, 255)):
+        cv2.rectangle(close, (195 - grow, 60 - grow), (375 + grow, 215 + grow), (tone,) * 3, -1)
+        cv2.rectangle(close, (100 - grow, 120 - grow), (258 + grow, 320 + grow), (tone,) * 3, -1)
+    for left, top, glyphs in ((335, 78, 4), (300, 78, 4), (265, 78, 4), (226, 78, 4), (202, 174, 5), (167, 174, 5), (132, 174, 3)):
+        for index in range(glyphs):
+            close[top + index * 24:top + index * 24 + 20, left:left + 20] = 0
+    split = worker.visual_regions(close, [dict(x=127, y=73, width=233, height=226)])
+    assert [(b['x'], b['y'], b['width'], b['height']) for b in split] == [(226, 78, 129, 92), (132, 174, 90, 116)], split
+    # A box over one balloon and part of its neighbour, which has a box of its own: the first is a passage by itself.
+    def part(x, y, width, height, **passage):
+        return dict(x=x, y=y, width=width, height=height, **passage)
+    first, second = (part(10, y, 100, 80, passageId='joined:10:10', passageOrder=order, passageCount=2, membershipConfidence='Confirmed')
+                     for order, y in enumerate((10, 200)))
+    assert worker.one_owner([dict(first), dict(second), part(0, 190, 120, 100)]) == [part(10, 10, 100, 80), part(0, 190, 120, 100)]
+    # A box over both is the balloon itself: nothing is given away.
+    whole = [dict(first), dict(second), part(0, 0, 120, 300)]
+    assert worker.one_owner([dict(r) for r in whole]) == whole
     # A balloon of two lobes whose outline has a break: its white runs on into the page.
     broken = page([((270, 150), (75, 115)), ((160, 280), (95, 125))],
                   [(285, 70, 6), (250, 70, 6), (190, 170, 7), (155, 170, 7), (120, 170, 7)])

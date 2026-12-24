@@ -2159,16 +2159,38 @@ def sealed_lobes(image, gray, region, papers, x0, y0, regions, depth):
             if len(children) > 1 and min(map(len, marks)) >= 2 and min(map(sum, marks)) >= .1*sum(map(sum, marks)) and all(
                     child.get('membershipConfidence') == 'Confirmed' and child.get('containerCompleteness') == 'Complete'
                     for child in children):
-                # A detector box over one lobe and part of its neighbour: a lobe that has a box of its own is not read twice.
-                own = [child for child in children if not any(
-                    max(0, min(child['x']+child['width'], other['x']+other['width'])-max(child['x'], other['x']))
-                    * max(0, min(child['y']+child['height'], other['y']+other['height'])-max(child['y'], other['y']))
-                    >= .5*child['width']*child['height']
-                    for other in regions if any(other[key] != region[key] for key in ('x', 'y', 'width', 'height')))]
-                if len(own) == len(children):
-                    return children
-                return [dict(region, vertical=True, **{key: child[key] for key in ('x', 'y', 'width', 'height')}) for child in own]
+                return children
     return None
+
+
+def one_owner(regions):
+    """A detector box over one balloon and part of its neighbour: the piece on the neighbour, which has a box of its own, is
+    not read twice, and what is left alone is a passage of its own."""
+    def inside(part, other):
+        return (max(0, min(part['x']+part['width'], other['x']+other['width'])-max(part['x'], other['x']))
+                * max(0, min(part['y']+part['height'], other['y']+other['height'])-max(part['y'], other['y']))
+                >= .5*part['width']*part['height'])
+
+    passages = {}
+    for region in regions:
+        if region.get('passageId') is not None:
+            passages.setdefault(region['passageId'], []).append(region)
+    for parts in passages.values():
+        # A box over several parts is the balloon itself, not a neighbour.
+        others = [other for other in regions if not any(other is part for part in parts)
+                  and sum(inside(part, other) for part in parts) == 1]
+        kept = [part for part in parts if not any(inside(part, other) for other in others)]
+        if len(kept) == len(parts):
+            continue
+        regions = [region for region in regions if not any(region is part for part in parts) or any(region is part for part in kept)]
+        for order, part in enumerate(kept):
+            if len(kept) > 1:
+                part.update(passageOrder=order, passageCount=len(kept))
+            else:
+                for key in ('passageId', 'passageOrder', 'passageCount', 'membershipEvidence', 'membershipConfidence',
+                            'containerCompleteness'):
+                    part.pop(key, None)
+    return regions
 
 
 def paper_pieces(image, gray, region, labels, x0, y0, regions=()):
@@ -2578,7 +2600,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
         return []
     if _gray is None:
         _gray = darkest(image)
-    result = []
+    result, inverse = [], None
     for region in regions:
         check()
         x, y, width, height = (region[key] for key in ('x', 'y', 'width', 'height'))
@@ -2685,6 +2707,17 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
             if _paper_clip is None and (pieces := paper_pieces(image, _gray, region, labels, x0, y0, regions)):
                 result.extend(pieces)
                 continue
+            # A dark balloon with light lettering: the same look on the negative, taken only for lobes of one closed balloon.
+            if not label and _depth == 0 and _paper_clip is None and _recover and np.median(_gray[y:y+height, x:x+width]) < 64 \
+                    and lobed_lettering(_gray[y:y+height, x:x+width] > 128):
+                if inverse is None:
+                    inverse = 255-image
+                    inverse_gray = darkest(inverse)
+                children = visual_regions(inverse, [region], _recover=False, _gray=inverse_gray)
+                if len(children) > 1 and all(child.get('membershipConfidence') == 'Confirmed'
+                                             and child.get('containerCompleteness') == 'Complete' for child in children):
+                    result.extend(children)
+                    continue
             result.append(region)
             continue
         if diagonal and _paper_clip is None and (pieces := paper_pieces(image, _gray, region, labels, x0, y0, regions)):
@@ -2772,7 +2805,7 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
             candidate_lines = []
             candidate_pinch = []
             shortest_neck = shortest_clear = float("inf")
-            steps = []
+            steps, overlaps = [], []
             # Only a closed outline: web cards and page chrome are rectilinear paper that runs on into the page.
             if not open_support and lengths[np.abs(edges).min(axis=1) <= 2].sum() >= .9*lengths.sum():
                 # Stepped narration boxes (a rectilinear outline): a box ends where its edge steps at a gap between
@@ -2813,15 +2846,18 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
                     solid = np.count_nonzero(lines, axis=0) >= 3  # a stray ink pixel is no lettering line
                     filled = np.flatnonzero(solid)
                     for start, stop in zip(filled, filled[1:]):
-                        if stop-start < 4 or not (any(start-4 <= corner[axis]-offset <= stop+4 for corner in inward)
-                                                  or parted(axis, start+offset, stop+offset)):
+                        at_corner = any(start-4 <= corner[axis]-offset <= stop+4 for corner in inward)
+                        # Between corners only a gap that clears the cut's own margin: a narrower one would keep the cut from
+                        # corner to corner from its turn and then fail.
+                        if stop-start < 4 or not (at_corner or stop-start >= 6 and parted(axis, start+offset, stop+offset)):
                             continue
                         # Lines of one box start and end together; the next box's lettering is offset at both ends.
                         (thick_a, first_a, last_a), (thick_b, first_b, last_b) = line(lines, start, -1), line(lines, stop, 1)
                         if min(abs(first_a-first_b), abs(last_a-last_b)) >= .5*min(thick_a, thick_b) >= 4:
                             cut = (start+stop)//2+offset
-                            steps.append((np.array([cut, 0]), np.array([cut, 1])) if axis == 0
+                            (steps if at_corner else overlaps).append((np.array([cut, 0]), np.array([cut, 1])) if axis == 0
                                          else (np.array([0, cut]), np.array([1, cut])))
+            steps = steps or overlaps  # A gap at a corner is the better proof.
             # ponytail: at most 16 concavities; use a contour graph if complex outlines need splitting. A staircase piece
             # can keep one step but only one hull concavity.
             if not paragraphs and not steps and not 1 <= len(corners) <= 16:
@@ -3896,7 +3932,7 @@ def process_image(image, language, known, detector, get_recognizer, progress=Fal
                 from lettering import sibling_boxes
                 regions += sibling_boxes(image, regions, check)
             regions = split_chart_regions(image, regions)
-            regions = visual_regions(image, regions, check=check)
+            regions = one_owner(visual_regions(image, regions, check=check))
             check()
             regions = reconcile_lettering_owners(image, regions)
             regions = part_shared_bands(image, regions)
