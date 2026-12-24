@@ -30,6 +30,10 @@ internal static partial class Program
                 Require(offset <= start || offset >= start + unit.Length, "A relationship, number-unit or qualified name must not split.");
             }
         }
+        Require(SubtitleOverlay.ThaiWords("จักรพรรดิ").SequenceEqual(new[] { "จักรพรรดิ" })
+            && SubtitleOverlay.ThaiWords("โอฮาโย").Length > 1,
+            "A lone dictionary word never stacks by syllable (its spelling does not give them); an unknown sound still does: "
+            + string.Join("|", SubtitleOverlay.ThaiWords("จักรพรรดิ")) + " " + string.Join("|", SubtitleOverlay.ThaiWords("โอฮาโย")));
         var protectedText = "ไป" + name + "แล้วกลับ! แต่ไม่ทิ้งใคร";
         var proposals = ThaiPassageDistribution.Propose(protectedText, 2, default, new[] { name });
         Require(proposals.Length > 0 && proposals.Length <= 64, "Clause proposals must be nonempty and bounded.");

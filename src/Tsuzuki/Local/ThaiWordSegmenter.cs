@@ -98,7 +98,8 @@ internal static class ThaiWordSegmenter
         while (first < last && !char.IsLetter(value[first])) first++;
         while (last > first && !char.IsLetterOrDigit(value[last - 1])
                && CharUnicodeInfo.GetUnicodeCategory(value[last - 1]) != UnicodeCategory.NonSpacingMark) last--;
-        return last - first >= 2 && !cuts.Any(at => at > first && at < last);
+        // A dictionary word is no such label: its syllables are not read off its spelling (จักรพรรดิ is not จัก|รพรร|ดิ).
+        return last - first >= 2 && !cuts.Any(at => at > first && at < last) && !SubtitleLayout.DictionaryWord(value[first..last]);
     }
 
     // The runtime's tokenize(text, unit), as tokens (fixture checks).

@@ -118,6 +118,8 @@ internal static class SubtitleLayout
     private static bool Compound(string left, string right) =>
         left.Length > 0 && right.Length > 0 && ThaiLexicon.Value.Contains(left + right);
 
+    internal static bool DictionaryWord(string word) => ThaiLexicon.Value.Contains(word);
+
     private static string ThaiTail(string token)
     {
         int start = token.Length;
