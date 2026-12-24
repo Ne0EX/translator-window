@@ -270,7 +270,7 @@ class Detector:
             left, top = max(0, int(x * width / scaled_width)), max(0, int(y * height / scaled_height))
             right = min(width, int((x + bw) * width / scaled_width))
             bottom = min(height, int((y + bh) * height / scaled_height))
-            if is_display_band(image[top:bottom, left:right]):
+            if is_display_band(image[top:bottom, left:right]) or is_heading_row(image[top:bottom, left:right]):
                 accepted.append(candidate)
         regions = []
         for index, (x, y, box_width, box_height) in enumerate(accepted):
@@ -653,6 +653,32 @@ def angled_region(image, segmentation, quad):
     high = np.minimum([image.shape[1], image.shape[0]], np.ceil(corners.max(axis=0))).astype(int)
     return dict(x=int(low[0]), y=int(low[1]), width=int(high[0]-low[0]), height=int(high[1]-low[1]),
                 vertical=True, sourceQuad=corners.tolist(), recognitionAffine=transform.tolist(), recognitionSize=list(size))
+
+
+def is_heading_row(crop):
+    """Whether a weak detector proposal is a heading: three or more dark marks of one size in one straight, even row on plain
+    light paper, and hardly anything else."""
+    gray = crop.min(axis=2)
+    # Not the small lines of a web page: a date, a browser tab.
+    if min(gray.shape) < 48 or np.median(gray) < 232 or np.mean((gray > 128) & (gray < 232)) > .25:
+        return False
+    # The strokes of one glyph stand closer than the glyphs of a row.
+    ink = np.uint8(gray <= 128)
+    size = max(3, gray.shape[0]//8) | 1
+    _, _, stats, centers = cv2.connectedComponentsWithStats(cv2.morphologyEx(
+        cv2.copyMakeBorder(ink, size, size, size, size, cv2.BORDER_CONSTANT), cv2.MORPH_CLOSE, np.ones((size, size), np.uint8)))
+    large = [index for index in range(1, len(stats)) if stats[index, 3] >= .4*gray.shape[0]]
+    if len(large) < 3:
+        return False
+    boxes, middle = stats[large], centers[large]
+    sizes = boxes[:, 2:4].max(axis=1)
+    order = np.argsort(middle[:, 0])
+    pitch = np.diff(middle[order, 0])
+    slope, base = np.polyfit(middle[:, 0], middle[:, 1], 1)
+    inked = sum(np.count_nonzero(ink[max(0, y-size):max(0, y-size+h), max(0, x-size):max(0, x-size+w)]) for x, y, w, h, _ in boxes)
+    return bool(sizes.max() <= 1.6*sizes.min() and pitch.max() <= 1.4*pitch.min() and abs(slope) < .2
+                and np.abs(middle[:, 1]-slope*middle[:, 0]-base).max() <= .15*sizes.max()
+                and pitch.max() <= 2.5*sizes.max() and inked >= .85*np.count_nonzero(ink))
 
 
 def is_display_band(crop):
@@ -2163,13 +2189,89 @@ def sealed_lobes(image, gray, region, papers, x0, y0, regions, depth):
     return None
 
 
+def stacked_lobes(gray, region):
+    """Two lobes one above the other whose outline is missing over too wide a stretch to bridge (a page seam, a missing panel
+    edge): a clear lane of 1.2 glyphs, near level, parts all columns, and a notch of the paper stands in line with it. Poems
+    and captions with a pause of that width show no notch. Returns the region alone when it is no such pair."""
+    x, y, width, height = (region[key] for key in ('x', 'y', 'width', 'height'))
+    if height < 1.5*width or width < 24 or any(key in region for key in ('foldColumn', 'recognitionPerspective', 'recognitionAffine')):
+        return [region]
+    crop = gray[y:y+height, x:x+width]
+    if np.median(crop) < 220:
+        return [region]
+    ink = crop < 160
+    _, marks, stats, _ = cv2.connectedComponentsWithStats(np.uint8(ink))
+    sizes = np.where(stats[:, 4] >= 4, stats[:, 2:4].max(axis=1), 0)
+    sizes[0] = 0
+    if np.count_nonzero(sizes) < 4 or (glyph := float(np.percentile(sizes[sizes > 0], 90))) < 8 \
+            or width < 2*glyph:  # one column with a pause is a line of verse
+        return [region]
+    pad = int(max(60, 6*glyph))
+    left, top = max(0, x-pad), max(0, y-pad)
+    paper = cv2.morphologyEx(np.uint8(gray[top:y+height+pad, left:x+width+pad] > 231), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    _, labels = cv2.connectedComponents(paper)
+    counts = np.bincount(labels[y-top:y-top+height, x-left:x-left+width].ravel(), minlength=2)
+    counts[0] = 0
+    own = labels == counts.argmax()
+    contours, _ = cv2.findContours(np.uint8(own), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return [region]
+    contour = max(contours, key=cv2.contourArea)
+    # The lettering stands on that paper; an outline or art that reaches into the box does not.
+    inside = cv2.drawContours(np.zeros(labels.shape, np.uint8), [contour], -1, 1, cv2.FILLED)[y-top:y-top+height, x-left:x-left+width]
+    held = np.bincount(marks[inside > 0], minlength=len(stats)) >= .9*stats[:, 4]
+    whole = (stats[:, 0] > 0) & (stats[:, 1] > 0) & (stats[:, 0]+stats[:, 2] < width) & (stats[:, 1]+stats[:, 3] < height) \
+        & (sizes >= .6*glyph) & (sizes <= 1.6*glyph)
+    for mark in np.flatnonzero(~held & whole):  # or a glyph whose blur touches the outline
+        bx, by, bw, bh = stats[mark, :4]+(x-left, y-top, 0, 0)
+        held[mark] = own[max(0, by-3):by+bh+3, max(0, bx-3):bx+bw+3].mean() >= .3
+    ink &= held[marks]
+    # Whole glyphs off the paper: lettering over tone or art, of which the lobes would lose a part.
+    if np.count_nonzero(ink) < 16 or np.any(~held & whole):
+        return [region]
+    rows, columns = np.nonzero(ink)
+    owner, lane = marks[rows, columns], None
+    for angle in np.deg2rad(np.arange(-15, 16, 3)):
+        level = rows*np.cos(angle)-columns*np.sin(angle)
+        order = np.sort(level)
+        share = np.arange(1, len(order))/len(order)
+        gaps = np.where((share >= .1) & (share <= .9), np.diff(order), 0)
+        at = int(gaps.argmax())
+        if gaps[at] >= max(12, 1.2*glyph) and (lane is None or gaps[at] > lane[0]):
+            upper = level <= order[at]
+            # Every lobe holds a word.
+            if all(np.count_nonzero(sizes[np.unique(owner[side])] >= .6*glyph) >= 2 for side in (upper, ~upper)):
+                lane = gaps[at], angle, (order[at]+order[at+1])/2, upper
+    if lane is None:
+        return [region]
+    gap, angle, middle, upper = lane
+    outline = cv2.approxPolyDP(contour, max(3, .2*glyph), True)[:, 0].astype(float)
+    edges = np.roll(outline, -1, axis=0)-outline
+    after = np.roll(edges, -1, axis=0)
+    lengths = np.hypot(*edges.T)
+    turns = edges[:, 0]*after[:, 1]-edges[:, 1]*after[:, 0]
+    area = np.sum(outline[:, 0]*np.roll(outline[:, 1], -1)-outline[:, 1]*np.roll(outline[:, 0], -1))
+    notches = np.roll(outline, -1, axis=0)[
+        (turns*area < 0) & (np.abs(turns)/np.maximum(1, np.hypot(*(edges+after).T)) >= max(4, .4*glyph))
+        & (lengths >= .5*glyph) & (np.roll(lengths, -1) >= .5*glyph)]+(left-x, top-y)
+    if not np.any(np.abs(notches[:, 1]*np.cos(angle)-notches[:, 0]*np.sin(angle)-middle) <= gap/2+1.5*glyph):
+        return [region]
+    lobes = [cv2.boundingRect(np.uint8(ink & np.isin(marks, np.unique(owner[side])))) for side in (upper, ~upper)]
+    if y < glyph or y+height > gray.shape[0]-glyph:
+        # The view cuts one of them: its half sentence has no room for Thai and must not take the whole one's caption along.
+        return [dict(region, x=int(x+bx), y=int(y+by), width=int(bw), height=int(bh), vertical=True) for bx, by, bw, bh in lobes]
+    return [dict(strip_origin(region), x=int(x+bx), y=int(y+by), width=int(bw), height=int(bh), vertical=True,
+                 passageId=f'joined:{x}:{y}', passageOrder=order, passageCount=2, membershipEvidence='ObservedContainerConnection',
+                 membershipConfidence='Confirmed', containerCompleteness='Unknown') for order, (bx, by, bw, bh) in enumerate(lobes)]
+
+
 def one_owner(regions):
     """A detector box over one balloon and part of its neighbour: the piece on the neighbour, which has a box of its own, is
     not read twice, and what is left alone is a passage of its own."""
     def inside(part, other):
         return (max(0, min(part['x']+part['width'], other['x']+other['width'])-max(part['x'], other['x']))
                 * max(0, min(part['y']+part['height'], other['y']+other['height'])-max(part['y'], other['y']))
-                >= .5*part['width']*part['height'])
+                >= .8*part['width']*part['height'])
 
     passages = {}
     for region in regions:
@@ -3136,6 +3238,8 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
                                passageId=passage, passageOrder=order, passageCount=len(boxes),
                                membershipEvidence='Unknown' if open_support and clipped_view else 'ObservedContainerConnection', membershipConfidence='Unknown' if open_support and clipped_view else 'Confirmed',
                                containerCompleteness=('Incomplete' if clipped_view else 'Unknown') if open_support else 'Complete', sourceEvidenceBounds=list(map(int, [x0+sx, y0+sy, sw, sh]))))
+    if _depth == 0 and _recover and not _corners and _paper is None and _paper_clip is None:
+        result = [part for region in result for part in ([region] if 'passageId' in region else stacked_lobes(_gray, region))]
     return result
 
 

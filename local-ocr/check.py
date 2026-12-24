@@ -184,6 +184,11 @@ def check_wide_detection():
             result = worker.process_image(image, 'ja', None, fake, lambda: None,
                                           reading_scope=[(1000, 300, 1600, 1600)])
             assert [r['text'] for r in result['regions']] == ['chart-0', 'chart-2', 'inside', 'outside']
+            # A divided part under a box of its own is not read twice, and its partner is a passage by itself.
+            grouped[3]['y'] = 500
+            texts = {r['text']: r.get('passageId') for r in worker.process_image(
+                image, 'ja', None, fake, lambda: None, reading_scope=[(1000, 300, 3000, 1600)])['regions']}
+            assert 'inside' not in texts and texts['outside'] is None, texts
         try:
             worker.reconcile_known_regions([], [dict(full, text='bad', stripOnly='yes')], 3840, 2088, [])
         except ValueError:
@@ -2014,6 +2019,30 @@ def check_outlined_heading():
     print('PASS: repeated slanted outline interiors rectify once without changing the source; isolated pairs and lattices stay excluded.')
 
 
+def check_heading_rows():
+    import cv2
+    import numpy as np
+    import worker
+
+    def row(tops, size=50, left=14, pitch=100, shape=(84, 400), tone=255):
+        crop = np.full((*shape, 3), tone, np.uint8)
+        for index, top in enumerate(tops):
+            x = left+index*pitch
+            cv2.rectangle(crop, (x, top), (x+size, top+size), (0, 0, 0), 8)
+            cv2.line(crop, (x, top+size//2), (x+size, top+size//2), (0, 0, 0), 6)
+        return crop
+    slanted = row((26, 21, 16, 11))
+    assert worker.is_heading_row(slanted), 'A row of even large glyphs on plain paper is a heading'
+    assert not worker.is_heading_row(slanted[::2, ::2]), 'A small line of a web page is none'
+    assert not worker.is_heading_row(row((26, 5, 28, 8))), 'Marks that jump up and down are art'
+    assert not worker.is_heading_row(row((20, 20))), 'Two marks are no row'
+    assert not worker.is_heading_row(row((26, 21, 16, 11), tone=200)), 'Tone is no plain paper'
+    art = slanted.copy()
+    cv2.line(art, (0, 80), (399, 60), (0, 0, 0), 9)
+    assert not worker.is_heading_row(art), 'Heavy art among the marks'
+    print('PASS: a weak proposal is a heading only as an even row of large marks on plain paper.')
+
+
 def check_stepped_lobes():
     import cv2
     import numpy as np
@@ -2081,6 +2110,33 @@ def check_stepped_lobes():
             close[top + index * 24:top + index * 24 + 20, left:left + 20] = 0
     split = worker.visual_regions(close, [dict(x=127, y=73, width=233, height=226)])
     assert [(b['x'], b['y'], b['width'], b['height']) for b in split] == [(226, 78, 129, 92), (132, 174, 90, 116)], split
+    # Two lobes one above the other on a page seam: the outline is gone on one side, and the second column of the lower lobe
+    # stands higher, in the way of a cut from the notch that is left.
+    seam = page([((200, 130), (95, 120)), ((180, 350), (95, 125))],
+                [(240, 60, 4), (205, 60, 5), (170, 60, 4), (210, 250, 5), (175, 266, 6), (140, 266, 5)], (560, 440))
+    cv2.floodFill(seam, None, (0, 0), (120, 120, 120))  # art around the balloon
+    seam[150:, :136] = 255
+    seam[195:262, :165] = 255
+    pair = worker.visual_regions(seam, [dict(x=136, y=56, width=128, height=374)])
+    assert [(b['x'], b['y'], b['width'], b['height']) for b in pair] == [(170, 60, 90, 124), (140, 250, 90, 166)], pair
+    # Cut by the bottom of the view, the lower one is no part of the upper one's passage.
+    pair = worker.visual_regions(seam[:438], [dict(x=136, y=56, width=128, height=374)])
+    assert len(pair) == 2 and not any('passageId' in part for part in pair), pair
+    # Lettering that runs on over tone is not cut: a lobe would lose the glyphs that stand off the paper.
+    toned = seam.copy()
+    toned[54:92, :290][toned[54:92, :290] > 128] = 200
+    assert len(worker.visual_regions(toned, [dict(x=136, y=56, width=128, height=374)])) == 1
+    # One column with a pause, in line with the same notch, is a line of verse.
+    verse = seam.copy()
+    cv2.rectangle(verse, (136, 56), (208, 420), (255, 255, 255), -1)
+    assert len(worker.visual_regions(verse, [dict(x=206, y=56, width=28, height=344)])) == 1
+    # A poem with the same pause in a plain frame stays whole.
+    poem = np.full((560, 440, 3), 255, np.uint8)
+    cv2.rectangle(poem, (100, 30), (300, 460), (0, 0, 0), 3)
+    for left, top, glyphs in ((240, 60, 4), (205, 60, 5), (170, 60, 4), (240, 266, 5), (205, 266, 6), (170, 266, 5)):
+        for index in range(glyphs):
+            poem[top + index * 26:top + index * 26 + 20, left:left + 20] = 0
+    assert len(worker.visual_regions(poem, [dict(x=166, y=56, width=98, height=374)])) == 1
     # A box over one balloon and part of its neighbour, which has a box of its own: the first is a passage by itself.
     def part(x, y, width, height, **passage):
         return dict(x=x, y=y, width=width, height=height, **passage)
@@ -3763,6 +3819,7 @@ def main():
         check_reading_parts()
         check_grouped_lobes()
         check_separate_balloons()
+        check_heading_rows()
         check_stepped_lobes()
         check_notch_lobes()
         check_patch_outcomes()
