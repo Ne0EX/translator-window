@@ -659,6 +659,10 @@ internal static partial class Program
                 $"Independently owned or role-qualified source colour must still apply inside the fixed placement: " +
                 $"source={qualified}; actual={result}; reference={reference}.");
         }
+        // On a middle grey both sides can be read, and the source decides; on white paper a white label cannot stay white.
+        SourceStyleEvidence light = uncertain with { Foreground = Colors.White }, dark = uncertain with { Foreground = Colors.Black };
+        var kept = (Light: Render(light, 150).Ink, Dark: Render(dark, 140).Ink, Turned: Render(light, 240).Ink);
+        Require(kept == (Colors.White, Colors.Black, Colors.Black), $"Neutral ink stays on the source's side where that can be read: {kept}.");
         Require(Render(uncertain, explicitInk: true).Ink == Color.FromRgb(0, 128, 255),
             "Uncertain patch evidence must never override explicit foreground choices.");
         Console.WriteLine("PASS: unowned roleless patch paint follows actual-underlay contrast without moving; qualified and explicit colours still apply.");

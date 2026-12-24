@@ -70,7 +70,9 @@ internal static partial class Program
                 var covers = ((Canvas)overlay.Content).Children.OfType<Border>().Where(border => border.Child is null).OrderBy(border => (int)border.Tag)
                     .Select(border => $"{border.Tag}:{Canvas.GetLeft(border)},{Canvas.GetTop(border)},{border.Width},{border.Height}").ToArray();
                 if (takenBack) overlay.RestorePrevious();
-                var unused = overlay.UnusedInpainting(frame, page, prepared, default).Order().ToArray();
+                // Lettering of an unknown role always keeps its patch; as body it needs none once its balloon is found.
+                var body = prepared with { Evidence = prepared.Evidence.Select(value => value! with { Role = LetteringRole.Body }).ToArray() };
+                var unused = overlay.UnusedInpainting(frame, page, body, default).Order().ToArray();
                 Require(unused.SequenceEqual(all),
                     $"Every closed white balloon of a dense page needs no cleaning ({role}, {draws.Length} draws, taken back: {takenBack}); got {unused.Length} of {all.Length}.");
                 return (prepared.Evidence, JsonSerializer.Serialize(new { prepared.Evidence, prepared.Hierarchies, covers, unused }));

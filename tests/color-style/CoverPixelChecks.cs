@@ -59,6 +59,14 @@ internal static partial class Program
             var guarded = SourceCover.TryCreate(pixels, width, height, width * 4, text, Rectangle.Inflate(text, 4, 4));
             Require(guarded is not null && guarded.Apply(pixels, width, height, width * 4)[(42 * width + 95) * 4] == 30,
                 "An isolated unowned mark beside the box must survive complete paper treatment.");
+            // A stroke the box cut off is lettering when the region's mask has it, and somebody else's mark when not.
+            if (scenario != "sampled-shortcut") Paint(new Rectangle(64, 130, 4, 8), 30);   // there a pale line runs along it, out of the picture
+            foreach (var mask in scenario == "sampled-shortcut" ? Array.Empty<Rectangle>() : new[] { text, Rectangle.Inflate(text, 8, 8) })
+                Require(SourceCover.TryCreate(pixels, width, height, width * 4, text, Rectangle.Inflate(text, 4, 4), region: new TextRegion("text", text)
+                    { StyleSupport = new OwnershipMask(mask, Enumerable.Repeat((byte)1, mask.Width * mask.Height).ToArray()) }) is { } cut
+                    && cut.Apply(pixels, width, height, width * 4)[(133 * width + 65) * 4] == (mask == text ? 30 : 255),
+                    "On open paper, too, a stroke just outside its box goes with its lettering exactly when the mask has it.");
+            if (scenario != "sampled-shortcut") Paint(new Rectangle(64, 130, 4, 8), 255);
             var borderingArt = new Rectangle(122, 190, width - 122, height - 190);
             Paint(borderingArt, 30);
             var restricted = SourceCover.TryCreate(pixels, width, height, width * 4, text, Rectangle.Inflate(text, 4, 4));
@@ -237,10 +245,15 @@ internal static partial class Program
                 }
         }
         var upperText = new Rectangle(38, 6, 5, 9);
-        var joined = SourceCover.TryCreateBubble(source, Width, Height, Rectangle.Union(text, upperText),
+        // In line with the two dots above it the third is the next of their row; beside that line it is unknown ink.
+        var beside = (byte[])source.Clone();
+        for (int y = 17; y < 19; y++) for (int x = 39; x < 41; x++)
+        { Set(beside, x, y, System.Drawing.Color.White); Set(beside, x + 5, y, System.Drawing.Color.Black); }
+        SourceCoverPlan? Joined(byte[] page) => SourceCover.TryCreateBubble(page, Width, Height, Rectangle.Union(text, upperText),
             new Rectangle(0, 0, Width, Height), null, new[] { text, upperText }, _ => true, default);
-        Require(joined is not null && joined.Covers(39, 7) && joined.Covers(34, 29) && !joined.Covers(39, 17),
+        Require(Joined(beside) is { } joined && joined.Covers(39, 7) && joined.Covers(34, 29) && !joined.Covers(44, 17),
             "A passage's union rectangle must not claim unknown ink in the gap between its actual source regions.");
+        Require(Joined(source) is { } row && row.Covers(39, 17), "The next dot of a row goes with it, across the edge of its box too.");
         Require(source.AsSpan().SequenceEqual(original), "Container qualification must not mutate the captured source.");
         CheckSupportedContainerStems();
         CheckUnclaimedFringeCompleteness();
@@ -339,6 +352,15 @@ internal static partial class Program
         Paint(new Rectangle(50, 104, 100, 3), 0);
         Require(Cover(mask) is { } crossed && !crossed.Covers(133, 89),
             "A cover that fills a shorter ruled line with the lettering must stay incomplete.");
+        Paint(new Rectangle(50, 104, 100, 3), 255);
+        // The box ends before the third dot of a row, and the mask does not have it. Dots this small are crosses on the page.
+        foreach (int y in new[] { 132, 142, 152, 172 }) { Paint(new Rectangle(116, y, 1, 3), 0); Paint(new Rectangle(115, y + 1, 3, 1), 0); }
+        // Pieces half as tall as the letters, one step after the other.
+        foreach (int y in new[] { 117, 134, 151 }) { Paint(new Rectangle(98, y, 4, 9), 0); Paint(new Rectangle(96, y + 3, 9, 3), 0); }
+        var dotted = Cover(text);
+        Require(dotted?.Covers(116, 153) == true, "The next dot of a row goes with its lettering.");
+        Require(!dotted!.Covers(116, 173), "A dot farther on than the next step of the row stays.");
+        Require(dotted.Covers(100, 138) && !dotted.Covers(100, 155), "A piece half as tall as the letters is no dot of their row.");
     }
 
     private static void CheckSupportedContainerStems()

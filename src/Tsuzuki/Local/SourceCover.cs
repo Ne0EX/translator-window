@@ -740,7 +740,14 @@ public static class SourceCover
         int supportChecks = 0;
         int[]? rowSpans = null, columnSpans = null;
         // Decided for all of them first: putting one back takes the paper around the next one out of the contour.
-        foreach (var component in components.Where(c => c.Owner < 0 && !SupportedStem(c.Bounds, c.Pixels) && !TerminalDot(c.Bounds) && !Detected(c.Bounds, c.Pixels)).ToArray())
+        // A dot is small beside its lettering: half a letter can be as round, and like the letters next to it.
+        // A box that holds nothing but dots is measured by the letters of the other boxes.
+        var owned = components.Where(c => c.Owner >= 0).ToArray();
+        var tallest = owned.GroupBy(c => c.Owner).ToDictionary(group => group.Key,
+            group => (group.All(c => Round(c.Bounds, c.Pixels)) ? owned : group.AsEnumerable()).Max(c => Math.Max(c.Bounds.Width, c.Bounds.Height)));
+        var dots = owned.Where(c => Round(c.Bounds, c.Pixels) && 3 * Math.Max(c.Bounds.Width, c.Bounds.Height) <= tallest[c.Owner]).Take(65).ToArray();
+        foreach (var component in components.Where(c => c.Owner < 0 && !SupportedStem(c.Bounds, c.Pixels) && !TerminalDot(c.Bounds)
+            && !NextDot(c.Bounds, c.Pixels) && !Detected(c.Bounds, c.Pixels)).ToArray())
             PreserveUnclaimed(component.Bounds);
         // OCR corners can cross the exterior of offset joined bubbles; only the qualified contour is painted.
         // Neutral near-white paper uses white reconstruction; retain the sampled color for qualification and tinted fills.
@@ -787,6 +794,27 @@ public static class SourceCover
             && dot.Top >= stem.Bounds.Bottom && dot.Top - stem.Bounds.Bottom <= Math.Max(3, dot.Height)
             && Math.Abs(dot.Left + dot.Right - stem.Bounds.Left - stem.Bounds.Right) <= 2 * stem.Bounds.Width
             && stem.Bounds.Bottom >= owners[stem.Owner].Bottom - letteringFringe);
+
+        // A box can end before the last dot of a row: a like dot one more step along two owned ones is theirs. A field of dots is tone.
+        bool NextDot(Rectangle dot, int dotPixels)
+        {
+            if (dots.Length > 64 || !Round(dot, dotPixels)) return false;
+            foreach (var near in dots.Where(c => Like(c.Bounds, dot)))
+                foreach (var far in dots.Where(c => c.Owner == near.Owner && c.Bounds != near.Bounds && Like(c.Bounds, near.Bounds)))
+                {
+                    double stepX = Middle(near.Bounds).X - Middle(far.Bounds).X, stepY = Middle(near.Bounds).Y - Middle(far.Bounds).Y;
+                    double step = Math.Sqrt(stepX * stepX + stepY * stepY);
+                    double offX = Middle(near.Bounds).X + stepX - Middle(dot).X, offY = Middle(near.Bounds).Y + stepY - Middle(dot).Y;
+                    if (step <= 4 * Math.Max(dot.Width, dot.Height) && Math.Sqrt(offX * offX + offY * offY) <= Math.Max(2, step / 4)) return true;
+                }
+            return false;
+            static (double X, double Y) Middle(Rectangle area) => (area.X + area.Width / 2d, area.Y + area.Height / 2d);
+            static bool Like(Rectangle a, Rectangle b) => Math.Max(a.Width, a.Height) <= 1.5 * Math.Max(b.Width, b.Height) + 1
+                && Math.Max(b.Width, b.Height) <= 1.5 * Math.Max(a.Width, a.Height) + 1;
+        }
+
+        static bool Round(Rectangle area, int pixels) => Math.Max(area.Width, area.Height) <= 1.5 * Math.Min(area.Width, area.Height) + 1
+            && pixels >= .5 * area.Width * area.Height;
 
         // The box can cut its own lettering by a pixel or two while the mask still covers it.
         // The mask also covers lines nobody read: they lie farther out and must stay. A ruled line runs on past the fringe.
@@ -1320,14 +1348,14 @@ public static class SourceCover
     }
 
     public static SourceCoverPlan? TryCreate(byte[] sourceBgra32, int width, int height, int stride,
-        Rectangle textRegion, Rectangle permittedArea, CancellationToken cancellationToken = default)
+        Rectangle textRegion, Rectangle permittedArea, CancellationToken cancellationToken = default, TextRegion? region = null)
     {
         Validate(sourceBgra32, width, height, stride);
         cancellationToken.ThrowIfCancellationRequested();
         if (!new Rectangle(0, 0, width, height).Contains(permittedArea) || !permittedArea.Contains(textRegion)
             || !IsWithinBudget(permittedArea)) return null;
         var sampled = TryCreateSampled(sourceBgra32, width, height, stride, textRegion, permittedArea, cancellationToken);
-        return TryCreatePlainPaper(sourceBgra32, width, height, stride, textRegion, sampled, cancellationToken)
+        return TryCreatePlainPaper(sourceBgra32, width, height, stride, textRegion, sampled, cancellationToken, region: region)
             ?? sampled
             ?? TryCreateOutlinedDark(sourceBgra32, width, height, stride, textRegion, permittedArea, cancellationToken);
     }
@@ -1335,7 +1363,7 @@ public static class SourceCover
     // Lettering printed on open, uniform paper (no balloon) with furigana or dots beside the detected box.
     // Edge sampling fails there because the ruby sits in the sample strips; judge the paper from a wider ring instead.
     private static SourceCoverPlan? TryCreatePlainPaper(byte[] pixels, int width, int height, int stride,
-        Rectangle text, SourceCoverPlan? sampled, CancellationToken token, bool localSupport = false)
+        Rectangle text, SourceCoverPlan? sampled, CancellationToken token, bool localSupport = false, TextRegion? region = null)
     {
         int margin = Math.Max(16, Math.Min(text.Width, text.Height) / 4);
         var area = Rectangle.Intersect(Rectangle.Inflate(text, margin, margin), new Rectangle(0, 0, width, height));
@@ -1352,6 +1380,17 @@ public static class SourceCover
             || Math.Max(paper.B, Math.Max(paper.G, paper.R)) - Math.Min(paper.B, Math.Min(paper.G, paper.R)) > 16) return null;
         int Distance(int x, int y) => Math.Max(Math.Abs(Channel(x, y, 0) - paper.B),
             Math.Max(Math.Abs(Channel(x, y, 1) - paper.G), Math.Abs(Channel(x, y, 2) - paper.R)));
+        bool Labelled(ReadOnlySpan<int> stroke)
+        {
+            if (region?.StyleSupport is not { } mask || mask.ReadLabels() is not { } labels) return false;
+            int named = 0;
+            foreach (int index in stroke)
+            {
+                int x = index % area.Width + area.Left, y = index / area.Width + area.Top;
+                if (mask.Bounds.Contains(x, y) && mask.LabelAt(labels, x - mask.Bounds.X, y - mask.Bounds.Y) == 1) named++;
+            }
+            return named * 2 > stroke.Length;
+        }
         // Clean paper beside free lettering is its caption space, like a balloon interior; it is repainted in the same color.
         var ringArea = area;
         // Complete erasure must not enlarge an already qualified caption placement.
@@ -1411,15 +1450,18 @@ public static class SourceCover
             // Glyphs barely overhang their detected box; a stroke reaching well past it is art drawn through the text.
             int overhang = Math.Max(6, Math.Min(text.Width, text.Height) / 12);
             if (touchesText && !ruby && !Rectangle.Inflate(text, overhang, overhang).Contains(component)) return null;
-            if (!touchesText && !ruby)
+            // As in a balloon, a stroke the box cut off by a pixel or two is lettering when the region's mask has it.
+            bool cutOff = !touchesText && !ruby && !edge && Rectangle.Inflate(text, 3, 3).IntersectsWith(component)
+                && Rectangle.Inflate(text, overhang, overhang).Contains(component) && Labelled(queue.AsSpan(0, tail));
+            if (!touchesText && !ruby && !cutOff)
             {
                 // A bordering art field is not open paper, even when a narrow inner ring happens to be clear.
                 if (!localSupport && edge && component.Width > small && component.Height > small)
-                    return TryCreatePlainPaper(pixels, width, height, stride, text, sampled, token, localSupport: true);
+                    return TryCreatePlainPaper(pixels, width, height, stride, text, sampled, token, localSupport: true, region: region);
                 for (int i = 0; i < tail; i++) protectedInk[queue[i]] = true;
                 continue;
             }
-            if (!touchesText) rubyComponents++;
+            if (ruby && !touchesText) rubyComponents++;
             footprints.Add(component);
             combined = Rectangle.Union(combined, component);
             if (touchesText) inkInText += tail;

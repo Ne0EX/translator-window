@@ -184,7 +184,9 @@ internal sealed class SourceStyleCache
 {
     internal static readonly System.Text.RegularExpressions.Regex ChapterHeading = new(
         @"^[\s「『【]*(第\s*[0-9０-９一二三四五六七八九十百]+\s*[話章回巻部幕]|[0-9０-９]+\s*[話章回]\s*(?=[「『\s]|$)|その[一二三四五六七八九十壱弐参]+)");
-    private static readonly System.Text.RegularExpressions.Regex Credit = new(@"^\s*(原作|作画|著|漫画|イラスト|脚本)");
+    // A label is set off from the name, or no hiragana follows it: speech that opens with the word manga runs on.
+    private static readonly System.Text.RegularExpressions.Regex Credit = new(
+        @"^\s*(原作|作画|著|漫画|イラスト|脚本)(?=\s*[:：・/／\s]|[^\p{IsHiragana}]*$)");
     private static bool EndsSentence(string text) => text.TrimEnd().TrimEnd('」', '』', '）', ')', '"').TrimEnd().EndsWith('。');
     internal const int MaxRegionPixels = 65_536;
     internal const int MaxEntries = 256;

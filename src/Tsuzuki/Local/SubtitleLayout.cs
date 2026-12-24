@@ -31,6 +31,18 @@ internal static class SubtitleLayout
         return sizes;
     }
 
+    // The page's own size: that of the cluster with the middle height. A few larger letterings do not move it, and every
+    // caption of that cluster aims for it. Zero while fewer than three heights are known.
+    internal static double PageSize(IReadOnlyDictionary<int, double> letterHeights)
+    {
+        var sizes = ClusterSizes(letterHeights);
+        if (sizes.Count < 3) return 0;
+        var sorted = sizes.Keys.OrderBy(key => letterHeights[key]).ToArray();
+        double median = letterHeights[sorted[sorted.Length / 2]];
+        int ordinary = sorted.Count(key => letterHeights[key] < median * 1.5);
+        return sizes[sorted[ordinary / 2]];
+    }
+
     // Thai line-breaking etiquette: particles that lean on the previous word never open a line (วัน|นี้, เอา|ล่ะ),
     // words that lean on the next never close one (ที่|…, การ|…). A space or punctuation is the natural break.
     private static readonly HashSet<string> Enclitics = new(StringComparer.Ordinal) {
@@ -76,6 +88,14 @@ internal static class SubtitleLayout
                     if (opener is not ("นี่" or "นั่น" or "มัน")
                         && word.AsSpan(start).StartsWith(opener, StringComparison.Ordinal)) ends[start + opener.Length] = true;
         return ends[^1];
+    }
+
+    // The last phrase, after a space or a mark, is nothing but words that open the next one, and more was said before it.
+    internal static bool EndsOnOpener(string text)
+    {
+        int start = text.Length;
+        while (start > 0 && !char.IsWhiteSpace(text[start - 1]) && !char.IsPunctuation(text[start - 1])) start--;
+        return text.AsSpan(0, start).IndexOfAnyExcept("…. \u00b7~") >= 0 && (OpenerRun(text[start..]) || Proclitics.Contains(text[start..]));
     }
 
     internal static bool InternalNameSplit(string before, string after) =>

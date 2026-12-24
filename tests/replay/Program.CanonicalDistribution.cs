@@ -62,7 +62,9 @@ internal static partial class Program
                 "ร้านในตลาดขายของไม่เหมือนกันเลย วันนี้มีผลไม้ให้เลือกเยอะ ทั้งแอปเปิล ส้มญี่ปุ่น องุ่น แตงโม และเมลอน ... "),
             ("คุณครูบอกว่าพรุ่งนี้โรงเรียนหยุด", new[] { "うちの先生が言うにはね", "明日は休みだって" }, "คุณครูบอกว่า"),
             ("ฉันชอบดอกไม้สีขาวมากกว่าดอกไม้สีแดง", new[] { "白い花のほうが", "赤い花より好き" }, "ฉันชอบดอกไม้สีขาว"),
-            ("แน่นอนว่าดอกไม้จะบานพรุ่งนี้", new[] { "もちろん花は", "明日咲くよ" }, "แน่นอนว่าดอกไม้") })
+            ("แน่นอนว่าดอกไม้จะบานพรุ่งนี้", new[] { "もちろん花は", "明日咲くよ" }, "แน่นอนว่าดอกไม้"),
+            ("อ๋อ ก็เพราะฝนตกหนักเลยมาช้า", new[] { "ああそれは", "雨がひどくて遅れたんだ" }, "อ๋อ "),
+            ("ดังนั้น ฉันจะไปตลาดตอนเช้า", new[] { "だから", "朝に市場へ行くよ" }, "ดังนั้น ") })
         {
             // The opening is all that stands before the last lobe.
             var split = ThaiPassageDistribution.Propose(whole, sources.Length, default, null, sources);
@@ -98,6 +100,9 @@ internal static partial class Program
         var clusters = SubtitleLayout.ClusterSizes(new System.Collections.Generic.Dictionary<int, double> { [0] = 17, [1] = 19, [2] = 18.4, [3] = 12, [4] = 13, [5] = 37 });
         Require(clusters[0] == 18 && clusters[1] == 18 && clusters[2] == 18 && clusters[3] == 13 && clusters[4] == 13 && clusters[5] == 37,
             "Similar balloons share one body size; page chrome and display lettering keep their own.");
+        Require(SubtitleLayout.PageSize(new[] { 17d, 18, 18, 18, 19, 19, 23, 24, 25, 60 }.Select((height, index) => (height, index)).ToDictionary(item => item.index, item => item.height)) == 18
+            && SubtitleLayout.PageSize(new System.Collections.Generic.Dictionary<int, double> { [0] = 20, [1] = 21 }) == 0,
+            "The page's size is that of its main lettering, whatever larger letterings do to the middle height; two heights are no page.");
         var fragments = SpatialOcr.WithoutContainedDuplicates(new[] {
             new TextRegion("好みだとか良いとかそういう言葉ほど出てこなくて余計なことばかり", new Drawing.Rectangle(1316, 1179, 403, 251)),
             new TextRegion("余計なことばかり言ってしまう", new Drawing.Rectangle(1251, 1226, 145, 225)),

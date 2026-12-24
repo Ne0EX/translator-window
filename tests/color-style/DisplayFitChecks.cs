@@ -88,6 +88,16 @@ internal static partial class Program
         Require(tallThree.Fits && tallThree.Text.Split('\n').Length == 3 && tallTwo.Fits && tallThree.FontSize > tallTwo.FontSize
             && shortLandscape.Fits && shortLandscape.Text.Split('\n').Length == 2,
             $"A landscape footprint three letters tall stacks three larger rows; under three letters it keeps two: {tallThree.FontSize:F1} > {tallTwo.FontSize:F1}, {shortLandscape.Text.Replace('\n', '|')}.");
+        // Long, short, short, long, long: the two short words share a row, and four rows set larger than three where the footprint has the height.
+        DisplayFit Tall(double height, double[]? costs, params string[] parts) => DisplayFootprint.Fit(new SourceStyleEvidence(LetterHeight: 40,
+            Footprint: new Rect(0, 0, 200, height), Role: LetteringRole.Title, Vertical: false), style, "กากากา กาก กาก กากากา กากากา",
+            new Rect(0, 0, 200, height), 18, 1, parts, default, boundaryCosts: costs)!;
+        var words = new[] { "กากากา ", "กาก ", "กาก ", "กากากา ", "กากากา" };
+        var four = Tall(200, null, words); var three = Tall(200, null, "กากากา กาก ", "กาก ", "กากากา ", "กากากา");
+        var low = Tall(130, null, words); var kept = Tall(200, new[] { .9, 0, 0, 0 }, words);
+        Require(four.Fits && four.Text.Split('\n').Length == 4 && three.Fits && three.Text.Split('\n').Length == 3 && four.FontSize > three.FontSize
+            && low.Fits && low.Text.Split('\n').Length < 4 && kept.Fits && kept.Text.Split('\n').Length < 4,
+            $"A title with the height for it takes a fourth row, unless that breaks a word group: {four.Text.Replace('\n', '|')} at {four.FontSize:F1} > {three.FontSize:F1}, {low.Text.Replace('\n', '|')}, {kept.Text.Replace('\n', '|')}.");
         foreach (double dpi in new[] { 1d, 1.5 })
         {
             var phraseEvidence = new SourceStyleEvidence(LetterHeight: 40, Footprint: new Rect(0, 0, 102, 186),

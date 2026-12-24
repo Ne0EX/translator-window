@@ -35,6 +35,10 @@ internal static partial class Program
             new[] { new TextRegion("原作：山田太郎", new System.Drawing.Rectangle(10, 10, 300, 80)) },
             new[] { false }, new[] { false }, 500);
         Require(credits[0]?.Role == LetteringRole.Credit, "A credit cue and name establish the role without three page samples.");
+        LetteringRole? Read(string text) => SourceStyleCache.ForPage(new[] { title },
+            new[] { new TextRegion(text, new System.Drawing.Rectangle(10, 10, 300, 80)) }, new[] { false }, new[] { false }, 500)[0]?.Role;
+        Require(Read("漫画は約束だよ") != LetteringRole.Credit && new[] { "漫画 さくら花子", "原作山田太郎" }.All(text => Read(text) == LetteringRole.Credit),
+            "Speech that opens with a credit word is no credit; a label before a name is one.");
         var plain = title with { Foreground = Colors.White, Fill = new Paint(new[] { Colors.White }, 0), Outlines = Array.Empty<Stroke>() };
         Require(CaptionStyles.FromSource(selected, plain).Effect == CaptionEffect.None,
             "Measured absent outline must stay absent before the existing background contrast check.");

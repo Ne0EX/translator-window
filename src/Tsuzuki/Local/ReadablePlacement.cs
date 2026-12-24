@@ -284,17 +284,38 @@ internal static class ReadablePlacement
     internal static bool PaperLines(byte[] pixels, int width, int height, Rectangle box, int pad,
         IReadOnlyList<double> lineWidths, Rectangle lettering, int paper, int? side = null)
     {
-        int beside = side ?? pad;
+        for (int line = 0; line < lineWidths.Count; line++)
+            if (!PaperEdge(pixels, width, height, Row(box, pad, lineWidths, line, side ?? pad), lettering, paper)) return false;
+        return true;
+    }
+
+    private static Rectangle Row(Rectangle box, int pad, IReadOnlyList<double> lineWidths, int line, int beside)
+    {
         double lineHeight = (box.Height - 2d * pad) / lineWidths.Count, middle = box.Left + box.Width / 2d;
+        return Rectangle.FromLTRB((int)Math.Floor(middle - lineWidths[line] / 2 - beside),
+            line == 0 ? box.Top : (int)Math.Floor(box.Top + pad + line * lineHeight),
+            (int)Math.Ceiling(middle + lineWidths[line] / 2 + beside),
+            line == lineWidths.Count - 1 ? box.Bottom : (int)Math.Ceiling(box.Top + pad + (line + 1) * lineHeight));
+    }
+
+    /// <summary>The share of the edges of those lines that lies on ink; 1 where one of them leaves the page.</summary>
+    internal static double PaperContact(byte[] pixels, int width, int height, Rectangle box, int pad,
+        IReadOnlyList<double> lineWidths, Rectangle lettering, int paper)
+    {
+        int touched = 0, all = 0;
+        void Look(int x, int y)
+        {
+            all++;
+            if (!lettering.Contains(x, y) && Luma(pixels, (y * width + x) * 4) < paper - 40) touched++;
+        }
         for (int line = 0; line < lineWidths.Count; line++)
         {
-            var area = Rectangle.FromLTRB((int)Math.Floor(middle - lineWidths[line] / 2 - beside),
-                line == 0 ? box.Top : (int)Math.Floor(box.Top + pad + line * lineHeight),
-                (int)Math.Ceiling(middle + lineWidths[line] / 2 + beside),
-                line == lineWidths.Count - 1 ? box.Bottom : (int)Math.Ceiling(box.Top + pad + (line + 1) * lineHeight));
-            if (!PaperEdge(pixels, width, height, area, lettering, paper)) return false;
+            var area = Row(box, pad, lineWidths, line, pad);
+            if (area.Left < 0 || area.Top < 0 || area.Right > width || area.Bottom > height) return 1;
+            for (int x = area.Left; x < area.Right; x++) { Look(x, area.Top); Look(x, area.Bottom - 1); }
+            for (int y = area.Top; y < area.Bottom; y++) { Look(area.Left, y); Look(area.Right - 1, y); }
         }
-        return true;
+        return touched / (double)Math.Max(1, all);
     }
 
     // A drawn rule (panel border, frame line) running through an area: a thin line darker than the pixels 3 px to both

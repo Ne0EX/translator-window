@@ -80,6 +80,7 @@ internal static partial class Program
         }
         finally { overlay.Close(); }
         VerifyDrawOrder(profile);
+        VerifyRescan(profile);
 
         var preferred = SubtitleLayout.PlanGroup(new[] { 0, 1 }, 16,
             (_, size) => size == 15 ? "clean" : "penalised", preferred: fit => fit == "clean");
@@ -182,6 +183,62 @@ internal static partial class Program
             Require(last.Page.AsSpan().SequenceEqual(whole.Page), $"Draw order ({name}) changed the finished page's pixels.");
         }
         Console.WriteLine($"PASS draw order: {string.Join(", ", whole.Captions.Select(item => item.FontSize))} however the page fills in.");
+    }
+
+    // A rescan of the same page carries the sizes over. They are where a caption aims, not where it ended, or it aims lower each time.
+    private static void VerifyRescan(CaptionStyleProfile profile)
+    {
+        VerifyRescan(profile, "วันนี้ฝนตกหนักมากเลยมาช้าไปหน่อย", 530, i => i == 8 ? 24 : 27);
+        // Some captions reach the page's size only by growing into the room of their balloon.
+        VerifyRescan(profile, "พรุ่งนี้ไปตลาดด้วยกันไหม", 360, i => i % 3 == 2 ? 14 : 20);
+    }
+
+    private static void VerifyRescan(CaptionStyleProfile profile, string text, int bottom, Func<int, int> letters)
+    {
+        const int width = 1500, height = 560;
+        // Balloons with room below their lettering, one step wider each: some break the text into short rows at the page's size.
+        var regions = Enumerable.Range(0, 9).Select(i => new TextRegion("別" + i, new Drawing.Rectangle(40 + i * 160, 60, 40, 150),
+            TextCompleteness: SourceCompleteness.Complete, MembershipEvidence: PassageMembershipEvidence.SourceAnnotation,
+            MembershipConfidence: PassageMembershipConfidence.Confirmed)).ToArray();
+        BitmapSource Frame()
+        {
+            var pixels = new byte[width * height * 4];
+            Paint(pixels, width, height, new Drawing.Rectangle(0, 0, width, height), (_, _) => ((byte)100, (byte)120, (byte)140));
+            for (int i = 0; i < regions.Length; i++)
+            {
+                var box = regions[i].Bounds;
+                Paint(pixels, width, height, Drawing.Rectangle.FromLTRB(box.Left - 14 - i * 4, 30, box.Right + 14 + i * 4, bottom), (_, _) => ((byte)255, (byte)255, (byte)255));
+                for (int glyph = 0; glyph < 4; glyph++)
+                    Paint(pixels, width, height, new Drawing.Rectangle(box.X + 8, box.Y + 6 + glyph * 36, 24, letters(i)), (_, _) => ((byte)18, (byte)18, (byte)18));
+            }
+            var frame = BitmapSource.Create(width, height, 144, 144, PixelFormats.Bgra32, null, pixels, width * 4);
+            frame.Freeze();
+            return frame;
+        }
+        var overlay = new SubtitleOverlay();
+        try
+        {
+            double[] Render(BitmapSource frame)
+            {
+                RenderComplete(overlay, new Drawing.Rectangle(0, 0, width, height), regions, regions.Select(_ => text).ToArray(),
+                    SubtitleStyle.Overwrite, frame: frame, japaneseToThai: true, captionStyle: profile);
+                overlay.ConfirmRender();
+                return ((Canvas)overlay.Content).Children.OfType<Border>().Where(border => border.Child is TextBlock)
+                    .OrderBy(border => (int)border.Tag).Select(border => ((TextBlock)border.Child).FontSize).ToArray();
+            }
+            var page = Frame();
+            var first = Render(page);
+            for (int scan = 0; scan < 2; scan++)
+            {
+                var again = Frame();
+                overlay.RetainSizeCalibration(page, again, regions, regions);
+                var sizes = Render(page = again);
+                Require(first.Length == regions.Length && sizes.SequenceEqual(first),
+                    $"A rescan of an unchanged page must keep its sizes: {string.Join(", ", sizes)} instead of {string.Join(", ", first)}.");
+            }
+            Console.WriteLine($"PASS rescan: {string.Join(", ", first)} on every scan of the same page.");
+        }
+        finally { overlay.Close(); }
     }
 
     private static void VerifyOpenPaperArtwork()

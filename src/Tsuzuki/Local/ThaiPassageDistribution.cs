@@ -64,6 +64,8 @@ internal static class ThaiPassageDistribution
             int rank = canonical[(previous.Length)..position].Contains('\n') ? -1
                 : previous.Length > 0 && ".!?;。！？…".Contains(previous[^1]) ? 0
                 : char.IsWhiteSpace(canonical[position - 1]) ? 1 : 2;
+            // A phrase of nothing but linking words opens the next lobe, it does not close this one; a lobe may still say just that.
+            if (words && rank >= 0 && SubtitleLayout.EndsOnOpener(previous)) continue;
             string following = canonical[position..].TrimStart();
             bool clause = new[] { "แต่", "เพราะ", "ดังนั้น", "แล้ว", "จึง", "เมื่อ", "ถ้า", "หรือ", "และ", "เอาล่ะ" }
                 .Any(start => following.StartsWith(start, StringComparison.Ordinal));

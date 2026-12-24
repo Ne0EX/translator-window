@@ -260,11 +260,18 @@ internal static partial class Program
             mergedRegions[0] = new TextRegion("本文本文", Rectangle.Union(fullRegions[0].Bounds, fullRegions[1].Bounds));
             mergedEvidence[0] = new SourceStyleEvidence(LetterHeight: 40); mergedTargets[0] = "คำคำ";
             for (int i = 1; i < 255; i++)
-            { mergedRegions[i] = fullRegions[i + 1]; mergedEvidence[i] = new SourceStyleEvidence(LetterHeight: 20); mergedTargets[i] = "คำ"; }
+            // The last one is the title it was before: a face is only held for the role it was chosen for.
+            { mergedRegions[i] = fullRegions[i + 1]; mergedEvidence[i] = new SourceStyleEvidence(LetterHeight: i == 254 ? 40 : 20); mergedTargets[i] = "คำ"; }
             overlay.PrepareCaptionStylesAsync(mergeFrame, mergedRegions, mergedTargets, mergedEvidence, profile, default).GetAwaiter().GetResult();
             var afterMerge = overlay.PrepareCaptionStylesAsync(mergeFrame, mergedRegions, mergedTargets, mergedEvidence, profile, default).GetAwaiter().GetResult();
-            Require(afterMerge.Profiles[^1].Typeface == "Kanit" && ReferenceEquals(afterMerge.Profiles[^1], full.Profiles[^1]),
+            // The profile of a title is made anew with its fit; the match in it is the one that is held.
+            Require(afterMerge.Profiles[^1] is { Typeface: "Kanit", Match: { } heldMatch } && ReferenceEquals(heldMatch, full.Profiles[^1].Match),
                 "Merging two regions at the 256-entry limit prunes stale identities without clearing other published face choices.");
+            // More of the page is read, and what counted as a title is the ordinary size.
+            var ordinary = Enumerable.Repeat<SourceStyleEvidence?>(new SourceStyleEvidence(LetterHeight: 40), 255).ToArray();
+            var asBody = overlay.PrepareCaptionStylesAsync(mergeFrame, mergedRegions, mergedTargets, ordinary, profile, default).GetAwaiter().GetResult();
+            Require(asBody.Evidence[^1]?.Role == LetteringRole.Body && asBody.Profiles[^1].Match?.Role is (null or LetteringRole.Body)
+                && asBody.Profiles[^1].Typeface == asBody.Profiles[1].Typeface, "A face chosen for a title is not held once the lettering is body text.");
             Console.WriteLine($"PASS: prepared role cues: real band/legacy paint, open-paper Title, balloon/unknown veto, clipped-balloon perimeter veto (1676 samples, zero floods), off-dispatcher cache; {cold.Elapsed.TotalMilliseconds:F1} ms cold / {reused.Elapsed.TotalMilliseconds:F1} ms reused / {clippedWatch.Elapsed.TotalMilliseconds:F1} ms clipped (3000 / 300 / 3000 ms budgets).");
         }
         finally { overlay.Clear(); overlay.Close(); }

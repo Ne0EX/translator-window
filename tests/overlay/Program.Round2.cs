@@ -118,9 +118,11 @@ internal static partial class Program
         CheckColoredFrame();
         CheckContourAnchor();
         CheckPendingNeighbourCover();
+        CheckKeptMark();
         CheckOverlappingBadge();
         CheckPassageClearance();
         CheckLargeFreeLabel(automatic);
+        CheckFreeLabels(automatic);
         Console.WriteLine("PASS round-2: decided-cover contrast, smooth dark band, texture rejection and closed container protection.");
     }
 
@@ -171,6 +173,69 @@ internal static partial class Program
                 $"Large free lettering must try page size within its evidence, clear of the panel rule and area cap: size={((TextBlock)label.Child).FontSize}, body={body}, bounds={bounds}.");
         }
         finally { overlay.Close(); }
+    }
+
+    // Where a caption goes that has no clean place in a balloon of its own.
+    private static void CheckFreeLabels(CaptionStyleProfile automatic)
+    {
+        const int width = 520, height = 340;
+        (Drawing.Rectangle Bounds, double Size) Placed(string target, Drawing.Rectangle source, Action<Drawing.Graphics> paint)
+        {
+            using var bitmap = new Drawing.Bitmap(width, height);
+            using (var g = Drawing.Graphics.FromImage(bitmap))
+            {
+                g.Clear(Drawing.Color.White);
+                paint(g);
+                bool level = source.Width > source.Height;
+                for (int i = 0; i < 4; i++)
+                {
+                    // Strokes, not blocks: a solid piece counts as artwork.
+                    int x = source.X + 4 + (level ? 24 * i : 0), y = source.Y + 3 + (level ? 0 : 24 * i);
+                    foreach (int row in new[] { 0, 8, 17 }) g.FillRectangle(Drawing.Brushes.Black, x, y + row, 18, 3);
+                    g.FillRectangle(Drawing.Brushes.Black, x + 7, y, 4, 20);
+                }
+            }
+            using var png = new MemoryStream(); bitmap.Save(png, Drawing.Imaging.ImageFormat.Png); png.Position = 0;
+            var frame = BitmapFrame.Create(png, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad); frame.Freeze();
+            var region = new TextRegion("山の王様", source, TextCompleteness: SourceCompleteness.Complete,
+                MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed);
+            var overlay = new SubtitleOverlay();
+            try
+            {
+                overlay.Render(new Drawing.Rectangle(0, 0, width, height), new[] { region }, new[] { target },
+                    SubtitleStyle.Overwrite, 6, frame, japaneseToThai: true, captionStyle: automatic);
+                var label = ((Canvas)overlay.Content).Children.OfType<Border>()
+                    .Single(border => border.Child is TextBlock && border.Uid != "association-badge");
+                var dpi = VisualTreeHelper.GetDpi(overlay);
+                var desktop = System.Windows.Forms.SystemInformation.VirtualScreen;
+                return (new((int)Math.Round(Canvas.GetLeft(label) * dpi.DpiScaleX) + desktop.Left,
+                    (int)Math.Round(Canvas.GetTop(label) * dpi.DpiScaleY) + desktop.Top,
+                    (int)Math.Round(label.Width * dpi.DpiScaleX), (int)Math.Round(label.Height * dpi.DpiScaleY)), ((TextBlock)label.Child).FontSize);
+            }
+            finally { overlay.Close(); }
+        }
+        void Balloon(Drawing.Graphics g, Drawing.Rectangle area)
+        {
+            g.Clear(Drawing.Color.Gray);
+            for (int y = 0; y < height; y += 6) g.FillRectangle(Drawing.Brushes.LightGray, 0, y, width, 2);
+            g.FillEllipse(Drawing.Brushes.White, area);
+            using var pen = new Drawing.Pen(Drawing.Color.Black, 3); g.DrawEllipse(pen, area);
+        }
+        const string king = "ภูเขาลูกนี้เป็นของกษัตริย์องค์เก่า", people = king + "ที่ทุกคนรัก";
+        Drawing.Rectangle level = new(200, 150, 100, 26), upright = new(237, 113, 26, 100);
+        // Panel borders nearer to the lettering than the margin a box starts with, one below it and one to its left.
+        var above = Placed(king, level, g => g.FillRectangle(Drawing.Brushes.Black, 20, 177, 480, 2)).Bounds;
+        var beside = Placed(king, level, g => g.FillRectangle(Drawing.Brushes.Black, 197, 20, 2, 300)).Bounds;
+        Require(above.Bottom <= 177 && beside.Left >= 199,
+            $"A caption never crosses the panel border right beside its lettering: rows {above.Top} to {above.Bottom}, border 177; columns {beside.Left} to {beside.Right}, border 197.");
+        // More text than the balloon holds: a size smaller stays near it, the largest size makes a tower of narrow rows.
+        var narrow = new Drawing.Rectangle(200, 101, 100, 124);
+        var near = Placed(people, upright, g => Balloon(g, narrow)).Bounds;
+        Require(Drawing.Rectangle.Inflate(narrow, 12, 12).Contains(near), $"A caption with no clean place stays near its own ground: {near} at {narrow}.");
+        // A balloon that holds the words only where the end of a row touches its outline.
+        var round = new Drawing.Rectangle(188, 101, 124, 124);
+        var touched = Placed(people, level, g => Balloon(g, round)).Bounds;
+        Require(round.Contains(touched), $"An outline that is only touched is better than rows beyond it: {touched} in {round}.");
     }
 
     private static void CheckContourAnchor()
@@ -267,6 +332,59 @@ internal static partial class Program
         finally { overlay.Close(); }
         Require(SubtitleLayout.Excluding(new Drawing.Rectangle(130, 100, 20, 40), new Drawing.Rectangle(64, 64, 92, 112)).Length == 0,
             "Placement obstacles still exclude the caption's own footprint, independently of cover safety.");
+    }
+
+    // The box of a small mark that stays is often a pixel or two short of its ink; the balloon's cover must not take the rest.
+    private static void CheckKeptMark()
+    {
+        Drawing.Rectangle mark = new(100, 100, 6, 12), near = new(110, 100, 40, 80);
+        Require(CoverPolicy.Kept(mark, near) == Drawing.Rectangle.FromLTRB(94, 94, 108, 118)
+            && CoverPolicy.Kept(mark, new(100, 114, 40, 80)) == Drawing.Rectangle.FromLTRB(94, 94, 112, 113)
+            && CoverPolicy.Kept(mark, new(104, 104, 40, 80)) == mark && CoverPolicy.Kept(default, near) == default(Drawing.Rectangle),
+            "A kept mark is left a rim up to the middle of the gap, none where the boxes overlap.");
+        const int width = 300, height = 300;
+        var pixels = Enumerable.Repeat((byte)255, width * height * 4).ToArray();
+        void Ink(Drawing.Rectangle area)
+        {
+            for (int y = area.Top; y < area.Bottom; y++) for (int x = area.Left; x < area.Right; x++)
+            { int at = (y * width + x) * 4; pixels[at] = pixels[at + 1] = pixels[at + 2] = 0; }
+        }
+        for (int i = 0; i < 720; i++)
+        {
+            double turn = i * Math.PI / 360;
+            Ink(new((int)(150 + 118 * Math.Cos(turn)), (int)(150 + 128 * Math.Sin(turn)), 3, 3));
+        }
+        // Strokes, not blocks: a solid piece counts as artwork.
+        for (int y = 116; y < 230; y += 30)
+        { Ink(new(140, y, 20, 3)); Ink(new(140, y + 8, 20, 3)); Ink(new(140, y + 17, 20, 3)); Ink(new(148, y, 4, 20)); }
+        var ink = new Drawing.Rectangle(146, 62, 9, 14);
+        Ink(new(146, 62, 9, 2)); Ink(new(153, 62, 2, 7)); Ink(new(149, 67, 6, 2)); Ink(new(149, 67, 2, 4)); Ink(new(149, 73, 2, 3));
+        var frame = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, pixels, width * 4); frame.Freeze();
+        TextRegion Region(string text, Drawing.Rectangle bounds) => new(text, bounds, TextCompleteness: SourceCompleteness.Complete,
+            MembershipEvidence: PassageMembershipEvidence.SourceAnnotation, MembershipConfidence: PassageMembershipConfidence.Confirmed);
+        var regions = TextRegion.ClassifySourceText(new[] { Region("本当なの", new(136, 112, 28, 118)), Region("?", new(148, 64, 6, 11)) }, "ja").ToArray();
+        Require(regions[1].KeepOriginal && !regions[0].KeepOriginal, "The mark beside the sentence stays as it is.");
+        var overlay = new SubtitleOverlay();
+        try
+        {
+            overlay.Render(new Drawing.Rectangle(0, 0, width, height), regions, new[] { "จริงเหรอ", "" }, SubtitleStyle.Overwrite, 6, frame,
+                japaneseToThai: true, allowMissingTranslations: true);
+            var covers = ((Canvas)overlay.Content).Children.OfType<Border>().Where(border => border.Child is null).ToArray();
+            var dpi = VisualTreeHelper.GetDpi(overlay);
+            var desktop = System.Windows.Forms.SystemInformation.VirtualScreen;
+            var drawing = new DrawingVisual();
+            using (var context = drawing.RenderOpen())
+                foreach (var cover in covers) context.DrawRectangle(cover.Background, null,
+                    new Rect(Canvas.GetLeft(cover) * dpi.DpiScaleX + desktop.Left, Canvas.GetTop(cover) * dpi.DpiScaleY + desktop.Top,
+                        cover.Width * dpi.DpiScaleX, cover.Height * dpi.DpiScaleY));
+            var painted = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32); painted.Render(drawing);
+            var result = new byte[pixels.Length]; painted.CopyPixels(result, width * 4, 0);
+            int taken = 0;
+            for (int y = ink.Top; y < ink.Bottom; y++) for (int x = ink.Left; x < ink.Right; x++) if (result[(y * width + x) * 4 + 3] != 0) taken++;
+            Require(covers.Length == 1 && result[(126 * width + 150) * 4 + 3] == 255, $"The balloon's cover takes the sentence: covers={covers.Length}.");
+            Require(taken == 0, $"The balloon's cover took {taken} pixels of the mark that stays.");
+        }
+        finally { overlay.Close(); }
     }
 
     private static void CheckOverlappingBadge()

@@ -58,8 +58,43 @@ internal static partial class Program
             "An independent supplied 12px fallback cannot replace an existing qualified 20px page median.");
     }
 
+    // The first passages of a page can make body lettering look like a title; its face must not outlive that.
+    private static void CheckHeldFaceFollowsRole()
+    {
+        const int width = 1700, height = 400;
+        var heights = new[] { 44, 18, 20, 22, 44, 44, 44, 44, 44 };
+        var regions = heights.Select((_, i) => new TextRegion(i == 0 ? "見出し" : "本文" + i, i < 4 ? new Rectangle(20 + i * 180, 20, 150, 90)
+            : new Rectangle(20 + (i - 4) * 180, 250, 150, 90))).ToArray();
+        var pixels = new byte[width * height * 4]; Array.Fill(pixels, (byte)255);
+        for (int i = 0; i < regions.Length; i++)
+            for (int glyph = 0; glyph < 3; glyph++)
+                for (int y = regions[i].Bounds.Top + 10; y < regions[i].Bounds.Top + 10 + heights[i]; y++)
+                    for (int x = regions[i].Bounds.Left + 10 + glyph * 45; x < regions[i].Bounds.Left + 20 + glyph * 45; x++)
+                    { int at = (y * width + x) * 4; pixels[at] = pixels[at + 1] = pixels[at + 2] = 0; }
+        var frame = BitmapSource.Create(width, height, 144, 144, PixelFormats.Bgra32, null, pixels, width * 4);
+        frame.Freeze();
+        var profile = CaptionStyles.ResolveInstalled(new CaptionStyleOptions(CaptionRole.Auto));
+        PreparedCaptionStyles Prepare(SubtitleOverlay overlay, int count) => overlay.PrepareCaptionStylesAsync(frame, regions.Take(count).ToArray(),
+            Enumerable.Repeat("คำ", count).ToArray(), heights.Take(count).Select(value => (SourceStyleEvidence?)new SourceStyleEvidence(LetterHeight: value)).ToArray(),
+            profile, default).GetAwaiter().GetResult();
+        var filling = new SubtitleOverlay { Opacity = 0, ShowActivated = false };
+        var whole = new SubtitleOverlay { Opacity = 0, ShowActivated = false };
+        try
+        {
+            var early = Prepare(filling, 4);
+            var (held, fresh) = (Prepare(filling, regions.Length), Prepare(whole, regions.Length));
+            Require(early.Evidence[0]?.Role != fresh.Evidence[0]?.Role, "The first line must change its role when the rest of the page arrives.");
+            Require(held.Profiles[0].Match?.Role == fresh.Profiles[0].Match?.Role && held.Profiles[0].Typeface == fresh.Profiles[0].Typeface
+                && held.Profiles[0].Weight == fresh.Profiles[0].Weight,
+                $"A face chosen for {early.Evidence[0]?.Role} must not stay on {fresh.Evidence[0]?.Role} lettering: {held.Profiles[0].Typeface} {held.Profiles[0].Weight}, "
+                + $"a page prepared at once has {fresh.Profiles[0].Typeface} {fresh.Profiles[0].Weight}.");
+        }
+        finally { filling.Close(); whole.Close(); }
+    }
+
     private static void CheckPreparedBodyReference()
     {
+        CheckHeldFaceFollowsRole();
         const int width = 800, height = 400;
         var regions = new[] { new TextRegion("大見出し", new Rectangle(20, 20, 400, 120)),
             new TextRegion("本文", new Rectangle(20, 250, 140, 70)),

@@ -803,8 +803,30 @@ internal static class DisplayFootprint
             // Nonvertical wrap3 improves a successful legacy wrap; it must not replace an abstention.
             if (!vertical)
                 return best3 is not null && best2 is not null && best3.FontSize > best2.FontSize && class3 <= class2
-                    ? best3 : best2;
+                    ? Fourth(best3, class3) : best2;
             return best3 is not null && (best2 is null || Better(best3, class3, cost3, best2, class2, cost2)) ? best3 : best2;
+
+            // Three rows that fill the width of a title and leave a row of its height free: four rows, split so that the longest is shortest.
+            DisplayFit Fourth(DisplayFit three, int material)
+            {
+                if (three.FontSize >= start - .01 || three.PaintedExtent.Height + 1.05 * three.FontSize > footprint.Height) return three;
+                string Row(int from, int to) => string.Concat(words[from..to]).Trim();
+                double Boundary(int at) => boundaryCosts?[at - 1] ?? 0;
+                (string Text, double Width, double Cost)? found = null;
+                for (int one = 1; one < words.Length - 2; one++)
+                    for (int two = one + 1; two < words.Length - 1; two++)
+                        for (int last = two + 1; last < words.Length; last++)
+                        {
+                            double cost = Math.Max(Boundary(one), Math.Max(Boundary(two), Boundary(last)));
+                            if (Material(cost) > material) continue;
+                            var rows = new[] { Row(0, one), Row(one, two), Row(two, last), Row(last, words.Length) };
+                            double width = rows.Max(row => Shape(row).Ink.Width);
+                            if (found is null || width < found.Value.Width) found = (string.Join("\n", rows), width, cost);
+                        }
+                DisplayFit? four = null; int fourClass = 0; double fourCost = 0;
+                if (found is { } split) Consider(split.Text, "wrap4", split.Cost, split.Cost, ref four, ref fourClass, ref fourCost);
+                return four is not null && four.FontSize > three.FontSize ? four : three;
+            }
 
             void Consider(string text, string wrap, double maximumCost, double cost,
                 ref DisplayFit? best, ref int bestClass, ref double bestCost)

@@ -220,12 +220,12 @@ internal static class PageViewChecks
     {
         using var stand = new Stand();
         var (frame, regions) = Picture(19);
-        // One page may measure about a million pixels. Copies of a wide region, one pixel apart, use them up.
+        // No region goes without because of those before it: copies of a wide region, one pixel apart, are over a million pixels.
         var crowd = Enumerable.Range(0, 17).Select(n => regions[0] with { Bounds = new Rectangle(40, 180 + n, 190, 190) }).Append(regions[0]).ToArray();
-        Require((await stand.View.EvidenceAsync(frame, crowd, default))[^1]?.LetterHeight is null, "The page did not use up its measuring, so nothing is checked here.");
+        Require((await stand.View.EvidenceAsync(frame, crowd, default))[^1]?.LetterHeight is not null, "The last region of a crowded page was not measured.");
         var again = await stand.View.EvidenceAsync(frame, regions, default, recovered: true);
         Require(again[0]?.LetterHeight is not null, "Lettering that was read again was not measured.");
-        Console.WriteLine("PASS page view: lettering that was read again is measured anew.");
+        Console.WriteLine("PASS page view: the last region of a crowded page is measured, and so is lettering that was read again.");
     }
 
     /// <summary>The pass sees the session's own version, also when nobody cancels it.</summary>
