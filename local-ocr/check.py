@@ -2122,6 +2122,24 @@ def check_stepped_lobes():
     # Cut by the bottom of the view, the lower one is no part of the upper one's passage.
     pair = worker.visual_regions(seam[:438], [dict(x=136, y=56, width=128, height=374)])
     assert len(pair) == 2 and not any('passageId' in part for part in pair), pair
+    # The same under the browser's bar, where the picture itself does not end.
+    barred = seam.copy()
+    barred[:50] = 32
+    pair = worker.visual_regions(barred, [dict(x=136, y=56, width=128, height=374)])
+    assert len(pair) == 2 and not any('passageId' in part for part in pair), pair
+    # A column whose glyphs touch the outline by their blur belongs to its lobe, and bites no false notch into the paper.
+    edge = page([((270, 150), (75, 115)), ((160, 280), (95, 125))],
+                [(288, 70, 6), (258, 70, 6), (190, 170, 6), (155, 170, 7), (120, 170, 6)])
+    for top in (108, 134, 160):
+        edge[top:top + 20, 318:338] = 0
+        edge[top + 6:top + 14, 338:346] = np.minimum(edge[top + 6:top + 14, 338:346], 226)  # paler than ink, darker than paper
+    split = worker.visual_regions(edge, [dict(x=115, y=65, width=227, height=290)])
+    assert [(b['x'], b['y'], b['width'], b['height']) for b in split] == [(258, 70, 80, 150), (120, 170, 90, 176)], split
+    # Not under the browser's bar: the glyphs it cuts bite notches of their own.
+    gray = worker.darkest(edge)
+    assert worker.edge_glyphs(gray, (115, 65, 227, 290), np.arange(290 * 227).reshape(290, 227) % 227 < 200).any()
+    gray[:68] = 32
+    assert not worker.edge_glyphs(gray, (115, 65, 227, 290), np.arange(290 * 227).reshape(290, 227) % 227 < 200).any()
     # Lettering that runs on over tone is not cut: a lobe would lose the glyphs that stand off the paper.
     toned = seam.copy()
     toned[54:92, :290][toned[54:92, :290] > 128] = 200

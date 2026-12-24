@@ -2189,6 +2189,42 @@ def sealed_lobes(image, gray, region, papers, x0, y0, regions, depth):
     return None
 
 
+def edge_glyphs(gray, box, inside):
+    """Glyphs of a box whose blur touches the outline or a neighbour that does, so that the paper seems to end at them: whole
+    marks of glyph size with light page around them, next to lettering that stands on the paper. `inside` is that paper in the
+    box with its holes filled."""
+    x, y, width, height = box
+    _, marks, stats, _ = cv2.connectedComponentsWithStats(np.uint8(gray[y:y+height, x:x+width] < 220))
+    # The browser's bar across the box: the glyphs it cuts leave notches of their own, which are no outline.
+    if any(np.any(np.all(gray[max(0, row-4):row+4, x:x+width] < 160, axis=1)) for row in (y, y+height)):
+        return np.zeros(marks.shape, bool)
+    held = np.bincount(marks[inside], minlength=len(stats)) >= .9*stats[:, 4]
+    held[0] = False
+    sizes = np.where(stats[:, 4] >= 4, stats[:, 2:4].max(axis=1), 0)
+    known = sizes[1:][(sizes[1:] > 0) & (sizes[1:] <= .6*min(width, height))]
+    if not len(known):
+        return np.zeros(marks.shape, bool)
+    glyph = float(np.percentile(known, 90))
+    left, top, wide, tall = stats[:, :4].T
+    right, bottom = left+wide, top+tall
+    # A mark on the edge of the box is outline or art that the box cuts.
+    lone = (~held & (sizes >= .6*glyph) & (sizes <= 4*glyph) & (np.minimum(wide, tall) <= 1.6*glyph)
+            & (left > 0) & (top > 0) & (right < width) & (bottom < height))
+    lone[0] = False
+    for mark in np.flatnonzero(lone):
+        around = gray[max(0, y+top[mark]-3):y+bottom[mark]+3, max(0, x+left[mark]-3):x+right[mark]+3]
+        lone[mark] = np.mean(around[around >= 160] > 225) >= .6
+    regained = np.zeros_like(held)
+    grown = True
+    while grown:
+        grown = False
+        for mark in np.flatnonzero(lone & ~regained):
+            apart = np.maximum(np.maximum(left-right[mark], left[mark]-right), np.maximum(top-bottom[mark], top[mark]-bottom))
+            if np.any((held | regained) & (sizes >= .6*glyph) & (apart <= .6*glyph)):
+                regained[mark] = grown = True
+    return regained[marks]
+
+
 def stacked_lobes(gray, region):
     """Two lobes one above the other whose outline is missing over too wide a stretch to bridge (a page seam, a missing panel
     edge): a clear lane of 1.2 glyphs, near level, parts all columns, and a notch of the paper stands in line with it. Poems
@@ -2218,7 +2254,8 @@ def stacked_lobes(gray, region):
         return [region]
     contour = max(contours, key=cv2.contourArea)
     # The lettering stands on that paper; an outline or art that reaches into the box does not.
-    inside = cv2.drawContours(np.zeros(labels.shape, np.uint8), [contour], -1, 1, cv2.FILLED)[y-top:y-top+height, x-left:x-left+width]
+    balloon = cv2.drawContours(np.zeros(labels.shape, np.uint8), [contour], -1, 1, cv2.FILLED)
+    inside = balloon[y-top:y-top+height, x-left:x-left+width]
     held = np.bincount(marks[inside > 0], minlength=len(stats)) >= .9*stats[:, 4]
     whole = (stats[:, 0] > 0) & (stats[:, 1] > 0) & (stats[:, 0]+stats[:, 2] < width) & (stats[:, 1]+stats[:, 3] < height) \
         & (sizes >= .6*glyph) & (sizes <= 1.6*glyph)
@@ -2257,8 +2294,15 @@ def stacked_lobes(gray, region):
     if not np.any(np.abs(notches[:, 1]*np.cos(angle)-notches[:, 0]*np.sin(angle)-middle) <= gap/2+1.5*glyph):
         return [region]
     lobes = [cv2.boundingRect(np.uint8(ink & np.isin(marks, np.unique(owner[side])))) for side in (upper, ~upper)]
-    if y < glyph or y+height > gray.shape[0]-glyph:
-        # The view cuts one of them: its half sentence has no room for Thai and must not take the whole one's caption along.
+
+    def cut_off(paper, box, start):
+        """The paper of a lobe ends level across it, less than a glyph from its lettering; half glyphs may hang there."""
+        ends = paper[:, x-left+box[0]:x-left+box[0]+box[2]].argmax(axis=0)
+        return start-ends.min() < glyph and np.ptp(np.flatnonzero(ends <= ends.min()+1)) >= .5*box[2]
+
+    # shortcut: a light browser bar runs on as paper and is not seen; hand the page's bounds down when one matters.
+    if cut_off(balloon, lobes[0], y-top) or cut_off(balloon[::-1], lobes[1], balloon.shape[0]-(y-top+height)):
+        # The view or the browser's bar cuts one of them: its half sentence has no room for Thai and must not take the whole one's caption along.
         return [dict(region, x=int(x+bx), y=int(y+by), width=int(bw), height=int(bh), vertical=True) for bx, by, bw, bh in lobes]
     return [dict(strip_origin(region), x=int(x+bx), y=int(y+by), width=int(bw), height=int(bh), vertical=True,
                  passageId=f'joined:{x}:{y}', passageOrder=order, passageCount=2, membershipEvidence='ObservedContainerConnection',
@@ -2830,8 +2874,14 @@ def visual_regions(image, regions, _depth=0, _paper_clip=None, _corners=False, _
         clipped_view = x0+sx == 0 or y0+sy == 0 or x0+sx+sw == image.shape[1] or y0+sy+sh == image.shape[0]
         contours, _ = cv2.findContours(silhouette, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         cv2.drawContours(silhouette, contours, -1, 1, cv2.FILLED)
-        ink = ((_gray[y:y+height, x:x+width] < 220)
-               & (silhouette[y-y0:y-y0+height, x-x0:x-x0+width] != 0))
+        on_paper = silhouette[y-y0:y-y0+height, x-x0:x-x0+width]
+        regained = edge_glyphs(_gray, (x, y, width, height), on_paper != 0)
+        if regained.any():
+            # They are paper too: a glyph left out of it bites a false notch into the outline.
+            on_paper |= cv2.dilate(np.uint8(regained), np.ones((5, 5), np.uint8))
+            contours, _ = cv2.findContours(silhouette, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(silhouette, contours, -1, 1, cv2.FILLED)
+        ink = (_gray[y:y+height, x:x+width] < 220) & (on_paper != 0)
         source_closed = not open_support and (_paper_clip is None or _paper_clip[3])
         region = contain_lettering(dict(region, sourceEvidenceBounds=list(map(int, [x0+sx, y0+sy, sw, sh]))))
         if source_closed and _paper_clip is None and not _corners and _recover:
