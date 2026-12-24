@@ -122,6 +122,7 @@ internal static partial class Program
         CheckKeptMark();
         CheckOverlappingBadge();
         CheckNarrowBlock(48, new Drawing.Rectangle(350, 100, 60, 220), "รับผิดชอบ");
+        CheckNarrowBlock(100, new Drawing.Rectangle(380, 104, 34, 216), "ข้อความภาษาไทยยาวหลายคำ");
         CheckPassageClearance();
         CheckLargeFreeLabel(automatic);
         CheckFreeLabels(automatic);
@@ -443,7 +444,8 @@ internal static partial class Program
             "A possible badge reserves its actual source corner; a pending neighbor has no badge.");
     }
 
-    // A block boxed in on every side, whose long word is wider than its column until a compound breaks into its parts.
+    // A block boxed in on every side. Its long word is wider than its column until a compound breaks into its parts, and a
+    // neighbour's lettering that runs into one side of its box keeps that strip.
     private static void CheckNarrowBlock(int columnWidth, Drawing.Rectangle beside, string value)
     {
         const int width = 900, height = 420;

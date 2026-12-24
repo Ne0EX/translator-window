@@ -2688,9 +2688,9 @@ public sealed class SubtitleOverlay : Window
                 or ResolvedCover.FallbackSquare { Complete: true }
                 || cover.Resolved is ResolvedCover.Erased && cover.Bounds.Contains(sources[index]));
 
-        PlannedCaption? Sticker(int index, string value, string[]? breaks = null)
+        PlannedCaption? Sticker(int index, string value, string[]? breaks = null, Drawing.Rectangle? room = null)
         {
-            var source = sources[index];
+            var source = room ?? sources[index];
             // A fitted fallback square for a missing patch still anchors its caption; a rejected no-patch cover does not.
             var anchor = sourceCovers[index] is { Resolved: ResolvedCover.FallbackSquare } fallback && !UnqualifiedFallback(index)
                 ? fallback.Bounds : source;
@@ -2700,7 +2700,8 @@ public sealed class SubtitleOverlay : Window
             bool thai = value.Any(character => character is >= '฀' and <= '๿');
             var words = breaks ?? (thai ? Words(value) : value.Split(' ').Select((word, at) => at == 0 ? word : " " + word).ToArray());
             // Captions planned for the other blocks (a passage's other lobes) are obstacles too, not only placed ones.
-            var others = OtherPlacementObstacles(index).Concat(placed)
+            // A caption in less than its own box stays off the whole of every other lettering box.
+            var others = (room is null ? OtherPlacementObstacles(index) : sources.Where((_, at) => at != index)).Concat(placed)
                 .Concat(autoPlans.Where(plan => plan.Key != index && plan.Value is not null).Select(plan => plan.Value!.Bounds)).ToArray();
             int maximumWidth = int.MaxValue;
             if (sourceCovers[index]?.Resolved is ResolvedCover.FallbackSquare fitted && (fitted.Complete || !UnqualifiedFallback(index)))
@@ -3325,11 +3326,23 @@ public sealed class SubtitleOverlay : Window
                 && Math.Abs(bounds.Top + bounds.Height / 2d - cover.Bounds.Top - cover.Bounds.Height / 2d) <= 1;
 
         // No place was found: a numbered note, or the Japanese, is next. First a compound word breaks into its parts.
+        // Then, where a neighbour's lettering box runs into one side of this one, the neighbour keeps its box and the
+        // caption gives up the shared strip.
         PlannedCaption? BeforeNote(int index, string value)
         {
             if (style != SubtitleStyle.Overwrite || canonicalByRegion.ContainsKey(index)
                 || !value.Any(character => character is >= '\u0e00' and <= '\u0e7f')) return null;
-            return Sticker(index, value, ThaiWords(value, allowCompoundBreaks: true));
+            var breaks = ThaiWords(value, allowCompoundBreaks: true);
+            if (Sticker(index, value, breaks) is { } broken) return broken;
+            var own = sources[index];
+            for (int at = 0; at < sources.Length; at++)
+            {
+                var shared = Drawing.Rectangle.Intersect(own, sources[at]);
+                if (at == index || shared.IsEmpty || shared.Width * 4 > own.Width) continue;
+                if (shared.Left == own.Left) own = Drawing.Rectangle.FromLTRB(shared.Right, own.Top, own.Right, own.Bottom);
+                else if (shared.Right == own.Right) own = Drawing.Rectangle.FromLTRB(own.Left, own.Top, shared.Left, own.Bottom);
+            }
+            return own == sources[index] ? null : Sticker(index, value, breaks, own);
         }
 
         PlannedCaption? Choose(int index, string value, PlannedCaption? fitted)
