@@ -2343,12 +2343,14 @@ public sealed class SubtitleOverlay : Window
         captionDisplays = cacheCaptions ? displayStyles : null;
 
         bool anyKept = regions.Any(region => region.KeepOriginal);
+        lenderAwaited = false;
         if (style == SubtitleStyle.Overwrite)
             for (int i = 0; i < masks.Length; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 bool ready = !deferredAuto.Contains(i) && (!string.IsNullOrWhiteSpace(translations[i]) || canonicalByRegion.ContainsKey(i));
                 bool calibrate = autoOverwrite && !unavailableAuto.Contains(i) && sourceDisplayStyles[i] is null;
+                if (!ready && !calibrate && masks[i].Width > 0 && masks[i].Height > 0 && !regions[i].KeepOriginal) lenderAwaited = true;
                 if (masks[i].Width > 0 && masks[i].Height > 0 && (ready || calibrate))
                 {
                     var cover = SourceCoverForFrame(regions[i], sources[i], masks[i], captureBounds, backgroundPixels, frame,
@@ -5769,6 +5771,7 @@ public sealed class SubtitleOverlay : Window
         return brush;
     }
 
+    private bool lenderAwaited;   // In this draw, a line before the one being covered waits for its translation.
     private Brush MaskBrushForFrame(Drawing.Rectangle mask, Drawing.Rectangle capture,
         byte[]? pixels, BitmapSource? frame, CancellationToken cancellationToken = default)
     {
@@ -5810,10 +5813,10 @@ public sealed class SubtitleOverlay : Window
             }
         }
 
-        bool lenderUnknown = false;
+        bool lenderMayCome = false;
         var result = Create();
         sourcePlan = originalPlan;
-        if (frame?.IsFrozen == true && !lenderUnknown) sourceCoverCache[key] = result;
+        if (frame?.IsFrozen == true && !lenderMayCome) sourceCoverCache[key] = result;
         return result;
 
         (Brush Patch, Drawing.Rectangle Bounds, Brush Caption, Color Background, SourceCoverPlan? Plan, bool LetteringComplete, ResolvedCover Resolved, Drawing.Rectangle PaintBounds, bool ClosedContainer)? Create()
@@ -5925,8 +5928,8 @@ public sealed class SubtitleOverlay : Window
             if (display is null && passageSources is not { Length: > 1 } && frame?.IsFrozen == true
                 && (plan is not { Classification: SourceCoverClass.Plain } || ReferenceEquals(plan, footprint)))
             {
-                // A cover made before an earlier sibling is measured is not kept: that sibling may lend in the next draw.
-                lenderUnknown = sources.TakeWhile(other => other != source).Any(other => !sourcePlanCache.Keys.Any(known => known.Source == other));
+                // A cover made while an earlier sibling still waits for its translation is not kept: that sibling may lend in a later draw.
+                lenderMayCome = lenderAwaited;
                 foreach (var (otherKey, other) in sourcePlanCache.OrderBy(entry => Array.IndexOf(sources, entry.Key.Source)))
                     if (Array.IndexOf(sources, otherKey.Source, 0, Array.IndexOf(sources, source)) >= 0
                         && other.Plan is { Classification: SourceCoverClass.Plain } lent
@@ -5937,7 +5940,7 @@ public sealed class SubtitleOverlay : Window
                         int fringe = Math.Clamp(Math.Min(localSource.Width, localSource.Height) / 8, 6, 16);
                         plan = lent.Within(Drawing.Rectangle.Inflate(localSource, fringe, fringe),
                             workBudget.SampleBackgroundRow, cancellationToken) ?? plan;
-                        lenderUnknown = false;
+                        lenderMayCome = false;
                         break;
                     }
             }

@@ -101,8 +101,9 @@ internal static partial class Program
         Require(clusters[0] == 18 && clusters[1] == 18 && clusters[2] == 18 && clusters[3] == 13 && clusters[4] == 13 && clusters[5] == 37,
             "Similar balloons share one body size; page chrome and display lettering keep their own.");
         Require(SubtitleLayout.PageSize(new[] { 17d, 18, 18, 18, 19, 19, 23, 24, 25, 60 }.Select((height, index) => (height, index)).ToDictionary(item => item.index, item => item.height)) == 18
+            && SubtitleLayout.PageSize(new[] { 14.7, 15, 15.4, 16, 16, 18, 18.7, 18.7, 18.7, 24, 24, 24, 24 }.Select((height, index) => (height, index)).ToDictionary(item => item.index, item => item.height)) == 19
             && SubtitleLayout.PageSize(new System.Collections.Generic.Dictionary<int, double> { [0] = 20, [1] = 21 }) == 0,
-            "The page's size is that of its main lettering, whatever larger letterings do to the middle height; two heights are no page.");
+            "The page's size is that of its main lettering, whatever larger letterings do to the middle height or smaller ones to its cluster, and one size of difference is none; two heights are no page.");
         var fragments = SpatialOcr.WithoutContainedDuplicates(new[] {
             new TextRegion("好みだとか良いとかそういう言葉ほど出てこなくて余計なことばかり", new Drawing.Rectangle(1316, 1179, 403, 251)),
             new TextRegion("余計なことばかり言ってしまう", new Drawing.Rectangle(1251, 1226, 145, 225)),

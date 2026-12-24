@@ -32,7 +32,15 @@ internal static partial class Program
         Draw(plate, 480, 720, pair, CaptionRole.Dialogue, new[] { "คำพูด", "คำพูดสั้น ๆ" }, null, (overlay, _) => whole = Covers(overlay));
         Draw(plate, 480, 720, pair, CaptionRole.Dialogue, new[] { "", "คำพูดสั้น ๆ" }, new[] { "คำพูด", "คำพูดสั้น ๆ" }, (overlay, _) => lineFirst = Covers(overlay));
         Require(whole.Split('|').Length == 2 && whole == lineFirst, $"Both lines are covered in either order: {whole} against {lineFirst}");
-        Console.WriteLine("PASS repeated draws: letters on black are white from the first draw; a line translated before its title still borrows the title's plate.");
+        // A title that keeps its original never lends, so the line's cover is kept, and the cleaner is not asked for the line again.
+        var alongKept = new[] { pair[0] with { TitleUnreadable = true }, pair[1] };
+        Draw(plate, 480, 720, alongKept, CaptionRole.Dialogue, new[] { "", "คำพูดสั้น ๆ" }, null, (overlay, _) =>
+        {
+            var kept = (System.Collections.IDictionary)typeof(SubtitleOverlay).GetField("sourceCoverCache",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(overlay)!;
+            Require(kept.Count == 1, "The cover of a line below a kept title is made once: " + kept.Count);
+        });
+        Console.WriteLine("PASS repeated draws: letters on black are white from the first draw; a line translated before its title still borrows the title's plate, and one below a kept title keeps its cover.");
 
         static string Covers(SubtitleOverlay overlay) => string.Join("|", ((Canvas)overlay.Content).Children.OfType<Border>().Where(border => border.Child is null)
             .Select(border => FormattableString.Invariant($"{border.Tag} {Canvas.GetLeft(border)} {Canvas.GetTop(border)} {border.Width} {border.Height}")));

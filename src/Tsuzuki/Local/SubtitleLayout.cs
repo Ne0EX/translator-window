@@ -31,8 +31,10 @@ internal static class SubtitleLayout
         return sizes;
     }
 
-    // The page's own size: that of the cluster with the middle height. A few larger letterings do not move it, and every
-    // caption of that cluster aims for it. Zero while fewer than three heights are known.
+    // The page's own size: that of the cluster with the middle height, or that height itself where the cluster is more than
+    // one size below it, because a chain of small steps can put the page's body into one cluster with its smallest lettering.
+    // One size is rounding: only the roomy balloons would take it, and the page would mix two sizes. A few larger letterings do
+    // not move it. Zero while fewer than three heights are known.
     internal static double PageSize(IReadOnlyDictionary<int, double> letterHeights)
     {
         var sizes = ClusterSizes(letterHeights);
@@ -40,7 +42,8 @@ internal static class SubtitleLayout
         var sorted = sizes.Keys.OrderBy(key => letterHeights[key]).ToArray();
         double median = letterHeights[sorted[sorted.Length / 2]];
         int ordinary = sorted.Count(key => letterHeights[key] < median * 1.5);
-        return sizes[sorted[ordinary / 2]];
+        double size = sizes[sorted[ordinary / 2]], middle = BodySize(new[] { letterHeights[sorted[ordinary / 2]] });
+        return middle > size + 1 ? middle : size;
     }
 
     // Thai line-breaking etiquette: particles that lean on the previous word never open a line (วัน|นี้, เอา|ล่ะ),
