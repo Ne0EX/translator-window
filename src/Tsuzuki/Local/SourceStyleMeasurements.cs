@@ -352,8 +352,9 @@ internal static class SourceStyleMeasurements
     }
 
     /// <summary>
-    /// The clean ground for a display region's paint difference: the delivered patch when it reproduces the source
-    /// outside every lettering box, otherwise the flat fill of the region's closed container, otherwise null.
+    /// The clean ground for a display region's paint difference: the flat fill of the region's closed container, which is
+    /// exact where a painted patch is a shade off and hides a rim of nearly its colour. Without one the delivered patch when it
+    /// reproduces the source outside every lettering box, otherwise null.
     /// </summary>
     internal static (System.Drawing.Rectangle Bounds, byte[] Bgra)? DisplayGround(byte[] pixels, int width, int height,
         System.Drawing.Rectangle source, System.Drawing.Rectangle lettering, IReadOnlyList<System.Drawing.Rectangle> boxes,
@@ -377,9 +378,10 @@ internal static class SourceStyleMeasurements
             }
         }
         // The measurement counts every separated pixel as ink: false ink over half as common as claimed ink makes the mask mostly false.
-        if (marginInk == 0 || inside == 0 || (double)marginInk / margin < .5 * insideInk / inside) return delivered;
+        bool faithful = marginInk == 0 || inside == 0 || (double)marginInk / margin < .5 * insideInk / inside;
+        var fallback = faithful ? delivered : ((System.Drawing.Rectangle, byte[])?)null;
         var image = new System.Drawing.Rectangle(0, 0, width, height);
-        if (!image.Contains(source) || !SourceCover.IsWithinBudget(source)) return null;
+        if (!image.Contains(source) || !SourceCover.IsWithinBudget(source)) return fallback;
         // The same closed-container flood the cover pass and role preparation use, with their search window.
         var footprint = SourceCover.TryCreate(pixels, width, height, width * 4, source,
             System.Drawing.Rectangle.Intersect(image, System.Drawing.Rectangle.Inflate(source, 6, 6)), token);
@@ -392,7 +394,7 @@ internal static class SourceStyleMeasurements
             searchX /= 2; searchY /= 2;
         } while (true);
         var plan = SourceCover.TryCreateBubble(pixels, width, height, source, search, footprint, boxes, reserveFlood, token);
-        return plan is { Classification: SourceCoverClass.Plain } ? (crop, plan.Ground(pixels, width, crop)) : null;
+        return plan is { Classification: SourceCoverClass.Plain } ? (crop, plan.Ground(pixels, width, crop)) : fallback;
     }
 
     internal static SourceStyleEvidence? MeasureBodyTraits(byte[] source, byte[] clean, int width, int height,

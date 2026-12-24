@@ -65,10 +65,12 @@ internal static partial class Program
         var pale = Patch((_, y) => Color.FromRgb(237, (byte)Math.Min(255, 201 + Math.Max(0, 60 - y) / 2), 193));
 
         var flat = Frame(flatPlate: true);
-        var faithful = Patch((x, y) => { int at = (y * width + x) * 4; return x is >= 40 and < 280 && y is >= 30 and < 170 ? plateColour : Color.FromRgb(flat[at + 2], flat[at + 1], flat[at]); });
-        var kept = SourceStyleMeasurements.DisplayGround(flat, width, height, source, lettering, boxes, faithful, _ => true, CancellationToken.None);
-        Require(kept is { } same && ReferenceEquals(same.Bgra, faithful.Bgra),
-            "A delivered patch that reproduces the source outside every lettering box stays the measurement ground.");
+        // Close to the plate, but a shade nearer to the rim, as a painted patch is.
+        var shade = Patch((x, y) => { int at = (y * width + x) * 4; return x is >= 40 and < 280 && y is >= 30 and < 170 ? Color.FromRgb(224, 96, 85) : Color.FromRgb(flat[at + 2], flat[at + 1], flat[at]); });
+        Require(Measure(flat, shade, vertical: false)?.Outline is null
+            && SourceStyleMeasurements.DisplayGround(flat, width, height, source, lettering, boxes, shade, _ => true, CancellationToken.None) is { } exact
+            && Measure(flat, exact, vertical: false)?.Outline is { } found && SourceStyleMeasurements.DeltaE(found, rim) <= 10,
+            "A rim that a painted patch hides is measured on the container's own ground.");
         var ground = SourceStyleMeasurements.DisplayGround(flat, width, height, source, lettering, boxes, pale, _ => true, CancellationToken.None);
         var heavy = Measure(flat, ground ?? pale);
         Require(heavy?.WeightClass is WeightClass.Bold or WeightClass.Black,
@@ -78,6 +80,10 @@ internal static partial class Program
             "A pale patch that changes the plate around the lettering is not the clean ground.");
 
         var textured = Frame(flatPlate: false);
+        var faithful = Patch((x, y) => { int at = (y * width + x) * 4; return Color.FromRgb(textured[at + 2], textured[at + 1], textured[at]); });
+        Require(SourceStyleMeasurements.DisplayGround(textured, width, height, source, lettering, boxes, faithful, _ => true, CancellationToken.None) is { } same
+            && ReferenceEquals(same.Bgra, faithful.Bgra),
+            "On art a delivered patch that reproduces the source outside every lettering box is the measurement ground.");
         Require(SourceStyleMeasurements.DisplayGround(textured, width, height, source, lettering, boxes, pale, _ => true, CancellationToken.None) is null
             && LetteringEraser.Erase(textured, width, height, lettering, CancellationToken.None, requireFlat: true) is not { FlatBackground: true },
             "Without a flat container or eraser ground the rejected patch leaves the weight unmeasured.");
