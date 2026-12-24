@@ -777,6 +777,7 @@ internal static partial class Program
         CheckProtectedPatchClipping();
         CheckDeliveredBackground();
         CheckPaperColumnOverlay();
+        CheckRowEndOverDarkArt();
         CheckSourceBridgedRules();
         CheckGreyRules();
         CheckRound2();

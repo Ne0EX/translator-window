@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using System.Windows;
@@ -10,6 +11,30 @@ using Drawing = System.Drawing;
 
 internal static partial class Program
 {
+    // Black text on paper whose last letters stand on black art: the box's mean is light, the letters are lost without an outline.
+    private static void CheckRowEndOverDarkArt()
+    {
+        const int width = 240, height = 80;
+        var method = typeof(SubtitleOverlay).GetMethod("EnsureReadable", BindingFlags.NonPublic | BindingFlags.Static)!;
+        Func<int, Drawing.Rectangle, bool> automatic = (_, _) => true;
+        var text = new OutlinedTextBlock { Text = "ของฉันเองค่ะ", FontFamily = new FontFamily("Leelawadee UI"), FontSize = 32, Foreground = Brushes.Black,
+            TextAlignment = TextAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+        var border = new Border { Tag = 0, Uid = "caption-paper", Background = Brushes.Transparent, Child = text };
+        var visuals = new List<(Border Border, Drawing.Rectangle Bounds)> { (border, new Drawing.Rectangle(0, 0, width, height)) };
+        // The dark art under the row's end, in the corner beyond every letter, and gone.
+        foreach (var (left, top, crosses) in new[] { (175, 0, true), (225, 60, false), (width, 0, false) })
+        {
+            var pixels = Enumerable.Repeat((byte)255, width * height * 4).ToArray();
+            for (int y = top; y < height; y++) for (int x = left; x < width; x++)
+                for (int c = 0; c < 3; c++) pixels[(y * width + x) * 4 + c] = 0;
+            method.Invoke(null, new object[] { visuals, pixels, new Drawing.Rectangle(0, 0, width, height), 1d, 1d, automatic, default(System.Threading.CancellationToken) });
+            Require(text.StrokeWidth > 0 == crosses && (!crosses || text.Stroke is SolidColorBrush { Color: var edge } && edge == Colors.White)
+                && text.Foreground is SolidColorBrush { Color: var ink } && ink == Colors.Black,
+                $"Art from {left},{top}: only a row that crosses it gets a white outline, got {text.Stroke} {text.StrokeWidth}.");
+        }
+        Console.WriteLine("PASS paper captions: a row that ends on dark art is outlined; text clear of it is not.");
+    }
+
     private static void CheckPaperColumnOverlay()
     {
         const int width = 180, height = 260;

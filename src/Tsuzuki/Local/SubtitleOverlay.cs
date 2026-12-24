@@ -4350,7 +4350,7 @@ public sealed class SubtitleOverlay : Window
                 if (!ResolvedAppliedCover(index) && regions[index].Cover.Parts.Count > 0
                     && regions[index].Cover.Parts.All(part => part.Patch is PatchState.NotNeeded)) border.Background = Brushes.White;
             }
-        if (backgroundPixels is not null) EnsureReadable(visuals, backgroundPixels, captureBounds,
+        if (backgroundPixels is not null) EnsureReadable(visuals, backgroundPixels, captureBounds, scaleX, scaleY,
             (index, bounds) => index >= 0 && index < regionStyles.Length && !regionStyles[index].ForegroundExplicit
                 && !regionStyles[index].EffectExplicit && !patchContrastPreserved.Contains(index), cancellationToken);
 
@@ -5178,7 +5178,7 @@ public sealed class SubtitleOverlay : Window
     private static double TargetRatio(Drawing.Rectangle source) => Math.Max(1, (double)source.Width / Math.Max(1, source.Height));
 
     private static void EnsureReadable(List<(Border Border, Drawing.Rectangle Bounds)> visuals, byte[] pixels,
-        Drawing.Rectangle capture, Func<int, Drawing.Rectangle, bool> automatic, CancellationToken cancellationToken)
+        Drawing.Rectangle capture, double scaleX, double scaleY, Func<int, Drawing.Rectangle, bool> automatic, CancellationToken cancellationToken)
     {
         foreach (var (border, bounds) in visuals)
         {
@@ -5209,7 +5209,18 @@ public sealed class SubtitleOverlay : Window
                         || paint.Middle is { } middle && Math.Abs(Luma(middle) - ground) < 60
                         || paint.End is { } end && Math.Abs(Luma(end) - ground) < 60
                     : text.Foreground is SolidColorBrush current && Math.Abs(Luma(current.Color) - ground) < 60;
-                if (!vanishes) continue;
+                if (!vanishes)
+                {
+                    // The mean of the box hides a corner of dark art under the end of a row: such text gets the outline of free lettering.
+                    if (!plate && paint is null && text.Effect is null && text is OutlinedTextBlock plain
+                        && text.Foreground is SolidColorBrush ink && capture.Contains(bounds))
+                    {
+                        bool crosses = CrossesOwnTone(border, plain, ink.Color,
+                            Patched(visuals, pixels, capture, bounds, border), bounds, scaleX, scaleY);
+                        plain.SetStroke(crosses ? Luma(ink.Color) < 145 ? Brushes.White : Brushes.Black : null, crosses ? plain.FontSize * .25 : 0);
+                    }
+                    continue;
+                }
                 bool darkGround = ground < 128;
                 text.Foreground = darkGround ? Brushes.White : Brushes.Black;
                 if (plate) text.Effect = null;
@@ -5223,6 +5234,24 @@ public sealed class SubtitleOverlay : Window
                 continue;
             }
         }
+    }
+
+    // Whether glyphs cross an edge of art that comes near their own tone.
+    private static bool CrossesOwnTone(Border border, OutlinedTextBlock text, Color ink, byte[] under, Drawing.Rectangle bounds,
+        double scaleX, double scaleY)
+    {
+        double tone = .299 * ink.R + .587 * ink.G + .114 * ink.B;
+        bool near = false;
+        for (int at = 0; at < under.Length && !near; at += 4)
+            near = Math.Abs(tone - (.299 * under[at + 2] + .587 * under[at + 1] + .114 * under[at])) < 60;
+        if (!near) return false;
+        var slot = new Size(bounds.Width * scaleX, bounds.Height * scaleY);
+        border.Measure(slot);
+        border.Arrange(new Rect(border.Parent is Canvas
+            ? new Point(Canvas.GetLeft(border), Canvas.GetTop(border)) : new Point(), slot));
+        var glyphs = new GeometryGroup { Transform = (Transform)text.TransformToAncestor(border) };
+        glyphs.Children.Add(text.BuildTextGeometry());
+        return CaptionStyles.StructuralInterference(under, bounds.Width, bounds.Height, glyphs, scaleX, scaleY, ink);
     }
 
     private static void BaseBare(Border border, OutlinedTextBlock text, CaptionStyleProfile style)
