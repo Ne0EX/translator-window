@@ -306,6 +306,8 @@ public sealed class SubtitleOverlay : Window
     private double? bodyCalibration;
     private Dictionary<(Drawing.Rectangle Bounds, string Revision), double> sizeTargets = new();
     private (double? Body, Dictionary<(Drawing.Rectangle, string), double> Targets)? rollbackCalibration;
+    // Sizes a verified scroll brought to this frame. A draw inherits nothing else, so a page ends the same however it filled in.
+    private (double? Body, Dictionary<(Drawing.Rectangle, string), double> Targets) carried = (null, new());
     private sealed class StylePreparation
     {
         internal readonly SourceStyleCache Cache = new();
@@ -466,6 +468,7 @@ public sealed class SubtitleOverlay : Window
         calibrationFrame = null;
         bodyCalibration = null;
         sizeTargets.Clear();
+        carried = (null, new());
         rollbackCalibration = null;
         Interlocked.Exchange(ref stylePreparation, new());
         layoutPixels = null;
@@ -593,6 +596,7 @@ public sealed class SubtitleOverlay : Window
                 retained[(after[i].Bounds, after[i].ContentRevision)] = size;
         if (retained.Count == 0) return;
         sizeTargets = retained;
+        carried = (bodyCalibration, retained);
         calibrationFrame = current;
     }
 
@@ -2068,10 +2072,11 @@ public sealed class SubtitleOverlay : Window
         {
             bodyCalibration = null;
             sizeTargets.Clear();
+            carried = (null, new());
         }
         calibrationFrame = frame;
-        double? nextBodyCalibration = bodyCalibration;
-        var nextSizeTargets = new Dictionary<(Drawing.Rectangle, string), double>(sizeTargets);
+        double? nextBodyCalibration = carried.Body;
+        var nextSizeTargets = new Dictionary<(Drawing.Rectangle, string), double>(carried.Targets);
         var sources = regions.Select(region => {
             var clipped = Drawing.Rectangle.Intersect(region.Bounds,
                 new Drawing.Rectangle(0, 0, captureBounds.Width, captureBounds.Height));
@@ -2409,7 +2414,7 @@ public sealed class SubtitleOverlay : Window
         }
 
         // Use the same measured page body as layout; sparse style samples must not redefine it after a scroll.
-        double measuredBody = bodyCalibration ?? (letterHeights.Count >= 3 ? letterHeights.Values.Order().ElementAt(letterHeights.Count / 2) : 0);
+        double measuredBody = carried.Body ?? (letterHeights.Count >= 3 ? letterHeights.Values.Order().ElementAt(letterHeights.Count / 2) : 0);
         var displaySizes = Enumerable.Range(0, regions.Count)
             .Where(i => captionStyle.AutoStyling && regionEvidence[i] is { LetterHeight: { } height, ScaleIsEstimate: false }
                 && preparedCaptions.AbstainedDisplayFits?[i] is null
@@ -2529,7 +2534,7 @@ public sealed class SubtitleOverlay : Window
                 : letterHeights.Values.Order().ElementAt(letterHeights.Count / 2);
             var enlarged = letterHeights.Where(item => letterHeights.Count >= 3 && item.Value >= sourceMedian * 1.5)
                 .ToDictionary(item => item.Key, item => item.Value);
-            double baseline = bodyCalibration ?? SubtitleLayout.BodySize(letterHeights.Where(item => !enlarged.ContainsKey(item.Key))
+            double baseline = carried.Body ?? SubtitleLayout.BodySize(letterHeights.Where(item => !enlarged.ContainsKey(item.Key))
                 .Select(item => item.Value));
             if (letterHeights.Count > 0) nextBodyCalibration = baseline;
             var clustered = SubtitleLayout.ClusterSizes(letterHeights);
@@ -2548,8 +2553,8 @@ public sealed class SubtitleOverlay : Window
                 }
                 double groupSize = indices.All(clustered.ContainsKey)
                     ? SubtitleLayout.BodySize(indices.Select(index => clustered[index])) : baseline;
-                var retainedSizes = indices.Where(index => sizeTargets.ContainsKey((regions[index].Bounds, regions[index].ContentRevision)))
-                    .Select(index => sizeTargets[(regions[index].Bounds, regions[index].ContentRevision)]).ToArray();
+                var retainedSizes = indices.Where(index => carried.Targets.ContainsKey((regions[index].Bounds, regions[index].ContentRevision)))
+                    .Select(index => carried.Targets[(regions[index].Bounds, regions[index].ContentRevision)]).ToArray();
                 if (retainedSizes.Length > 0) groupSize = SubtitleLayout.BodySize(retainedSizes);
                 if (retainedSizes.Length > 0 || indices.All(clustered.ContainsKey)) foreach (int index in indices) plannedSizes[index] = groupSize;
                 if (retainedSizes.Length == 0 && indices.Length == 1 && displaySizes.TryGetValue(indices[0], out double displaySize))
@@ -2721,7 +2726,7 @@ public sealed class SubtitleOverlay : Window
             double sourceScale = plannedSizes.TryGetValue(index, out var planned) ? planned
                 : letterHeights.TryGetValue(index, out var measured) ? measured
                 : glyphs ?? Math.Min(source.Width, source.Height) * scaleY * 0.8;
-            double pageBody = bodyCalibration ?? (plannedSizes.Count > 0
+            double pageBody = carried.Body ?? (plannedSizes.Count > 0
                 ? plannedSizes.Values.Order().ElementAt(plannedSizes.Count / 2) : measuredBody);
             var evidence = regions[index].SourceEvidenceBounds ?? regions[index].Bounds;
             evidence.Offset(captureBounds.X, captureBounds.Y);
@@ -3498,7 +3503,8 @@ public sealed class SubtitleOverlay : Window
                 .Select(candidate => candidate!.Value.Plan!).ToArray() : Array.Empty<SourceCoverPlan>();
             var blockers = OtherPlacementObstacles(index).Concat(reserved).ToArray();
             PlacementTrace?.Invoke($"region={index} fit size={size} source={source} permitted={permitted} cover={sourceCover?.Bounds}");
-            if (sameCaptionFrame && captionCache.TryGetValue(index, out var cached)
+            // A lobe's kept caption already carries its passage's shift; feeding it back as the fit would shift it again.
+            if (regions[index].PassageCount <= 1 && sameCaptionFrame && captionCache.TryGetValue(index, out var cached)
                 && cached.Translation == value && cached.SourceText == regions[index].Text
                 && cached.Source == source && cached.FontSize == size && cached.Caption is not null
                 && cached.Badge is null && permitted.Contains(cached.Bounds)
@@ -3678,7 +3684,7 @@ public sealed class SubtitleOverlay : Window
                 permittedLocalArea = placementArea;
             }
             var captionAnchor = Anchor(i, placementArea);
-            double anchorFloor = anchorFloors.GetValueOrDefault(i, Math.Max(12, (bodyCalibration ?? 16) - 2));
+            double anchorFloor = anchorFloors.GetValueOrDefault(i, Math.Max(12, (carried.Body ?? 16) - 2));
             // Borrow only pixels already painted as the same solid white paper. Bounds alone are not coverage.
             var neighborCovers = hasContainer && sourceCovers[i] is
                 { Background: var ownBackground, Plan.Classification: SourceCoverClass.Plain }

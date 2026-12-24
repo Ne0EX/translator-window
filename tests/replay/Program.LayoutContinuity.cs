@@ -3,10 +3,12 @@ using System.IO;
 using System.Linq;
 using System.Text.Json;
 using System.Windows.Controls;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using Tsuzuki.Local;
 using Drawing = System.Drawing;
+using Forms = System.Windows.Forms;
 
 internal static partial class Program
 {
@@ -77,6 +79,7 @@ internal static partial class Program
             Console.WriteLine($"PASS size continuity: {original[0]} -> {retained[0]}; replacement/DPI -> {reset[0]}.");
         }
         finally { overlay.Close(); }
+        VerifyDrawOrder(profile);
 
         var preferred = SubtitleLayout.PlanGroup(new[] { 0, 1 }, 16,
             (_, size) => size == 15 ? "clean" : "penalised", preferred: fit => fit == "clean");
@@ -111,6 +114,74 @@ internal static partial class Program
             "A truly narrow paper interior must keep a local penalised wrap when safe wider placement cannot fit.");
         Console.WriteLine($"PASS narrow renderer: fs{narrowCaption.FontSize}, {narrowCaption.Lines.Length} local lines, finite penalty retained.");
         VerifyOpenPaperArtwork();
+    }
+
+    // A page is drawn again as it fills in. Whatever the order, the last draw must be the one a whole page gets at once.
+    private static void VerifyDrawOrder(CaptionStyleProfile profile)
+    {
+        const int width = 1200, height = 700;
+        var heights = new[] { 19, 21, 25, 27, 28, 29 };
+        var pair = new Box(100, 40, 190, 300);
+        var fixture = new ReplayCase("draw-order", "layout-regression", width, height, 144, 1, "ja", "th", "private",
+            heights.Select((_, i) => i < 2
+                ? new RegionFixture("line-" + i, new Box(100 + i * 110, 40, 80, 300), "同じ" + i, "ข้อความ", "passage", i, 2, SourceEvidenceBounds: pair)
+                : new RegionFixture("line-" + i, new Box(100 + i * 180, 240, 80, 120), "別" + i, "ข้อความ")).ToArray(),
+            Array.Empty<ContainerFixture>(), Array.Empty<ProtectedFixture>(), Array.Empty<PassageFixture>());
+        var pixels = new byte[width * height * 4];
+        Paint(pixels, width, height, new Drawing.Rectangle(0, 0, width, height), (_, _) => ((byte)100, (byte)120, (byte)140));
+        // The connected pair stands high in its balloon: one centring step cannot take its captions to the middle.
+        Paint(pixels, width, height, new Drawing.Rectangle(75, 25, 240, 610), (_, _) => ((byte)255, (byte)255, (byte)255));
+        for (int i = 0; i < heights.Length; i++)
+        {
+            var box = fixture.Regions[i].Bounds.Drawing;
+            if (i > 1) Paint(pixels, width, height, Drawing.Rectangle.Inflate(box, 35, 60), (_, _) => ((byte)255, (byte)255, (byte)255));
+            for (int glyph = 0; glyph < 3; glyph++)
+                Paint(pixels, width, height, new Drawing.Rectangle(box.X + 8 + glyph * 19, box.Y + 30, 8, heights[i]),
+                    (_, _) => ((byte)18, (byte)18, (byte)18));
+        }
+        var frame = BitmapSource.Create(width, height, 144, 144, PixelFormats.Bgra32, null, pixels, width * 4);
+        frame.Freeze();
+        var capture = new Drawing.Rectangle(Forms.Screen.PrimaryScreen!.Bounds.Location, new Drawing.Size(width, height));
+        (SceneItem[] Captions, byte[] Page) Last(params int[][] draws)
+        {
+            var overlay = new SubtitleOverlay();
+            try
+            {
+                foreach (var done in draws)
+                {
+                    RenderComplete(overlay, capture, fixture.Regions.Select((region, i) => new TextRegion(done.Contains(i) ? region.RecognizedText : "",
+                            region.Bounds.Drawing, region.PassageId, region.PassageOrder, region.PassageCount, region.TextCompleteness,
+                            MembershipEvidence: region.MembershipEvidence, MembershipConfidence: region.MembershipConfidence,
+                            SourceEvidenceBounds: region.SourceEvidenceBounds?.Drawing)).ToArray(),
+                        fixture.Regions.Select((region, i) => done.Contains(i) ? region.Translation : "").ToArray(), SubtitleStyle.Overwrite,
+                        frame: frame, japaneseToThai: true, allowMissingTranslations: true, captionStyle: profile);
+                    overlay.ConfirmRender();
+                }
+                overlay.UpdateLayout();
+                var transform = HwndSource.FromHwnd(new WindowInteropHelper(overlay).Handle)!.CompositionTarget!.TransformFromDevice;
+                var visuals = ((Canvas)overlay.Content).Children.OfType<Border>().ToArray();
+                var items = visuals.Select(border => SceneItem.From(border, fixture, capture, Forms.SystemInformation.VirtualScreen, transform)).ToArray();
+                return (items.Where(item => item.Kind == "caption").OrderBy(item => item.RegionId).ToArray(),
+                    Pixels(RenderCapturedView(frame, visuals, items, width, height)));
+            }
+            finally { overlay.Close(); }
+        }
+        int[] all = { 0, 1, 2, 3, 4, 5 };
+        int[][] passages = { new[] { 0, 1 }, new[] { 2 }, new[] { 3 }, new[] { 4 }, new[] { 5 } };
+        int[][] Growing(params int[] order) => order.Select((_, at) => order.Take(at + 1).SelectMany(passage => passages[passage]).ToArray()).ToArray();
+        var whole = Last(all);
+        Require(whole.Captions.Length == 6 && whole.Captions[0].Bounds.Y > pair.Y + pair.Height / 2,
+            "The draw-order page must place every caption and move its connected pair.");
+        foreach (var (name, draws) in new[] { ("finished page twice", new[] { all, all }), ("passage by passage", Growing(0, 1, 2, 3, 4)),
+            ("first shuffle", Growing(3, 0, 4, 2, 1)), ("second shuffle", Growing(4, 1, 0, 3, 2)) })
+        {
+            var last = Last(draws);
+            string Places(SceneItem[] captions) => string.Join("; ", captions.Select(item => $"{item.RegionId} {item.FontSize} at {item.Bounds.X},{item.Bounds.Y}"));
+            Require(JsonSerializer.Serialize(last.Captions) == JsonSerializer.Serialize(whole.Captions),
+                $"Draw order ({name}) changed the finished page: {Places(last.Captions)} instead of {Places(whole.Captions)}.");
+            Require(last.Page.AsSpan().SequenceEqual(whole.Page), $"Draw order ({name}) changed the finished page's pixels.");
+        }
+        Console.WriteLine($"PASS draw order: {string.Join(", ", whole.Captions.Select(item => item.FontSize))} however the page fills in.");
     }
 
     private static void VerifyOpenPaperArtwork()
