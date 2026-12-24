@@ -311,6 +311,7 @@ internal static partial class Program
         InpaintedArt.Clear();
         Console.WriteLine("PASS delivered background pixels and ordinary-cover fallback controls.");
         CheckSiblingPlate();
+        CheckRepeatedDraws();
     }
 
     // sibling-plate: a short lower line in a tall framed plate cannot flood the plate from its own search window.

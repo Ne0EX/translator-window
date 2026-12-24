@@ -882,8 +882,8 @@ public sealed class SubtitleOverlay : Window
         return unused;
     }
 
-    // The only limit on a page as a whole: what no draw accepts is not measured either. Every other limit belongs to one
-    // region, so what a region gets never depends on the others or on what was drawn before.
+    // The only limit on measuring a page as a whole: what no draw accepts is not measured either. Every other one belongs to a
+    // region, so what is measured never depends on the others or on what was drawn before. Placing still shares its limits.
     private static bool Drawable(IReadOnlyList<TextRegion> regions) => regions.Count <= MaxCaptionRegions
         && regions.Sum(region => (long)region.Bounds.Width * region.Bounds.Height) <= MaxCoverPixels;
 
@@ -4250,8 +4250,10 @@ public sealed class SubtitleOverlay : Window
                 var bareStyle = regionStyles[index];
                 if (bare && backgroundPixels is not null && !bareStyle.ForegroundExplicit && !bareStyle.SourceForegroundQualified)
                 {
-                    int textWidth = Math.Min(bounds.Width, (int)Math.Ceiling(text.DesiredSize.Width / scaleX));
-                    int textHeight = Math.Min(bounds.Height, (int)Math.Ceiling(text.DesiredSize.Height / scaleY));
+                    // A new caption has no size yet, and a kept one was measured with room for its outline: both must meet the same ground.
+                    if (!text.IsMeasureValid) text.Measure(new Size(bounds.Width * scaleX, bounds.Height * scaleY));
+                    int textWidth = Math.Min(bounds.Width, (int)Math.Ceiling(Math.Max(0, text.DesiredSize.Width - text.Padding.Left - text.Padding.Right) / scaleX));
+                    int textHeight = Math.Min(bounds.Height, (int)Math.Ceiling(Math.Max(0, text.DesiredSize.Height - text.Padding.Top - text.Padding.Bottom) / scaleY));
                     if (ReadablePlacement.NearBlackGround(Patched(visuals, backgroundPixels, captureBounds, bounds, border),
                             bounds.Width, bounds.Height,
                             new Drawing.Rectangle((bounds.Width - textWidth) / 2, (bounds.Height - textHeight) / 2, textWidth, textHeight)))
@@ -5808,9 +5810,10 @@ public sealed class SubtitleOverlay : Window
             }
         }
 
+        bool lenderUnknown = false;
         var result = Create();
         sourcePlan = originalPlan;
-        if (frame?.IsFrozen == true) sourceCoverCache[key] = result;
+        if (frame?.IsFrozen == true && !lenderUnknown) sourceCoverCache[key] = result;
         return result;
 
         (Brush Patch, Drawing.Rectangle Bounds, Brush Caption, Color Background, SourceCoverPlan? Plan, bool LetteringComplete, ResolvedCover Resolved, Drawing.Rectangle PaintBounds, bool ClosedContainer)? Create()
@@ -5921,6 +5924,9 @@ public sealed class SubtitleOverlay : Window
             // lenders that the first had not measured yet; add a pre-pass if a census shows misses.
             if (display is null && passageSources is not { Length: > 1 } && frame?.IsFrozen == true
                 && (plan is not { Classification: SourceCoverClass.Plain } || ReferenceEquals(plan, footprint)))
+            {
+                // A cover made before an earlier sibling is measured is not kept: that sibling may lend in the next draw.
+                lenderUnknown = sources.TakeWhile(other => other != source).Any(other => !sourcePlanCache.Keys.Any(known => known.Source == other));
                 foreach (var (otherKey, other) in sourcePlanCache.OrderBy(entry => Array.IndexOf(sources, entry.Key.Source)))
                     if (Array.IndexOf(sources, otherKey.Source, 0, Array.IndexOf(sources, source)) >= 0
                         && other.Plan is { Classification: SourceCoverClass.Plain } lent
@@ -5931,8 +5937,10 @@ public sealed class SubtitleOverlay : Window
                         int fringe = Math.Clamp(Math.Min(localSource.Width, localSource.Height) / 8, 6, 16);
                         plan = lent.Within(Drawing.Rectangle.Inflate(localSource, fringe, fringe),
                             workBudget.SampleBackgroundRow, cancellationToken) ?? plan;
+                        lenderUnknown = false;
                         break;
                     }
+            }
             bool closedContainer = plan is { Classification: SourceCoverClass.Plain } && !ReferenceEquals(plan, footprint);
             Drawing.Rectangle? lobe = null;
             if (plan is not null)
