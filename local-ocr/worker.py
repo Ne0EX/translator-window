@@ -2009,6 +2009,10 @@ def lettering_paper(gray, labels, left, top):
     glyphs = [max(stats[mark, 2:4]) for mark in held if max(stats[mark, 2:4]) <= 3*min(stats[mark, 2:4])]
     if not glyphs:
         return 0
+    # The lettering of the whole box: a white badge in a button carries only its own.
+    reach = (stats[held, :2]+stats[held, 2:4]).max(axis=0)-stats[held, :2].min(axis=0)
+    if reach[0] < .8*width or reach[1] < .8*height:
+        return 0
     margin = 2*max(3, round(.25*np.percentile(glyphs, 90)))+1
     inside = cv2.erode(inside, np.ones((margin, margin), np.uint8))[top:top+height, left:left+width]
     ink = np.isin(marks, held)

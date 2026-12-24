@@ -2058,6 +2058,16 @@ def check_stepped_lobes():
     split = worker.visual_regions(steps, [dict(x=145, y=95, width=230, height=375)])
     assert [(b['x'], b['y'], b['width'], b['height']) for b in split] == [(270, 100, 100, 150), (150, 290, 20, 176)], split
     assert len({b['passageId'] for b in split}) == 1 and [b['passageOrder'] for b in split] == [0, 1]
+    # A white badge inside a button is not the paper of the button's text.
+    button = np.full((200, 420, 3), 255, np.uint8)
+    button[70:130, 60:360] = (70, 130, 220)
+    button[80:120, 75:135] = 255
+    for left in (85, 110):
+        button[90:110, left:left + 16] = (40, 40, 200)
+    for left in range(150, 330, 30):
+        button[88:112, left:left + 20] = 255
+    box = dict(x=70, y=78, width=265, height=44)
+    assert worker.visual_regions(button, [box])[0]['sourceEvidenceBounds'] == [0, 0, 420, 200], worker.visual_regions(button, [box])
     # The white rim of display lettering on dark art is closed white too, but no balloon: one word stays one region.
     ink = np.zeros((420, 200), np.uint8)
     for top in (60, 113):
