@@ -3380,6 +3380,12 @@ public sealed class SubtitleOverlay : Window
                         && !(crowded.Contains(index) && fitted is not null && fitted.FontSize >= box.Caption.FontSize
                             && BreakCost(value, fitted.Text) < .5 && !Ruled(index, fitted)))
                         candidates.Add(box);
+            // Where no box fits either, a sticker of about the same size inside the panel beats a fit of free lettering across its border.
+            // In a balloon a line close to the text is its own outline, and the larger text stays.
+            if (fitted is not null && candidates.Count == 1 && sourceCovers[index] is not { Plan.Classification: SourceCoverClass.Plain }
+                && Ruled(index, fitted) && Sticker(index, value) is { } inside
+                && inside.FontSize >= fitted.FontSize * .8 && !Ruled(index, inside))
+                candidates.Add((inside, stickerPatches.TryGetValue(index, out var under) ? under : null, Shape(inside) + StickerCost(index, inside, stickerTier)));
             // A short label from a vertical column reads as up to three horizontal lines. When no such fit keeps 80% of
             // the page size clear of rules and the page edge, it is set as a syllable stack within the column's height,
             // or failing that turned 90° inside its frame.
