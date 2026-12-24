@@ -97,6 +97,12 @@ def drawn_art(pixels,letters,glyph,vertical):
     lines=np.zeros_like(ink)
     lines[ink.mean(axis=1)>=.9]=True
     lines[:,ink.mean(axis=0)>=.9]=True
+    # Letters standing on such a line leave dashes of it, and the model paints between them; it goes with the letters.
+    free=ink&~near
+    dashes=np.zeros_like(ink)
+    dashes[(ink.mean(axis=1)>=.9)&(free.mean(axis=1)<.5)]=True
+    dashes[:,(ink.mean(axis=0)>=.9)&(free.mean(axis=0)<.5)]=True
+    ink&=~dashes
     lines&=ink&~near
     count,labels,stats,_=cv2.connectedComponentsWithStats(np.uint8(ink&~near&~lines))
     # A letter the detector missed is no larger than the marked ones, is not a thin curve, and stands in their column,
@@ -123,17 +129,7 @@ def drawn_art(pixels,letters,glyph,vertical):
         drawn&=~lettered;drawn[0]=False
     keep=drawn[labels]|lines
     if not keep.any(): return keep
-    kept=(distance(keep)<=2)&~near&~lettered[labels]
-    # The drawing behind the letters shows through where the detector missed a stroke. Such a scrap, no larger than a
-    # letter and with letters on all four sides, goes with them, or the model paints a cloud around it.
-    height,width=kept.shape
-    _,pieces,boxes,_=cv2.connectedComponentsWithStats(np.uint8(kept))
-    for piece,(x,y,w,h,_) in enumerate(boxes[1:],1):
-        if (max(w,h)<=size and x>0 and y>0 and x+w<width and y+h<height
-                and letters[y:y+h,:x].any() and letters[y:y+h,x+w:].any()
-                and letters[:y,x:x+w].any() and letters[y+h:,x:x+w].any()):
-            kept[pieces==piece]=False
-    return kept
+    return (distance(keep)<=2)&~near&~lettered[labels]
 
 
 def segmentation_mask(image, probability, protected, scale):

@@ -3351,6 +3351,9 @@ def attach_inpainting(image, regions, inpainter, cache, stop=None, mask_cache=No
                 if unverified_seg:
                     labels, scale, _ = resolved
                     letters = np.repeat(np.repeat((labels > 0) & (labels < 5), scale, 0), scale, 1)
+                    # Display lettering on art can go nearly unmarked; its own letters would then pass for the drawing.
+                    if letters.sum() < .1 * region['width'] * region['height']:
+                        letters = None
                 proposal = plan(image, box, protected=others, check=check, letters=letters,
                                 glyph=(region['width'] * region['height'] / max(1, len(own_text))) ** .5,
                                 vertical=region.get('vertical', region['height'] > region['width'] * .8))

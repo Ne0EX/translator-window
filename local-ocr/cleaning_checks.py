@@ -139,16 +139,38 @@ def check_missed_letters_are_still_erased():
     assert not hole[:8].any() and not hole[curve].any(), 'A line across the box and a thin curve must stay.'
 
 
-def check_scrap_between_letters_is_erased():
-    page=np.zeros((120,120,3),np.uint8)  # white letters on a dark band that reaches every edge
-    page[:20]=page[100:]=200
-    letters=np.zeros((120,120),bool)
-    letters[30:90,30:40]=letters[30:90,80:90]=letters[30:40,30:90]=letters[80:90,30:90]=True
-    page[letters]=255
-    page[58:61,40:80]=255  # a thin stroke between them that the detector missed
-    hole=cleaning.plan(page,(0,0,120,120),letters=letters,glyph=60).hole
-    assert np.all(hole[40:80,40:80]), 'Ground shut in by letters is erased with them.'
-    assert not hole[60,:10].any(), 'The band outside the letters must stay.'
+def check_line_cut_by_letters_is_erased():
+    page=np.full((80,200,3),255,np.uint8)
+    letters=np.zeros((80,200),bool)
+    for x in range(10,190,30): letters[40:76,x:x+18]=True
+    page[letters]=0
+    page[72:74]=0  # a page edge the letters stand on
+    page[4:6]=0    # a border above them
+    hole=cleaning.plan(page,(0,0,200,80),letters=letters,glyph=30,vertical=False).hole
+    assert np.all(hole[72:74]), 'A line that letters cut into dashes goes with them.'
+    assert not hole[4:6].any(), 'A line that is free of letters must stay.'
+
+
+def check_unmarked_lettering_is_erased():
+    page=np.full((80,220,3),170,np.uint8)
+    support=np.zeros((80,220),np.uint8)
+    for x in (40,100,160): page[:,x:x+10]=0  # strokes that run into the drawing around the box, as a title on art does
+    page[36:44,70:78]=0
+    support[36:44,70:78]=1  # all that the detector marks
+    detector=SimpleNamespace(frame_segmentation=(support.astype(np.float32)*.9,220,80),
+        detect=lambda image,**kwargs:[dict(x=10,y=10,width=200,height=60,vertical=False)])
+    class Filler(Inpainter):
+        def __init__(self): pass
+        def inpaint(self,image,mask): return np.full_like(image,17)
+    with patch('ownership.ownership_mask',return_value=None), \
+         patch.object(worker,'split_chart_regions',side_effect=lambda image,regions:regions), \
+         patch.object(worker,'visual_regions',side_effect=lambda image,regions,**_:regions), \
+         patch.object(worker,'recognition_images',return_value=[None]):
+        region=worker.process_image(page,'ja',None,detector,lambda:SimpleNamespace(recognize=lambda crops:['日本語']),
+            cleaning_masks=True,finish=lambda image,regions:worker.attach_inpainting(image,regions,Filler(),{},
+                                                                                   mask_cache=detector.cleaning_cache))['regions'][0]
+    cut=cv2.imdecode(np.frombuffer(base64.b64decode(region['inpaint']['png']),np.uint8),cv2.IMREAD_COLOR)
+    assert np.all(cut[10:50,35:145]==17), 'Lettering the detector hardly marks is erased whole, not kept as a drawing.'
 
 
 def check_segmentation_cleaning():
@@ -285,8 +307,10 @@ def run(report_path=None,existing_checks=True):
     check_drawing_survives_cleaning()
     checks.append('a drawing that reaches into the lettering box survives; unmarked free letters do not')
     check_missed_letters_are_still_erased()
-    check_scrap_between_letters_is_erased()
-    checks.append('a scrap of the ground shut in by letters is erased with them')
+    check_line_cut_by_letters_is_erased()
+    checks.append('a line that letters cut into dashes is erased with them; a free line stays')
+    check_unmarked_lettering_is_erased()
+    checks.append('lettering the detector hardly marks is erased whole')
     checks.append('a missed letter in a marked column is erased beside a line across the box; a thin curve stays')
     # These are literal raster-distance expectations, not production outputs
     # reused as expected values. T19 specifies twice the ridge radius.
