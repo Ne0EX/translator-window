@@ -123,7 +123,17 @@ def drawn_art(pixels,letters,glyph,vertical):
         drawn&=~lettered;drawn[0]=False
     keep=drawn[labels]|lines
     if not keep.any(): return keep
-    return (distance(keep)<=2)&~near&~lettered[labels]
+    kept=(distance(keep)<=2)&~near&~lettered[labels]
+    # The drawing behind the letters shows through where the detector missed a stroke. Such a scrap, no larger than a
+    # letter and with letters on all four sides, goes with them, or the model paints a cloud around it.
+    height,width=kept.shape
+    _,pieces,boxes,_=cv2.connectedComponentsWithStats(np.uint8(kept))
+    for piece,(x,y,w,h,_) in enumerate(boxes[1:],1):
+        if (max(w,h)<=size and x>0 and y>0 and x+w<width and y+h<height
+                and letters[y:y+h,:x].any() and letters[y:y+h,x+w:].any()
+                and letters[:y,x:x+w].any() and letters[y+h:,x:x+w].any()):
+            kept[pieces==piece]=False
+    return kept
 
 
 def segmentation_mask(image, probability, protected, scale):

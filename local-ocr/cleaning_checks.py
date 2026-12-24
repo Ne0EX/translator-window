@@ -139,6 +139,18 @@ def check_missed_letters_are_still_erased():
     assert not hole[:8].any() and not hole[curve].any(), 'A line across the box and a thin curve must stay.'
 
 
+def check_scrap_between_letters_is_erased():
+    page=np.zeros((120,120,3),np.uint8)  # white letters on a dark band that reaches every edge
+    page[:20]=page[100:]=200
+    letters=np.zeros((120,120),bool)
+    letters[30:90,30:40]=letters[30:90,80:90]=letters[30:40,30:90]=letters[80:90,30:90]=True
+    page[letters]=255
+    page[58:61,40:80]=255  # a thin stroke between them that the detector missed
+    hole=cleaning.plan(page,(0,0,120,120),letters=letters,glyph=60).hole
+    assert np.all(hole[40:80,40:80]), 'Ground shut in by letters is erased with them.'
+    assert not hole[60,:10].any(), 'The band outside the letters must stay.'
+
+
 def check_segmentation_cleaning():
     page=np.zeros((9,14,3),np.uint8)
     page[4,4:8]=200
@@ -273,6 +285,8 @@ def run(report_path=None,existing_checks=True):
     check_drawing_survives_cleaning()
     checks.append('a drawing that reaches into the lettering box survives; unmarked free letters do not')
     check_missed_letters_are_still_erased()
+    check_scrap_between_letters_is_erased()
+    checks.append('a scrap of the ground shut in by letters is erased with them')
     checks.append('a missed letter in a marked column is erased beside a line across the box; a thin curve stays')
     # These are literal raster-distance expectations, not production outputs
     # reused as expected values. T19 specifies twice the ridge radius.
