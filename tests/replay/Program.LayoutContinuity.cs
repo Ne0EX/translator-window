@@ -85,6 +85,12 @@ internal static partial class Program
         var preferred = SubtitleLayout.PlanGroup(new[] { 0, 1 }, 16,
             (_, size) => size == 15 ? "clean" : "penalised", preferred: fit => fit == "clean");
         Require(preferred is not null && preferred.All(fit => fit == "clean"), "A shared group must try bounded reduction before a penalised fit.");
+        var far = SubtitleLayout.PlanGroup(new[] { 0, 1 }, 16,
+            (_, size) => size == 13 ? "clean" : "penalised", preferred: fit => fit == "clean", worth: (_, _) => false);
+        Require(far is not null && far.All(fit => fit == "penalised"), "A clean break the caller finds too dear is not bought with three sizes of the text.");
+        var near = SubtitleLayout.PlanGroup(new[] { 0, 1 }, 16,
+            (_, size) => size == 14 ? "clean" : "penalised", preferred: fit => fit == "clean", worth: (_, _) => false);
+        Require(near is not null && near.All(fit => fit == "clean"), "A clean break two sizes down is taken.");
         var narrow = SubtitleLayout.PlanGroup(new[] { 0, 1 }, 16, (_, _) => "penalised", preferred: _ => false);
         Require(narrow is not null && narrow.Length == 2, "Truly narrow geometry must retain a finite-penalty shared fallback.");
         var text = new TextBlock { Text = StackRegressionText, FontFamily = new FontFamily("Leelawadee UI"), FontSize = 16,

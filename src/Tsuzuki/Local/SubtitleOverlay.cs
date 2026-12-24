@@ -2552,6 +2552,10 @@ public sealed class SubtitleOverlay : Window
                     foreach (int index in indices) nextSizeTargets[(regions[index].Bounds, regions[index].ContentRevision)] = groupSize;
                 }
                 var trial = new List<Drawing.Rectangle>();
+                // Three sizes or more are too much to pay for one line break, unless the text then grows back into its room.
+                bool Worth(PlannedCaption[] largest, PlannedCaption[] smaller)
+                    => largest.Sum(caption => caption.Text.Count(character => character == '\n')) > 1
+                        || smaller.Select((caption, block) => Roomy(indices[block], caption)).All(roomy => roomy);
                 PlannedCaption[]? GrowRoomy(PlannedCaption[]? plan, Func<int, double, PlannedCaption?> fit)
                 {
                     return plan is not null && plan[0].FontSize < baseline
@@ -2582,7 +2586,7 @@ public sealed class SubtitleOverlay : Window
                                 if (candidate is not null) trial.Add(candidate.Bounds);
                                 return candidate;
                             }, cancellationToken, out accepted, out measured, previous, canonical.ProtectedTargetUnits.IsDefault ? null : canonical.ProtectedTargetUnits,
-                            Preferred);
+                            Preferred, Worth);
                     else if (previous is not null)
                     {
                         previous.Validate();
@@ -2593,7 +2597,7 @@ public sealed class SubtitleOverlay : Window
                                 ThaiPassageDistribution.LayoutText(previous.Spans[order].Slice(canonical.Translation.Text)));
                             if (candidate is not null) trial.Add(candidate.Bounds);
                             return candidate;
-                        }, cancellationToken, Preferred);
+                        }, cancellationToken, Preferred, Worth);
                         if (canonicalPlan is not null) accepted = previous;
                     }
                     if (measured < ThaiPassageDistribution.MaximumMeasuredDistributions)
@@ -2647,7 +2651,7 @@ public sealed class SubtitleOverlay : Window
                     if (candidate is not null) trial.Add(candidate.Bounds);
                     return candidate;
                 }
-                var plan = CenterPassage(indices, GrowRoomy(SubtitleLayout.PlanGroup(indices, groupSize, Fit, cancellationToken, Preferred), Fit), reserved);
+                var plan = CenterPassage(indices, GrowRoomy(SubtitleLayout.PlanGroup(indices, groupSize, Fit, cancellationToken, Preferred, Worth), Fit), reserved);
                 for (int block = 0; block < indices.Length; block++)
                     autoPlans[indices[block]] = plan?[block];
                 if (plan is not null)

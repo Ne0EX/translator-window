@@ -240,11 +240,13 @@ internal static class SubtitleLayout
         || last == '"' && (text.Length == 1 || char.IsWhiteSpace(text[^2])));
 
     internal static T[]? PlanGroup<T>(IReadOnlyList<int> blocks, double baseline,
-        Func<int, double, T?> fit, CancellationToken cancellationToken = default, Func<T, bool>? preferred = null) where T : class
+        Func<int, double, T?> fit, CancellationToken cancellationToken = default, Func<T, bool>? preferred = null,
+        Func<T[], T[], bool>? worth = null) where T : class
     {
         if (!double.IsFinite(baseline) || baseline < 12 || blocks.Count == 0)
             throw new ArgumentOutOfRangeException(nameof(baseline));
         T[]? fallback = null;
+        double fallbackSize = 0;
         for (double size = baseline; size >= Math.Max(12, Math.Ceiling(baseline * .8)); size--)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -257,7 +259,11 @@ internal static class SubtitleLayout
             }
             if (plan.All(caption => caption is not null))
             {
-                if (preferred is null || plan.All(preferred)) return plan;
+                // Better breaks up to two sizes down are taken as they are; further down the caller says what they are worth.
+                if (preferred is null || plan.All(preferred)
+                    && (fallback is null || size >= fallbackSize - 2 || worth is null || worth(fallback, plan)))
+                    return plan;
+                if (fallback is null) fallbackSize = size;
                 fallback ??= plan;
             }
         }
