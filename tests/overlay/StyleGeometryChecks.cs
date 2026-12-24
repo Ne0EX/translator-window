@@ -157,6 +157,15 @@ internal static partial class Program
                 "An overlapping neighbor rejecting the renderer's erase must escalate NotNeeded to reconstruction.");
             Require(overlay.Outcomes[0].Placement != "local" || overlay.Outcomes[0].CoverKind != "none",
                 "An overlap rejection must never publish a successful bare local overwrite.");
+            var cut = reused with { Evidence = new[] { reused.Evidence[0]! with { Role = LetteringRole.Title, LetterHeight = 40,
+                Footprint = new Rect(90, 20, 50, 200) }, ordinary.Evidence[1] } };
+            overlay.RenderPrepared(new Rectangle(0, 0, width, height), changed, targets, SubtitleStyle.Overwrite,
+                cut.Evidence, 5, frame, captionStyle: profile, preparedCaptions: cut, schedulePreparation: false);
+            Require(overlay.Outcomes[0].CoverReason == "title-incomplete-footprint" && overlay.UnusedInpainting(frame, changed, cut, default).SetEquals(new[] { 0, 1 }),
+                "A title that stays in the source needs no rebuilt art.");
+            overlay.RestorePrevious();
+            Require(overlay.UnusedInpainting(frame, changed, cut, default).SetEquals(new[] { 0, 1 }),
+                "What needs no rebuilt art is the same when the draw is taken back.");
             var moved = changed.ToArray(); moved[1] = moved[1] with { Bounds = new Rectangle(329, 75, 50, 90) };
             var freshNeighbors = Prepare(overlay, moved);
             Require(!ReferenceEquals(freshNeighbors.Evidence[0], reused.Evidence[0]), "A changed neighbour must invalidate the exclusion proof.");

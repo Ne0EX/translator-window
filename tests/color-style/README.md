@@ -95,8 +95,8 @@ and effect. Version 0 Auto interprets Normal/black/Outline as the prior unspecif
 values, while retaining custom values and family; other presets keep their saved
 choices. Changing presets no longer overwrites explicit controls.
 
-The evidence cache admits at most 65,536 pixels per crop, 1,048,576 per source
-revision, and 256 complete crop hash/evidence proofs. Hash-identical scroll crops
+The evidence cache admits at most 65,536 pixels per crop, every crop of a page
+that can be drawn, and 256 complete crop hash/evidence proofs. Hash-identical scroll crops
 reuse evidence; different bytes or dimensions invalidate it. Analysis masks/pixels
 are transient. Reported proof payload bytes are an estimate, excluding managed
 collection, string-dimension and object overhead, not a measured retained heap.

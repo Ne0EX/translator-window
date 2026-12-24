@@ -165,16 +165,12 @@ internal static partial class Program
 
         cache = new SourceStyleCache(); cache.BeginFrame(new object());
         var white = Enumerable.Repeat((byte)255, 256 * 256 * 4).ToArray();
-        for (int index = 0; index < 16; index++)
-            cache.Get(white, 256, 256, new TextRegion("budget", new Rectangle(index, 0, 1, 1))
+        for (int index = 0; index < 40; index++)
+            cache.Get(white, 256, 256, new TextRegion("crowd", new Rectangle(index, 0, 1, 1))
                 { SourceEvidenceBounds = new Rectangle(0, 0, 256, 256) }, default);
-        var deferred = Region();
-        Require(cache.Get(raster.Pixels, raster.Width, raster.Height, deferred, default) == SourceStyleEvidence.Unknown,
-            "Sixteen 65536px samples exhaust the literal 1048576px frame budget.");
-        cache.BeginFrame(new object());
-        var nextFrame = cache.Get(raster.Pixels, raster.Width, raster.Height, deferred, default);
-        Require(nextFrame.GlyphOwnership && nextFrame.Fill?.Stops[0] == System.Windows.Media.Color.FromRgb(220, 35, 45),
-            "A fresh frame budget measures the labels retained by the previous budget early return.");
+        var last = cache.Get(raster.Pixels, raster.Width, raster.Height, Region(), default);
+        Require(last.GlyphOwnership && last.Fill?.Stops[0] == System.Windows.Media.Color.FromRgb(220, 35, 45),
+            "Forty full-size samples take nothing from the region that is measured after them.");
 
         var page = Enumerable.Repeat((byte)255, 600 * 400 * 4).ToArray();
         void Box(int left, int top, int boxWidth, int boxHeight, byte b, byte g, byte r)
@@ -188,16 +184,13 @@ internal static partial class Program
         for (int glyph = 0; glyph < 4; glyph++) Box(400 + glyph * 24, 150, 12, 24, 255, 255, 255);
         var whole = new Rectangle(0, 0, 600, 400);
         cache = new SourceStyleCache(); cache.BeginFrame(new object());
+        // Thirty-nine regions of every size, each also looked at in its own box, take nothing from the three that follow.
+        for (int k = 1; k < 40; k++)
+            cache.Get(page, 600, 400, new TextRegion("黒", new Rectangle(0, 0, 600 - 15 * k, 400 - 10 * k)) { SourceEvidenceBounds = whole }, default);
         var context = cache.Get(page, 600, 400, whole, default);
         var plate = cache.Get(page, 600, 400, new TextRegion("白", new Rectangle(394, 144, 96, 36)) { SourceEvidenceBounds = whole }, default);
         var paper = cache.Get(page, 600, 400, new TextRegion("黒", new Rectangle(30, 30, 240, 220)) { SourceEvidenceBounds = whole }, default);
         Require(context.Foreground is { R: < 64 } && plate.Foreground is { R: > 224 } && paper.Foreground == context.Foreground,
             $"Light cores in a region's own box overrule the dark ink its wider context measured; agreeing regions keep the context ({context.Foreground}, {plate.Foreground}, {paper.Foreground}).");
-        // Three 60000-sample page crops are charged so far; the two own-box probes (5184 + 21584) must not be. Fill the primary
-        // budget with page crops until 28576 samples remain, then a 16900-sample crop fits only if the probes were not charged.
-        for (int k = 1; k <= (SourceStyleCache.MaxFramePixels - 180_000) / 60_000; k++)
-            cache.Get(page, 600, 400, new Rectangle(0, 0, 600, 400 - k), default);
-        Require(cache.Get(page, 600, 400, new Rectangle(40, 40, 100, 100), default) != SourceStyleEvidence.Unknown,
-            "Own-box polarity probes draw on their own allowance, never on the frame's primary measurement budget.");
     }
 }

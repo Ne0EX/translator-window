@@ -45,7 +45,7 @@ internal static class SourceBoxProbe
                 broadMs[i] = timer.Elapsed.TotalMilliseconds;
                 timer.Restart();
                 var geometry = SourceStyleCache.MeasureRegionGeometry(pixels, width, height, regions[i].Bounds,
-                    regions[i].SourceEvidenceBounds ?? regions[i].Bounds, SourceStyleCache.MaxFramePixels - geometryPixels);
+                    regions[i].SourceEvidenceBounds ?? regions[i].Bounds);
                 own[i] = geometry.Evidence;
                 geometryPixels += geometry.SampledPixels;
                 ownMs[i] = timer.Elapsed.TotalMilliseconds;
@@ -60,7 +60,7 @@ internal static class SourceBoxProbe
                     broad = Snapshot(broadRoles[i]!), own = Snapshot(ownRoles[i]!), broadMs = broadMs[i], ownMs = ownMs[i] });
             Console.WriteLine(JsonSerializer.Serialize(new { diagnosticsPath = Path.GetFullPath(path),
                 sourcePath = Path.GetFullPath(sourcePath), sourceSha256 = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(sourcePath))),
-                note = "No band/container cues; both paths retain the existing region/frame budgets. Probe timings include cold code and are not a timing gate.",
+                note = "No band/container cues; both paths retain the existing region limit. Probe timings include cold code and are not a timing gate.",
                 width, height, broadAnalyzedPixels = broadCache.AnalyzedPixels, ownAnalyzedPixels = geometryPixels,
                 broadAnalysisCount = broadCache.AnalysisCount, regions = rows }));
         }

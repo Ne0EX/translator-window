@@ -236,21 +236,10 @@ internal static partial class Program
                 Bounds = new Rectangle(60 + offset, 40, 300, 60) }).Append(renderBand).ToArray();
             var crowdedTargets = Enumerable.Repeat("คำ", crowded.Length).ToArray();
             var crowdedEvidence = Enumerable.Repeat<SourceStyleEvidence?>(new SourceStyleEvidence(LetterHeight: 20), crowded.Length).ToArray();
-            var crowdedFrame = Frame(bandPixels);
-            var budgeted = overlay.PrepareCaptionStylesAsync(crowdedFrame, crowded, crowdedTargets, crowdedEvidence, profile, default).GetAwaiter().GetResult();
-            Require(overlay.StyleRoleBandPixels == 1_044_000 && budgeted.Evidence[^1]?.RoleCue != "display-band",
-                "Fifty-eight 18000px scans exhaust the band budget before the final source.");
-            var finalStyle = new PreparedCaptionStyles(new[] { budgeted.Evidence[^1] }, new[] { budgeted.Profiles[^1] },
-                new[] { budgeted.Notes[^1] }, new[] { budgeted.Hierarchies[^1] }, new[] { "คำ" });
-            overlay.RenderPrepared(new Rectangle(0, 0, width, height), new[] { renderBand }, new[] { "คำ" },
-                SubtitleStyle.Overwrite, new[] { crowdedEvidence[^1] }, 6, crowdedFrame,
-                japaneseToThai: true, captionStyle: profile, preparedCaptions: finalStyle);
-            var deferredBand = ((Canvas)overlay.Content).Children.OfType<Border>()
-                .Where(border => border.Uid == "caption-display").Select(border => (TextBlock)border.Child).Single();
-            Require(deferredBand.Foreground is LinearGradientBrush { GradientStops.Count: 2 } deferredFill
-                && deferredFill.GradientStops[0].Color == Color.FromRgb(255, 230, 30)
-                && deferredFill.GradientStops[1].Color == Color.FromRgb(255, 205, 50),
-                "A display band deferred by the preparation budget still renders its sampled ink and highlight.");
+            for (int x = 100; x <= 240; x += 70) Fill(bandPixels, new Rectangle(x, 68, 20, 4), Color.FromRgb(255, 205, 50));
+            var last = overlay.PrepareCaptionStylesAsync(Frame(bandPixels), crowded, crowdedTargets, crowdedEvidence, profile, default).GetAwaiter().GetResult().Evidence[^1];
+            Require(overlay.StyleRoleBandPixels == 1_062_000 && last is { RoleCue: "display-band", Footprint: not null },
+                "The last of fifty-nine 18000px bands is measured whole like the first.");
             if (bandOnly) return;
 
             var fullRegions = new TextRegion[256];

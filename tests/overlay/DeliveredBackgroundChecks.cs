@@ -320,7 +320,7 @@ internal static partial class Program
         var capture = new Drawing.Rectangle(0, 0, width, height);
         var plate = Drawing.Color.FromArgb(230, 135, 127);
         var title = new Drawing.Rectangle(40, 40, 400, 560);
-        foreach (var scenario in new[] { "sibling-plate", "glyph-crosses-frame", "line-first" })
+        foreach (var scenario in new[] { "sibling-plate", "glyph-crosses-frame", "line-first", "line-listed-first", "second-lender" })
         {
             // The line touches the title (as on the banner) and sits 4 px inside the frame, so the eraser refuses it.
             var line = scenario == "glyph-crosses-frame" ? new Drawing.Rectangle(38, 600, 404, 92) : new Drawing.Rectangle(38, 600, 404, 82);
@@ -356,7 +356,8 @@ internal static partial class Program
             var whole = new Drawing.Rectangle(0, 0, line.Width, line.Height);
             var titleRegion = new TextRegion("title", title);
             var lineRegion = new TextRegion("line", line) { Cover = RegionCover.Single(new CoverPart(whole, whole, accepted)) };
-            var sources = new[] { title, line };
+            var second = new Drawing.Rectangle(2, 2, 10, 10);
+            var sources = scenario switch { "line-listed-first" => new[] { line, title }, "second-lender" => new[] { title, second, line }, _ => new[] { title, line } };
             var overlay = new SubtitleOverlay { Opacity = 0, ShowActivated = false };
             (Brush Patch, Drawing.Rectangle Bounds, Brush Caption, Color Background, SourceCoverPlan? Plan, bool Complete, ResolvedCover Resolved, Drawing.Rectangle PaintBounds, bool ClosedContainer) lineCover;
             try
@@ -368,17 +369,34 @@ internal static partial class Program
                 object? Cover(TextRegion region) => method.Invoke(overlay, new object?[] { region, region.Bounds, Drawing.Rectangle.Inflate(region.Bounds, 5, 5),
                     capture, bytes, frame, sources, new DisplayLettering?[sources.Length], new DisplayLettering?[sources.Length],
                     budget, default(System.Threading.CancellationToken), null, null, null, null });
-                if (scenario == "line-first") { var first = Cover(lineRegion); Cover(titleRegion); lineCover = ((Brush, Drawing.Rectangle, Brush, Color, SourceCoverPlan?, bool, ResolvedCover, Drawing.Rectangle, bool))first!; }
+                if (scenario == "line-listed-first")
+                {
+                    // A later draw makes the covers anew from the kept plans, and by then every plan is known.
+                    Cover(lineRegion); Cover(titleRegion);
+                    ((System.Collections.IDictionary)typeof(SubtitleOverlay).GetField("sourceCoverCache", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(overlay)!).Clear();
+                }
+                if (scenario.EndsWith("first")) { var first = Cover(lineRegion); Cover(titleRegion); lineCover = ((Brush, Drawing.Rectangle, Brush, Color, SourceCoverPlan?, bool, ResolvedCover, Drawing.Rectangle, bool))first!; }
                 else
                 {
                     var titleCover = ((Brush, Drawing.Rectangle, Brush, Color, SourceCoverPlan?, bool, ResolvedCover, Drawing.Rectangle, bool))Cover(titleRegion)!;
                     Require(titleCover.Item7 is ResolvedCover.Erased { Source: "container" } && titleCover.Item9,
                         "The title must qualify the framed plate as its closed container: " + titleCover.Item7);
+                    if (scenario == "second-lender")
+                    {
+                        // An earlier draw measured the second lender before the title.
+                        var plans = (System.Collections.IDictionary)typeof(SubtitleOverlay).GetField("sourcePlanCache", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(overlay)!;
+                        object kept = plans.Keys.Cast<object>().Single(), measured = plans[kept]!;
+                        var small = ((SourceCoverPlan? Plan, SourceCoverPlan? Footprint))measured;
+                        small.Plan = small.Plan!.Within(Drawing.Rectangle.Inflate(line, 1, 1), _ => { }, default);
+                        plans.Clear(); plans.Add((second, second), small); plans.Add(kept, measured);
+                    }
                     lineCover = ((Brush, Drawing.Rectangle, Brush, Color, SourceCoverPlan?, bool, ResolvedCover, Drawing.Rectangle, bool))Cover(lineRegion)!;
+                    Require(lineCover.Resolved is not ResolvedCover.Erased || lineCover.PaintBounds.Bottom >= line.Bottom + 4,
+                        "The first sibling of the list lends, not the first that was measured: " + lineCover.PaintBounds);
                 }
             }
             finally { overlay.Close(); }
-            if (scenario != "sibling-plate")
+            if (scenario is not ("sibling-plate" or "second-lender"))
             {
                 Require(lineCover.Resolved is ResolvedCover.Inpainted && !lineCover.ClosedContainer,
                     "Without a lendable sibling plate the line must keep its model patch: " + scenario + " " + lineCover.Resolved);
@@ -406,6 +424,6 @@ internal static partial class Program
             }
         }
         InpaintedArt.Clear();
-        Console.WriteLine("PASS sibling-plate: a line borrows its sibling's qualified plate; a frame-crossing or first-processed line keeps its model patch.");
+        Console.WriteLine("PASS sibling-plate: a line borrows its first sibling's qualified plate; a frame-crossing, first-processed or first-listed line keeps its model patch.");
     }
 }

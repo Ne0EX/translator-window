@@ -765,6 +765,7 @@ internal static partial class Program
         if (args.Contains("--check-ownership")) return;
         CheckPreparedRoleCues();
         if (args.Contains("--check-role-cues")) return;
+        CheckDensePage();
         CheckLayeredReadability();
         CheckVisibilityCommit();
         CheckCaptionReveal();

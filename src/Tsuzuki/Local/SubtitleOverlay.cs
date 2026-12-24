@@ -199,6 +199,7 @@ public sealed class SubtitleOverlay : Window
     private const int MaxCaptionLength = 1_024;
     private const long MaxTextLayoutWork = 1_000_000;
     private const long MaxCoverPixels = 4_000_000;
+    private const long MaxFloodPixels = 256_000_000;
     private const int MaxPlacementChecks = 16_384;
     private const long MaxBackgroundPixelSamples = 32_000_000;
     private sealed record PlannedCaption(Border Caption, Drawing.Rectangle Bounds, double FontSize, string Text);
@@ -206,21 +207,14 @@ public sealed class SubtitleOverlay : Window
     {
         private int placementChecks;
         private long backgroundPixelSamples;
-        private long bubblePixels;
-        private readonly long maxBubblePixels;
         private readonly long maxBackgroundPixelSamples;
 
         public RenderWorkBudget(long capturePixels, int regionCount = 1)
         {
-            // A large captured view needs room to qualify all its bubbles, including later results.
-            // ponytail: one view's pixels with a fixed ceiling; denser views retain footprint fallback.
-            maxBubblePixels = Math.Clamp(capturePixels * 2, MaxCoverPixels, MaxBackgroundPixelSamples);
             // Dense views qualify separate placements; allow one captured-view scan per additional region, capped at 128M.
             maxBackgroundPixelSamples = MaxBackgroundPixelSamples + Math.Min(3 * MaxBackgroundPixelSamples,
                 Math.Min(capturePixels, MaxBackgroundPixelSamples) * Math.Clamp(regionCount - 1, 0, MaxCaptionRegions));
         }
-
-        public bool TryBubble(int pixels) => (bubblePixels += pixels) <= maxBubblePixels;
 
         // Contour rows sampled for caption fitting, shared by every size, lobe and distribution tried in this render.
         public Dictionary<(SourceCoverPlan Plan, int Neighbors, int Left, int Width, int Y), bool[]> ContourRows { get; } = new();
@@ -314,8 +308,7 @@ public sealed class SubtitleOverlay : Window
         internal readonly Dictionary<(string Pixels, int Width, int Height, Drawing.Rectangle Bounds, bool Vertical,
             int Count, string? Fill, double? Cell, bool Outline, bool RecoverCells, bool Body), SourceStyleEvidence?> LineStyles = new();
         internal (TextRegion[] Regions, SourceStyleEvidence?[] Input,
-            (Drawing.Rectangle Bounds, byte[] Bgra)?[] Patches, SourceStyleEvidence?[] Result,
-            (int Before, int Used)[] Budgets)? LetteringPage;
+            (Drawing.Rectangle Bounds, byte[] Bgra)?[] Patches, SourceStyleEvidence?[] Result)? LetteringPage;
         internal BitmapSource? Frame;
         internal byte[]? Pixels;
         internal BitmapSource? MatchFrame;
@@ -333,11 +326,9 @@ public sealed class SubtitleOverlay : Window
         internal (Drawing.Rectangle Bounds, bool Kept)[] HeadingRegions = Array.Empty<(Drawing.Rectangle, bool)>();
         internal readonly Dictionary<Drawing.Rectangle, bool?> Containers = new();
         internal readonly Dictionary<Drawing.Rectangle, double?> BodyHeights = new();
-        internal int BodyPixels;
         internal (Drawing.Rectangle Bounds, string? Passage)[] CueRegions = Array.Empty<(Drawing.Rectangle, string?)>();
-        internal int BandPixels, FootprintPixels, ContainerChecks, PerimeterPixels;
+        internal int BandPixels, ContainerChecks, PerimeterPixels;
         internal bool? OpenPaperPerimeter;
-        internal RenderWorkBudget? ContainerBudget;
     }
     private StylePreparation stylePreparation = new();
     internal int StyleAnalysisThreadId => stylePreparation.Cache.AnalysisThreadId;
@@ -355,6 +346,7 @@ public sealed class SubtitleOverlay : Window
     private BitmapSource? captionFrame;
     private Drawing.Rectangle[]? captionSources;
     private (string? Id, int Order, int Count, string Revision, RegionCover Cover)[]? captionPassages;
+    private Dictionary<int, string>? captionWithheld;
     private DisplayLettering?[]? captionDisplays;
     private int captionPadding;
     private (Drawing.Rectangle Capture, SubtitleStyle Style, bool JapaneseToThai,
@@ -709,7 +701,6 @@ public sealed class SubtitleOverlay : Window
         }
         captionDisplays = null;
         captionCache.Clear();
-        sourceCoverCache.Clear();
         if (rollbackChildren is null) return;
         canvas.Children.Clear();
         foreach (var child in rollbackChildren) canvas.Children.Add(child);
@@ -858,8 +849,7 @@ public sealed class SubtitleOverlay : Window
             { unused.Add(i); continue; }
             if (captionSources[i] == source && captionPassages[i] == (region.PassageId, region.PassageOrder,
                     region.PassageCount, region.ContentRevision, region.Cover)
-                && Outcomes.Count == regions.Count && Outcomes[i] is { Placement: "source-preserved",
-                    CoverReason: "title-incomplete-footprint" or "title-incomplete-span" or "credit-unclean-name" })
+                && captionWithheld!.GetValueOrDefault(i) is "title-incomplete-footprint" or "title-incomplete-span" or "credit-unclean-name")
             { unused.Add(i); continue; }
             if (captionSources[i] != source || captionPassages[i] != (region.PassageId, region.PassageOrder,
                     region.PassageCount, region.ContentRevision, region.Cover)
@@ -880,6 +870,18 @@ public sealed class SubtitleOverlay : Window
         return unused;
     }
 
+    // The only limit on a page as a whole: what no draw accepts is not measured either. Every other limit belongs to one
+    // region, so what a region gets never depends on the others or on what was drawn before.
+    private static bool Drawable(IReadOnlyList<TextRegion> regions) => regions.Count <= MaxCaptionRegions
+        && regions.Sum(region => (long)region.Bounds.Width * region.Bounds.Height) <= MaxCoverPixels;
+
+    // What one region may flood in search of its balloon: an equal share, the same in every draw.
+    private static Func<int, bool> FloodShare(int regions)
+    {
+        long left = MaxFloodPixels / regions;
+        return pixels => (left -= pixels) >= 0;
+    }
+
     internal Task<SourceStyleEvidence?[]> PrepareStyleEvidenceAsync(BitmapSource? frame, IReadOnlyList<TextRegion> regions,
         bool autoStyling, CancellationToken token)
         => PrepareStyleEvidenceCoreAsync(frame, regions, autoStyling, token, false);
@@ -890,7 +892,7 @@ public sealed class SubtitleOverlay : Window
     private Task<SourceStyleEvidence?[]> PrepareStyleEvidenceCoreAsync(BitmapSource? frame, IReadOnlyList<TextRegion> regions,
         bool autoStyling, CancellationToken token, bool recoveredGeometry)
     {
-        if (!autoStyling || frame is null) return Task.FromResult(new SourceStyleEvidence?[regions.Count]);
+        if (!autoStyling || frame is null || !Drawable(regions)) return Task.FromResult(new SourceStyleEvidence?[regions.Count]);
         if (!frame.IsFrozen) { frame = frame.Clone(); frame.Freeze(); }
         var capture = frame;
         var preparation = Volatile.Read(ref stylePreparation);
@@ -921,6 +923,7 @@ public sealed class SubtitleOverlay : Window
         IReadOnlyList<string> targets, IReadOnlyList<SourceStyleEvidence?> evidence, CaptionStyleProfile selected,
         CancellationToken token, IReadOnlyList<TextRegion>? retainedRegions = null, PreparedCaptionStyles? retained = null)
     {
+        if (!Drawable(regions)) frame = null;
         if (frame is { IsFrozen: false }) { frame = frame.Clone(); frame.Freeze(); }
         var preparation = Volatile.Read(ref stylePreparation);
         double pixelsPerDip = Volatile.Read(ref displayPixelsPerDip);
@@ -982,7 +985,6 @@ public sealed class SubtitleOverlay : Window
                 {
                     using var letteringTimer = measuredWork?.Time("prepareSourceLettering");
                     var patched = page.ToArray();
-                    var budgets = new (int Before, int Used)[regions.Count];
                     var linePatches = new (byte[] Original, byte[] Clean, bool[] Excluded, Drawing.Rectangle Crop)?[regions.Count];
                     var reusedBodyAccents = new HashSet<int>();
                     var bodyColours = new bool?[regions.Count];
@@ -1006,21 +1008,15 @@ public sealed class SubtitleOverlay : Window
                         }
                         return (bodyColours[index] = false).Value;
                     }
-                    int budget = SourceStyleCache.MaxFramePixels;
-                    foreach (int i in Enumerable.Range(0, regions.Count).OrderByDescending(index => page[index]?.Role is
-                        LetteringRole.Display or LetteringRole.Title or LetteringRole.Banner or LetteringRole.Heading or LetteringRole.Credit))
+                    for (int i = 0; i < regions.Count; i++)
                     {
                         token.ThrowIfCancellationRequested();
-                        int before = budget;
                         bool display = page[i]?.Role is LetteringRole.Display or LetteringRole.Title or LetteringRole.Banner or LetteringRole.Heading or LetteringRole.Credit;
-                        try
-                        {
                         // Only coloured body accents depend on LaMa; ordinary emphasis retains its source-only proof.
-                        if (!display && SameLettering(i) && heldLettering!.Value.Budgets[i].Before == budget
-                            && (regions[i].AccentLines is not { Length: > 0 } || heldLettering.Value.Patches[i] == patches[i] || !HasBodyColour(i)))
+                        if (!display && SameLettering(i)
+                            && (regions[i].AccentLines is not { Length: > 0 } || heldLettering!.Value.Patches[i] == patches[i] || !HasBodyColour(i)))
                         {
-                            budget -= heldLettering.Value.Budgets[i].Used;
-                            patched[i] = heldLettering.Value.Result[i];
+                            patched[i] = heldLettering!.Value.Result[i];
                             reusedBodyAccents.Add(i);
                             continue;
                         }
@@ -1038,7 +1034,7 @@ public sealed class SubtitleOverlay : Window
                         var lettering = regions[i].Cover.Parts[0].Lettering; lettering.Offset(regions[i].Bounds.Location);
                         var patch = display && patches[i] is { } delivered ? SourceStyleMeasurements.DisplayGround(preparation.Pixels!,
                             frame.PixelWidth, frame.PixelHeight, regions[i].Bounds, lettering, regions.Select(region => region.Bounds).ToArray(), delivered,
-                            count => preparation.ContainerBudget?.TryBubble(count) == true, token) : null;
+                            FloodShare(regions.Count), token) : null;
                         if (display && patches[i] is not null && patch?.Bgra != patches[i]!.Value.Bgra)
                             Reason(patch is null ? "patch:ground-unverified" : "patch:container-ground");
                         bool accentOnly = false;
@@ -1070,8 +1066,7 @@ public sealed class SubtitleOverlay : Window
                         while ((long)((crop.Width + stride - 1) / stride) * ((crop.Height + stride - 1) / stride) > SourceStyleCache.MaxRegionPixels) stride++;
                         int sampledWidth = (crop.Width + stride - 1) / stride, sampledHeight = (crop.Height + stride - 1) / stride;
                         int area = sampledWidth * sampledHeight;
-                        if (area < 9 || area > budget) { Reason(area < 9 ? "patch:small" : "patch:budget"); continue; }
-                        budget -= area;
+                        if (area < 9) { Reason("patch:small"); continue; }
                         if (!ReferenceEquals(preparation.Frame, frame))
                         {
                             BitmapSource bgra = frame.Format == PixelFormats.Bgra32 ? frame
@@ -1221,8 +1216,6 @@ public sealed class SubtitleOverlay : Window
                             var rim = rims.OrderBy(item => item.Width).ElementAt(rims.Count / 2);
                             patched[i] = patched[i]! with { Outline = rims[0].Color, OutlineRatio = rim.Width, Outlines = new[] { rims[0] with { Width = rim.Width } } };
                         }
-                        }
-                        finally { budgets[i] = (before, before - budget); }
                     }
                     page = patched;
                     if (regions.Any(region => region.AccentLines is { Length: > 0 }))
@@ -1283,7 +1276,7 @@ public sealed class SubtitleOverlay : Window
                                 UnknownReasons = (current.UnknownReasons ?? Array.Empty<string>()).Append("runs:" + runsReason).ToArray() };
                         }
                     }
-                    preparation.LetteringPage = (regions.ToArray(), sourcePage, patches, page, budgets);
+                    preparation.LetteringPage = (regions.ToArray(), sourcePage, patches, page);
                 }
                 if (!ReferenceEquals(preparation.MatchFrame, frame) || preparation.MatchPixelsPerDip != pixelsPerDip)
                 {
@@ -1516,27 +1509,25 @@ public sealed class SubtitleOverlay : Window
         double scale = frame is null ? 1 : 96 / frame.DpiY;
         if (!autoStyling || frame is null || preparation.Pixels is null) return 24 / scale;
         var image = new Drawing.Rectangle(0, 0, frame.PixelWidth, frame.PixelHeight);
-        var heights = new List<double>();
-        foreach (var region in regions)
+        var sources = regions.Where(region => !region.KeepOriginal && image.Contains(region.Bounds)
+            && preparation.Bands.GetValueOrDefault(region.Bounds) is null).Select(region => region.Bounds).ToArray();
+        var added = sources.Where(source => !preparation.BodyHeights.ContainsKey(source)).Distinct().ToArray();
+        var measured = new double?[added.Length];
+        // The first caption waits for every region of the page here, so two are measured at a time.
+        Parallel.For(0, added.Length, new ParallelOptions { MaxDegreeOfParallelism = 2, CancellationToken = token }, i =>
         {
-            token.ThrowIfCancellationRequested();
-            var source = region.Bounds;
-            if (region.KeepOriginal || !image.Contains(source) || preparation.Bands.GetValueOrDefault(source) is not null) continue;
-            if (!preparation.BodyHeights.TryGetValue(source, out var height))
-            {
-                int margin = Math.Max(16, Math.Min(source.Width, source.Height) / 4);
-                var area = Drawing.Rectangle.Intersect(image, Drawing.Rectangle.Inflate(source, Math.Max(margin, source.Width / 2), margin));
-                long pixels = (long)area.Width * area.Height + (long)source.Width * source.Height;
-                if (!SourceCover.IsWithinBudget(area) || pixels > SourceStyleCache.MaxFramePixels - preparation.BodyPixels) continue;
-                preparation.BodyPixels += (int)pixels;
-                var mask = Drawing.Rectangle.Intersect(image, Drawing.Rectangle.Inflate(source, 6, 6));
-                var plan = SourceCover.TryCreate(preparation.Pixels, frame.PixelWidth, frame.PixelHeight, frame.PixelWidth * 4, source, mask, token);
-                height = plan?.IsPlainWhite(token) == true
-                    ? SourceCover.EstimateLetterHeight(preparation.Pixels, frame.PixelWidth, frame.PixelHeight, source, token) : null;
-                preparation.BodyHeights[source] = height;
-            }
-            if (height is > 0) heights.Add(height.Value * scale);
-        }
+            var source = added[i];
+            int margin = Math.Max(16, Math.Min(source.Width, source.Height) / 4);
+            var area = Drawing.Rectangle.Intersect(image, Drawing.Rectangle.Inflate(source, Math.Max(margin, source.Width / 2), margin));
+            if (!SourceCover.IsWithinBudget(area)) return;
+            var mask = Drawing.Rectangle.Intersect(image, Drawing.Rectangle.Inflate(source, 6, 6));
+            var plan = SourceCover.TryCreate(preparation.Pixels, frame.PixelWidth, frame.PixelHeight, frame.PixelWidth * 4, source, mask, token);
+            if (plan?.IsPlainWhite(token) == true)
+                measured[i] = SourceCover.EstimateLetterHeight(preparation.Pixels, frame.PixelWidth, frame.PixelHeight, source, token);
+        });
+        for (int i = 0; i < added.Length; i++) preparation.BodyHeights[added[i]] = measured[i];
+        var heights = sources.Select(source => preparation.BodyHeights[source]).OfType<double>().Where(height => height > 0)
+            .Select(height => height * scale).ToList();
         heights.Sort();
         double median = heights.Count == 0 ? double.PositiveInfinity : heights[heights.Count / 2];
         return SubtitleLayout.BodySize(heights.Where(height => heights.Count < 3 || height < median * 1.5)) / scale;
@@ -1558,11 +1549,10 @@ public sealed class SubtitleOverlay : Window
             preparation.CueFrame = frame; preparation.Bands.Clear(); preparation.Plates.Clear(); preparation.Geometry.Clear(); preparation.Containers.Clear();
             preparation.LetteringPage = null;
             preparation.Headings.Clear(); preparation.HeadingRegions = Array.Empty<(Drawing.Rectangle, bool)>();
-            preparation.BodyHeights.Clear(); preparation.BodyPixels = 0;
+            preparation.BodyHeights.Clear();
             preparation.CueRegions = Array.Empty<(Drawing.Rectangle, string?)>();
-            preparation.BandPixels = preparation.FootprintPixels = preparation.ContainerChecks = 0;
+            preparation.BandPixels = preparation.ContainerChecks = 0;
             preparation.PerimeterPixels = 0; preparation.OpenPaperPerimeter = null;
-            preparation.ContainerBudget = new RenderWorkBudget((long)frame.PixelWidth * frame.PixelHeight, regions.Count);
         }
         int width = frame.PixelWidth, height = frame.PixelHeight;
         var image = new Drawing.Rectangle(0, 0, width, height);
@@ -1584,16 +1574,8 @@ public sealed class SubtitleOverlay : Window
             if (evidence[i] is null || !DisplayLettering.CanMeasureBand(source) || !image.Contains(source)) continue;
             if (!preparation.Bands.TryGetValue(source, out var colors))
             {
-                int area = source.Width * source.Height;
-                if (preparation.Bands.Count >= SourceStyleCache.MaxEntries
-                    || preparation.BandPixels + area > SourceStyleCache.MaxFramePixels) continue;
-                preparation.BandPixels += area;
-                var geometryArea = DisplayLettering.BandGeometryBounds(source, width, height);
-                int geometryPixels = geometryArea.Width * geometryArea.Height;
-                bool measureGeometry = geometryPixels <= OwnershipMask.MaxRegionPixels
-                    && preparation.FootprintPixels + geometryPixels <= SourceStyleCache.MaxFramePixels;
-                if (measureGeometry) preparation.FootprintPixels += geometryPixels;
-                preparation.Bands[source] = colors = DisplayLettering.MeasureBand(Pixels(), width, height, source, token, measureGeometry);
+                preparation.BandPixels += source.Width * source.Height;
+                preparation.Bands[source] = colors = DisplayLettering.MeasureBand(Pixels(), width, height, source, token, measureGeometry: true);
             }
             if (colors is { } band)
             {
@@ -1618,11 +1600,8 @@ public sealed class SubtitleOverlay : Window
             var key = (regions[i].Bounds, regions[i].SourceEvidenceBounds ?? regions[i].Bounds);
             if (!preparation.Geometry.TryGetValue(key, out var geometry))
             {
-                if (preparation.Geometry.Count >= SourceStyleCache.MaxEntries) continue;
-                var result = SourceStyleCache.MeasureRegionGeometry(Pixels(), width, height, key.Item1, key.Item2,
-                    SourceStyleCache.MaxFramePixels - preparation.FootprintPixels, token);
-                preparation.FootprintPixels += result.SampledPixels;
-                preparation.Geometry[key] = geometry = result.Evidence;
+                preparation.Geometry[key] = geometry = SourceStyleCache.MeasureRegionGeometry(Pixels(), width, height,
+                    key.Item1, key.Item2, token: token).Evidence;
             }
             if (geometry.LetterHeight is not { } letterHeight || geometry.Footprint is null) continue;
             geometryEvidence ??= baseline.ToArray();
@@ -1669,11 +1648,8 @@ public sealed class SubtitleOverlay : Window
                 var key = (regions[i].Bounds, regions[i].Text, value.LetterHeight.Value, bodyReference, balloon);
                 if (!preparation.Headings.TryGetValue(key, out bool heading))
                 {
-                    if (preparation.Headings.Count >= SourceStyleCache.MaxEntries) continue;
-                    var result = SourceStyleCache.MeasureHeadingContext(Pixels(), width, height, regions, i, value, bodyReference,
-                        SourceStyleCache.MaxFramePixels - preparation.FootprintPixels, token, balloon);
-                    preparation.FootprintPixels += result.SampledPixels;
-                    preparation.Headings[key] = heading = result.Heading && Container(regions[i].Bounds) == false;
+                    preparation.Headings[key] = heading = SourceStyleCache.MeasureHeadingContext(Pixels(), width, height, regions, i,
+                        value, bodyReference, token: token, knownBalloon: balloon).Heading && Container(regions[i].Bounds) == false;
                 }
                 if (heading) candidate[i] = value with { Role = LetteringRole.Heading, RoleCue = "isolated-framed-heading" };
             }
@@ -1706,9 +1682,6 @@ public sealed class SubtitleOverlay : Window
 
         bool QualifyOpenPaperPerimeter()
         {
-            long samples = height == 1 ? width : width == 1 ? height : 2L * width + 2L * height - 4;
-            if (samples > SourceStyleCache.MaxFramePixels || !preparation.ContainerBudget!.TryBubble((int)samples))
-                return false;
             var pixels = Pixels();
             byte blue = pixels[0], green = pixels[1], red = pixels[2];
             bool white = true;
@@ -1742,15 +1715,7 @@ public sealed class SubtitleOverlay : Window
             if (!image.Contains(source) || !SourceCover.IsWithinBudget(source)) return null;
             if (!preparation.Containers.TryGetValue(source, out bool? balloon))
             {
-                if (preparation.Containers.Count >= SourceStyleCache.MaxEntries) { return null; }
                 var mask = Drawing.Rectangle.Intersect(image, Drawing.Rectangle.Inflate(source, 6, 6));
-                int margin = Math.Max(16, Math.Min(source.Width, source.Height) / 4);
-                var possiblePaper = Drawing.Rectangle.Intersect(image,
-                    Drawing.Rectangle.Inflate(source, Math.Max(margin, source.Width / 2), margin));
-                long footprintPixels = Math.Max((long)mask.Width * mask.Height, (long)possiblePaper.Width * possiblePaper.Height);
-                if (preparation.FootprintPixels + footprintPixels > SourceStyleCache.MaxFramePixels)
-                { return null; }
-                preparation.FootprintPixels += (int)footprintPixels;
                 preparation.ContainerChecks++;
                 var pixels = Pixels();
                 var footprint = SourceCover.TryCreate(pixels, width, height, width * 4, source, mask, token);
@@ -1762,9 +1727,9 @@ public sealed class SubtitleOverlay : Window
                     if (SourceCover.IsWithinBudget(search) || searchX == 0 && searchY == 0) break;
                     searchX /= 2; searchY /= 2;
                 } while (true);
-                bool denied = false, openPaper = false;
+                bool denied = false, openPaper = false; var share = FloodShare(regions.Count);
                 var container = SourceCover.TryCreateBubble(pixels, width, height, source, search, footprint, sources,
-                    count => preparation.ContainerBudget!.TryBubble(count) || !(denied = true), token,
+                    count => share(count) || !(denied = true), token,
                     observedOpenPaper: () => openPaper = true);
                 balloon = container is { Classification: SourceCoverClass.Plain }
                     ? (long)container.FootprintBounds.Width * container.FootprintBounds.Height < 6L * source.Width * source.Height ? true : null
@@ -2100,6 +2065,7 @@ public sealed class SubtitleOverlay : Window
         captionFrame = cacheCaptions ? frame : null;
         captionSources = cacheCaptions ? (Drawing.Rectangle[])sources.Clone() : null;
         captionPassages = cacheCaptions ? passages : null;
+        captionWithheld = withheldReasons;
         captionPadding = padding;
         captionOptions = options;
 
@@ -5744,7 +5710,6 @@ public sealed class SubtitleOverlay : Window
         }
         var key = (source, mask);
         SourceCoverPlan? originalPlan = null;
-        bool budgetDenied = false;
         if (frame?.IsFrozen == true)
         {
             EnsureMaskCache(frame, capture);
@@ -5758,7 +5723,7 @@ public sealed class SubtitleOverlay : Window
 
         var result = Create();
         sourcePlan = originalPlan;
-        if (frame?.IsFrozen == true && !budgetDenied) sourceCoverCache[key] = result;
+        if (frame?.IsFrozen == true) sourceCoverCache[key] = result;
         return result;
 
         (Brush Patch, Drawing.Rectangle Bounds, Brush Caption, Color Background, SourceCoverPlan? Plan, bool LetteringComplete, ResolvedCover Resolved, Drawing.Rectangle PaintBounds, bool ClosedContainer)? Create()
@@ -5829,6 +5794,7 @@ public sealed class SubtitleOverlay : Window
                 footprint = SourceCover.TryCreate(pixels, capture.Width, capture.Height, capture.Width * 4,
                     localSource, localMask, cancellationToken);
                 // A small child may not reach its joined contour; retry the confirmed passage after local search fails.
+                var share = FloodShare(sources.Length);
                 for (int attempt = 0; attempt < 2; attempt++)
                 {
                     var containerSource = source;
@@ -5852,24 +5818,25 @@ public sealed class SubtitleOverlay : Window
                     plan = SourceCover.TryCreateBubble(pixels, capture.Width, capture.Height,
                         containerSource, search, footprint, Array.ConvertAll(sources, area => {
                             area.Offset(-capture.X, -capture.Y); return area;
-                        }), pixels => workBudget.TryBubble(pixels) || !(budgetDenied = true), cancellationToken, region: region);
+                        }), share, cancellationToken, region: region);
                     if (plan is not null || footprint is null || passageSources is not { Length: > 1 }) break;
                 }
                 if (plan is not null && footprint is not null)
                     plan = plan.IncludeFootprint(footprint, localSource, workBudget.SampleBackgroundRow, cancellationToken);
                 plan ??= footprint;
-                // Neighbor readiness changes clipping, not the source pixels or their qualified bubble contour. A balloon
-                // this pass had no budget to flood is retried on the next pass instead of keeping its lettering-only cover.
-                if (frame?.IsFrozen == true && !budgetDenied) sourcePlanCache[key] = (plan, footprint);
+                // Neighbor readiness changes clipping, not the source pixels or their qualified bubble contour.
+                if (frame?.IsFrozen == true) sourcePlanCache[key] = (plan, footprint);
             }
             originalPlan = plan;
             // A short line in a tall plate cannot flood it from its own window; a sibling's qualified container, flooded
             // with this line's glyphs as owned holes, is the same ground. The out plan stays the line's own (calibration).
-            // shortcut: only siblings processed earlier in this pass can lend, add a pre-pass if a census shows misses.
+            // shortcut: only siblings earlier in the list can lend, the first of them first, or a second draw would find
+            // lenders that the first had not measured yet; add a pre-pass if a census shows misses.
             if (display is null && passageSources is not { Length: > 1 } && frame?.IsFrozen == true
                 && (plan is not { Classification: SourceCoverClass.Plain } || ReferenceEquals(plan, footprint)))
-                foreach (var (otherKey, other) in sourcePlanCache)
-                    if (otherKey.Source != source && other.Plan is { Classification: SourceCoverClass.Plain } lent
+                foreach (var (otherKey, other) in sourcePlanCache.OrderBy(entry => Array.IndexOf(sources, entry.Key.Source)))
+                    if (Array.IndexOf(sources, otherKey.Source, 0, Array.IndexOf(sources, source)) >= 0
+                        && other.Plan is { Classification: SourceCoverClass.Plain } lent
                         && !ReferenceEquals(lent, other.Footprint) && lent.FootprintBounds.Contains(localSource)
                         && lent.ContainsLettering(pixels, capture.Width, localSource, workBudget.SampleBackgroundRow,
                             cancellationToken, contour: true))
