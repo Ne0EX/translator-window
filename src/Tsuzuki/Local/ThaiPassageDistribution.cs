@@ -97,12 +97,22 @@ internal static class ThaiPassageDistribution
             else if (words) leaning.Add((position, at));
         }
         // Lobes that got no phrase would show no Thai at all, so a short utterance also parts between two whole words
-        // that lean together, beside a particle or a linking word. A single word or name has no such place and stays whole.
+        // that lean together, beside a particle or a linking word.
         if (cuts.Count < blocks - 1)
         {
             var tiers = ThaiWordSegmenter.Tiers(canonical);
             cuts.AddRange(leaning.Where(cut => (tiers is null || tiers[cut.Position] == ThaiWordSegmenter.LongBoundary)
                 && SubtitleLayout.Leans(tokens[cut.At], tokens[cut.At + 1])).Select(cut => (cut.Position, 3)));
+        }
+        // Every lobe is a box of its own, so even one word over two lobes parts (คุ|มะ), where its spelling shows a syllable.
+        if (words && cuts.Count < blocks - 1)
+        {
+            // A protected name stays whole unless it is all that is said.
+            bool InName(int at) => protectedUnits?.Any(unit => canonical.Count(char.IsLetter) > unit.Count(char.IsLetter)
+                && canonical.IndexOf(unit, Math.Max(0, at - unit.Length + 1), StringComparison.Ordinal) is >= 0 and var from && from < at) == true;
+            for (int at = 1; at < canonical.Length; at++)
+                if (graphemes.Contains(at) && SubtitleLayout.NewSyllable(canonical, at) && !BoundUnit(canonical, at) && !InName(at)
+                    && !cuts.Any(cut => cut.Position == at)) cuts.Add((at, 3));
         }
         var ranked = cuts.OrderBy(cut => cut.Rank).ThenBy(cut => cut.Position).ToArray();
         var results = new List<ImmutableArray<CanonicalTextSpan>>();

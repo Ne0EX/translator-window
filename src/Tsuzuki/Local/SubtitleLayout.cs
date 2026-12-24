@@ -128,6 +128,20 @@ internal static class SubtitleLayout
     private static bool Compound(string left, string right) =>
         left.Length > 0 && right.Length > 0 && ThaiLexicon.Value.Contains(left + right);
 
+    // A syllable that surely starts here: at a leading vowel (อะ|ไร), or at a consonant with its own vowel or tone after a
+    // syllable that ends on a vowel (คุ|มะ). Closed and unwritten syllables (ตลก) show no such place.
+    internal static bool NewSyllable(string word, int at)
+    {
+        bool Consonant(char letter) => letter is >= 'ก' and <= 'ฮ';
+        bool Tone(char mark) => mark is >= '่' and <= '๋';
+        if (word[..at].Count(Consonant) == 0 || word[at..].Count(Consonant) == 0) return false;
+        if (word[at] is >= 'เ' and <= 'ไ') return at >= 2 && word[at - 1] is not (>= 'เ' and <= 'ไ');
+        int last = Tone(word[at - 1]) ? at - 2 : at - 1;
+        return last > 0 && word[last] is 'ะ' or 'า' or 'ำ' or 'ิ' or 'ี' or 'ึ' or 'ื' or 'ุ' or 'ู'
+            && at + 1 < word.Length && Consonant(word[at]) && (word[at + 1] is >= 'ะ' and <= 'ู' || Tone(word[at + 1]))
+            && !(word[at] == 'ย' && word[last] == 'ี');
+    }
+
     internal static bool DictionaryWord(string word) => ThaiLexicon.Value.Contains(word);
 
     private static string ThaiTail(string token)
