@@ -28,6 +28,16 @@ jobs:
       with:
         dotnet-version: 10.0.x
 
+    # Hosted runners have no Yu Mincho or Meiryo, and the checks draw their Japanese samples with them.
+    - name: Install the Japanese fonts of Windows
+      shell: pwsh
+      timeout-minutes: 15
+      run: |
+        Add-WindowsCapability -Online -Name 'Language.Fonts.Jpan~~~und-JPAN~0.0.1.0' | Out-Null
+        foreach ($font in 'yumindb.ttf', 'yumin.ttf', 'meiryo.ttc', 'YuGothB.ttc') {
+          if (-not (Test-Path "$env:windir\Fonts\$font")) { throw "$font is missing after the install" }
+        }
+
     - name: Check subtitle geometry and Thai segmentation
       run: dotnet run --project tests/overlay/OverlayCheck.csproj --configuration Release
 
