@@ -2,9 +2,9 @@
 
 <img src="src/Tsuzuki/Resources/Icons/logo.png" alt="Tsuzuki" width="96">
 
-**Version 0.2.0 release candidate · Windows x64 · source build**
+**Version 0.3.0 · Windows x64 · source build**
 
-[Candidate release notes](docs/releases/0.2.0.md) · [Changelog](CHANGELOG.md) ·
+[Release notes](docs/releases/0.3.0.md) · [Changelog](CHANGELOG.md) ·
 [Problem and decision ledger](docs/project-ledger.md) · [Domain glossary](CONTEXT.md)
 
 [v0.2.0 implementation plan](docs/plans/0.2.0.md) ·
@@ -19,16 +19,19 @@ cloud translators, proxy tools, updater, and automatic runtime downloads.
 
 Choose **selected area**, **window**, or **screen**, independently of presentation:
 
-- **Subtitle overlay** places translations beside recognized text.
-- **Subtitle overwrite** covers recognized text with opaque translated captions.
+- **In the balloon** covers recognized text with its translation.
+- **Beside the text** places translations next to recognized text.
+
+While reading, hold right-click or F8 to lift the translation off the page, and
+Shift + right-click or F9 to see the page and its translation together.
 
 Korean, Japanese, English, and Thai are selectable as source and target languages.
 The default is **Japanese → Thai**, with **Manga / webtoon text detection** and
-**Subtitle overwrite** enabled. Japanese manga recognition handles both vertical
+**In the balloon** enabled. Japanese manga recognition handles both vertical
 and horizontal dialogue automatically.
 
-The v0.2.0 candidate keeps caption placement independent of source-cover padding,
-uses a 12-DIP Thai readability floor, and adds automatic heading emphasis plus
+Tsuzuki keeps caption placement independent of source-cover padding,
+uses a 12-DIP Thai readability floor, and has automatic heading emphasis plus
 dialogue, narration, and emphasis overrides. Plain fills and smooth linear gradients
 can use bounded source-text cover reconstruction. Backgrounds rejected by that
 bounded qualifier, including the tested decorated and detailed-artwork cases, keep
@@ -112,7 +115,7 @@ check passed locally. The full visual check passed its feature phases, then its
 final native screenshot failed with an invalid handle. Direct capture was blocked
 by DXGI access denied (`0x80070005`) in the automation environment. Exact-commit
 hosted, private full-processing, reader, matched-v0.1.0, and fresh-machine gates
-remain pending; see the [candidate release notes](docs/releases/0.2.0.md).
+remain pending; see the [0.2.0 candidate notes](docs/releases/0.2.0.md).
 Run visual checks one at a time on an unlocked desktop. They temporarily display
 test windows. The integration check exercises all six capture/style combinations
 with real Japanese OCR and Thai translation, then changed text, moved/resized
@@ -139,8 +142,7 @@ The [measured model comparison](local-model/QUALITY.md) records these limits; su
 OCR and target-language output do not establish human-quality translation.
 Seamless manga/webtoon reading remains an acceptance goal, not a guarantee for all
 pages: stylized text can evade detection, small text needs zooming, and detailed
-artwork is outside bounded color-cover support. This does not perform image
-inpainting. Dense pages can run out of readable caption space; failed layouts clear
+artwork behind letters is rebuilt by a model and can be wrong. Dense pages can run out of readable caption space; failed layouts clear
 stale captions and report fitting guidance. Larger animated areas can prevent a view
 from settling; mixed-DPI multiple-monitor behavior needs a physical hardware test.
 Native-feeling scrolling and page-turn animations remain under manual evaluation.
@@ -149,7 +151,7 @@ universal smoothness guarantee is made. GPU/CPU memory pressure affects both sta
 and reading performance. Fresh-machine setup has not been qualified for this release.
 Translation APIs and LLM providers are deferred to the
 [API backlog](docs/plans/0.2.0.md#deferred-remote-translation-backlog); this
-candidate performs OCR and translation locally and contains no API-key integration.
+version performs OCR and translation locally and contains no API-key integration.
 
 See [translation runtime](local-model/README.md), [manga OCR](local-ocr/README.md),
 [implementation and evidence](docs/implementation-plan.md), and

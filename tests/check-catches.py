@@ -68,6 +68,10 @@ QUIET = {
             (1, 'the window says it'),
         'catch (Exception error) when (error is IOException or UnauthorizedAccessException) { status.Text = "Settings could not be saved: " + error.Message; }':
             (1, 'the window says it'),
+        'catch (Exception error) when (error is System.Net.Http.HttpRequestException or InvalidOperationException or JsonException or TaskCanceledException) { modelNote.':
+            (1, 'the window says it'),
+        'catch (Exception error) when (error is InvalidOperationException or IOException or UnauthorizedAccessException or System.Net.Http.HttpRequestException) { modelN':
+            (1, 'the window says it'),
     },
     'src/Tsuzuki/Local/LocalWindowSettings.cs': {
         'catch (Exception) { return null; }':
@@ -132,6 +136,12 @@ QUIET = {
             (1, 'the reading loop puts the loss on record'),
         'catch (Exception unread) { fault = unread.Message; }':
             (1, 'on record below, with the loss of the worker'),
+    },
+    'src/Tsuzuki/Local/TranslatorModels.cs': {
+        'catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException) { }':
+            (1, 'a file whose header cannot be read has no layer count, and the window says it is no model it can read'),
+        'catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }':
+            (2, 'the failed install is thrown on and shown; only its leftovers stay'),
     },
 }
 

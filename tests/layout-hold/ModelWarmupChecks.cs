@@ -95,7 +95,7 @@ internal static class ModelWarmupChecks
             {
                 // The page that the rehearsal reads never ends.
                 (ScreenCapture.Marker, SpatialOcr.FirstProgressiveChunk, SpatialOcr.ProgressiveFinal) = (9, new(), new());
-                Field<ComboBox>("readingMode").SelectedIndex = 0;
+                Field<ListBox>("readingMode").SelectedIndex = 0;
                 var rehearsed = Field<SpatialOcr>("preparedOcr");
                 await SpatialOcr.FirstProgressiveChunk.Task.WaitAsync(TimeSpan.FromSeconds(30));
                 started = (Task)typeof(LocalWindow).GetMethod("StartAsync", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(window, null)!;
@@ -105,7 +105,7 @@ internal static class ModelWarmupChecks
                 (ScreenCapture.Marker, SpatialOcr.FirstProgressiveChunk, SpatialOcr.ProgressiveFinal) = (0, null, null);
                 Field<Button>("stop").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 await started;
-                Field<ComboBox>("readingMode").SelectedIndex = 1;
+                Field<ListBox>("readingMode").SelectedIndex = 1;
                 await Prepared();
             }
             else Console.WriteLine("Without a graphics card the window rehearses nothing, so its Start during a rehearsal was not checked.");

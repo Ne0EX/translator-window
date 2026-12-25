@@ -33,9 +33,19 @@ ALLOWED = {
     'src/Tsuzuki/Local/LocalWindow.cs': {
         'File.Copy(oldSettings, SettingsPath)': 'the settings file, once, from the folder with the old name',
         'File.WriteAllText(SettingsPath + ".tmp", text)': 'the settings file: languages, paths and caption choices',
-        'File.Move(SettingsPath + ".tmp", SettingsPath, true)': 'the settings file'},
+        'File.Move(SettingsPath + ".tmp", SettingsPath, true)': 'the settings file',
+        'new FileInfo(path)': 'reads the size of a model file the reader chose',
+        'new FileInfo(weights)': 'reads the size of the chosen model'},
     'src/Tsuzuki/Local/SpatialOcr.cs': {
         'bitmap.Save(stream, BmpEncoder, null)': 'into a MemoryStream, for Windows OCR and for Tesseract'},
+    'src/Tsuzuki/Local/TranslatorModels.cs': {
+        'new FileInfo(item.files[0])': 'reads the size of an installed model',
+        'new FileInfo(path)': 'reads the size of a model file the reader chose',
+        'new FileStream(part, FileMode.Create, FileAccess.Write': 'a model the reader asked to install, as it comes from the publisher',
+        'File.Move(part, target)': 'that model, once its checksum is right',
+        'File.WriteAllText(Path.Combine(folder, "provisioned.json")': 'where that model came from and its checksum',
+        'new FileStream(target + ".part", FileMode.Create, FileAccess.Write': 'a model file the reader chose, copied',
+        'File.Move(target + ".part", target)': 'that copy, once it is whole'},
 }
 
 # A FileStream that can write always names a FileMode or a FileAccess, also as new(...) without its type.

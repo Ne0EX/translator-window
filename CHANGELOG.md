@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.3.0] - Unreleased
+
+The tracing-paper window, faster pages and the Tsuzuki name, in one line of code. 0.2.0 was never published; what it lists is part of this release.
+
+### Added
+
+- A new window: Read, Options and Privacy pages in tracing paper, with the Tsuzuki seal and icons.
+- Lift (hold right-click or F8) peels the translation off the page. Backlight (Shift + right-click or F9) shows the page and its translation together. Options sets their timing and strength.
+- A choice of translator model, with an estimate of the graphics memory it needs, and install from a Hugging Face link or a GGUF file.
+- A program log of errors and timings in `%LOCALAPPDATA%\TsuzukiLocal\logs`, newest 100 sessions. It holds no page text and no pictures.
+
+### Changed
+
+- Reading, translating and cleaning of a page overlap, and what a page no longer needs is cancelled. The models rehearse once at start, so that the first page is not the slow one.
+- Balloons joined at a neck, and an oval that holds two sentences, are divided: each part gets its own caption.
+- Lettering of one size on a page gets one caption size, and captions keep clear of ink and outlines.
+- The project is named Tsuzuki everywhere. Settings from the old name are copied once.
+- .NET 10 replaces .NET 8.
+
+### Removed
+
+- Builds that ship cannot save page pictures or text for quality checks. Only a build made with `-p:Qa=true` can.
+
+See the [0.3.0 release notes](docs/releases/0.3.0.md) for what was checked and for known limits.
+
 ## [0.2.0] - Unreleased
 
 Release candidate for readable Thai caption placement and bounded color-page presentation.
@@ -36,5 +61,6 @@ See the [0.1.0 release notes](docs/releases/0.1.0.md) for setup, pinned models, 
 
 Post-publication verification: hosted Windows CI builds the app but fails a Thai wrapping assertion; see `PROB-010` in the [project ledger](docs/project-ledger.md). The source prerelease is not CI-qualified. Published tag and assets are unchanged.
 
+[0.3.0]: docs/releases/0.3.0.md
 [0.2.0]: docs/releases/0.2.0.md
 [0.1.0]: docs/releases/0.1.0.md
