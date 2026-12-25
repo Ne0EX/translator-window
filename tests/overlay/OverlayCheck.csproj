@@ -12,6 +12,10 @@
     <Compile Include="../LetteringInspection.cs" />
     <EmbeddedResource Include="../../src/Tsuzuki/Resources/Thai/words_th.txt" LogicalName="Tsuzuki.ThaiWords.txt" />
     <Compile Include="../../src/Tsuzuki/Local/SubtitleOverlay.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/LiftGesture.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/Paper.cs" />
+    <EmbeddedResource Include="../../src/Tsuzuki/Resources/Paper/grain.png" LogicalName="Tsuzuki.Paper.Grain.png" />
+    <EmbeddedResource Include="../../src/Tsuzuki/Resources/Paper/cloud.png" LogicalName="Tsuzuki.Paper.Cloud.png" />
     <Compile Include="../../src/Tsuzuki/Local/ReadablePlacement.cs" />
     <Compile Include="../../src/Tsuzuki/Local/LetteringEraser.cs" /><Compile Include="../../src/Tsuzuki/Local/InpaintedArt.cs" />
     <Compile Include="../../src/Tsuzuki/Local/SubtitleLayout.cs" />

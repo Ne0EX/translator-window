@@ -7,21 +7,7 @@
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
-  <ItemGroup>
-    <PackageReference Include="Tesseract" Version="5.2.0" />
-    <Compile Include="../../src/Tsuzuki/Local/SpatialOcr.cs" Link="SpatialOcr.cs" />
-    <Compile Include="../../src/Tsuzuki/Local/WorkerChannel.cs" Link="WorkerChannel.cs" />
-    <Compile Include="../../src/Tsuzuki/Local/ChildProcessJob.cs" Link="ChildProcessJob.cs" />
-    <Compile Include="../../src/Tsuzuki/Local/EventLog.cs" Link="EventLog.cs" />
-    <Compile Include="../../src/Tsuzuki/Local/Fault.cs" Link="Fault.cs" />
-    <Compile Include="../../src/Tsuzuki/Local/ScreenCapture.cs" Link="ScreenCapture.cs" />
-    <Compile Include="../../src/Tsuzuki/Local/DesktopDuplicationCapture.cs" Link="DesktopDuplicationCapture.cs" />
-    <Compile Include="../../src/Tsuzuki/Local/TextRegion.cs" Link="TextRegion.cs" />
-    <Compile Include="../../src/Tsuzuki/Local/OwnershipMask.cs" />
-    <Compile Include="../../src/Tsuzuki/Local/ReadingSessionOptions.cs" Link="ReadingSessionOptions.cs" />
-    <Compile Include="../../src/Tsuzuki/Local/InpaintedArt.cs" Link="InpaintedArt.cs" />
-    <Compile Include="../../src/Tsuzuki/Local/LetteringEraser.cs" Link="LetteringEraser.cs" />
-  <Compile Include="../../src/Tsuzuki/Local/OcrGeometry.cs" /></ItemGroup>
+  <ItemGroup><ProjectReference Include="../../src/Tsuzuki/Tsuzuki.csproj" /></ItemGroup>
 </Project>
 
 

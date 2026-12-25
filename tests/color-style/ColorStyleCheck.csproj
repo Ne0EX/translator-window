@@ -22,6 +22,7 @@
     <Compile Include="../../src/Tsuzuki/Local/PointedTerminalMeasurements.cs" />
     <Compile Include="../../src/Tsuzuki/Local/BrushDescriptor.cs" />
     <Compile Include="../../src/Tsuzuki/Local/LocalWindowSettings.cs" />
+    <Compile Include="../../src/Tsuzuki/Local/TranslatorModels.cs" />
     <Compile Include="../../src/Tsuzuki/Local/ReadingSessionOptions.cs" />
     <Compile Include="../../src/Tsuzuki/Local/SourceCover.cs" />
     <Compile Include="../../src/Tsuzuki/Local/LetteringEraser.cs" />

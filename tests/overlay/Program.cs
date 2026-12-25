@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -687,7 +688,98 @@ internal static partial class Program
             Render();
             Require(overlay.NewCaptions.Count == 2 && Borders(2).All(Animated) && Borders(3).All(Animated),
                 "After a real clear, the same captions emerge again.");
-            Console.WriteLine("PASS: new captions emerge once, continue across renders, respect reduced motion and rollback, and export settled pixels.");
+            // Lift: the sheet leaves the page and comes back whole; reduced motion makes it immediate.
+            var sheet = (Canvas)overlay.Content;
+            var resting = sheet.Clip;
+            SubtitleOverlay.ClientAreaAnimation = () => false;
+            overlay.Lift(true);
+            Require(overlay.Lifted && sheet.Clip is not null && sheet.Clip.IsEmpty() && !overlay.HasAnimatedProperties, "A lifted sheet shows none of its captions, at once under reduced motion.");
+            overlay.Lift(false);
+            Require(!overlay.Lifted && ReferenceEquals(sheet.Clip, resting), "A released sheet lies back exactly as it was.");
+            // The peel starts at the bottom-right corner and sweeps toward the top-left; what is uncovered is never covered again.
+            overlay.Lift(true);
+            var area = overlay.Sheet;
+            var toDip = PresentationSource.FromVisual(overlay)!.CompositionTarget!.TransformFromDevice;
+            Require(area.Contains(new Rect((capture.X - desktop.X) * toDip.M11, (capture.Y - desktop.Y) * toDip.M22, capture.Width * toDip.M11, capture.Height * toDip.M22)),
+                "The sheet covers the whole watched area, so it lifts from the corner of the page.");
+            Point corner = new(area.Right - 4, area.Bottom - 4), origin = new(area.Left + 4, area.Top + 4);
+            bool Lies(Point point) => sheet.Clip!.FillContains(point);
+            overlay.SetValue(SubtitleOverlay.LiftProgressProperty, 0.5);
+            Require(!area.IsEmpty && !Lies(corner) && Lies(origin), "A half-peeled sheet has left its bottom-right corner and still lies at its top-left.");
+            var grid = new List<Point>();
+            for (double x = area.Left; x <= area.Right; x += 9) for (double y = area.Top; y <= area.Bottom; y += 9) grid.Add(new Point(x, y));
+            var uncovered = new bool[grid.Count];
+            bool covered = false;
+            for (int step = 1; step <= 100; step++)
+            {
+                overlay.SetValue(SubtitleOverlay.LiftProgressProperty, step / 100.0);
+                for (int index = 0; index < grid.Count; index++)
+                {
+                    bool lying = Lies(grid[index]);
+                    covered |= uncovered[index] && lying;
+                    uncovered[index] |= !lying;
+                }
+            }
+            Require(!covered && uncovered.All(done => done) && sheet.Clip!.IsEmpty(), "The peel only ever uncovers: no point is covered again, and nothing lies at the end.");
+            overlay.Lift(false);
+            Require(ReferenceEquals(sheet.Clip, resting), "A fully peeled sheet still lies back exactly as it was.");
+            SubtitleOverlay.ClientAreaAnimation = () => true;
+            overlay.Lift(true);
+            Require(overlay.HasAnimatedProperties, "With motion allowed the sheet peels up over time.");
+            overlay.Lift(false);
+            SubtitleOverlay.ClientAreaAnimation = () => false;
+            overlay.Backlight(true);
+            Require(overlay.Backlit && sheet.Opacity == SubtitleOverlay.BacklightOpacity && sheet.Children.Count > 0, "A backlit sheet goes faint and keeps its captions.");
+            // The page's own lettering stays readable under the frost. 46 is the mean level of 22 px lettering on white as a 150%
+            // display shows it; seen through a faded cover and the default frost it must keep the 4.5:1 that WCAG asks of body text.
+            var shot = new RenderTargetBitmap(width, height, 96 / toDip.M11, 96 / toDip.M22, PixelFormats.Pbgra32);
+            overlay.Opacity = 1; overlay.UpdateLayout(); shot.Render(overlay); overlay.Opacity = 0;
+            var frosted = new byte[width * height * 4];
+            shot.CopyPixels(frosted, width * 4, 0);
+            var captions = Layer(settled: false);
+            // The open sheet only: no caption, and clear of the sheet's own edge lines.
+            double veil = 0, glow = 0; int bare = 0;
+            for (int y = 8; y < height - 8; y++)
+                for (int at = (y * width + 8) * 4; at < ((y + 1) * width - 8) * 4; at += 4)
+                    if (captions[at + 3] == 0) { veil += frosted[at + 3] / 255.0; glow += frosted[at + 1] / 255.0; bare++; }
+            veil /= bare; glow /= bare;
+            double Seen(double level) => Math.Pow((glow + (1 - veil) * level / 255 + 0.055) / 1.055, 2.4) + 0.05;
+            double readable = Seen(255) / Seen(46 + (255 - 46) * SubtitleOverlay.BacklightOpacity);
+            Require(veil > 0.05 && readable >= 4.5, $"Under the default frost the page's lettering keeps 4.5:1 (it has {readable:0.00}:1 under a veil of {veil:0.000}).");
+            overlay.SetValue(SubtitleOverlay.BacklightProgressProperty, 0.5);
+            Require(sheet.Opacity > SubtitleOverlay.BacklightOpacity && sheet.Opacity < 1, "The sheet fades in step with the frost.");
+            overlay.SetValue(SubtitleOverlay.BacklightProgressProperty, 1.0);
+            overlay.Backlight(false);
+            Require(!overlay.Backlit && sheet.Opacity == 1, "Releasing the backlight restores the sheet.");
+            SubtitleOverlay.ClientAreaAnimation = () => true;
+
+            int replayed = 0;
+            bool? asked = null, lit = null;
+            bool shift = false;
+            var pump = System.Windows.Threading.Dispatcher.CurrentDispatcher;
+            using (var gesture = new LiftGesture(0, 0, 0, pump, up => asked = up, on => lit = on) { Replay = () => replayed++, Shift = () => shift })
+            {
+                Require(!gesture.Handle(true, false) && !gesture.Handle(false, false), "A right-click away from the page is left alone.");
+                Require(gesture.Handle(true, true) && gesture.Handle(false, false) && replayed == 1, "A short right-click is passed on once.");
+                pump.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+                Require(asked is null, "A short right-click never lifts the sheet.");
+                Require(gesture.Handle(true, true), "A press over the page is held back until it is known to be a tap or a hold.");
+                System.Threading.Thread.Sleep(LiftGesture.HoldMilliseconds + 150);
+                pump.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+                Require(asked == true, "Holding the right button lifts the sheet.");
+                Require(gesture.Handle(false, false) && replayed == 1, "Releasing a hold is not passed on as a click.");
+                pump.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+                Require(asked == false && lit is null, "Releasing lays the sheet back.");
+                shift = true; asked = null;
+                Require(gesture.Handle(true, true), "A Shift press over the page is held back too.");
+                System.Threading.Thread.Sleep(LiftGesture.HoldMilliseconds + 150);
+                pump.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+                Require(lit == true && asked is null, "Holding with Shift backlights the sheet instead of lifting it.");
+                Require(gesture.Handle(false, false) && replayed == 1, "Releasing a backlight hold is not passed on as a click.");
+                pump.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+                Require(lit == false && asked is null, "Releasing ends the backlight.");
+            }
+            Console.WriteLine($"PASS: new captions emerge once, continue across renders, respect reduced motion and rollback, and export settled pixels; the sheet lifts and lies back; page lettering under the default frost keeps {readable:0.00}:1 (veil {veil:0.000}).");
         }
         finally
         {

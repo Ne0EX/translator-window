@@ -100,9 +100,12 @@ internal static partial class Program
 
             // A small scroll should move captions over the live page; newly exposed art remains visible.
             var transform = PresentationSource.FromVisual(fixture)!.CompositionTarget!.TransformFromDevice;
+            int beforeScroll = statuses.Count;
             latency.Restart();
             image.RenderTransform = new TranslateTransform(0, -120 * transform.M22);
-            await Task.Delay(600, cancel.Token);
+            // Sample the hold when the session reports it: a fixed delay can land after the restore, which shows only the captions it could prove.
+            while (latency.ElapsedMilliseconds < 600 && !statuses.Skip(beforeScroll).Any(status => status.StartsWith("Scrolling detected")))
+                await Task.Delay(20, cancel.Token);
             await Application.Current.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
             using (var held = VisiblePixels(overlay, bounds))
             {

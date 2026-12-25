@@ -1,5 +1,7 @@
 # Tsuzuki
 
+<img src="src/Tsuzuki/Resources/Icons/logo.png" alt="Tsuzuki" width="96">
+
 **Version 0.2.0 release candidate · Windows x64 · source build**
 
 [Candidate release notes](docs/releases/0.2.0.md) · [Changelog](CHANGELOG.md) ·
@@ -10,7 +12,8 @@
 [Reader feedback and evidence](docs/feedback/2026-09-25-v0.2.0.md) ·
 [Published v0.1.0 notes](docs/releases/0.1.0.md)
 
-A Windows fork of [ramjke/Translumo](https://github.com/ramjke/Translumo).
+Tsuzuki reads a manga page on your screen, translates it on your PC and lays the translation over the page.
+It is a Windows fork of [ramjke/Translumo](https://github.com/ramjke/Translumo).
 OCR and translation run on your computer. The executable excludes the upstream
 cloud translators, proxy tools, updater, and automatic runtime downloads.
 
@@ -82,6 +85,8 @@ ordinary desktop text; that path uses installed Windows OCR with local Tesseract
 fallback. Ordinary overwrite covers recognized text while translation runs.
 
 ## Build and verify
+
+On a machine that keeps SDK 8 in `.tools\dotnet` for older branches, SDK 10 sits in `.tools\dotnet10`; use that folder in the commands below.
 
 ```powershell
 .\scripts\build.ps1
